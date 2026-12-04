@@ -1365,7 +1365,7 @@ struct SettingsTab: View {
                 .padding(6)
             }
 
-            GroupBox("Signed Software Updates (Developer ID & Notarized)") {
+            GroupBox("Software Updates") {
                 VStack(alignment: .leading, spacing: 6) {
                     let curVer = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.1.0"
                     HStack {
@@ -1381,7 +1381,7 @@ struct SettingsTab: View {
                         HStack {
                             Text("SHA-256: \(upd.sha256.prefix(16))…").font(.system(.caption2, design: .monospaced))
                             Spacer()
-                            Button("Download Verified Release") {
+                            Button("Download Release") {
                                 NSWorkspace.shared.open(url)
                             }
                             .controlSize(.small)

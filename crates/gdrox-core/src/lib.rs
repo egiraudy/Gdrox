@@ -77,6 +77,6 @@ pub use traits::{
 };
 pub use types::*;
 pub use updater::{
-    ReleaseManifest, SemVer, UpdateCheckOutcome, UpdateError, evaluate_release_manifest,
-    validate_update_url, verify_artifact_sha256,
+    DEFAULT_ALLOWED_UPDATE_HOSTS, ReleaseManifest, SemVer, UpdateCheckOutcome, UpdateError,
+    evaluate_release_manifest, validate_update_url, verify_artifact_sha256,
 };

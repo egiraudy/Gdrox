@@ -1455,14 +1455,25 @@ async fn main() -> Result<()> {
             UpdateCommands::Check { manifest_url } => {
                 gdrox_core::validate_update_url(
                     &manifest_url,
-                    &[
-                        "github.com",
-                        "objects.githubusercontent.com",
-                        "release-assets.githubusercontent.com",
-                        "releases.gdrox.app",
-                    ],
+                    gdrox_core::DEFAULT_ALLOWED_UPDATE_HOSTS,
                 )?;
-                let body = http
+                let update_http = reqwest::Client::builder()
+                    .user_agent(concat!("gdrox/", env!("CARGO_PKG_VERSION")))
+                    .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                        if attempt.previous().len() >= 5 {
+                            return attempt.error("too many redirects");
+                        }
+                        match gdrox_core::validate_update_url(
+                            attempt.url().as_str(),
+                            gdrox_core::DEFAULT_ALLOWED_UPDATE_HOSTS,
+                        ) {
+                            Ok(()) => attempt.follow(),
+                            Err(e) => attempt.error(e),
+                        }
+                    }))
+                    .build()
+                    .context("building update HTTP client")?;
+                let body = update_http
                     .get(&manifest_url)
                     .send()
                     .await
