@@ -321,3 +321,80 @@ where
         f(from, to)
     }
 }
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn large_timeout_clamps_without_overflow_across_all_coordinators() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("coord.txt");
+        let moved = tmp.path().join("coord-moved.txt");
+        std::fs::write(&file, b"hello").unwrap();
+
+        // Both `u64::MAX` and the smallest value that overflows `int64_t` when multiplied
+        // by `NSEC_PER_MSEC` must clamp cleanly instead of firing an immediate cancel.
+        let overflow_ms = (i64::MAX as u64 / 1_000_000) + 1;
+        for timeout in [u64::MAX, overflow_ms, 0] {
+            let read_res = coordinate_read_without_changes(&file, timeout, |p| {
+                std::fs::read(p).map_err(|e| FsError::Io(e.to_string()))
+            });
+            assert_eq!(
+                read_res.expect("read coordinator must clamp large timeout instead of cancelling"),
+                b"hello"
+            );
+
+            let write_res = coordinate_write_for_replacing(&file, timeout, |p| {
+                std::fs::write(p, b"hello").map_err(|e| FsError::Io(e.to_string()))
+            });
+            write_res.expect("write coordinator must clamp large timeout instead of cancelling");
+
+            let move_res = coordinate_write_for_moving(&file, &moved, timeout, |f, t| {
+                std::fs::rename(f, t).map_err(|e| FsError::Io(e.to_string()))
+            });
+            move_res.expect("move coordinator must clamp large timeout instead of cancelling");
+            std::fs::rename(&moved, &file).unwrap();
+        }
+    }
+
+    #[test]
+    fn rapid_short_timeout_timer_cancellation_is_memory_safe() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut handles = Vec::new();
+        for worker in 0..4usize {
+            let file = tmp.path().join(format!("race-{worker}.txt"));
+            let moved = tmp.path().join(format!("race-{worker}-moved.txt"));
+            std::fs::write(&file, b"payload").unwrap();
+            handles.push(std::thread::spawn(move || {
+                for i in 0..50u64 {
+                    let sleep_us = (i % 4) * 400;
+                    let _ = coordinate_read_without_changes(&file, 1, |_| {
+                        if sleep_us > 0 {
+                            std::thread::sleep(Duration::from_micros(sleep_us));
+                        }
+                        Ok(())
+                    });
+                    let _ = coordinate_write_for_replacing(&file, 1, |_| {
+                        if sleep_us > 0 {
+                            std::thread::sleep(Duration::from_micros(sleep_us));
+                        }
+                        Ok(())
+                    });
+                    let _ = coordinate_write_for_moving(&file, &moved, 1, |f, t| {
+                        std::fs::rename(f, t).map_err(|e| FsError::Io(e.to_string()))
+                    });
+                    if moved.exists() {
+                        std::fs::rename(&moved, &file).unwrap();
+                    }
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        // Allow any cancelled GCD timer callbacks to drain without touching freed stack memory.
+        std::thread::sleep(Duration::from_millis(30));
+    }
+}

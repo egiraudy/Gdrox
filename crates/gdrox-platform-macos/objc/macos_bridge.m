@@ -78,17 +78,50 @@ int gdrox_power_is_on_battery(void) {
     return on_battery;
 }
 
-static dispatch_source_t schedule_cancel_timer(NSFileCoordinator *coordinator, uint64_t timeout_ms, _Atomic int *timed_out) {
+static const uint64_t kGdroxDefaultTimeoutMs = 5000;
+static const uint64_t kGdroxMaxTimeoutMs = 300000;
+
+@interface GdroxTimeoutFlag : NSObject {
+@public
+    _Atomic int fired;
+}
+@end
+
+@implementation GdroxTimeoutFlag
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        atomic_init(&self->fired, 0);
+    }
+    return self;
+}
+@end
+
+static uint64_t clamp_timeout_ms(uint64_t timeout_ms) {
+    if (timeout_ms == 0) {
+        return kGdroxDefaultTimeoutMs;
+    }
+    if (timeout_ms > kGdroxMaxTimeoutMs) {
+        return kGdroxMaxTimeoutMs;
+    }
+    return timeout_ms;
+}
+
+static dispatch_source_t schedule_cancel_timer(NSFileCoordinator *coordinator, uint64_t timeout_ms, GdroxTimeoutFlag *flag) {
+    uint64_t clamped_ms = clamp_timeout_ms(timeout_ms);
+    uint64_t leeway_ns = (clamped_ms < 10 ? 1 : 10) * NSEC_PER_MSEC;
     dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_UTILITY, 0);
     dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, q);
     dispatch_source_set_timer(
         timer,
-        dispatch_time(DISPATCH_TIME_NOW, (int64_t)(timeout_ms * NSEC_PER_MSEC)),
+        dispatch_time(DISPATCH_TIME_NOW, (int64_t)(clamped_ms * NSEC_PER_MSEC)),
         DISPATCH_TIME_FOREVER,
-        10 * NSEC_PER_MSEC
+        leeway_ns
     );
+    // `flag` and `coordinator` are ARC-managed heap objects retained strongly by this block,
+    // so an async timer callback racing with `dispatch_source_cancel` never touches stack memory.
     dispatch_source_set_event_handler(timer, ^{
-        atomic_store(timed_out, 1);
+        atomic_store(&flag->fired, 1);
         [coordinator cancel];
     });
     dispatch_resume(timer);
@@ -115,8 +148,8 @@ int gdrox_coordinate_read_without_changes(
         __block int invoked = 0;
         __block int local_rc = 0;
         NSError *coordErr = nil;
-        _Atomic int timed_out = 0;
-        dispatch_source_t timer = schedule_cancel_timer(coordinator, timeout_ms > 0 ? timeout_ms : 5000, &timed_out);
+        GdroxTimeoutFlag *timedOut = [[GdroxTimeoutFlag alloc] init];
+        dispatch_source_t timer = schedule_cancel_timer(coordinator, timeout_ms, timedOut);
 
         [coordinator coordinateReadingItemAtURL:url
                                         options:NSFileCoordinatorReadingWithoutChanges
@@ -134,7 +167,7 @@ int gdrox_coordinate_read_without_changes(
         if (invoked) {
             return 0;
         }
-        if (atomic_load(&timed_out) ||
+        if (atomic_load(&timedOut->fired) ||
             (coordErr && [coordErr.domain isEqualToString:NSCocoaErrorDomain] && coordErr.code == NSUserCancelledError)) {
             return -2;
         }
@@ -162,8 +195,8 @@ int gdrox_coordinate_write_for_replacing(
         __block int invoked = 0;
         __block int local_rc = 0;
         NSError *coordErr = nil;
-        _Atomic int timed_out = 0;
-        dispatch_source_t timer = schedule_cancel_timer(coordinator, timeout_ms > 0 ? timeout_ms : 5000, &timed_out);
+        GdroxTimeoutFlag *timedOut = [[GdroxTimeoutFlag alloc] init];
+        dispatch_source_t timer = schedule_cancel_timer(coordinator, timeout_ms, timedOut);
 
         [coordinator coordinateWritingItemAtURL:url
                                         options:NSFileCoordinatorWritingForReplacing
@@ -181,7 +214,7 @@ int gdrox_coordinate_write_for_replacing(
         if (invoked) {
             return 0;
         }
-        if (atomic_load(&timed_out) ||
+        if (atomic_load(&timedOut->fired) ||
             (coordErr && [coordErr.domain isEqualToString:NSCocoaErrorDomain] && coordErr.code == NSUserCancelledError)) {
             return -2;
         }
@@ -212,8 +245,8 @@ int gdrox_coordinate_write_for_moving(
         __block int invoked = 0;
         __block int local_rc = 0;
         NSError *coordErr = nil;
-        _Atomic int timed_out = 0;
-        dispatch_source_t timer = schedule_cancel_timer(coordinator, timeout_ms > 0 ? timeout_ms : 5000, &timed_out);
+        GdroxTimeoutFlag *timedOut = [[GdroxTimeoutFlag alloc] init];
+        dispatch_source_t timer = schedule_cancel_timer(coordinator, timeout_ms, timedOut);
 
         [coordinator coordinateWritingItemAtURL:fromURL
                                         options:NSFileCoordinatorWritingForMoving
@@ -237,7 +270,7 @@ int gdrox_coordinate_write_for_moving(
         if (invoked) {
             return 0;
         }
-        if (atomic_load(&timed_out) ||
+        if (atomic_load(&timedOut->fired) ||
             (coordErr && [coordErr.domain isEqualToString:NSCocoaErrorDomain] && coordErr.code == NSUserCancelledError)) {
             return -2;
         }
