@@ -536,6 +536,39 @@ final class GdroxViewModel: ObservableObject {
         }
     }
 
+    func runOnboardingServiceAccountSignIn(profileID: String, keyPath: String, subject: String) {
+        let pid = profileID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let trimmedKeyPath = keyPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedSubject = subject.trimmingCharacters(in: .whitespacesAndNewlines)
+        onboardingBusy = true
+        onboardingLog = "Authenticating profile '\(pid)' with Google Service Account JSON key…"
+        lastError = nil
+        Task.detached { [pid, trimmedKeyPath, trimmedSubject] in
+            do {
+                var args = [
+                    "auth", "login",
+                    "--profile", pid,
+                    "--service-account-key", trimmedKeyPath,
+                ]
+                if !trimmedSubject.isEmpty {
+                    args.append(contentsOf: ["--subject", trimmedSubject])
+                }
+                let output = try Self.runGdroxCLI(args: args)
+                await MainActor.run {
+                    self.onboardingBusy = false
+                    self.onboardingLog = output.isEmpty ? "Signed in as profile '\(pid)' via Service Account." : output
+                    self.refreshProfiles()
+                    self.selectedProfileID = pid
+                }
+            } catch {
+                await MainActor.run {
+                    self.onboardingBusy = false
+                    self.onboardingLog = "Service Account sign-in failed: \(error.localizedDescription)"
+                }
+            }
+        }
+    }
+
     func runOnboardingConfigure(profileID: String, syncRoot: String) {
         let pid = profileID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         onboardingBusy = true

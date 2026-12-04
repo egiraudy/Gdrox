@@ -1,9 +1,10 @@
 ## User Stories
 
 ### Onboarding & Authentication
-- As a user, I want to sign in to my Google Drive account directly via a one-click browser OAuth callout (system browser + PKCE loopback) without ever having to visit Google Cloud / Admin Console or create an OAuth client ID.
+- As a user, I want to choose between signing in via one-click browser OAuth 2.0 (system browser + PKCE loopback) or connecting headlessly with a Google Cloud Service Account JSON key (optional domain-wide delegation `subject`).
   - Clicking "Sign in with Google" (or running `gdrox auth login`) opens the browser directly to Google's consent screen and automatically completes sign-in.
-  - Refresh tokens are stored in the OS secret store (Keychain on macOS) scoped per profile.
+  - Selecting **Service Account Key (JSON)** in the Add Account sheet (or running `gdrox auth login --service-account-key <path> [--subject <email>]`) validates the RSA key, mints an RS256 JWT Bearer token, and connects without a browser flow.
+  - Credentials (OAuth refresh tokens or Service Account JSON keys) are stored in the OS secret store (Keychain on macOS) scoped per profile, and switching a profile's auth method cleanly replaces the previous credential.
   - Supports multiple isolated profiles/accounts side by side.
   - *(Advanced / self-build optional)* Power users building from source may still supply their own OAuth Client ID via CLI flags/env vars.
 

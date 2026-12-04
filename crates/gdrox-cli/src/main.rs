@@ -9,8 +9,11 @@ use anyhow::{Context, Result, bail};
 use chrono::Utc;
 use clap::{Parser, Subcommand};
 use gdrox_core::{AccountId, Host, LocalFs, ProfileConfig, ProfileId, ProfileSyncMode};
-use gdrox_drive::oauth::{delete_tokens, load_tokens};
-use gdrox_drive::{DriveClient, OAuthClientConfig, PendingOAuthLogin, run_drive_v3_spike};
+use gdrox_drive::oauth::{delete_credentials, load_credentials};
+use gdrox_drive::{
+    DriveClient, DriveCredentials, OAuthClientConfig, PendingOAuthLogin, ServiceAccountCredentials,
+    authenticate_service_account, run_drive_v3_spike,
+};
 use gdrox_platform_macos::{MacOsHost, MacOsLocalFs, ProfileLock, ProfileStore};
 
 #[derive(Debug, Parser)]
@@ -234,10 +237,16 @@ enum UpdateCommands {
 
 #[derive(Debug, Subcommand)]
 enum AuthCommands {
-    /// Sign in directly via browser OAuth 2.0 callout (PKCE + loopback redirect)
+    /// Sign in via browser OAuth 2.0 (PKCE + loopback redirect) or a Google Cloud Service Account JSON key
     Login {
         #[arg(long, default_value = "default")]
         profile: String,
+        /// Path to a Google Cloud Service Account JSON key file (headless JWT auth instead of browser OAuth)
+        #[arg(long, conflicts_with_all = ["client_id", "client_secret"])]
+        service_account_key: Option<PathBuf>,
+        /// Optional Google Workspace user email to impersonate via domain-wide delegation (only with --service-account-key)
+        #[arg(long, requires = "service_account_key")]
+        subject: Option<String>,
         #[arg(long)]
         client_id: Option<String>,
         #[arg(long)]
@@ -438,6 +447,8 @@ async fn main() -> Result<()> {
         Commands::Auth { action } => match action {
             AuthCommands::Login {
                 profile,
+                service_account_key,
+                subject,
                 client_id,
                 client_secret,
                 timeout_secs,
@@ -446,6 +457,61 @@ async fn main() -> Result<()> {
                 let mut cfg = profiles
                     .load(&profile_id)?
                     .unwrap_or_else(|| ProfileConfig::new(profile_id.clone()));
+
+                if let Some(key_path) = service_account_key {
+                    let parsed = ServiceAccountCredentials::from_json_file(&key_path, subject)
+                        .with_context(|| {
+                            format!(
+                                "loading Google Service Account JSON key '{}'",
+                                key_path.display()
+                            )
+                        })?;
+                    println!(
+                        "Authenticating profile '{}' with Google Service Account '{}'...",
+                        profile_id, parsed.client_email
+                    );
+                    let authenticated =
+                        authenticate_service_account(&http, host.as_ref(), &profile_id, &parsed)
+                            .await
+                            .context("service account JWT token exchange failed")?;
+
+                    let drive = DriveClient::new(
+                        http.clone(),
+                        host.clone(),
+                        profile_id.clone(),
+                        authenticated.clone(),
+                    );
+                    let about = drive
+                        .about_get()
+                        .await
+                        .context("verifying Drive identity via about.get")?;
+
+                    cfg.oauth_client_id = None;
+                    cfg.account_email = Some(about.user.email_address.clone());
+                    cfg.account_id = about.user.permission_id.clone().map(AccountId);
+                    cfg.updated_at = Utc::now();
+                    profiles.save(&cfg)?;
+
+                    println!("Signed in successfully!");
+                    println!("  Profile: {}", profile_id);
+                    println!("  Auth:    Service Account (JSON Key)");
+                    println!("  Service: {}", authenticated.client_email);
+                    if let Some(sub) = &authenticated.subject {
+                        println!("  Subject: {}", sub);
+                    }
+                    println!("  Account: {}", about.user.email_address);
+                    println!(
+                        "  Key:     stored in macOS Keychain (service: com.gdrox.profile.{})",
+                        profile_id
+                    );
+                    if authenticated.subject.is_none() {
+                        println!(
+                            "  Note:    Share any target Google Drive folders or Shared Drives with '{}'.",
+                            authenticated.client_email
+                        );
+                    }
+                    return Ok(());
+                }
 
                 let dotenv_vars = load_dotenv_local();
                 let embedded_client_id = option_env!("GDROX_OAUTH_CLIENT_ID")
@@ -561,12 +627,19 @@ async fn main() -> Result<()> {
             }
             AuthCommands::Status { profile, refresh } => {
                 let profile_id = ProfileId::new(profile)?;
-                let Some(tokens) = load_tokens(host.as_ref(), &profile_id)? else {
+                let Some(credentials) = load_credentials(host.as_ref(), &profile_id)? else {
                     println!("Profile '{}' is not signed in.", profile_id);
                     return Ok(());
                 };
+                let auth_label = credentials.auth_method_label();
+                let sa_details = match &credentials {
+                    DriveCredentials::ServiceAccount(sa) => {
+                        Some((sa.client_email.clone(), sa.subject.clone()))
+                    }
+                    DriveCredentials::OAuth(_) => None,
+                };
                 let drive =
-                    DriveClient::new(http.clone(), host.clone(), profile_id.clone(), tokens);
+                    DriveClient::new(http.clone(), host.clone(), profile_id.clone(), credentials);
                 if refresh {
                     drive
                         .force_refresh()
@@ -576,6 +649,13 @@ async fn main() -> Result<()> {
                 let about = drive.about_get().await.context("calling Drive about.get")?;
                 println!("Profile: {}", profile_id);
                 println!("Status:  authenticated");
+                println!("Auth:    {}", auth_label);
+                if let Some((client_email, subject)) = sa_details {
+                    println!("Service: {}", client_email);
+                    if let Some(sub) = subject {
+                        println!("Subject: {}", sub);
+                    }
+                }
                 println!("Account: {}", about.user.email_address);
                 if let Some(cfg) = profiles.load(&profile_id)? {
                     println!("Mode:    {:?}", cfg.sync_mode);
@@ -588,9 +668,9 @@ async fn main() -> Result<()> {
             }
             AuthCommands::Logout { profile } => {
                 let profile_id = ProfileId::new(profile)?;
-                delete_tokens(host.as_ref(), &profile_id)?;
+                delete_credentials(host.as_ref(), &profile_id)?;
                 println!(
-                    "Removed Keychain OAuth tokens for profile '{}'.",
+                    "Removed Keychain Google Drive credentials for profile '{}'.",
                     profile_id
                 );
             }
@@ -1371,14 +1451,14 @@ async fn main() -> Result<()> {
         Commands::Spike { action } => match action {
             SpikeCommands::DriveCheck { profile, keep, out } => {
                 let profile_id = ProfileId::new(profile)?;
-                let Some(tokens) = load_tokens(host.as_ref(), &profile_id)? else {
+                let Some(credentials) = load_credentials(host.as_ref(), &profile_id)? else {
                     bail!(
                         "profile '{}' is not signed in; run `gdrox auth login --profile {}` first",
                         profile_id,
                         profile_id
                     );
                 };
-                let drive = DriveClient::new(http.clone(), host.clone(), profile_id, tokens);
+                let drive = DriveClient::new(http.clone(), host.clone(), profile_id, credentials);
                 println!("Running Phase 0 Drive API v3 verification spike...");
                 let report = run_drive_v3_spike(&drive, keep).await?;
                 println!("\n{}", report.markdown);

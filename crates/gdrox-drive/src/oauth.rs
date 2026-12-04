@@ -1,11 +1,14 @@
 use std::fmt;
+use std::path::Path;
 use std::time::Duration;
 
 use base64::Engine;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use chrono::{DateTime, Utc};
 use gdrox_core::{Host, ProfileId};
 use rand::RngCore;
+use ring::rand::SystemRandom;
+use ring::signature::{RSA_PKCS1_SHA256, RsaKeyPair};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -18,6 +21,8 @@ pub const GOOGLE_AUTH_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth"
 pub const GOOGLE_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 pub const DRIVE_SCOPE: &str = "https://www.googleapis.com/auth/drive";
 pub const SECRET_KEY_OAUTH_TOKENS: &str = "oauth_tokens_v1";
+pub const SECRET_KEY_SERVICE_ACCOUNT: &str = "service_account_v1";
+const JWT_BEARER_GRANT_TYPE: &str = "urn:ietf:params:oauth:grant-type:jwt-bearer";
 
 #[derive(Debug, Error)]
 pub enum OAuthError {
@@ -25,6 +30,8 @@ pub enum OAuthError {
     Revoked,
     #[error("user denied or OAuth authorization failed: {0}")]
     AuthorizationDenied(String),
+    #[error("invalid Google Service Account JSON key: {0}")]
+    InvalidServiceAccountKey(String),
     #[error("OAuth CSRF state mismatch")]
     StateMismatch,
     #[error("timed out waiting for browser OAuth callback")]
@@ -98,6 +105,298 @@ impl OAuthTokens {
     pub fn is_expiring_soon(&self) -> bool {
         Utc::now() + chrono::Duration::seconds(90) >= self.expires_at
     }
+}
+
+/// Raw Google Cloud Service Account JSON key file schema.
+#[derive(Deserialize)]
+struct ServiceAccountKeyFile {
+    #[serde(rename = "type")]
+    key_type: Option<String>,
+    project_id: Option<String>,
+    private_key_id: Option<String>,
+    private_key: String,
+    client_email: String,
+    token_uri: Option<String>,
+}
+
+/// Persisted Google Cloud Service Account credential bundle stored ONLY in the OS secret store.
+///
+/// Custom `Debug` implementation ensures the RSA private key and access tokens are never
+/// written to logs or diagnostics.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct ServiceAccountCredentials {
+    pub client_email: String,
+    pub private_key_pem: String,
+    pub private_key_id: Option<String>,
+    pub project_id: Option<String>,
+    pub token_uri: String,
+    /// Optional Google Workspace user email to impersonate via domain-wide delegation (`sub` claim).
+    pub subject: Option<String>,
+    #[serde(default)]
+    pub access_token: String,
+    pub expires_at: DateTime<Utc>,
+    pub scope: Option<String>,
+}
+
+impl fmt::Debug for ServiceAccountCredentials {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ServiceAccountCredentials")
+            .field("client_email", &self.client_email)
+            .field("private_key_id", &self.private_key_id)
+            .field("project_id", &self.project_id)
+            .field("token_uri", &self.token_uri)
+            .field("subject", &self.subject)
+            .field("private_key_pem", &"[REDACTED]")
+            .field("access_token", &"[REDACTED]")
+            .field("expires_at", &self.expires_at)
+            .field("scope", &self.scope)
+            .finish()
+    }
+}
+
+impl ServiceAccountCredentials {
+    /// Parses and validates a Google Cloud Service Account JSON key string.
+    ///
+    /// Rejects non-service-account JSON files, non-Google HTTPS token URIs, and invalid RSA PEM keys.
+    pub fn from_json_str(raw: &str, subject: Option<String>) -> Result<Self, OAuthError> {
+        let parsed: ServiceAccountKeyFile = serde_json::from_str(raw)
+            .map_err(|e| OAuthError::InvalidServiceAccountKey(format!("JSON parse error: {e}")))?;
+
+        match parsed.key_type.as_deref() {
+            Some("service_account") => {}
+            Some(other) => {
+                return Err(OAuthError::InvalidServiceAccountKey(format!(
+                    "expected \"type\": \"service_account\", got \"{other}\" (for OAuth desktop client files, use browser OAuth login instead)"
+                )));
+            }
+            None => {
+                return Err(OAuthError::InvalidServiceAccountKey(
+                    "missing \"type\": \"service_account\" field".into(),
+                ));
+            }
+        }
+
+        let client_email = parsed.client_email.trim().to_string();
+        if client_email.is_empty() || !client_email.contains('@') {
+            return Err(OAuthError::InvalidServiceAccountKey(
+                "missing or invalid client_email".into(),
+            ));
+        }
+
+        let token_uri = parsed
+            .token_uri
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(GOOGLE_TOKEN_URL)
+            .to_string();
+        validate_google_token_uri(&token_uri)?;
+
+        // Validate that the private key parses into a usable RSA signing key up front.
+        let _ = parse_rsa_keypair_from_pem(&parsed.private_key)?;
+
+        let normalized_subject = subject
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        Ok(Self {
+            client_email,
+            private_key_pem: parsed.private_key,
+            private_key_id: parsed.private_key_id.filter(|s| !s.trim().is_empty()),
+            project_id: parsed.project_id.filter(|s| !s.trim().is_empty()),
+            token_uri,
+            subject: normalized_subject,
+            access_token: String::new(),
+            expires_at: DateTime::<Utc>::UNIX_EPOCH,
+            scope: Some(DRIVE_SCOPE.to_string()),
+        })
+    }
+
+    /// Reads and validates a Google Cloud Service Account JSON key file from disk.
+    pub fn from_json_file(path: &Path, subject: Option<String>) -> Result<Self, OAuthError> {
+        let raw = std::fs::read_to_string(path).map_err(|e| {
+            OAuthError::InvalidServiceAccountKey(format!(
+                "could not read key file '{}': {e}",
+                path.display()
+            ))
+        })?;
+        Self::from_json_str(&raw, subject)
+    }
+
+    pub fn is_expiring_soon(&self) -> bool {
+        self.access_token.is_empty()
+            || Utc::now() + chrono::Duration::seconds(90) >= self.expires_at
+    }
+
+    /// Builds a short-lived RS256-signed JWT assertion for Google's OAuth 2.0 token endpoint.
+    pub fn build_jwt_assertion(&self, now: DateTime<Utc>) -> Result<String, OAuthError> {
+        let key_pair = parse_rsa_keypair_from_pem(&self.private_key_pem)?;
+
+        #[derive(Serialize)]
+        struct JwtHeader<'a> {
+            alg: &'static str,
+            typ: &'static str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            kid: Option<&'a str>,
+        }
+
+        #[derive(Serialize)]
+        struct JwtClaims<'a> {
+            iss: &'a str,
+            scope: &'a str,
+            aud: &'a str,
+            iat: i64,
+            exp: i64,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            sub: Option<&'a str>,
+        }
+
+        let header = JwtHeader {
+            alg: "RS256",
+            typ: "JWT",
+            kid: self.private_key_id.as_deref(),
+        };
+        let iat = now.timestamp();
+        let claims = JwtClaims {
+            iss: &self.client_email,
+            scope: DRIVE_SCOPE,
+            aud: &self.token_uri,
+            iat,
+            exp: iat + 3600,
+            sub: self.subject.as_deref(),
+        };
+
+        let header_json = serde_json::to_vec(&header)
+            .map_err(|e| OAuthError::InvalidServiceAccountKey(e.to_string()))?;
+        let claims_json = serde_json::to_vec(&claims)
+            .map_err(|e| OAuthError::InvalidServiceAccountKey(e.to_string()))?;
+
+        let signing_input = format!(
+            "{}.{}",
+            URL_SAFE_NO_PAD.encode(header_json),
+            URL_SAFE_NO_PAD.encode(claims_json)
+        );
+
+        let rng = SystemRandom::new();
+        let mut signature = vec![0u8; key_pair.public().modulus_len()];
+        key_pair
+            .sign(
+                &RSA_PKCS1_SHA256,
+                &rng,
+                signing_input.as_bytes(),
+                &mut signature,
+            )
+            .map_err(|_| {
+                OAuthError::InvalidServiceAccountKey("failed to sign RS256 JWT assertion".into())
+            })?;
+
+        Ok(format!(
+            "{signing_input}.{}",
+            URL_SAFE_NO_PAD.encode(signature)
+        ))
+    }
+}
+
+/// Supported authentication credentials for a Gdrox profile.
+#[derive(Debug, Clone)]
+pub enum DriveCredentials {
+    OAuth(OAuthTokens),
+    ServiceAccount(ServiceAccountCredentials),
+}
+
+impl From<OAuthTokens> for DriveCredentials {
+    fn from(tokens: OAuthTokens) -> Self {
+        Self::OAuth(tokens)
+    }
+}
+
+impl From<ServiceAccountCredentials> for DriveCredentials {
+    fn from(sa: ServiceAccountCredentials) -> Self {
+        Self::ServiceAccount(sa)
+    }
+}
+
+impl DriveCredentials {
+    pub fn is_expiring_soon(&self) -> bool {
+        match self {
+            Self::OAuth(t) => t.is_expiring_soon(),
+            Self::ServiceAccount(sa) => sa.is_expiring_soon(),
+        }
+    }
+
+    pub fn access_token(&self) -> &str {
+        match self {
+            Self::OAuth(t) => &t.access_token,
+            Self::ServiceAccount(sa) => &sa.access_token,
+        }
+    }
+
+    pub fn auth_method_label(&self) -> &'static str {
+        match self {
+            Self::OAuth(_) => "OAuth 2.0 (Browser)",
+            Self::ServiceAccount(_) => "Service Account (JSON Key)",
+        }
+    }
+}
+
+fn validate_google_token_uri(raw: &str) -> Result<(), OAuthError> {
+    let parsed = Url::parse(raw)
+        .map_err(|e| OAuthError::InvalidServiceAccountKey(format!("invalid token_uri: {e}")))?;
+    if parsed.scheme() != "https" {
+        return Err(OAuthError::InvalidServiceAccountKey(format!(
+            "token_uri must use https, got '{}'",
+            parsed.scheme()
+        )));
+    }
+    let Some(host) = parsed.host_str() else {
+        return Err(OAuthError::InvalidServiceAccountKey(
+            "token_uri missing host".into(),
+        ));
+    };
+    let allowed = host.eq_ignore_ascii_case("oauth2.googleapis.com")
+        || host.eq_ignore_ascii_case("accounts.google.com")
+        || host.to_ascii_lowercase().ends_with(".googleapis.com");
+    if !allowed {
+        return Err(OAuthError::InvalidServiceAccountKey(format!(
+            "token_uri host '{host}' is not a Google OAuth token endpoint"
+        )));
+    }
+    Ok(())
+}
+
+fn extract_pem_block(pem: &str, begin_marker: &str, end_marker: &str) -> Option<Vec<u8>> {
+    let start = pem.find(begin_marker)? + begin_marker.len();
+    let rest = &pem[start..];
+    let end = rest.find(end_marker)?;
+    let b64: String = rest[..end]
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace())
+        .collect();
+    STANDARD.decode(b64).ok()
+}
+
+fn parse_rsa_keypair_from_pem(pem: &str) -> Result<RsaKeyPair, OAuthError> {
+    if let Some(der) = extract_pem_block(
+        pem,
+        "-----BEGIN PRIVATE KEY-----",
+        "-----END PRIVATE KEY-----",
+    ) {
+        return RsaKeyPair::from_pkcs8(&der).map_err(|e| {
+            OAuthError::InvalidServiceAccountKey(format!("invalid PKCS#8 RSA private key: {e}"))
+        });
+    }
+    if let Some(der) = extract_pem_block(
+        pem,
+        "-----BEGIN RSA PRIVATE KEY-----",
+        "-----END RSA PRIVATE KEY-----",
+    ) {
+        return RsaKeyPair::from_der(&der).map_err(|e| {
+            OAuthError::InvalidServiceAccountKey(format!("invalid PKCS#1 RSA private key: {e}"))
+        });
+    }
+    Err(OAuthError::InvalidServiceAccountKey(
+        "private_key must be a PEM-encoded PKCS#8 ('BEGIN PRIVATE KEY') or PKCS#1 ('BEGIN RSA PRIVATE KEY') RSA key".into(),
+    ))
 }
 
 #[derive(Debug, Deserialize)]
@@ -455,21 +754,93 @@ pub async fn refresh_access_token(
     Ok(updated)
 }
 
+/// Mints a fresh OAuth 2.0 Bearer access token for a Google Cloud Service Account using
+/// an RS256-signed JWT assertion and persists the updated credential bundle in the OS secret store.
+pub async fn refresh_service_account_token(
+    http: &reqwest::Client,
+    host: &dyn Host,
+    profile: &ProfileId,
+    existing: &ServiceAccountCredentials,
+) -> Result<ServiceAccountCredentials, OAuthError> {
+    let assertion = existing.build_jwt_assertion(Utc::now())?;
+    let form: [(&str, &str); 2] = [
+        ("grant_type", JWT_BEARER_GRANT_TYPE),
+        ("assertion", assertion.as_str()),
+    ];
+
+    let resp = post_token_form_to(http, &existing.token_uri, JWT_BEARER_GRANT_TYPE, &form).await?;
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(parse_token_error(status.as_u16(), resp).await);
+    }
+
+    let body: TokenResponse = resp
+        .json()
+        .await
+        .map_err(|e| OAuthError::Http(e.to_string()))?;
+
+    let mut updated = existing.clone();
+    updated.access_token = body.access_token;
+    updated.expires_at = Utc::now() + chrono::Duration::seconds(body.expires_in);
+    updated.scope = body.scope.or_else(|| existing.scope.clone());
+
+    save_service_account(host, profile, &updated)?;
+    Ok(updated)
+}
+
+/// Validates, exchanges, and stores a Service Account JSON key file for `profile`.
+pub async fn authenticate_service_account(
+    http: &reqwest::Client,
+    host: &dyn Host,
+    profile: &ProfileId,
+    creds: &ServiceAccountCredentials,
+) -> Result<ServiceAccountCredentials, OAuthError> {
+    refresh_service_account_token(http, host, profile, creds).await
+}
+
+/// Refreshes either OAuth 2.0 tokens or Service Account credentials and persists the result.
+pub async fn refresh_credentials(
+    http: &reqwest::Client,
+    host: &dyn Host,
+    profile: &ProfileId,
+    existing: &DriveCredentials,
+) -> Result<DriveCredentials, OAuthError> {
+    match existing {
+        DriveCredentials::OAuth(tokens) => {
+            let refreshed = refresh_access_token(http, host, profile, tokens).await?;
+            Ok(DriveCredentials::OAuth(refreshed))
+        }
+        DriveCredentials::ServiceAccount(sa) => {
+            let refreshed = refresh_service_account_token(http, host, profile, sa).await?;
+            Ok(DriveCredentials::ServiceAccount(refreshed))
+        }
+    }
+}
+
 async fn post_token_form(
     http: &reqwest::Client,
+    grant_type: &str,
+    form: &[(&str, &str)],
+) -> Result<reqwest::Response, OAuthError> {
+    post_token_form_to(http, GOOGLE_TOKEN_URL, grant_type, form).await
+}
+
+async fn post_token_form_to(
+    http: &reqwest::Client,
+    token_url: &str,
     grant_type: &str,
     form: &[(&str, &str)],
 ) -> Result<reqwest::Response, OAuthError> {
     debug!(
         api = "oauth.token",
         method = "POST",
-        url = GOOGLE_TOKEN_URL,
+        url = token_url,
         grant_type,
         "google api request"
     );
     let started = std::time::Instant::now();
     let resp = http
-        .post(GOOGLE_TOKEN_URL)
+        .post(token_url)
         .form(form)
         .send()
         .await
@@ -514,7 +885,10 @@ pub fn save_tokens(
     let serialized =
         serde_json::to_string(tokens).map_err(|e| OAuthError::SecretStore(e.to_string()))?;
     host.set_secret(profile, SECRET_KEY_OAUTH_TOKENS, &serialized)
-        .map_err(|e| OAuthError::SecretStore(e.to_string()))
+        .map_err(|e| OAuthError::SecretStore(e.to_string()))?;
+    // Ensure any previous Service Account key on this profile is cleared when switching to OAuth.
+    let _ = host.delete_secret(profile, SECRET_KEY_SERVICE_ACCOUNT);
+    Ok(())
 }
 
 pub fn load_tokens(
@@ -531,9 +905,69 @@ pub fn load_tokens(
     Ok(Some(tokens))
 }
 
+pub fn save_service_account(
+    host: &dyn Host,
+    profile: &ProfileId,
+    creds: &ServiceAccountCredentials,
+) -> Result<(), OAuthError> {
+    let serialized =
+        serde_json::to_string(creds).map_err(|e| OAuthError::SecretStore(e.to_string()))?;
+    host.set_secret(profile, SECRET_KEY_SERVICE_ACCOUNT, &serialized)
+        .map_err(|e| OAuthError::SecretStore(e.to_string()))?;
+    // Ensure any previous OAuth tokens on this profile are cleared when switching to a Service Account.
+    let _ = host.delete_secret(profile, SECRET_KEY_OAUTH_TOKENS);
+    Ok(())
+}
+
+pub fn load_service_account(
+    host: &dyn Host,
+    profile: &ProfileId,
+) -> Result<Option<ServiceAccountCredentials>, OAuthError> {
+    let Some(raw) = host
+        .get_secret(profile, SECRET_KEY_SERVICE_ACCOUNT)
+        .map_err(|e| OAuthError::SecretStore(e.to_string()))?
+    else {
+        return Ok(None);
+    };
+    let creds = serde_json::from_str(&raw).map_err(|e| OAuthError::SecretStore(e.to_string()))?;
+    Ok(Some(creds))
+}
+
+pub fn save_credentials(
+    host: &dyn Host,
+    profile: &ProfileId,
+    creds: &DriveCredentials,
+) -> Result<(), OAuthError> {
+    match creds {
+        DriveCredentials::OAuth(tokens) => save_tokens(host, profile, tokens),
+        DriveCredentials::ServiceAccount(sa) => save_service_account(host, profile, sa),
+    }
+}
+
+pub fn load_credentials(
+    host: &dyn Host,
+    profile: &ProfileId,
+) -> Result<Option<DriveCredentials>, OAuthError> {
+    if let Some(sa) = load_service_account(host, profile)? {
+        return Ok(Some(DriveCredentials::ServiceAccount(sa)));
+    }
+    if let Some(tokens) = load_tokens(host, profile)? {
+        return Ok(Some(DriveCredentials::OAuth(tokens)));
+    }
+    Ok(None)
+}
+
 pub fn delete_tokens(host: &dyn Host, profile: &ProfileId) -> Result<(), OAuthError> {
     host.delete_secret(profile, SECRET_KEY_OAUTH_TOKENS)
         .map_err(|e| OAuthError::SecretStore(e.to_string()))
+}
+
+pub fn delete_credentials(host: &dyn Host, profile: &ProfileId) -> Result<(), OAuthError> {
+    host.delete_secret(profile, SECRET_KEY_OAUTH_TOKENS)
+        .map_err(|e| OAuthError::SecretStore(e.to_string()))?;
+    host.delete_secret(profile, SECRET_KEY_SERVICE_ACCOUNT)
+        .map_err(|e| OAuthError::SecretStore(e.to_string()))?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -647,5 +1081,215 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err2, OAuthError::AuthorizationDenied(_)));
+    }
+
+    fn generate_ephemeral_rsa_pkcs8_pem() -> String {
+        let out = std::process::Command::new("openssl")
+            .args([
+                "genpkey",
+                "-algorithm",
+                "RSA",
+                "-pkeyopt",
+                "rsa_keygen_bits:2048",
+            ])
+            .output()
+            .expect("openssl must be available to generate ephemeral test RSA key");
+        assert!(
+            out.status.success(),
+            "openssl genpkey failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).expect("PEM is valid UTF-8")
+    }
+
+    #[test]
+    fn service_account_json_validation_rejects_bad_inputs() {
+        let wrong_type = r#"{"type":"authorized_user","client_email":"a@b.com","private_key":"x"}"#;
+        let err = ServiceAccountCredentials::from_json_str(wrong_type, None).unwrap_err();
+        assert!(matches!(err, OAuthError::InvalidServiceAccountKey(_)));
+
+        let pem = generate_ephemeral_rsa_pkcs8_pem();
+        let bad_uri = serde_json::json!({
+            "type": "service_account",
+            "client_email": "sync@proj.iam.gserviceaccount.com",
+            "private_key": pem,
+            "token_uri": "https://evil.example.com/token"
+        })
+        .to_string();
+        let err = ServiceAccountCredentials::from_json_str(&bad_uri, None).unwrap_err();
+        assert!(matches!(err, OAuthError::InvalidServiceAccountKey(_)));
+
+        let bad_pem = serde_json::json!({
+            "type": "service_account",
+            "client_email": "sync@proj.iam.gserviceaccount.com",
+            "private_key": "not-a-valid-pem"
+        })
+        .to_string();
+        let err = ServiceAccountCredentials::from_json_str(&bad_pem, None).unwrap_err();
+        assert!(matches!(err, OAuthError::InvalidServiceAccountKey(_)));
+    }
+
+    #[test]
+    fn service_account_signs_verifiable_rs256_jwt_and_redacts_debug() {
+        use ring::signature::{KeyPair, RSA_PKCS1_2048_8192_SHA256, UnparsedPublicKey};
+
+        let pem = generate_ephemeral_rsa_pkcs8_pem();
+        let json = serde_json::json!({
+            "type": "service_account",
+            "project_id": "gdrox-test-proj",
+            "private_key_id": "key-id-42",
+            "client_email": "gdrox-sync@gdrox-test-proj.iam.gserviceaccount.com",
+            "private_key": pem,
+            "token_uri": "https://oauth2.googleapis.com/token"
+        })
+        .to_string();
+
+        let mut creds =
+            ServiceAccountCredentials::from_json_str(&json, Some("alice@example.com".into()))
+                .unwrap();
+        creds.access_token = "ya29.super-secret-sa-token".into();
+
+        // Debug output must redact both PEM private key and access token.
+        let rendered = format!("{creds:?}");
+        assert!(!rendered.contains("BEGIN PRIVATE KEY"));
+        assert!(!rendered.contains("super-secret-sa-token"));
+        assert!(rendered.contains("[REDACTED]"));
+
+        let now = DateTime::from_timestamp(1_750_000_000, 0).unwrap();
+        let jwt = creds.build_jwt_assertion(now).unwrap();
+        let parts: Vec<&str> = jwt.split('.').collect();
+        assert_eq!(parts.len(), 3);
+
+        let header: serde_json::Value =
+            serde_json::from_slice(&URL_SAFE_NO_PAD.decode(parts[0]).unwrap()).unwrap();
+        assert_eq!(header["alg"], "RS256");
+        assert_eq!(header["typ"], "JWT");
+        assert_eq!(header["kid"], "key-id-42");
+
+        let claims: serde_json::Value =
+            serde_json::from_slice(&URL_SAFE_NO_PAD.decode(parts[1]).unwrap()).unwrap();
+        assert_eq!(
+            claims["iss"],
+            "gdrox-sync@gdrox-test-proj.iam.gserviceaccount.com"
+        );
+        assert_eq!(claims["scope"], DRIVE_SCOPE);
+        assert_eq!(claims["aud"], "https://oauth2.googleapis.com/token");
+        assert_eq!(claims["sub"], "alice@example.com");
+        assert_eq!(claims["iat"], 1_750_000_000);
+        assert_eq!(claims["exp"], 1_750_003_600);
+
+        // Verify the RS256 signature cryptographically using the public key.
+        let key_pair = parse_rsa_keypair_from_pem(&creds.private_key_pem).unwrap();
+        let sig_bytes = URL_SAFE_NO_PAD.decode(parts[2]).unwrap();
+        let signing_input = format!("{}.{}", parts[0], parts[1]);
+        let verifier =
+            UnparsedPublicKey::new(&RSA_PKCS1_2048_8192_SHA256, key_pair.public_key().as_ref());
+        verifier
+            .verify(signing_input.as_bytes(), &sig_bytes)
+            .expect("RS256 signature must verify against public key");
+    }
+
+    #[test]
+    fn credentials_store_switches_cleanly_between_oauth_and_service_account() {
+        use std::collections::HashMap;
+        use std::path::PathBuf;
+        use std::sync::Mutex;
+
+        use gdrox_core::{HostConditions, HostError};
+
+        struct MemHost(Mutex<HashMap<(String, String), String>>);
+        impl Host for MemHost {
+            fn get_secret(
+                &self,
+                profile: &ProfileId,
+                key: &str,
+            ) -> Result<Option<String>, HostError> {
+                Ok(self
+                    .0
+                    .lock()
+                    .unwrap()
+                    .get(&(profile.as_str().to_string(), key.to_string()))
+                    .cloned())
+            }
+            fn set_secret(
+                &self,
+                profile: &ProfileId,
+                key: &str,
+                value: &str,
+            ) -> Result<(), HostError> {
+                self.0.lock().unwrap().insert(
+                    (profile.as_str().to_string(), key.to_string()),
+                    value.into(),
+                );
+                Ok(())
+            }
+            fn delete_secret(&self, profile: &ProfileId, key: &str) -> Result<(), HostError> {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .remove(&(profile.as_str().to_string(), key.to_string()));
+                Ok(())
+            }
+            fn data_dir(&self) -> Result<PathBuf, HostError> {
+                Ok(PathBuf::from("/tmp"))
+            }
+            fn socket_path(&self, _profile: &ProfileId) -> Result<PathBuf, HostError> {
+                Ok(PathBuf::from("/tmp/gdrox.sock"))
+            }
+            fn open_google_url(&self, _url: &str) -> Result<(), HostError> {
+                Ok(())
+            }
+            fn conditions(&self) -> HostConditions {
+                HostConditions {
+                    network_online: true,
+                    network_metered: false,
+                    on_battery: false,
+                }
+            }
+        }
+
+        let host = MemHost(Mutex::new(HashMap::new()));
+        let profile = ProfileId::new("work").unwrap();
+
+        let oauth = OAuthTokens {
+            client_id: "cid".into(),
+            client_secret: None,
+            refresh_token: "rt".into(),
+            access_token: "at".into(),
+            expires_at: Utc::now() + chrono::Duration::hours(1),
+            scope: Some(DRIVE_SCOPE.into()),
+        };
+        save_tokens(&host, &profile, &oauth).unwrap();
+        assert!(matches!(
+            load_credentials(&host, &profile).unwrap(),
+            Some(DriveCredentials::OAuth(_))
+        ));
+
+        let pem = generate_ephemeral_rsa_pkcs8_pem();
+        let sa_json = serde_json::json!({
+            "type": "service_account",
+            "client_email": "bot@proj.iam.gserviceaccount.com",
+            "private_key": pem
+        })
+        .to_string();
+        let sa = ServiceAccountCredentials::from_json_str(&sa_json, None).unwrap();
+        save_service_account(&host, &profile, &sa).unwrap();
+        assert!(matches!(
+            load_credentials(&host, &profile).unwrap(),
+            Some(DriveCredentials::ServiceAccount(_))
+        ));
+        // Switching to Service Account must remove legacy OAuth entry.
+        assert!(load_tokens(&host, &profile).unwrap().is_none());
+
+        // Switching back to OAuth must remove Service Account entry.
+        save_tokens(&host, &profile, &oauth).unwrap();
+        assert!(matches!(
+            load_credentials(&host, &profile).unwrap(),
+            Some(DriveCredentials::OAuth(_))
+        ));
+        assert!(load_service_account(&host, &profile).unwrap().is_none());
+
+        delete_credentials(&host, &profile).unwrap();
+        assert!(load_credentials(&host, &profile).unwrap().is_none());
     }
 }

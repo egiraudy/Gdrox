@@ -14,7 +14,7 @@ use gdrox_core::{
     recover_on_launch, resolve_conflict, resolve_conflict_paths, resolve_folder_rel_path,
     restore_held_item, uncheck_folder,
 };
-use gdrox_drive::oauth::load_tokens;
+use gdrox_drive::oauth::load_credentials;
 use gdrox_drive::{DriveClient, DriveProvider, QuotaConfig, QuotaGovernor};
 use gdrox_platform_macos::{CachedFileHash, MacOsHost, MacOsLocalFs, ProfileStore};
 use tracing::debug;
@@ -31,7 +31,7 @@ pub fn build_drive_provider_with_limits(
     download_limit_kbps: Option<u64>,
     upload_limit_kbps: Option<u64>,
 ) -> Result<DriveProvider> {
-    let Some(tokens) = load_tokens(host.as_ref(), profile_id)? else {
+    let Some(credentials) = load_credentials(host.as_ref(), profile_id)? else {
         bail!(
             "profile '{}' is not signed in; run `gdrox auth login --profile {}` first",
             profile_id,
@@ -42,7 +42,7 @@ pub fn build_drive_provider_with_limits(
         http.clone(),
         host.clone(),
         profile_id.clone(),
-        tokens,
+        credentials,
     ));
     let quota_cfg = QuotaConfig {
         max_download_bytes_per_sec: download_limit_kbps.map(|k| k.saturating_mul(1024)),

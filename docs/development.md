@@ -9,9 +9,15 @@ See also: [oauth-setup.md](oauth-setup.md), [specs/Gdrox architecture.md](../spe
 ## 1. One-Time Dev Setup & Authentication
 
 1. Place your Desktop OAuth credentials in a git-ignored `.env.local` (see [oauth-setup.md](oauth-setup.md)). End users running built binaries never visit Google Cloud Console.
-2. Sign in via one-click browser OAuth (PKCE + loopback, refresh token stored per profile in macOS Keychain):
+2. Sign in via **one-click browser OAuth** (PKCE + loopback) **or** a **Google Cloud Service Account JSON key** (credentials stored per profile in macOS Keychain):
    ```zsh
+   # Option 1: Browser OAuth 2.0 (PKCE)
    cargo run -p gdrox-cli -- auth login --profile personal
+
+   # Option 2: Google Cloud Service Account JSON key (headless RS256 JWT; optional Workspace --subject)
+   cargo run -p gdrox-cli -- auth login --profile work \
+     --service-account-key /path/to/service-account.json \
+     [--subject user@company.com]
    ```
 3. Inspect Drive folders, configure a local APFS directory (may be non-empty), review the dry-run report (zero writes), and approve Read-Only mirroring:
    ```zsh

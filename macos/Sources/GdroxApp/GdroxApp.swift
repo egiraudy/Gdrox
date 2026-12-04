@@ -1,6 +1,7 @@
 import AppKit
 import GdroxIPC
 import SwiftUI
+import UniformTypeIdentifiers
 
 @MainActor
 final class GdroxAppDelegate: NSObject, NSApplicationDelegate {
@@ -1255,10 +1256,19 @@ struct SettingsTab: View {
     }
 }
 
+private enum OnboardingAuthMethod: String, CaseIterable, Identifiable {
+    case oauth = "Google OAuth (Browser)"
+    case serviceAccount = "Service Account Key (JSON)"
+    var id: String { rawValue }
+}
+
 struct OnboardingSheet: View {
     @ObservedObject var vm: GdroxViewModel
     @Environment(\.dismiss) private var dismiss
     @State private var profileName: String = "work"
+    @State private var authMethod: OnboardingAuthMethod = .oauth
+    @State private var serviceAccountKeyPath: String = ""
+    @State private var serviceAccountSubject: String = ""
     @State private var syncRootPath: String = ""
 
     private var profileValid: Bool {
@@ -1274,21 +1284,72 @@ struct OnboardingSheet: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
 
-            GroupBox("1. Profile Name & Google Sign-In") {
-                VStack(alignment: .leading, spacing: 8) {
+            GroupBox("1. Profile Name & Authentication Method") {
+                VStack(alignment: .leading, spacing: 10) {
                     HStack {
                         Text("Profile ID:").frame(width: 90, alignment: .leading)
                         TextField("e.g. personal or work", text: $profileName)
                             .textFieldStyle(.roundedBorder)
-                        Button("Sign in with Google") {
-                            vm.runOnboardingSignIn(profileID: profileName)
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .disabled(!profileValid || vm.onboardingBusy)
                     }
-                    Text("1–16 lowercase letters, digits, '-' or '_'. Opens your browser directly for one-click OAuth.")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
+
+                    Picker("Auth Method:", selection: $authMethod) {
+                        ForEach(OnboardingAuthMethod.allCases) { method in
+                            Text(method.rawValue).tag(method)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+
+                    switch authMethod {
+                    case .oauth:
+                        HStack {
+                            Button("Sign in with Google") {
+                                vm.runOnboardingSignIn(profileID: profileName)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(!profileValid || vm.onboardingBusy)
+                            Spacer()
+                        }
+                        Text("1–16 lowercase letters, digits, '-' or '_'. Opens your browser directly for one-click OAuth 2.0 PKCE.")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+
+                    case .serviceAccount:
+                        HStack {
+                            Text("JSON Key:").frame(width: 90, alignment: .leading)
+                            TextField("Select a Google Cloud service account .json key…", text: $serviceAccountKeyPath)
+                                .textFieldStyle(.roundedBorder)
+                            Button("Choose…") {
+                                let panel = NSOpenPanel()
+                                panel.canChooseDirectories = false
+                                panel.canChooseFiles = true
+                                panel.allowsMultipleSelection = false
+                                panel.allowedContentTypes = [.json]
+                                if panel.runModal() == .OK, let url = panel.url {
+                                    serviceAccountKeyPath = url.path
+                                }
+                            }
+                        }
+                        HStack {
+                            Text("Subject:").frame(width: 90, alignment: .leading)
+                            TextField("Optional Workspace user email (domain-wide delegation)", text: $serviceAccountSubject)
+                                .textFieldStyle(.roundedBorder)
+                        }
+                        HStack {
+                            Button("Connect with Service Account") {
+                                vm.runOnboardingServiceAccountSignIn(
+                                    profileID: profileName,
+                                    keyPath: serviceAccountKeyPath,
+                                    subject: serviceAccountSubject
+                                )
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(!profileValid || serviceAccountKeyPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || vm.onboardingBusy)
+                            Spacer()
+                        }
+                        Text("Stored securely in macOS Keychain. Without domain-wide delegation, share target folders or Shared Drives with the service account email.")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
                 }
                 .padding(6)
             }

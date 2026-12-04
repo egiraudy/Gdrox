@@ -8,7 +8,7 @@ use serde_json::json;
 use tokio::sync::Mutex;
 use tracing::debug;
 
-use crate::oauth::{OAuthError, OAuthTokens, refresh_access_token};
+use crate::oauth::{DriveCredentials, OAuthError, refresh_credentials};
 
 const DRIVE_API_BASE: &str = "https://www.googleapis.com/drive/v3";
 const DRIVE_UPLOAD_BASE: &str = "https://www.googleapis.com/upload/drive/v3";
@@ -157,7 +157,7 @@ pub struct DriveClient {
     http: reqwest::Client,
     host: Arc<dyn Host>,
     profile: ProfileId,
-    tokens: Mutex<OAuthTokens>,
+    credentials: Mutex<DriveCredentials>,
 }
 
 #[derive(Debug)]
@@ -173,32 +173,32 @@ impl DriveClient {
         http: reqwest::Client,
         host: Arc<dyn Host>,
         profile: ProfileId,
-        tokens: OAuthTokens,
+        credentials: impl Into<DriveCredentials>,
     ) -> Self {
         Self {
             http,
             host,
             profile,
-            tokens: Mutex::new(tokens),
+            credentials: Mutex::new(credentials.into()),
         }
     }
 
     async fn bearer_token(&self) -> Result<String, RemoteError> {
-        let mut guard = self.tokens.lock().await;
+        let mut guard = self.credentials.lock().await;
         if guard.is_expiring_soon() {
             let refreshed =
-                refresh_access_token(&self.http, self.host.as_ref(), &self.profile, &guard)
+                refresh_credentials(&self.http, self.host.as_ref(), &self.profile, &guard)
                     .await
                     .map_err(map_oauth_error)?;
             *guard = refreshed;
         }
-        Ok(guard.access_token.clone())
+        Ok(guard.access_token().to_string())
     }
 
     /// Forces a refresh of the access token (useful for `auth status` verification).
     pub async fn force_refresh(&self) -> Result<(), RemoteError> {
-        let mut guard = self.tokens.lock().await;
-        let refreshed = refresh_access_token(&self.http, self.host.as_ref(), &self.profile, &guard)
+        let mut guard = self.credentials.lock().await;
+        let refreshed = refresh_credentials(&self.http, self.host.as_ref(), &self.profile, &guard)
             .await
             .map_err(map_oauth_error)?;
         *guard = refreshed;

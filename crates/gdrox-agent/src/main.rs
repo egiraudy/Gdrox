@@ -20,7 +20,7 @@ use gdrox_core::{
     recover_on_launch_with_host, resolve_conflict, resolve_conflict_paths, resolve_folder_rel_path,
     restore_held_item, should_poll_shared_drive, sync_shared_drives_discovery, uncheck_folder,
 };
-use gdrox_drive::oauth::load_tokens;
+use gdrox_drive::oauth::load_credentials;
 use gdrox_drive::{DriveClient, DriveProvider, QuotaConfig, QuotaGovernor};
 use gdrox_ipc::{
     ActivityItemDto, BadgeState, ConflictDto, DisambiguatedItemDto, FolderSizeDto,
@@ -285,8 +285,8 @@ async fn main() -> Result<()> {
     let lock_path = profiles.profile_dir(&profile_id).join("agent.lock");
     let _profile_lock = ProfileLock::acquire(&lock_path)?;
 
-    let Some(tokens) = load_tokens(host.as_ref(), &profile_id)? else {
-        bail!("profile '{profile_id}' has no stored OAuth tokens");
+    let Some(credentials) = load_credentials(host.as_ref(), &profile_id)? else {
+        bail!("profile '{profile_id}' has no stored Google Drive credentials");
     };
     let http = reqwest::Client::builder()
         .user_agent(concat!("gdrox-agent/", env!("CARGO_PKG_VERSION")))
@@ -295,7 +295,7 @@ async fn main() -> Result<()> {
         http,
         host.clone(),
         profile_id.clone(),
-        tokens,
+        credentials,
     ));
     let governor = Arc::new(QuotaGovernor::new(QuotaConfig {
         max_download_bytes_per_sec: args

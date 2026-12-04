@@ -12,6 +12,7 @@ chrono.workspace = true
 gdrox-core = { path = "../gdrox-core" }
 rand.workspace = true
 reqwest.workspace = true
+ring.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
