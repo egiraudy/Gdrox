@@ -154,6 +154,8 @@ pub struct ProfileStatusDto {
     pub network_metered: bool,
     #[serde(default)]
     pub on_battery: bool,
+    #[serde(default)]
+    pub sync_phase: Option<String>,
 }
 
 fn default_true() -> bool {

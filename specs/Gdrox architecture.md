@@ -224,7 +224,7 @@ Every request passes through one component.
 - Adaptive concurrency: add slowly on success, halve on throttling. Start at 4–8 transfers.
 - Pace writes to a few per second, serialized within a folder. This is a tunable precaution, not a limit on the current quota page.
 - Retry 429, 5xx and rate-limit 403s with `min(2^n s + jitter, 64 s)`. Read the 403 `reason`: permission, storage-full and similar errors are not retryable. Honor `Retry-After` if present.
-- Adaptive polling: about 10–30 s while active, minutes when idle, on battery or asleep; poll at once on wake or when the app is opened. Add server-driven jitter so clients do not synchronize.
+- Adaptive polling: poll immediately on agent startup, then about 10–30 s while active, minutes when idle, on battery or asleep; poll at once on wake or when the app is opened, reporting live cycle phases (`sync_phase`) over IPC so the UI always reflects startup refresh and comparison progress. Add server-driven jitter so clients do not synchronize.
 - Push (`changes.watch`) needs a public HTTPS webhook and channel renewal. Skip it in v1; add a relay that carries only "something changed" pings if polling cost demands it.
 - Instances of one user that share a project cannot see each other's request counts. Give each profile a configurable share of the budget and let backoff absorb the rest.
 

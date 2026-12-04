@@ -27,6 +27,7 @@ final class GdroxViewModel: ObservableObject {
     @Published var lastError: String?
     @Published var bannerMessage: String?
     @Published var isLoading: Bool = false
+    @Published var isStartingAgent: Bool = false
     @Published var supervisorRegistered: Bool = false
 
     private let supervisorPlistName = "com.gdrox.supervisor.plist"
@@ -41,11 +42,33 @@ final class GdroxViewModel: ObservableObject {
         startLivePolling()
     }
 
+    /// True whenever the app is starting the agent, performing initial refresh, or executing a sync cycle.
+    var liveActivityPhase: String? {
+        if let st = status {
+            if st.paused { return nil }
+            if let phase = st.sync_phase, !phase.isEmpty {
+                return phase
+            }
+            if st.queue.active_transfers > 0 {
+                return "Syncing changes…"
+            }
+            if st.last_sync_pst == nil && st.sync_mode != "Unconfigured" && st.sync_mode != "DryRunPendingReview" {
+                return "Refreshing initial status…"
+            }
+            return nil
+        }
+        if isStartingAgent || isLoading {
+            return "Starting agent & refreshing status…"
+        }
+        return nil
+    }
+
     /// Ensures a `gdrox-agent` process is running for every configured profile when the app
     /// starts, without ever duplicating an agent already started by `SMAppService` or CLI.
     func ensureAgentsRunningForConfiguredProfiles() {
         let configured = profiles.filter { $0.account_email != nil && $0.sync_root != nil }
         guard !configured.isEmpty else { return }
+        isStartingAgent = true
         for profile in configured {
             startAgentIfNotRunning(profileID: profile.profile_id, showFeedback: false)
         }
@@ -53,6 +76,7 @@ final class GdroxViewModel: ObservableObject {
 
     func startAgentForSelectedProfile() {
         let pid = selectedProfileID
+        isStartingAgent = true
         bannerMessage = "Starting gdrox-agent for '\(pid)'…"
         lastError = nil
         startAgentIfNotRunning(profileID: pid, showFeedback: true)
@@ -72,14 +96,16 @@ final class GdroxViewModel: ObservableObject {
             await MainActor.run {
                 guard let self else { return }
                 if alreadyListening {
+                    self.isStartingAgent = false
                     if showFeedback {
                         self.bannerMessage = "Connected to running agent for '\(pid)'."
-                        self.refreshAll()
                     }
+                    self.refreshAll()
                     return
                 }
                 do {
                     guard let proc = try Self.spawnProfileAgent(profileID: pid) else {
+                        self.isStartingAgent = false
                         if showFeedback {
                             self.lastError = "Could not locate bundled `gdrox-agent` binary."
                         }
@@ -87,14 +113,28 @@ final class GdroxViewModel: ObservableObject {
                     }
                     self.managedAgents[pid] = proc
                     if showFeedback {
-                        self.bannerMessage = "Started gdrox-agent for '\(pid)'."
+                        self.bannerMessage = "Started gdrox-agent for '\(pid)'; refreshing status…"
                     }
-                    // Give the agent a moment to bind its Unix socket, then refresh UI state.
+                    // Poll rapidly until the newly spawned agent binds its Unix socket (up to ~12s).
                     Task { [weak self] in
-                        try? await Task.sleep(nanoseconds: 900_000_000)
-                        await MainActor.run { self?.refreshAll() }
+                        for _ in 0..<25 {
+                            try? await Task.sleep(nanoseconds: 500_000_000)
+                            let ready = await Task.detached { GdroxIPCClient(profileID: pid).ping() }.value
+                            if ready {
+                                await MainActor.run {
+                                    self?.isStartingAgent = false
+                                    self?.refreshAll()
+                                }
+                                return
+                            }
+                        }
+                        await MainActor.run {
+                            self?.isStartingAgent = false
+                            self?.refreshAll()
+                        }
                     }
                 } catch {
+                    self.isStartingAgent = false
                     if showFeedback {
                         self.lastError = "Failed to start gdrox-agent: \(error.localizedDescription)"
                     }
@@ -124,10 +164,12 @@ final class GdroxViewModel: ObservableObject {
         Task { [weak self] in
             while !Task.isCancelled {
                 guard let self else { return }
-                let isBusy = (self.status?.queue.active_transfers ?? 0) > 0
+                let isBusy = self.isStartingAgent
+                    || self.status?.sync_phase != nil
+                    || (self.status?.queue.active_transfers ?? 0) > 0
                     || (self.status?.queue.queued_downloads ?? 0) > 0
                     || (self.status?.queue.queued_uploads ?? 0) > 0
-                let delayNs: UInt64 = isBusy ? 1_000_000_000 : 4_000_000_000
+                let delayNs: UInt64 = isBusy ? 800_000_000 : 4_000_000_000
                 try? await Task.sleep(nanoseconds: delayNs)
                 if Task.isCancelled { return }
                 await self.pollLiveStatus()
@@ -153,6 +195,7 @@ final class GdroxViewModel: ObservableObject {
                 let changed = prev == nil
                     || st.queue != prev?.queue
                     || st.last_sync_pst != prev?.last_sync_pst
+                    || st.sync_phase != prev?.sync_phase
                     || st.held_count != prev?.held_count
                     || st.pending_safety_holds != prev?.pending_safety_holds
                     || st.open_conflicts != prev?.open_conflicts
@@ -174,7 +217,9 @@ final class GdroxViewModel: ObservableObject {
 
         switch result {
         case let .success((st, logs, held, holds, conflicts, disamb, tree)):
+            self.isStartingAgent = false
             self.status = st
+            self.lastError = nil
             if let logs { self.activityLog = logs }
             if let held { self.heldItems = held }
             if let holds { self.safetyHolds = holds }
@@ -237,6 +282,7 @@ final class GdroxViewModel: ObservableObject {
                 let drives = (try? client.sharedDrives()) ?? []
                 let sets = try? client.getSettings()
                 await MainActor.run {
+                    self.isStartingAgent = false
                     self.status = st
                     self.folderTree = tree
                     self.activityLog = logs
@@ -252,7 +298,7 @@ final class GdroxViewModel: ObservableObject {
                 await MainActor.run {
                     self.status = nil
                     self.bannerMessage = nil
-                    self.lastError = error.localizedDescription
+                    self.lastError = self.isStartingAgent ? nil : error.localizedDescription
                     self.isLoading = false
                 }
             }

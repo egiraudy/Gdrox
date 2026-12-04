@@ -188,6 +188,9 @@ struct GdroxApp: App {
 
     private var menuBarIconImage: NSImage? {
         guard let st = vm.status else {
+            if vm.isStartingAgent || vm.isLoading {
+                return GdroxAppIcon.menuBarImage(dimmed: false, badgeColor: .systemBlue)
+            }
             return GdroxAppIcon.menuBarImage(dimmed: true, badgeColor: nil)
         }
         if st.pending_safety_holds > 0 {
@@ -196,7 +199,7 @@ struct GdroxApp: App {
         if st.paused {
             return GdroxAppIcon.menuBarImage(dimmed: true, badgeColor: .systemOrange)
         }
-        if st.queue.active_transfers > 0 {
+        if st.queue.active_transfers > 0 || vm.liveActivityPhase != nil {
             return GdroxAppIcon.menuBarImage(dimmed: false, badgeColor: .systemBlue)
         }
         return GdroxAppIcon.menuBarImage(dimmed: false, badgeColor: nil)
@@ -237,15 +240,17 @@ struct MenuBarPopoverView: View {
                 VStack(alignment: .leading, spacing: 4) {
                     Text(st.account_email ?? "Authenticated").font(.subheadline).bold()
                     HStack(spacing: 6) {
-                        Text("Mode: \(st.sync_mode) • \(st.paused ? "Paused" : (st.queue.active_transfers > 0 ? "Syncing…" : "Active"))")
+                        Text("Mode: \(st.sync_mode) • \(st.paused ? "Paused" : (vm.liveActivityPhase ?? "Up to date"))")
                             .font(.caption)
                             .foregroundStyle(.secondary)
-                        if !st.paused && st.queue.active_transfers > 0 {
+                        if !st.paused && vm.liveActivityPhase != nil {
                             ProgressView().controlSize(.mini)
                         }
                     }
                     if let last = st.last_sync_pst {
                         Text("Last sync: \(last)").font(.caption2).foregroundStyle(.secondary)
+                    } else if !st.paused {
+                        Text("Initial comparison in progress…").font(.caption2).foregroundStyle(.secondary)
                     }
                     HStack(spacing: 12) {
                         Label("\(st.queue.queued_downloads) ↓ (\(formatByteCount(st.queue.queued_download_bytes)))", systemImage: "arrow.down.circle")
@@ -278,6 +283,19 @@ struct MenuBarPopoverView: View {
                 HStack {
                     Button(st.paused ? "Resume" : "Pause") { vm.togglePause() }
                     Button("Sync Now") { vm.syncNow() }.disabled(st.paused)
+                    Spacer()
+                    Button("Dashboard…") {
+                        bringDashboardToFront(openWindow: openWindow)
+                    }
+                }
+            } else if vm.isStartingAgent || vm.isLoading {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text("Refreshing status & connecting to agent for '\(vm.selectedProfileID)'…")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                HStack {
                     Spacer()
                     Button("Dashboard…") {
                         bringDashboardToFront(openWindow: openWindow)
@@ -328,6 +346,18 @@ struct DashboardView: View {
                         .frame(width: 28, height: 28)
                 }
                 Text("Gdrox — Google Drive Sync").font(.title3).bold()
+                if let phase = vm.liveActivityPhase {
+                    HStack(spacing: 5) {
+                        ProgressView().controlSize(.mini)
+                        Text(phase)
+                            .font(.caption)
+                            .foregroundStyle(.blue)
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(Color.blue.opacity(0.12))
+                    .clipShape(Capsule())
+                }
                 Spacer()
                 if !vm.profiles.isEmpty {
                     Picker("Profile", selection: $vm.selectedProfileID) {
@@ -413,13 +443,16 @@ struct StatusQueueTab: View {
                         GridRow {
                             Text("State:").bold()
                             HStack(spacing: 6) {
-                                Text(st.paused ? "Paused" : (st.queue.active_transfers > 0 ? "Syncing…" : "Active"))
-                                if !st.paused && st.queue.active_transfers > 0 {
+                                Text(st.paused ? "Paused" : (vm.liveActivityPhase ?? "Up to date"))
+                                if !st.paused && vm.liveActivityPhase != nil {
                                     ProgressView().controlSize(.small)
                                 }
                             }
                         }
-                        GridRow { Text("Last Sync:").bold(); Text(st.last_sync_pst ?? "Not yet run") }
+                        GridRow {
+                            Text("Last Sync:").bold()
+                            Text(st.last_sync_pst ?? (st.paused ? "Not yet run" : "Refreshing initial status…"))
+                        }
                         GridRow { Text("Active Transfers:").bold(); Text("\(st.queue.active_transfers)") }
                         GridRow {
                             Text("Queued Downloads:").bold()
@@ -451,6 +484,13 @@ struct StatusQueueTab: View {
                         Button("Switch to Read-Only") { vm.setWriteMode(enabled: false) }
                     }
                 }
+            } else if vm.isStartingAgent || vm.isLoading {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text("Starting agent & refreshing status for '\(vm.selectedProfileID)'…")
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.vertical, 8)
             } else {
                 HStack(spacing: 10) {
                     Text("Agent is not currently running for '\(vm.selectedProfileID)'.")

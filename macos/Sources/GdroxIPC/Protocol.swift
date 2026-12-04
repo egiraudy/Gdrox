@@ -43,6 +43,7 @@ public struct ProfileStatusDTO: Codable, Sendable, Equatable {
     public let network_online: Bool
     public let network_metered: Bool
     public let on_battery: Bool
+    public let sync_phase: String?
 }
 
 public struct ProfileSettingsDTO: Codable, Sendable, Equatable {
@@ -288,6 +289,7 @@ public struct ResponsePayloadDTO: Codable, Sendable {
     public let network_online: Bool?
     public let network_metered: Bool?
     public let on_battery: Bool?
+    public let sync_phase: String?
     public let max_download_bytes_per_sec: UInt64?
     public let max_upload_bytes_per_sec: UInt64?
     public let adopt_count: UInt64?
@@ -303,7 +305,7 @@ public struct ResponsePayloadDTO: Codable, Sendable {
         case kind, profile_id, state, url, text, entries, folders, nodes, items, holds, conflicts, drives
         case account_email, sync_root, sync_mode, paused, last_sync_pst, queue
         case open_conflicts, held_count, pending_safety_holds, disambiguated_count
-        case pause_on_metered, network_online, network_metered, on_battery
+        case pause_on_metered, network_online, network_metered, on_battery, sync_phase
         case max_download_bytes_per_sec, max_upload_bytes_per_sec
         case adopt_count, download_count, download_bytes, upload_count, upload_bytes
         case conflict_count, disambiguation_count, skipped_count
@@ -343,6 +345,7 @@ public struct ResponsePayloadDTO: Codable, Sendable {
         network_online = try c.decodeIfPresent(Bool.self, forKey: .network_online)
         network_metered = try c.decodeIfPresent(Bool.self, forKey: .network_metered)
         on_battery = try c.decodeIfPresent(Bool.self, forKey: .on_battery)
+        sync_phase = try c.decodeIfPresent(String.self, forKey: .sync_phase)
         max_download_bytes_per_sec = try c.decodeIfPresent(UInt64.self, forKey: .max_download_bytes_per_sec)
         max_upload_bytes_per_sec = try c.decodeIfPresent(UInt64.self, forKey: .max_upload_bytes_per_sec)
         adopt_count = try c.decodeIfPresent(UInt64.self, forKey: .adopt_count)
@@ -386,7 +389,8 @@ public struct ResponsePayloadDTO: Codable, Sendable {
             pause_on_metered: pause_on_metered ?? false,
             network_online: network_online ?? true,
             network_metered: network_metered ?? false,
-            on_battery: on_battery ?? false
+            on_battery: on_battery ?? false,
+            sync_phase: sync_phase
         )
     }
 

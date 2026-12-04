@@ -30,28 +30,28 @@
 		<dict>
 			<key>cdhash</key>
 			<data>
-			pewnyB9AynulIAHYmDpzoRFeC3A=
+			XAszCkH6s2yt2xLazW0drmpYil0=
 			</data>
 			<key>requirement</key>
-			<string>cdhash H"a5ec27c81f40ca7ba52001d8983a73a1115e0b70"</string>
+			<string>cdhash H"5c0b330a41fab36caddb12dacd6d1dae6a588a5d"</string>
 		</dict>
 		<key>MacOS/gdrox</key>
 		<dict>
 			<key>cdhash</key>
 			<data>
-			Y/4xEFzoi5CLzzIec/AWXgGkEPs=
+			1jXKcz/CIMHwBj4hmB2PyiTAqQo=
 			</data>
 			<key>requirement</key>
-			<string>cdhash H"63fe31105ce88b908bcf321e73f0165e01a410fb"</string>
+			<string>cdhash H"d635ca733fc220c1f0063e21981d8fca24c0a90a"</string>
 		</dict>
 		<key>MacOS/gdrox-agent</key>
 		<dict>
 			<key>cdhash</key>
 			<data>
-			KCksaxcnZBjKghvUWUpCW/gVuUQ=
+			Q4E+W8RrybhuYiNbcOqn1zXfyVc=
 			</data>
 			<key>requirement</key>
-			<string>cdhash H"28292c6b17276418ca821bd4594a425bf815b944"</string>
+			<string>cdhash H"43813e5bc46bc9b86e62235b70eaa7d735dfc957"</string>
 		</dict>
 		<key>Resources/AppIcon.icns</key>
 		<dict>

@@ -17,7 +17,7 @@
 ### Visibility, Logs & Control
 - As a user, I want to access a journal log of synchronization actions.
   - The journal retains 45 days of logs (queryable by profile, time range, path, and action type), with timestamps displayed in PST.
-- As a user, I want to see live info on the synchronization queue (items in the queue, breakdown by action type, total data volume, active transfers, and throttling/pause state).
+- As a user, I want to see live info on the synchronization queue and current sync phase (immediate startup status refresh, checking Google Drive changes, comparing local files with Drive, active transfers, breakdown by action type, total data volume, and throttling/pause state) across the menu bar and Dashboard.
 - As a user, I want to be able to pause synchronization at any time (preserving staged files and resumable upload sessions for clean resume), configure download/upload bandwidth caps, and optionally pause automatically on metered / Low Data Mode networks (with reduced polling frequency on battery power).
 - As a user, I want to enable a debug log level where all Google Drive API calls (endpoint, method, query, status, latency, errors) are logged with PST timestamps and tokens/secrets redacted so I can troubleshoot sync behavior.
 

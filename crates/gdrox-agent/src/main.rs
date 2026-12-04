@@ -73,6 +73,7 @@ struct AgentState {
     rebuild_in_progress: AtomicBool,
     sync_lock: Mutex<()>,
     last_sync: Mutex<Option<DateTime<Utc>>>,
+    sync_phase: std::sync::Mutex<Option<String>>,
     last_quick_check: Mutex<Instant>,
     last_full_reconcile: Mutex<Instant>,
     last_shared_drive_discovery: Mutex<Option<Instant>>,
@@ -380,6 +381,7 @@ async fn main() -> Result<()> {
         rebuild_in_progress: AtomicBool::new(rebuilt_from_corrupt),
         sync_lock: Mutex::new(()),
         last_sync: Mutex::new(None),
+        sync_phase: std::sync::Mutex::new(Some("Refreshing initial status…".to_string())),
         last_quick_check: Mutex::new(Instant::now()),
         last_full_reconcile: Mutex::new(Instant::now()),
         last_shared_drive_discovery: Mutex::new(None),
@@ -396,7 +398,8 @@ async fn main() -> Result<()> {
         let mut watch_tick = tokio::time::interval(Duration::from_secs(1));
         let mut last_dirty_at: Option<Instant> = None;
         let mut last_activity_at = Instant::now();
-        let mut next_poll_at = Instant::now() + Duration::from_secs(base_poll_secs);
+        // Run the first status refresh & comparison immediately on startup rather than waiting poll_secs.
+        let mut next_poll_at = Instant::now();
         let mut jitter_seq: u64 = 1;
         const QUIET_PERIOD: Duration = Duration::from_secs(2);
         loop {
@@ -1578,7 +1581,34 @@ async fn dispatch_request(
     }
 }
 
+struct SyncPhaseGuard<'a> {
+    state: &'a AgentState,
+}
+
+impl<'a> SyncPhaseGuard<'a> {
+    fn begin(state: &'a AgentState, phase: &str) -> Self {
+        let g = Self { state };
+        g.set(phase);
+        g
+    }
+
+    fn set(&self, phase: &str) {
+        if let Ok(mut slot) = self.state.sync_phase.lock() {
+            *slot = Some(phase.to_string());
+        }
+    }
+}
+
+impl Drop for SyncPhaseGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut slot) = self.state.sync_phase.lock() {
+            *slot = None;
+        }
+    }
+}
+
 async fn run_sync_cycle(state: &Arc<AgentState>, watcher: Option<&MacOsWatcher>) -> Result<()> {
+    let phase = SyncPhaseGuard::begin(state.as_ref(), "Refreshing status…");
     if state.controller.should_stop() {
         return Ok(());
     }
@@ -1658,6 +1688,7 @@ async fn run_sync_cycle(state: &Arc<AgentState>, watcher: Option<&MacOsWatcher>)
         interrupt: state.interrupt.clone(),
     };
 
+    phase.set("Checking interrupted transfers…");
     match recover_on_launch_with_host(
         &ctx,
         &acct,
@@ -1733,6 +1764,7 @@ async fn run_sync_cycle(state: &Arc<AgentState>, watcher: Option<&MacOsWatcher>)
         }
     }
 
+    phase.set("Checking Google Drive changes…");
     if let Err(e) = poll_changes_into_db(state, &remote, &acct, watcher).await {
         if let Some(gdrox_core::RemoteError::AuthRevoked) =
             e.downcast_ref::<gdrox_core::RemoteError>()
@@ -1753,6 +1785,7 @@ async fn run_sync_cycle(state: &Arc<AgentState>, watcher: Option<&MacOsWatcher>)
         return Ok(());
     }
 
+    phase.set("Comparing local files with Google Drive…");
     // Run local disk scan & planning on Tokio's blocking pool so Ctrl-C and IPC stay responsive.
     let plan_cfg = cfg.clone();
     let plan_acct = acct.clone();
@@ -1775,6 +1808,10 @@ async fn run_sync_cycle(state: &Arc<AgentState>, watcher: Option<&MacOsWatcher>)
 
     if state.controller.should_stop() {
         return Ok(());
+    }
+
+    if !sync_plan.ops.is_empty() {
+        phase.set("Syncing changes…");
     }
 
     let rebuild_active = state.rebuild_in_progress.load(Ordering::SeqCst);
@@ -2045,6 +2082,11 @@ async fn build_status_dto(state: &Arc<AgentState>) -> Result<ProfileStatusDto> {
                 (0, 0, 0, 0)
             };
         let cond = st.host.conditions();
+        let sync_phase = if st.controller.is_paused() {
+            None
+        } else {
+            st.sync_phase.lock().ok().and_then(|g| g.clone())
+        };
         Ok(ProfileStatusDto {
             profile_id: st.profile_id.to_string(),
             account_email: cfg.account_email,
@@ -2061,6 +2103,7 @@ async fn build_status_dto(state: &Arc<AgentState>) -> Result<ProfileStatusDto> {
             network_online: cond.network_online,
             network_metered: cond.network_metered,
             on_battery: cond.on_battery,
+            sync_phase,
         })
     })
     .await?

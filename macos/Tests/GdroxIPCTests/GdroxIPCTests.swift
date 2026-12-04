@@ -28,7 +28,8 @@ import Testing
         },
         "open_conflicts": 0,
         "held_count": 2,
-        "pending_safety_holds": 1
+        "pending_safety_holds": 1,
+        "sync_phase": "Comparing local files with Google Drive…"
       }
     }
     """
@@ -38,6 +39,7 @@ import Testing
     #expect(status?.profile_id == "personal")
     #expect(status?.queue.queued_downloads == 3)
     #expect(status?.pending_safety_holds == 1)
+    #expect(status?.sync_phase == "Comparing local files with Google Drive…")
 }
 
 @Test func socketPathRespectsMacOSSunPathLimit() throws {
