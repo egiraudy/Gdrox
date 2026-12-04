@@ -18,6 +18,10 @@ Portable Google Drive sync client in Rust with a native macOS SwiftUI menu bar a
 - **Google Shared Drives** with isolated per-drive change feeds and adaptive quiet-drive polling
 - **Native macOS integration:** APFS atomic swaps & CoW snapshots, `NSFileCoordinator`, FSEvents, `NWPathMonitor` metered-network pause, battery-aware polling, `SMAppService` Login Item, and Finder Sync controller
 
+> [!CAUTION]
+> **Early-stage software — test thoroughly before relying on it for important data.**
+> Many features (such as multiple accounts/profiles running concurrently, Shared Drives, conflict resolution, macOS document packages, Finder Sync, and notarized updates) have not yet been battle-tested end-to-end against real-world workloads. Start with a dedicated test folder and Read-Only mode, keep independent backups, and verify behavior thoroughly before enabling Write Mode on critical files.
+
 ## Build & Install (`Gdrox.app`)
 
 `scripts/build-macos-app.sh` builds and bundles `GdroxApp`, `GdroxSupervisor`, `gdrox-agent`, and `gdrox` CLI into a self-contained `dist/Gdrox.app`. Launching `Gdrox.app` automatically starts the bundled `gdrox-agent` for configured profiles.
