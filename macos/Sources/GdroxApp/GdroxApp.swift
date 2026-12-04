@@ -103,6 +103,47 @@ private func bringDashboardToFront(openWindow: OpenWindowAction) {
     DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { focusWindow() }
 }
 
+/// Removes macOS translucent/vibrant glass background from panels, popovers, and windows
+/// so text stays crisp and legible regardless of the wallpaper or windows behind it.
+private struct OpaqueWindowAccessor: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView()
+        DispatchQueue.main.async { applyOpaqueStyle(from: view) }
+        return view
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        DispatchQueue.main.async { applyOpaqueStyle(from: nsView) }
+    }
+
+    @MainActor
+    private func applyOpaqueStyle(from view: NSView) {
+        guard let win = view.window else { return }
+        win.isOpaque = true
+        win.backgroundColor = .windowBackgroundColor
+        if let contentView = win.contentView {
+            contentView.wantsLayer = true
+            contentView.layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor
+            // Disable vibrancy on any system NSVisualEffectView backing a MenuBarExtra panel.
+            for sub in contentView.subviews {
+                if let vev = sub as? NSVisualEffectView {
+                    vev.state = .inactive
+                    vev.wantsLayer = true
+                    vev.layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor
+                }
+            }
+        }
+    }
+}
+
+private extension View {
+    func opaquePanelBackground() -> some View {
+        self
+            .background(Color(nsColor: .windowBackgroundColor).ignoresSafeArea())
+            .background(OpaqueWindowAccessor())
+    }
+}
+
 @main
 struct GdroxApp: App {
     @NSApplicationDelegateAdaptor(GdroxAppDelegate.self) private var appDelegate
@@ -113,6 +154,7 @@ struct GdroxApp: App {
             MenuBarPopoverView(vm: vm)
                 .frame(width: 340)
                 .padding(12)
+                .opaquePanelBackground()
                 .onAppear {
                     let viewModel = vm
                     appDelegate.onWillTerminate = { [weak viewModel] in
@@ -133,6 +175,7 @@ struct GdroxApp: App {
         Window("Gdrox Dashboard", id: "dashboard") {
             DashboardView(vm: vm)
                 .frame(minWidth: 780, minHeight: 540)
+                .opaquePanelBackground()
                 .onAppear {
                     let viewModel = vm
                     appDelegate.onWillTerminate = { [weak viewModel] in
@@ -990,6 +1033,7 @@ struct DisambiguatedTab: View {
             }
             .padding(16)
             .frame(width: 420)
+            .opaquePanelBackground()
         }
     }
 }
@@ -1223,5 +1267,6 @@ struct OnboardingSheet: View {
         }
         .padding(18)
         .frame(width: 560)
+        .opaquePanelBackground()
     }
 }
