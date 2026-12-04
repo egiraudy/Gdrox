@@ -41,6 +41,7 @@ open /Applications/Gdrox.app
 
 ## Documentation
 
+- [User Guide](docs/user-guide.md) — getting started, selective sync, Safety Gate, duplicates, journal, and settings (with screenshots)
 - [How Gdrox Started](docs/origin.md) — motivation, multi-model architecture bake-off, and 100% Antigravity implementation story
 - [Development, CLI & Release Workflow](docs/development.md) — running from source, full CLI reference, testing, and Developer ID notarization
 - [OAuth Client Setup](docs/oauth-setup.md) — configuring Desktop OAuth credentials for self-builds & releases
