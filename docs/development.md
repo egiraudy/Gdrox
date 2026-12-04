@@ -1,0 +1,138 @@
+# Gdrox Development & CLI Workflow
+
+Developer reference for running Gdrox from source, exercising CLI/IPC commands across Phases 0–5, running tests/linters, and producing signed/notarized macOS release builds.
+
+See also: [oauth-setup.md](oauth-setup.md), [specs/Gdrox architecture.md](../specs/Gdrox%20architecture.md), and [specs/Gdrox user stories.md](../specs/Gdrox%20user%20stories.md).
+
+---
+
+## 1. One-Time Dev Setup & Authentication
+
+1. Place your Desktop OAuth credentials in a git-ignored `.env.local` (see [oauth-setup.md](oauth-setup.md)). End users running built binaries never visit Google Cloud Console.
+2. Sign in via one-click browser OAuth (PKCE + loopback, refresh token stored per profile in macOS Keychain):
+   ```zsh
+   cargo run -p gdrox-cli -- auth login --profile personal
+   ```
+3. Inspect Drive folders, configure a local APFS directory (may be non-empty), review the dry-run report (zero writes), and approve Read-Only mirroring:
+   ```zsh
+   cargo run -p gdrox-cli -- folders --profile personal --tree
+   cargo run -p gdrox-cli -- config --profile personal --root ~/GdroxTest --include <FOLDER_ID> \
+     --pause-on-metered true --download-limit-kbps 4096 --upload-limit-kbps 2048
+   cargo run -p gdrox-cli -- report --profile personal
+   cargo run -p gdrox-cli -- approve --profile personal
+   ```
+
+---
+
+## 2. Bidirectional Write Mode, Conflicts & Sync Controls
+
+Opt in to bidirectional sync (uploads, moves/renames, macOS `.pages`/`.key`/`.numbers` packages, and 30 s grace-period Safety-Gated Drive Trash):
+
+```zsh
+cargo run -p gdrox-cli -- mode write --profile personal
+cargo run -p gdrox-cli -- sync --profile personal
+cargo run -p gdrox-cli -- --debug sync --profile personal   # logs Drive API calls & timings in PST
+
+# Inspect queue, 45-day PST journal, and pause/resume
+cargo run -p gdrox-cli -- queue --profile personal
+cargo run -p gdrox-cli -- log --profile personal --days 45
+cargo run -p gdrox-cli -- pause --profile personal
+cargo run -p gdrox-cli -- resume --profile personal
+
+# Review & resolve conflicts (keep-both, keep-remote, keep-local, delete-again)
+cargo run -p gdrox-cli -- conflicts list --profile personal
+cargo run -p gdrox-cli -- conflicts resolve <ID> keep-local --profile personal
+```
+
+---
+
+## 3. Selective Sync, 30-Day Holding Area, Safety Gate & Workspace Export
+
+When `gdrox-agent` is running, mutating CLI commands forward over IPC automatically (falling back to `ProfileLock` only when offline):
+
+```zsh
+# Selective sync at any folder or subdirectory level
+cargo run -p gdrox-cli -- folders --profile personal --sizes
+cargo run -p gdrox-cli -- select include <FOLDER> --apply --profile personal
+cargo run -p gdrox-cli -- select exclude <FOLDER> --profile personal
+cargo run -p gdrox-cli -- select detach <FOLDER> --profile personal
+cargo run -p gdrox-cli -- select inherit <FOLDER> --profile personal
+
+# 30-day Local Holding area (restore or confirmation-gated permanent delete)
+cargo run -p gdrox-cli -- holding list --profile personal
+cargo run -p gdrox-cli -- holding restore <ID> --profile personal
+cargo run -p gdrox-cli -- holding delete <ID> --profile personal
+
+# Bidirectional Safety Gate (Mac -> Drive Trash, Drive -> Local Holding, Ransomware Guard)
+cargo run -p gdrox-cli -- safety list --profile personal
+cargo run -p gdrox-cli -- safety approve <ID> --profile personal
+cargo run -p gdrox-cli -- safety restore <ID> --profile personal
+
+# On-demand Google Workspace offline export (PDF, DOCX, XLSX, PPTX)
+cargo run -p gdrox-cli -- export <DOC_FILE_ID> --format pdf --out ~/Desktop/copy.pdf --profile personal
+```
+
+---
+
+## 4. Google Shared Drives & Signed Auto-Updates
+
+Shared Drives use isolated per-drive change feeds and cursors, default to **Excluded** on discovery, poll quiet drives less often (every 5 min vs 30 s when active), and quarantine local copies if access is revoked:
+
+```zsh
+cargo run -p gdrox-cli -- drives list --profile personal
+cargo run -p gdrox-cli -- drives enable <SHARED_DRIVE_ID> --profile personal
+cargo run -p gdrox-cli -- drives poll <SHARED_DRIVE_ID> --profile personal
+cargo run -p gdrox-cli -- drives disable <SHARED_DRIVE_ID> --profile personal
+
+# Check signed HTTPS release manifest (SemVer + SHA-256 validation)
+cargo run -p gdrox-cli -- update check
+```
+
+---
+
+## 5. Running the Background Agent & SwiftUI App Directly
+
+```zsh
+# Terminal 1: per-profile daemon (FSEvents, NSFileCoordinator, NWPathMonitor, IOKit power, Unix IPC)
+cargo run -p gdrox-agent -- --profile personal --debug
+
+# Terminal 2: IPC inspection or SwiftUI Menu Bar & Dashboard app
+cargo run -p gdrox-cli -- daemon status --profile personal
+cargo run -p gdrox-cli -- daemon sync-now --profile personal
+cargo run -p gdrox-cli -- daemon stop --profile personal
+
+cd macos && swift run GdroxApp
+```
+
+---
+
+## 6. Debug & Signed/Notarized Release Packaging
+
+Fast incremental debug `.app` bundle:
+
+```zsh
+BUILD_PROFILE=debug ./scripts/build-macos-app.sh
+```
+
+Developer ID signed, Apple notarized release with `.dmg` and SHA-256 `dist/update-manifest.json`:
+
+```zsh
+set -a && source .env.local && set +a
+GDROX_VERSION=0.1.0 \
+GDROX_CODESIGN_IDENTITY="Developer ID Application: Your Name (TEAMID)" \
+GDROX_NOTARY_PROFILE="gdrox-notary" \
+GDROX_CREATE_DMG=1 \
+./scripts/build-macos-app.sh
+```
+
+---
+
+## 7. Testing & Verification
+
+```zsh
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+cd macos && swift test
+plutil -lint macos/Packaging/*.plist macos/Packaging/*.entitlements
+```
