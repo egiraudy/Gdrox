@@ -449,7 +449,7 @@ impl RemoteProvider for DriveProvider {
         while let Some(chunk) = resp
             .chunk()
             .await
-            .map_err(|e| RemoteError::Transport(e.to_string()))?
+            .map_err(crate::client::redact_reqwest_error)?
         {
             let len = chunk.len() as u64;
             self.governor.throttle_download_bytes(len).await;
@@ -783,7 +783,7 @@ impl RemoteProvider for DriveProvider {
         while let Some(chunk) = resp
             .chunk()
             .await
-            .map_err(|e| RemoteError::Transport(e.to_string()))?
+            .map_err(crate::client::redact_reqwest_error)?
         {
             let len = chunk.len() as u64;
             self.governor.throttle_download_bytes(len).await;
