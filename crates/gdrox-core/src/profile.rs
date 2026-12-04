@@ -1,0 +1,63 @@
+use std::path::PathBuf;
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+
+use crate::types::{AccountId, ProfileId};
+
+/// Explicit lifecycle mode for a profile, enforcing dry-run review and opt-in write mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ProfileSyncMode {
+    /// Authenticated, but local sync root and/or Drive folder selection not yet configured.
+    Unconfigured,
+    /// Configuration saved; dry-run diff report generated and awaiting user review.
+    /// Zero local or remote writes are permitted in this mode.
+    DryRunPendingReview,
+    /// Initial report approved; Drive -> local mirroring only.
+    ReadOnly,
+    /// User explicitly enabled write mode; bidirectional sync active.
+    ReadWrite,
+}
+
+/// Non-secret metadata for a profile, stored in `<data_dir>/profiles/<id>/profile.json`.
+///
+/// Secrets (OAuth client secret, refresh token, access token, upload session URIs)
+/// are NEVER written to this file; they live exclusively in the OS secret store.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProfileConfig {
+    pub profile_id: ProfileId,
+    pub account_id: Option<AccountId>,
+    pub account_email: Option<String>,
+    pub oauth_client_id: Option<String>,
+    pub sync_root: Option<PathBuf>,
+    pub sync_mode: ProfileSyncMode,
+    pub paused: bool,
+    #[serde(default)]
+    pub pause_on_metered: bool,
+    #[serde(default)]
+    pub max_download_bytes_per_sec: Option<u64>,
+    #[serde(default)]
+    pub max_upload_bytes_per_sec: Option<u64>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+impl ProfileConfig {
+    pub fn new(profile_id: ProfileId) -> Self {
+        let now = Utc::now();
+        Self {
+            profile_id,
+            account_id: None,
+            account_email: None,
+            oauth_client_id: None,
+            sync_root: None,
+            sync_mode: ProfileSyncMode::Unconfigured,
+            paused: false,
+            pause_on_metered: false,
+            max_download_bytes_per_sec: None,
+            max_upload_bytes_per_sec: None,
+            created_at: now,
+            updated_at: now,
+        }
+    }
+}

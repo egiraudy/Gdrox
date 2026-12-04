@@ -1,0 +1,477 @@
+use chrono::{DateTime, Utc};
+use gdrox_core::{
+    AccountId, ChangeEntry, ConflictError, ConflictResolution, EchoTracker, ExecOptions, FeedId,
+    FileId, LocalFs, PageToken, PlanContext, PlannedOp, ProfileSyncMode, RelPath, RemoteItem,
+    RemoteProvider, SafetyPreconditions, StateDb, SyncController, TreeState, VolumeRules,
+    execute_plan, execute_plan_with_options, plan, rebuild_remote_index_no_deletes,
+    resolve_conflict,
+};
+use gdrox_sim::{SimFs, SimRemote};
+
+fn base_time() -> DateTime<Utc> {
+    DateTime::from_timestamp(1_796_400_000, 0).unwrap()
+}
+
+fn make_ctx(mode: ProfileSyncMode) -> PlanContext {
+    PlanContext {
+        now: base_time(),
+        device_name: "MacBook".into(),
+        account_email: "user@example.com".into(),
+        volume_rules: VolumeRules::macos_apfs_default(),
+        sync_mode: mode,
+        root_folder_id: FileId("root".into()),
+    }
+}
+
+fn sync_remote_into_db(db: &StateDb, acct: &AccountId, remote: &SimRemote) {
+    for item in remote.all_items() {
+        db.upsert_remote_node(acct, &FeedId::MyDrive, &item, None)
+            .unwrap();
+    }
+}
+
+fn build_state(db: &StateDb, acct: &AccountId, fs: &SimFs) -> TreeState {
+    TreeState {
+        remote: db.list_remote_nodes(acct).unwrap(),
+        local: fs.snapshot_local_rows(acct, 1),
+        synced: db.list_synced_nodes(acct).unwrap(),
+        selection_rules: db.list_selection_rules(acct).unwrap(),
+    }
+}
+
+/// Mandatory Failure Scenario #7:
+/// Change token rejected -> rebuilds the remote index cleanly (start_token before list)
+/// with ZERO inferred deletes and advances the cursor cleanly.
+#[tokio::test]
+async fn scenario_change_token_rejected_rebuilds_index_with_zero_inferred_deletes() {
+    let acct = AccountId("acct-1".into());
+    let db = StateDb::open_in_memory().unwrap();
+    let fs = SimFs::new(VolumeRules::macos_apfs_default());
+    let remote = SimRemote::new();
+    let ctrl = SyncController::new();
+    let ctx = make_ctx(ProfileSyncMode::ReadWrite);
+
+    remote.put_folder("dir-docs", "root", "Docs", base_time());
+    remote.put_file(
+        "f-keep",
+        "dir-docs",
+        "keep.txt",
+        "r1",
+        b"important".to_vec(),
+        base_time(),
+    );
+    sync_remote_into_db(&db, &acct, &remote);
+
+    let p0 = plan(&ctx, &build_state(&db, &acct, &fs));
+    execute_plan(&ctx, &acct, &p0, &db, &fs, &remote, &ctrl, None)
+        .await
+        .unwrap();
+
+    // Inject expired change token error and verify rebuild_remote_index_no_deletes recovers
+    // without inferring any local or remote deletions.
+    remote.inject_next_error(gdrox_sim::RemoteErrorKind::InvalidChangeToken);
+    let err = remote
+        .changes(&FeedId::MyDrive, &PageToken("expired".into()))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, gdrox_core::RemoteError::InvalidChangeToken));
+
+    let count = rebuild_remote_index_no_deletes(
+        &acct,
+        &FeedId::MyDrive,
+        Some("42"),
+        base_time(),
+        &db,
+        &remote,
+    )
+    .await
+    .unwrap();
+    assert_eq!(count, 2);
+
+    let (saved_tok, saved_wtok) = db.load_cursor(&acct, &FeedId::MyDrive).unwrap().unwrap();
+    assert!(!saved_tok.0.is_empty());
+    assert_eq!(saved_wtok.as_deref(), Some("42"));
+
+    // Plan after rebuild has ZERO deletes (neither HoldLocal nor TrashRemote).
+    let p1 = plan(&ctx, &build_state(&db, &acct, &fs));
+    assert!(
+        p1.ops.is_empty(),
+        "expected zero ops after rebuild, got {:?}",
+        p1.ops
+    );
+    assert_eq!(fs.held_count(), 0);
+}
+
+/// Mandatory Failure Scenario #8:
+/// Unmounted/unverified root preconditions (`root_verified = false`) force SafetyGate to hold
+/// every deletion in BOTH directions (`HoldLocal` and `TrashRemote`).
+#[tokio::test]
+async fn scenario_unmounted_root_preconditions_block_all_deletes() {
+    let acct = AccountId("acct-1".into());
+    let db = StateDb::open_in_memory().unwrap();
+    let fs = SimFs::new(VolumeRules::macos_apfs_default());
+    let remote = SimRemote::new();
+    let ctrl = SyncController::new();
+    let ctx = make_ctx(ProfileSyncMode::ReadWrite);
+
+    remote.put_folder("dir-sub", "root", "Sub", base_time());
+    remote.put_file("f1", "dir-sub", "a.txt", "r1", b"aaa".to_vec(), base_time());
+    sync_remote_into_db(&db, &acct, &remote);
+
+    let p0 = plan(&ctx, &build_state(&db, &acct, &fs));
+    execute_plan(&ctx, &acct, &p0, &db, &fs, &remote, &ctrl, None)
+        .await
+        .unwrap();
+
+    // Remove locally, then execute with `root_verified = false` (simulating unverified root).
+    let _ = fs
+        .hold(
+            &RelPath::new(vec!["Sub".into(), "a.txt".into()]),
+            gdrox_core::OpId(900),
+        )
+        .unwrap();
+    let p1 = plan(&ctx, &build_state(&db, &acct, &fs));
+    assert!(
+        p1.ops
+            .iter()
+            .any(|o| matches!(o, PlannedOp::TrashRemote { .. }))
+    );
+
+    let writes_before = remote.write_calls();
+    let opts = ExecOptions {
+        preconditions: SafetyPreconditions {
+            root_verified: false,
+            scan_complete: true,
+            account_matches: true,
+            rebuild_in_progress: false,
+        },
+        ..ExecOptions::default()
+    };
+    let summary = execute_plan_with_options(&ctx, &acct, &p1, &db, &fs, &remote, &ctrl, &opts)
+        .await
+        .unwrap();
+    assert_eq!(summary.safety_held_deletes, 1);
+    assert_eq!(remote.write_calls(), writes_before);
+    assert!(remote.all_items().iter().all(|i| !i.trashed));
+}
+
+/// Mandatory Failure Scenario #13:
+/// Shared access revoked (`removed=true, item=None` in transactional `apply_change_page_tx` for
+/// a non-owned item) quarantines the local copy into the 30-day holding area with reason
+/// `"shared_access_revoked"`.
+#[tokio::test]
+async fn scenario_shared_access_revoked_quarantines_local_copy_with_explanation() {
+    let acct = AccountId("acct-1".into());
+    let db = StateDb::open_in_memory().unwrap();
+    let fs = SimFs::new(VolumeRules::macos_apfs_default());
+    let remote = SimRemote::new();
+    let ctrl = SyncController::new();
+    let ctx = make_ctx(ProfileSyncMode::ReadWrite);
+
+    remote.put_folder("dir-shared", "root", "SharedFolder", base_time());
+    let mut shared_file: RemoteItem = remote.put_file(
+        "f-shared",
+        "dir-shared",
+        "partner.pdf",
+        "rs1",
+        b"shared bytes".to_vec(),
+        base_time(),
+    );
+    shared_file.owned_by_me = false;
+    shared_file.can_trash = false;
+    db.upsert_remote_node(
+        &acct,
+        &FeedId::MyDrive,
+        &remote
+            .all_items()
+            .into_iter()
+            .find(|i| i.id.0 == "dir-shared")
+            .unwrap(),
+        None,
+    )
+    .unwrap();
+    db.upsert_remote_node(&acct, &FeedId::MyDrive, &shared_file, None)
+        .unwrap();
+
+    let p0 = plan(&ctx, &build_state(&db, &acct, &fs));
+    execute_plan(&ctx, &acct, &p0, &db, &fs, &remote, &ctrl, None)
+        .await
+        .unwrap();
+    assert!(
+        fs.read_file(&RelPath::new(vec![
+            "SharedFolder".into(),
+            "partner.pdf".into(),
+        ]))
+        .is_some()
+    );
+
+    // Drive changes feed reports `removed = true` with `item = None` (access lost!) + next cursor in one tx.
+    let applied = db
+        .apply_change_page_tx(
+            &acct,
+            &FeedId::MyDrive,
+            &[ChangeEntry {
+                file_id: FileId("f-shared".into()),
+                removed: true,
+                item: None,
+            }],
+            Some(&PageToken("tok-2".into())),
+            Some("100"),
+        )
+        .unwrap();
+    assert_eq!(applied, 1);
+
+    let p1 = plan(&ctx, &build_state(&db, &acct, &fs));
+    execute_plan(&ctx, &acct, &p1, &db, &fs, &remote, &ctrl, None)
+        .await
+        .unwrap();
+
+    // Local copy was quarantined into 30-day holding with explicit `shared_access_revoked` reason!
+    let held = db.list_held_items(&acct).unwrap();
+    assert_eq!(held.len(), 1);
+    assert_eq!(held[0].reason, "shared_access_revoked");
+    assert_eq!(
+        held[0].original_rel_path,
+        RelPath::new(vec!["SharedFolder".into(), "partner.pdf".into()])
+    );
+}
+
+/// Ransomware Burst Guard:
+/// Sudden burst of >= 20 local file renames changing extensions (e.g. `.txt` -> `.locked`)
+/// pauses uploads via Safety Gate with `direction = "upload_ransomware_guard"`.
+#[tokio::test]
+async fn scenario_ransomware_extension_burst_pauses_uploads() {
+    let acct = AccountId("acct-1".into());
+    let db = StateDb::open_in_memory().unwrap();
+    let fs = SimFs::new(VolumeRules::macos_apfs_default());
+    let remote = SimRemote::new();
+    let ctrl = SyncController::new();
+    let ctx = make_ctx(ProfileSyncMode::ReadWrite);
+
+    remote.put_folder("dir-work", "root", "Work", base_time());
+    for i in 0..25u32 {
+        remote.put_file(
+            &format!("f-{i}"),
+            "dir-work",
+            &format!("doc-{i:02}.txt"),
+            "r1",
+            format!("content {i}").into_bytes(),
+            base_time(),
+        );
+    }
+    sync_remote_into_db(&db, &acct, &remote);
+
+    let p0 = plan(&ctx, &build_state(&db, &acct, &fs));
+    execute_plan(&ctx, &acct, &p0, &db, &fs, &remote, &ctrl, None)
+        .await
+        .unwrap();
+
+    // Simulate ransomware renaming 25 files to `.locked`!
+    for i in 0..25u32 {
+        fs.user_rename(
+            &RelPath::new(vec!["Work".into(), format!("doc-{i:02}.txt")]),
+            &RelPath::new(vec!["Work".into(), format!("doc-{i:02}.locked")]),
+        );
+    }
+
+    let writes_before = remote.write_calls();
+    let p1 = plan(&ctx, &build_state(&db, &acct, &fs));
+    let summary = execute_plan(&ctx, &acct, &p1, &db, &fs, &remote, &ctrl, None)
+        .await
+        .unwrap();
+
+    assert_eq!(remote.write_calls(), writes_before);
+    assert!(summary.safety_held_deletes >= 25);
+    let holds = db.list_safety_holds(&acct, Some("pending")).unwrap();
+    assert_eq!(holds.len(), 1);
+    assert_eq!(holds[0].direction, "upload_ransomware_guard");
+}
+
+/// Echo Suppression:
+/// Agent-initiated downloads and uploads record exact fingerprints/revisions in `EchoTracker`
+/// so matching echoes are suppressed while subsequent user edits are NOT suppressed.
+#[tokio::test]
+async fn scenario_echo_tracker_records_agent_local_writes_and_remote_uploads() {
+    let acct = AccountId("acct-1".into());
+    let db = StateDb::open_in_memory().unwrap();
+    let fs = SimFs::new(VolumeRules::macos_apfs_default());
+    let remote = SimRemote::new();
+    let ctrl = SyncController::new();
+    let echo = EchoTracker::default();
+    let ctx = make_ctx(ProfileSyncMode::ReadWrite);
+
+    remote.put_file(
+        "f-down",
+        "root",
+        "down.txt",
+        "rd1",
+        b"from drive".to_vec(),
+        base_time(),
+    );
+    sync_remote_into_db(&db, &acct, &remote);
+    fs.seed_file(RelPath::new(vec!["up.txt".into()]), b"from mac".to_vec());
+
+    let p0 = plan(&ctx, &build_state(&db, &acct, &fs));
+    let opts = ExecOptions {
+        echo: Some(&echo),
+        ..ExecOptions::default()
+    };
+    execute_plan_with_options(&ctx, &acct, &p0, &db, &fs, &remote, &ctrl, &opts)
+        .await
+        .unwrap();
+
+    // Downloaded file's exact fingerprint is consumed once as an echo.
+    let down_path = RelPath::new(vec!["down.txt".into()]);
+    let down_fp = fs.stat(&down_path).unwrap().unwrap().fingerprint;
+    assert!(echo.consume_local_echo(&down_path, &down_fp));
+    // Second observation (or edited fingerprint) is NOT suppressed.
+    assert!(!echo.consume_local_echo(&down_path, &down_fp));
+
+    // Uploaded file's (file_id, head_revision_id) is consumed once as a remote echo.
+    let up_item = remote
+        .all_items()
+        .into_iter()
+        .find(|i| i.name == "up.txt")
+        .unwrap();
+    let up_rev = up_item.head_revision_id.unwrap();
+    assert!(echo.consume_remote_echo(&up_item.id, &up_rev));
+    assert!(!echo.consume_remote_echo(&up_item.id, &up_rev));
+}
+
+/// Conflict Resolution Hardening:
+/// - `DeleteAgain` resolves `edit_vs_delete` by holding local copy and trashing Drive copy via SafetyGate.
+/// - Modifying a conflicted file on disk after recording returns `ConflictError::ModifiedSinceShown`.
+#[tokio::test]
+async fn scenario_conflict_delete_again_and_stale_modification_guard() {
+    let acct = AccountId("acct-1".into());
+    let db = StateDb::open_in_memory().unwrap();
+    let fs = SimFs::new(VolumeRules::macos_apfs_default());
+    let remote = SimRemote::new();
+    let ctrl = SyncController::new();
+    let ctx = make_ctx(ProfileSyncMode::ReadWrite);
+
+    remote.put_folder("dir-notes", "root", "Notes", base_time());
+    remote.put_file(
+        "f-note",
+        "dir-notes",
+        "draft.txt",
+        "r1",
+        b"v1".to_vec(),
+        base_time(),
+    );
+    sync_remote_into_db(&db, &acct, &remote);
+
+    let p0 = plan(&ctx, &build_state(&db, &acct, &fs));
+    execute_plan(&ctx, &acct, &p0, &db, &fs, &remote, &ctrl, None)
+        .await
+        .unwrap();
+
+    // Edit locally while trashed remotely -> edit wins + edit_vs_delete conflict recorded.
+    let note_path = RelPath::new(vec!["Notes".into(), "draft.txt".into()]);
+    fs.edit_file_in_place(&note_path, b"local edit".to_vec());
+    remote.mark_trashed_remotely("f-note");
+    sync_remote_into_db(&db, &acct, &remote);
+
+    let p1 = plan(&ctx, &build_state(&db, &acct, &fs));
+    execute_plan(&ctx, &acct, &p1, &db, &fs, &remote, &ctrl, None)
+        .await
+        .unwrap();
+
+    let conflicts = db.list_conflicts(&acct, Some("open")).unwrap();
+    assert_eq!(conflicts.len(), 1);
+    let cid = conflicts[0].id;
+    let reuploaded_id = conflicts[0].conflicted_copy_file_id.clone().unwrap();
+
+    // Resolve with DeleteAgain -> holds local copy (30d) + trashes re-uploaded Drive copy via SafetyGate.
+    let msg = resolve_conflict(
+        &acct,
+        cid,
+        ConflictResolution::DeleteAgain,
+        ProfileSyncMode::ReadWrite,
+        base_time(),
+        &db,
+        &fs,
+        &remote,
+    )
+    .await
+    .unwrap();
+    assert!(msg.contains("deleted again"));
+    assert!(fs.read_file(&note_path).is_none());
+    assert_eq!(fs.held_count(), 1);
+    let trashed = remote
+        .all_items()
+        .into_iter()
+        .find(|i| i.id == reuploaded_id)
+        .unwrap()
+        .trashed;
+    assert!(trashed, "DeleteAgain must trash re-uploaded Drive copy");
+    // Journal op cleaned up cleanly.
+    assert!(db.list_pending_journal_ops(&acct).unwrap().is_empty());
+
+    // Now verify stale-modification guard on KeepRemote:
+    remote.put_file(
+        "f-c2",
+        "dir-notes",
+        "c2.txt",
+        "r1",
+        b"base".to_vec(),
+        base_time(),
+    );
+    sync_remote_into_db(&db, &acct, &remote);
+    let p2 = plan(&ctx, &build_state(&db, &acct, &fs));
+    execute_plan(&ctx, &acct, &p2, &db, &fs, &remote, &ctrl, None)
+        .await
+        .unwrap();
+
+    let c2_path = RelPath::new(vec!["Notes".into(), "c2.txt".into()]);
+    fs.edit_file_in_place(&c2_path, b"local-v2".to_vec());
+    remote.put_file(
+        "f-c2",
+        "dir-notes",
+        "c2.txt",
+        "r2",
+        b"remote-v2".to_vec(),
+        base_time(),
+    );
+    sync_remote_into_db(&db, &acct, &remote);
+    let p3 = plan(&ctx, &build_state(&db, &acct, &fs));
+    execute_plan(&ctx, &acct, &p3, &db, &fs, &remote, &ctrl, None)
+        .await
+        .unwrap();
+
+    let open = db.list_conflicts(&acct, Some("open")).unwrap();
+    assert_eq!(open.len(), 1);
+    let copy_path = gdrox_core::resolve_conflict_paths(&acct, &open[0], &db, &fs)
+        .unwrap()
+        .conflicted_copy_path
+        .unwrap();
+    // User edits conflicted copy on disk AFTER conflict was recorded -> KeepRemote must refuse!
+    fs.edit_file_in_place(&copy_path, b"user kept editing after conflict!".to_vec());
+    let err = resolve_conflict(
+        &acct,
+        open[0].id,
+        ConflictResolution::KeepRemote,
+        ProfileSyncMode::ReadWrite,
+        base_time(),
+        &db,
+        &fs,
+        &remote,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, ConflictError::ModifiedSinceShown));
+}
+
+/// Corrupt DB Recovery:
+/// `StateDb::open_or_rebuild_union` quarantines a corrupt SQLite file, opens a clean DB, and
+/// signals `rebuilt = true` so the planner runs in union mode with zero deletes.
+#[test]
+fn scenario_corrupt_db_rebuilds_in_union_mode_with_zero_deletes() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("state.db");
+    std::fs::write(&db_path, b"not a valid sqlite database at all!!!").unwrap();
+
+    let (db, rebuilt) = StateDb::open_or_rebuild_union(&db_path).unwrap();
+    assert!(rebuilt, "corrupt DB must trigger union rebuild");
+    db.quick_check().unwrap();
+}

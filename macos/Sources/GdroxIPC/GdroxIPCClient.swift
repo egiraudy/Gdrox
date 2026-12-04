@@ -1,0 +1,539 @@
+import Darwin
+import Foundation
+
+public enum GdroxIPCError: Error, LocalizedError, Sendable {
+    case socketPathTooLong(String, Int)
+    case connectFailed(String)
+    case ioFailed(String)
+    case agentError(String)
+    case invalidResponse(String)
+    case disallowedURL(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case let .socketPathTooLong(path, len):
+            return "IPC socket path exceeds macOS 103-byte sun_path limit (\(len) B): \(path)"
+        case let .connectFailed(msg): return "Could not connect to gdrox-agent: \(msg)"
+        case let .ioFailed(msg): return "IPC I/O error: \(msg)"
+        case let .agentError(msg): return "Agent error: \(msg)"
+        case let .invalidResponse(msg): return "Invalid IPC response: \(msg)"
+        case let .disallowedURL(msg): return "Disallowed URL: \(msg)"
+        }
+    }
+}
+
+/// Pure Darwin `AF_UNIX` client communicating with per-profile `gdrox-agent` instances
+/// over the single short-path App Group (or dev Cache) Unix domain socket.
+public struct GdroxIPCClient: Sendable {
+    public let profileID: String
+    public let appGroupID: String?
+
+    public init(profileID: String, appGroupID: String? = ProcessInfo.processInfo.environment["GDROX_APP_GROUP"]) {
+        self.profileID = profileID
+        self.appGroupID = appGroupID?.isEmpty == true ? nil : appGroupID
+    }
+
+    public func socketPath() throws -> String {
+        let home = NSHomeDirectory()
+        let path: String
+        if let group = appGroupID {
+            path = "\(home)/Library/Group Containers/\(group)/s/\(profileID).sock"
+        } else {
+            path = "\(home)/Library/Caches/gdrox/s/\(profileID).sock"
+        }
+        let byteLen = path.utf8.count
+        if byteLen > GdroxProtocol.maxSunPathBytes {
+            throw GdroxIPCError.socketPathTooLong(path, byteLen)
+        }
+        return path
+    }
+
+    /// Discovers configured profiles under `~/Library/Application Support/Gdrox/profiles/`.
+    public static func discoverProfiles() -> [ProfileMetadataFile] {
+        let dir = URL(fileURLWithPath: NSHomeDirectory())
+            .appendingPathComponent("Library/Application Support/Gdrox/profiles")
+        guard let entries = try? FileManager.default.contentsOfDirectory(
+            at: dir,
+            includingPropertiesForKeys: nil
+        ) else {
+            return []
+        }
+        var results: [ProfileMetadataFile] = []
+        for entry in entries {
+            let file = entry.appendingPathComponent("profile.json")
+            if let data = try? Data(contentsOf: file),
+               let parsed = try? JSONDecoder().decode(ProfileMetadataFile.self, from: data) {
+                results.append(parsed)
+            }
+        }
+        return results.sorted { $0.profile_id < $1.profile_id }
+    }
+
+    public func sendRaw(requestObject: [String: Any]) throws -> ResponsePayloadDTO {
+        let envelope: [String: Any] = [
+            "version": GdroxProtocol.version,
+            "request": requestObject,
+        ]
+        var reqData = try JSONSerialization.data(withJSONObject: envelope, options: [])
+        reqData.append(0x0A) // newline delimiter
+
+        let path = try socketPath()
+        let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+        if fd < 0 {
+            throw GdroxIPCError.connectFailed(String(cString: strerror(errno)))
+        }
+        defer { Darwin.close(fd) }
+
+        var tv = timeval(tv_sec: 10, tv_usec: 0)
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        let pathBytes = Array(path.utf8)
+        withUnsafeMutableBytes(of: &addr.sun_path) { rawBuf in
+            for (idx, b) in pathBytes.enumerated() where idx < rawBuf.count - 1 {
+                rawBuf[idx] = b
+            }
+        }
+
+        let connectRC = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+                Darwin.connect(fd, sockPtr, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        if connectRC != 0 {
+            throw GdroxIPCError.connectFailed(String(cString: strerror(errno)))
+        }
+
+        // Verify peer belongs to our own OS user (defense-in-depth on client side too).
+        var peerUID: uid_t = 0
+        var peerGID: gid_t = 0
+        if getpeereid(fd, &peerUID, &peerGID) != 0 || peerUID != geteuid() {
+            throw GdroxIPCError.connectFailed("IPC peer UID verification failed")
+        }
+
+        try reqData.withUnsafeBytes { rawBuf in
+            var sent = 0
+            while sent < rawBuf.count {
+                let n = Darwin.write(fd, rawBuf.baseAddress!.advanced(by: sent), rawBuf.count - sent)
+                if n <= 0 {
+                    throw GdroxIPCError.ioFailed(String(cString: strerror(errno)))
+                }
+                sent += n
+            }
+        }
+
+        var responseBytes = Data()
+        var chunk = [UInt8](repeating: 0, count: 4096)
+        while true {
+            let n = Darwin.read(fd, &chunk, chunk.count)
+            if n < 0 {
+                throw GdroxIPCError.ioFailed(String(cString: strerror(errno)))
+            }
+            if n == 0 {
+                break
+            }
+            responseBytes.append(contentsOf: chunk[0..<n])
+            if responseBytes.contains(0x0A) {
+                break
+            }
+        }
+
+        let env = try JSONDecoder().decode(ResponseEnvelopeDTO.self, from: responseBytes)
+        if !env.ok {
+            throw GdroxIPCError.agentError(env.error ?? "unknown agent error")
+        }
+        guard let payload = env.payload else {
+            throw GdroxIPCError.invalidResponse("missing payload")
+        }
+        return payload
+    }
+
+    public func ping() -> Bool {
+        (try? sendRaw(requestObject: ["op": "ping"])) != nil
+    }
+
+    public func status() throws -> ProfileStatusDTO {
+        let payload = try sendRaw(requestObject: ["op": "status"])
+        guard let dto = payload.asStatus() else {
+            throw GdroxIPCError.invalidResponse("expected status payload")
+        }
+        return dto
+    }
+
+    public func pause() throws -> ProfileStatusDTO {
+        let payload = try sendRaw(requestObject: ["op": "pause"])
+        guard let dto = payload.asStatus() else {
+            throw GdroxIPCError.invalidResponse("expected status payload")
+        }
+        return dto
+    }
+
+    public func resume() throws -> ProfileStatusDTO {
+        let payload = try sendRaw(requestObject: ["op": "resume"])
+        guard let dto = payload.asStatus() else {
+            throw GdroxIPCError.invalidResponse("expected status payload")
+        }
+        return dto
+    }
+
+    public func syncNow() throws -> ProfileStatusDTO {
+        let payload = try sendRaw(requestObject: ["op": "sync_now"])
+        guard let dto = payload.asStatus() else {
+            throw GdroxIPCError.invalidResponse("expected status payload")
+        }
+        return dto
+    }
+
+    public func report() throws -> SyncPlanReportDTO {
+        let payload = try sendRaw(requestObject: ["op": "report"])
+        guard let dto = payload.asReport() else {
+            throw GdroxIPCError.invalidResponse("expected report payload")
+        }
+        return dto
+    }
+
+    public func approve(enableWrite: Bool) throws -> ProfileStatusDTO {
+        let payload = try sendRaw(requestObject: ["op": "approve", "enable_write": enableWrite])
+        guard let dto = payload.asStatus() else {
+            throw GdroxIPCError.invalidResponse("expected status payload")
+        }
+        return dto
+    }
+
+    public func activityLog(
+        days: Int = 45,
+        action: String? = nil,
+        pathContains: String? = nil,
+        limit: Int = 100
+    ) throws -> [ActivityItemDTO] {
+        var req: [String: Any] = [
+            "op": "query_activity_log",
+            "days": days,
+            "limit": limit,
+        ]
+        if let action, !action.isEmpty {
+            req["action"] = action
+        }
+        if let pathContains, !pathContains.isEmpty {
+            req["path_contains"] = pathContains
+        }
+        let payload = try sendRaw(requestObject: req)
+        return payload.entries ?? []
+    }
+
+    public func foldersWithSizes() throws -> [FolderSizeDTO] {
+        let payload = try sendRaw(requestObject: ["op": "list_folders_with_sizes"])
+        return payload.folders ?? []
+    }
+
+    public func folderTree() throws -> [FolderTreeNodeDTO] {
+        let payload = try sendRaw(requestObject: ["op": "get_folder_tree"])
+        return payload.nodes ?? []
+    }
+
+    public func selectFolder(folder: String, mode: String, apply: Bool) throws -> String {
+        let payload = try sendRaw(requestObject: [
+            "op": "select_folder",
+            "folder": folder,
+            "mode": mode,
+            "apply": apply,
+        ])
+        return payload.text ?? "Updated folder selection."
+    }
+
+    public func holdingList() throws -> [HeldItemDTO] {
+        let payload = try sendRaw(requestObject: ["op": "list_holding"])
+        return payload.items ?? []
+    }
+
+    public func restoreHolding(id: Int64) throws -> String {
+        let payload = try sendRaw(requestObject: ["op": "restore_holding", "id": id])
+        return payload.text ?? "Restored."
+    }
+
+    public func deleteHolding(id: Int64) throws -> String {
+        let payload = try sendRaw(requestObject: ["op": "delete_holding", "id": id])
+        return payload.text ?? "Deleted from holding."
+    }
+
+    public func safetyHolds() throws -> [SafetyHoldDTO] {
+        let payload = try sendRaw(requestObject: ["op": "list_safety_holds"])
+        return payload.holds ?? []
+    }
+
+    public func approveSafetyHold(id: Int64) throws -> String {
+        let payload = try sendRaw(requestObject: ["op": "approve_safety_hold", "id": id])
+        return payload.text ?? "Approved."
+    }
+
+    public func restoreSafetyHold(id: Int64) throws -> String {
+        let payload = try sendRaw(requestObject: ["op": "restore_safety_hold", "id": id])
+        return payload.text ?? "Rejected."
+    }
+
+    public func conflicts() throws -> [ConflictDTO] {
+        let payload = try sendRaw(requestObject: ["op": "list_conflicts"])
+        return payload.conflicts ?? []
+    }
+
+    public func resolveConflict(id: Int64, resolution: String) throws -> String {
+        let payload = try sendRaw(requestObject: [
+            "op": "resolve_conflict",
+            "id": id,
+            "resolution": resolution,
+        ])
+        return payload.text ?? "Resolved conflict."
+    }
+
+    public func disambiguatedItems() throws -> [DisambiguatedItemDTO] {
+        let payload = try sendRaw(requestObject: ["op": "list_disambiguated"])
+        return payload.disambiguated_items ?? []
+    }
+
+    public func renameDisambiguated(fileID: String, newName: String) throws -> String {
+        let payload = try sendRaw(requestObject: [
+            "op": "rename_disambiguated",
+            "file_id": fileID,
+            "new_name": newName,
+        ])
+        return payload.text ?? "Renamed item."
+    }
+
+    public func sharedDrives() throws -> [SharedDriveDTO] {
+        let payload = try sendRaw(requestObject: ["op": "list_shared_drives"])
+        return payload.drives ?? []
+    }
+
+    public func enableSharedDrive(driveID: String, enabled: Bool) throws -> String {
+        let payload = try sendRaw(requestObject: [
+            "op": "enable_shared_drive",
+            "drive_id": driveID,
+            "enabled": enabled,
+        ])
+        return payload.text ?? (enabled ? "Enabled Shared Drive." : "Disabled Shared Drive.")
+    }
+
+    public func pollSharedDriveNow(driveID: String) throws -> String {
+        let payload = try sendRaw(requestObject: [
+            "op": "poll_shared_drive_now",
+            "drive_id": driveID,
+        ])
+        return payload.text ?? "Polled Shared Drive."
+    }
+
+    public func getSettings() throws -> ProfileSettingsDTO {
+        let payload = try sendRaw(requestObject: ["op": "get_settings"])
+        guard let dto = payload.asSettings() else {
+            throw GdroxIPCError.invalidResponse("expected settings payload")
+        }
+        return dto
+    }
+
+    public func updateSettings(
+        pauseOnMetered: Bool,
+        maxDownloadBytesPerSec: UInt64?,
+        maxUploadBytesPerSec: UInt64?
+    ) throws -> ProfileSettingsDTO {
+        var req: [String: Any] = [
+            "op": "update_settings",
+            "pause_on_metered": pauseOnMetered,
+        ]
+        req["max_download_bytes_per_sec"] = maxDownloadBytesPerSec ?? NSNull()
+        req["max_upload_bytes_per_sec"] = maxUploadBytesPerSec ?? NSNull()
+        let payload = try sendRaw(requestObject: req)
+        guard let dto = payload.asSettings() else {
+            throw GdroxIPCError.invalidResponse("expected settings payload")
+        }
+        return dto
+    }
+
+    public func setWriteMode(enabled: Bool) throws -> ProfileStatusDTO {
+        let payload = try sendRaw(requestObject: [
+            "op": "set_write_mode",
+            "enabled": enabled,
+        ])
+        guard let st = payload.asStatus() else {
+            throw GdroxIPCError.invalidResponse("expected status payload")
+        }
+        return st
+    }
+
+    public func badgeStatus(relPath: String) throws -> BadgeState {
+        let payload = try sendRaw(requestObject: ["op": "badge_status", "rel_path": relPath])
+        return payload.state ?? .unknown
+    }
+
+    public func driveLink(relPath: String) throws -> URL {
+        let payload = try sendRaw(requestObject: ["op": "drive_link", "rel_path": relPath])
+        guard let raw = payload.url else {
+            throw GdroxIPCError.invalidResponse("missing url")
+        }
+        return try StubURLValidator.validateGoogleURL(raw)
+    }
+
+    public func exportOfflineCopy(relPath: String, format: String, destPath: String) throws -> String {
+        let payload = try sendRaw(requestObject: [
+            "op": "export_offline_copy",
+            "rel_path": relPath,
+            "format": format,
+            "dest_path": destPath,
+        ])
+        return payload.text ?? "Exported."
+    }
+}
+
+/// Validates URLs extracted from `.gdoc`/`.gsheet`/`.gslides`/`.gshortcut` stubs or IPC
+/// strictly against HTTPS + allowed Google domains before opening in the default browser.
+public enum StubURLValidator {
+    private static let allowedHosts: Set<String> = [
+        "accounts.google.com",
+        "drive.google.com",
+        "docs.google.com",
+        "sheets.google.com",
+        "slides.google.com",
+        "forms.google.com",
+        "sites.google.com",
+        "drawings.google.com",
+        "mymaps.google.com",
+    ]
+
+    public static func validateGoogleURL(_ raw: String) throws -> URL {
+        guard let url = URL(string: raw),
+              url.scheme?.lowercased() == "https",
+              let host = url.host?.lowercased(),
+              allowedHosts.contains(host)
+        else {
+            throw GdroxIPCError.disallowedURL(raw)
+        }
+        return url
+    }
+}
+
+/// JSON payload serialized inside `.gdoc`, `.gsheet`, `.gslides`, `.gshortcut`, etc. stub files.
+public struct StubFilePayload: Decodable, Sendable {
+    public let doc_id: String
+    public let url: String
+    public let resource_key: String?
+    public let email: String?
+    public let target_id: String?
+}
+
+/// Resolves Google Workspace stub files into validated HTTPS Google URLs with account hints.
+///
+/// Per architecture spec: when the stub lives inside a synced Gdrox root and the profile agent
+/// is reachable, identity is resolved from the agent's SQLite `synced_node` table via IPC
+/// rather than trusting user-editable JSON bytes.
+public enum StubFileOpener {
+    public static let stubExtensions: Set<String> = [
+        "gdoc", "gsheet", "gslides", "gdraw", "gform", "gsite", "gmap", "gshortcut", "glink",
+    ]
+
+    public static func isStubFile(_ url: URL) -> Bool {
+        stubExtensions.contains(url.pathExtension.lowercased())
+    }
+
+    public static func appendHints(to baseURL: String, email: String?, resourceKey: String?) -> String {
+        guard var comps = URLComponents(string: baseURL) else { return baseURL }
+        var items = comps.queryItems ?? []
+        if let email, !email.isEmpty, !items.contains(where: { $0.name == "authuser" }) {
+            items.append(URLQueryItem(name: "authuser", value: email))
+        }
+        if let rk = resourceKey, !rk.isEmpty, !items.contains(where: { $0.name == "resourcekey" }) {
+            items.append(URLQueryItem(name: "resourcekey", value: rk))
+        }
+        if !items.isEmpty {
+            comps.queryItems = items
+        }
+        return comps.string ?? baseURL
+    }
+
+    public static func resolveOpenURL(
+        fileURL: URL,
+        profiles: [ProfileMetadataFile] = GdroxIPCClient.discoverProfiles(),
+        ipcLookup: ((_ profileID: String, _ relPath: String) throws -> URL)? = nil
+    ) throws -> URL {
+        let stdPath = fileURL.standardizedFileURL.path
+        for profile in profiles {
+            guard let root = profile.sync_root else { continue }
+            let rootPath = URL(fileURLWithPath: root).standardizedFileURL.path
+            if stdPath.hasPrefix(rootPath + "/") {
+                let relPath = String(stdPath.dropFirst(rootPath.count + 1))
+                let lookup = ipcLookup ?? { pid, rel in
+                    try GdroxIPCClient(profileID: pid).driveLink(relPath: rel)
+                }
+                if let resolved = try? lookup(profile.profile_id, relPath) {
+                    return try StubURLValidator.validateGoogleURL(resolved.absoluteString)
+                }
+            }
+        }
+
+        // Fallback when agent is stopped or file was copied outside the sync root:
+        // parse JSON payload and strictly validate against allowed HTTPS Google domains.
+        let data = try Data(contentsOf: fileURL)
+        let payload = try JSONDecoder().decode(StubFilePayload.self, from: data)
+        let withHints = appendHints(
+            to: payload.url,
+            email: payload.email,
+            resourceKey: payload.resource_key
+        )
+        return try StubURLValidator.validateGoogleURL(withHints)
+    }
+}
+
+/// Validates signed release manifests (HTTPS-only trusted hosts, strict SemVer upgrade, 64-hex SHA-256).
+public enum UpdateManifestValidator {
+    public static let allowedHosts: Set<String> = [
+        "github.com",
+        "objects.githubusercontent.com",
+        "release-assets.githubusercontent.com",
+        "releases.gdrox.app",
+    ]
+
+    public struct SemVer: Comparable, Sendable {
+        public let major: Int
+        public let minor: Int
+        public let patch: Int
+
+        public init?(_ raw: String) {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            let stripped = trimmed.hasPrefix("v") ? String(trimmed.dropFirst()) : trimmed
+            let core = stripped.split(whereSeparator: { $0 == "-" || $0 == "+" }).first ?? ""
+            let parts = core.split(separator: ".").compactMap { Int($0) }
+            guard parts.count == 3 else { return nil }
+            self.major = parts[0]
+            self.minor = parts[1]
+            self.patch = parts[2]
+        }
+
+        public static func < (lhs: SemVer, rhs: SemVer) -> Bool {
+            (lhs.major, lhs.minor, lhs.patch) < (rhs.major, rhs.minor, rhs.patch)
+        }
+    }
+
+    public static func validateDownloadURL(_ raw: String) throws -> URL {
+        guard let url = URL(string: raw),
+              url.scheme?.lowercased() == "https",
+              let host = url.host?.lowercased(),
+              allowedHosts.contains(host)
+        else {
+            throw GdroxIPCError.disallowedURL(raw)
+        }
+        return url
+    }
+
+    /// Returns the validated manifest if it represents a strict SemVer upgrade over `currentVersion`, else `nil`.
+    public static func evaluate(currentVersion: String, manifestData: Data) throws -> ReleaseManifestDTO? {
+        let manifest = try JSONDecoder().decode(ReleaseManifestDTO.self, from: manifestData)
+        guard let cur = SemVer(currentVersion), let next = SemVer(manifest.version) else {
+            throw GdroxIPCError.invalidResponse("invalid semantic version in release manifest")
+        }
+        _ = try validateDownloadURL(manifest.download_url)
+        let hex = manifest.sha256.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard hex.count == 64, hex.allSatisfy({ $0.isHexDigit }) else {
+            throw GdroxIPCError.invalidResponse("invalid sha256 checksum in release manifest")
+        }
+        return next > cur ? manifest : nil
+    }
+}

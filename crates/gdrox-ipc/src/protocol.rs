@@ -1,0 +1,270 @@
+use gdrox_core::{ProfileSyncMode, QueueSnapshot, SyncPlanReport};
+use serde::{Deserialize, Serialize};
+
+pub const PROTOCOL_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BadgeState {
+    Synced,
+    Syncing,
+    Detached,
+    Conflict,
+    Excluded,
+    Paused,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RequestEnvelope {
+    pub version: u32,
+    pub request: Request,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum Request {
+    Ping,
+    Status,
+    Pause,
+    Resume,
+    SyncNow,
+    Report,
+    Approve {
+        enable_write: bool,
+    },
+    QueryActivityLog {
+        days: i64,
+        action: Option<String>,
+        #[serde(default)]
+        path_contains: Option<String>,
+        limit: usize,
+    },
+    ListFoldersWithSizes,
+    GetFolderTree,
+    SelectFolder {
+        folder: String,
+        mode: String,
+        apply: bool,
+    },
+    ListHolding,
+    RestoreHolding {
+        id: i64,
+    },
+    DeleteHolding {
+        id: i64,
+    },
+    ListSafetyHolds,
+    ApproveSafetyHold {
+        id: i64,
+    },
+    RestoreSafetyHold {
+        id: i64,
+    },
+    ListConflicts,
+    ResolveConflict {
+        id: i64,
+        resolution: String,
+    },
+    ListDisambiguated,
+    RenameDisambiguated {
+        file_id: String,
+        new_name: String,
+    },
+    ListSharedDrives,
+    EnableSharedDrive {
+        drive_id: String,
+        enabled: bool,
+    },
+    PollSharedDriveNow {
+        drive_id: String,
+    },
+    GetSettings,
+    UpdateSettings {
+        pause_on_metered: bool,
+        max_download_bytes_per_sec: Option<u64>,
+        max_upload_bytes_per_sec: Option<u64>,
+    },
+    SetWriteMode {
+        enabled: bool,
+    },
+    BadgeStatus {
+        rel_path: String,
+    },
+    DriveLink {
+        rel_path: String,
+    },
+    ExportOfflineCopy {
+        rel_path: String,
+        format: String,
+        dest_path: String,
+    },
+    Shutdown,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ResponseEnvelope {
+    pub version: u32,
+    pub ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub payload: Option<Response>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl ResponseEnvelope {
+    pub fn ok(payload: Response) -> Self {
+        Self {
+            version: PROTOCOL_VERSION,
+            ok: true,
+            payload: Some(payload),
+            error: None,
+        }
+    }
+
+    pub fn err(message: impl Into<String>) -> Self {
+        Self {
+            version: PROTOCOL_VERSION,
+            ok: false,
+            payload: None,
+            error: Some(message.into()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProfileStatusDto {
+    pub profile_id: String,
+    pub account_email: Option<String>,
+    pub sync_root: Option<String>,
+    pub sync_mode: ProfileSyncMode,
+    pub paused: bool,
+    pub last_sync_pst: Option<String>,
+    pub queue: QueueSnapshot,
+    pub open_conflicts: u64,
+    pub held_count: u64,
+    pub pending_safety_holds: u64,
+    #[serde(default)]
+    pub disambiguated_count: u64,
+    #[serde(default)]
+    pub pause_on_metered: bool,
+    #[serde(default = "default_true")]
+    pub network_online: bool,
+    #[serde(default)]
+    pub network_metered: bool,
+    #[serde(default)]
+    pub on_battery: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProfileSettingsDto {
+    pub pause_on_metered: bool,
+    pub max_download_bytes_per_sec: Option<u64>,
+    pub max_upload_bytes_per_sec: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DisambiguatedItemDto {
+    pub file_id: String,
+    pub drive_name: String,
+    pub local_name: String,
+    pub rel_path: String,
+    pub is_stub: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SharedDriveDto {
+    pub drive_id: String,
+    pub name: String,
+    pub enabled: bool,
+    pub last_polled_pst: Option<String>,
+    pub last_activity_pst: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ActivityItemDto {
+    pub id: i64,
+    pub timestamp_pst: String,
+    pub action: String,
+    pub rel_path: Option<String>,
+    pub bytes: Option<u64>,
+    pub outcome: String,
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FolderSizeDto {
+    pub folder_id: String,
+    pub name: String,
+    pub total_files: u64,
+    pub total_bytes: u64,
+    pub rule: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FolderTreeNodeDto {
+    pub folder_id: String,
+    pub name: String,
+    pub total_files: u64,
+    pub total_bytes: u64,
+    pub rule: String,
+    pub has_explicit_rule: bool,
+    pub children: Vec<FolderTreeNodeDto>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HeldItemDto {
+    pub id: i64,
+    pub original_path: String,
+    pub reason: String,
+    pub size_bytes: u64,
+    pub held_at_pst: String,
+    pub expires_at_pst: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SafetyHoldDto {
+    pub id: i64,
+    pub status: String,
+    pub direction: String,
+    pub reason: String,
+    pub item_count: u64,
+    pub total_bytes: u64,
+    pub created_at_pst: String,
+    pub sample_paths: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConflictDto {
+    pub id: i64,
+    pub kind: String,
+    pub file_id: String,
+    pub original_path: Option<String>,
+    pub conflicted_copy_path: Option<String>,
+    pub detected_at_pst: String,
+    pub status: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Response {
+    Pong { profile_id: String },
+    Status(ProfileStatusDto),
+    Report(SyncPlanReport),
+    ActivityLog { entries: Vec<ActivityItemDto> },
+    Folders { folders: Vec<FolderSizeDto> },
+    FolderTree { nodes: Vec<FolderTreeNodeDto> },
+    HoldingList { items: Vec<HeldItemDto> },
+    SafetyHolds { holds: Vec<SafetyHoldDto> },
+    Conflicts { conflicts: Vec<ConflictDto> },
+    Disambiguated { items: Vec<DisambiguatedItemDto> },
+    SharedDrives { drives: Vec<SharedDriveDto> },
+    Settings(ProfileSettingsDto),
+    Badge { state: BadgeState },
+    DriveLink { url: String },
+    Message { text: String },
+}

@@ -1,0 +1,283 @@
+use chrono::{DateTime, Duration, Utc};
+use gdrox_core::{
+    AccountId, EntryKind, FeedId, FileId, LocalFs, PlanContext, ProfileSyncMode, RelPath,
+    SafetyGate, SelectionMode, StateDb, SyncController, TreeState, VolumeId, VolumeRules,
+    db::LocalNodeRow, execute_plan, name_key, plan, rebuild_remote_index_no_deletes,
+    should_poll_shared_drive, sync_shared_drives_discovery,
+};
+use gdrox_sim::{SimFs, SimRemote};
+
+fn base_time() -> DateTime<Utc> {
+    DateTime::parse_from_rfc3339("2026-12-03T16:00:00Z")
+        .unwrap()
+        .with_timezone(&Utc)
+}
+
+fn make_ctx(mode: ProfileSyncMode, now: DateTime<Utc>) -> PlanContext {
+    PlanContext {
+        now,
+        device_name: "MacBook".into(),
+        account_email: "user@example.com".into(),
+        volume_rules: VolumeRules::macos_apfs_default(),
+        sync_mode: mode,
+        root_folder_id: FileId("root".into()),
+    }
+}
+
+fn build_state(db: &StateDb, acct: &AccountId, fs: &SimFs) -> TreeState {
+    let rules = VolumeRules::macos_apfs_default();
+    let scan = fs
+        .scan(&RelPath::root(), gdrox_core::Depth::Infinite)
+        .unwrap();
+    let local: Vec<LocalNodeRow> = scan
+        .entries
+        .into_iter()
+        .map(|e| {
+            let disk_name = e.rel_path.segments().last().cloned().unwrap_or_default();
+            let (sha, md5) = if e.kind == EntryKind::File {
+                let bytes = fs.read_file(&e.rel_path).unwrap_or_default();
+                let (_, s, m) = gdrox_core::hash_bytes(&bytes);
+                (Some(s), Some(m))
+            } else {
+                (None, None)
+            };
+            LocalNodeRow {
+                account_id: acct.clone(),
+                local_file_id: e.fingerprint.local_file_id,
+                volume_id: VolumeId(b"sim-vol".to_vec()),
+                parent_local_id: None,
+                rel_path: e.rel_path,
+                disk_name: disk_name.clone(),
+                name_key: name_key(&disk_name, &rules),
+                kind: e.kind,
+                size: e.fingerprint.size,
+                mtime_nanos: e.fingerprint.mtime_nanos,
+                sha256: sha,
+                md5,
+                item_tag: e
+                    .item_tag
+                    .map(|t| format!("{}={}", t.key, String::from_utf8_lossy(&t.value))),
+                last_scan_gen: 1,
+                disappeared_at: None,
+            }
+        })
+        .collect();
+    TreeState {
+        remote: db.list_remote_nodes(acct).unwrap(),
+        local,
+        synced: db.list_synced_nodes(acct).unwrap(),
+        selection_rules: db.list_selection_rules(acct).unwrap(),
+    }
+}
+
+#[tokio::test]
+async fn shared_drives_use_isolated_feeds_default_excluded_and_sync_bidirectionally_when_enabled() {
+    let db = StateDb::open_in_memory().unwrap();
+    let acct = AccountId("acct-sd".into());
+    let fs = SimFs::new(VolumeRules::macos_apfs_default());
+    let remote = SimRemote::new();
+    let ctrl = SyncController::new();
+    let ctx = make_ctx(ProfileSyncMode::ReadWrite, base_time());
+
+    // Populate My Drive AND a Shared Drive ("0AEng" = "Engineering").
+    remote.put_folder("dir-personal", "root", "Personal", base_time());
+    remote.put_file(
+        "f-personal",
+        "dir-personal",
+        "notes.txt",
+        "r1",
+        b"my-drive-notes".to_vec(),
+        base_time(),
+    );
+
+    remote.put_shared_drive("0AEng", "Engineering", base_time());
+    remote.put_file(
+        "f-sd-1",
+        "0AEng",
+        "design.md",
+        "r1",
+        b"shared-drive-design".to_vec(),
+        base_time(),
+    );
+
+    // 1. Rebuild MyDrive feed: must NOT include Shared Drive items.
+    let my_count =
+        rebuild_remote_index_no_deletes(&acct, &FeedId::MyDrive, None, base_time(), &db, &remote)
+            .await
+            .unwrap();
+    assert_eq!(my_count, 2);
+
+    // 2. Discover Shared Drives: newly discovered drive defaults to disabled + Excluded so
+    //    nothing from Engineering downloads unexpectedly!
+    let discovered =
+        sync_shared_drives_discovery(&acct, &ctx.root_folder_id, base_time(), &db, &remote)
+            .await
+            .unwrap();
+    assert_eq!(discovered.len(), 1);
+    assert!(!discovered[0].enabled);
+
+    let p0 = plan(&ctx, &build_state(&db, &acct, &fs));
+    execute_plan(&ctx, &acct, &p0, &db, &fs, &remote, &ctrl, None)
+        .await
+        .unwrap();
+    assert!(
+        fs.read_file(&RelPath::new(vec!["Personal".into(), "notes.txt".into()]))
+            .is_some()
+    );
+    assert!(
+        fs.read_file(&RelPath::new(vec![
+            "Engineering".into(),
+            "design.md".into()
+        ]))
+        .is_none(),
+        "excluded Shared Drive must not download before user enables it"
+    );
+
+    // 3. User enables Shared Drive `0AEng` -> separate feed cursor created and Engineering syncs!
+    let sd_id = FileId("0AEng".into());
+    let sd_feed = FeedId::SharedDrive("0AEng".into());
+    db.set_shared_drive_enabled(&acct, &sd_id, true).unwrap();
+    db.set_selection_rule(&acct, &sd_id, SelectionMode::Include, None)
+        .unwrap();
+    let sd_count =
+        rebuild_remote_index_no_deletes(&acct, &sd_feed, None, base_time(), &db, &remote)
+            .await
+            .unwrap();
+    assert_eq!(sd_count, 1);
+
+    // Verify independent cursor tokens exist for BOTH feeds!
+    let (my_tok, _) = db.load_cursor(&acct, &FeedId::MyDrive).unwrap().unwrap();
+    let (sd_tok, _) = db.load_cursor(&acct, &sd_feed).unwrap().unwrap();
+    assert_ne!(my_tok.0, sd_tok.0);
+
+    let p1 = plan(&ctx, &build_state(&db, &acct, &fs));
+    execute_plan(&ctx, &acct, &p1, &db, &fs, &remote, &ctrl, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        fs.read_file(&RelPath::new(vec![
+            "Engineering".into(),
+            "design.md".into()
+        ]))
+        .unwrap(),
+        b"shared-drive-design"
+    );
+
+    // 4. User creates a new local file inside Engineering/ -> uploads with parent_id == 0AEng!
+    fs.seed_file(
+        RelPath::new(vec!["Engineering".into(), "rfc.md".into()]),
+        b"new-rfc".to_vec(),
+    );
+    let p2 = plan(&ctx, &build_state(&db, &acct, &fs));
+    execute_plan(&ctx, &acct, &p2, &db, &fs, &remote, &ctrl, None)
+        .await
+        .unwrap();
+    let uploaded = remote
+        .all_items()
+        .into_iter()
+        .find(|i| i.name == "rfc.md")
+        .expect("rfc.md uploaded to Shared Drive");
+    assert_eq!(uploaded.parent_id, Some(FileId("0AEng".into())));
+}
+
+#[tokio::test]
+async fn shared_drive_access_revoked_quarantines_local_copies_via_safety_gate() {
+    let db = StateDb::open_in_memory().unwrap();
+    let acct = AccountId("acct-sd-rev".into());
+    let fs = SimFs::new(VolumeRules::macos_apfs_default());
+    let remote = SimRemote::new();
+    let ctrl = SyncController::new();
+    let ctx = make_ctx(ProfileSyncMode::ReadWrite, base_time());
+
+    remote.put_shared_drive("0ATeam", "TeamDrive", base_time());
+    remote.put_file(
+        "f-team-1",
+        "0ATeam",
+        "handbook.pdf",
+        "r1",
+        b"team-handbook".to_vec(),
+        base_time(),
+    );
+
+    sync_shared_drives_discovery(&acct, &ctx.root_folder_id, base_time(), &db, &remote)
+        .await
+        .unwrap();
+    let sd_id = FileId("0ATeam".into());
+    let sd_feed = FeedId::SharedDrive("0ATeam".into());
+    db.set_shared_drive_enabled(&acct, &sd_id, true).unwrap();
+    db.set_selection_rule(&acct, &sd_id, SelectionMode::Include, None)
+        .unwrap();
+    rebuild_remote_index_no_deletes(&acct, &sd_feed, None, base_time(), &db, &remote)
+        .await
+        .unwrap();
+
+    let p0 = plan(&ctx, &build_state(&db, &acct, &fs));
+    execute_plan(&ctx, &acct, &p0, &db, &fs, &remote, &ctrl, None)
+        .await
+        .unwrap();
+    let local_file = RelPath::new(vec!["TeamDrive".into(), "handbook.pdf".into()]);
+    assert!(fs.read_file(&local_file).is_some());
+
+    // Account loses access to the Shared Drive -> discovery marks its items revoked!
+    remote.revoke_shared_drive("0ATeam");
+    sync_shared_drives_discovery(
+        &acct,
+        &ctx.root_folder_id,
+        base_time() + Duration::minutes(15),
+        &db,
+        &remote,
+    )
+    .await
+    .unwrap();
+
+    // Planner holds top-level folder removal in Safety Gate first; after approval, local copies
+    // move into 30-day Holding with `shared_access_revoked` (zero silent unlinks!).
+    let p1 = plan(&ctx, &build_state(&db, &acct, &fs));
+    execute_plan(&ctx, &acct, &p1, &db, &fs, &remote, &ctrl, None)
+        .await
+        .unwrap();
+    let holds = db.list_safety_holds(&acct, Some("pending")).unwrap();
+    assert_eq!(holds.len(), 1);
+    assert!(fs.read_file(&local_file).is_some());
+
+    SafetyGate::approve_hold(&db, &acct, holds[0].id, base_time()).unwrap();
+    execute_plan(&ctx, &acct, &p1, &db, &fs, &remote, &ctrl, None)
+        .await
+        .unwrap();
+    let held = db.list_held_items(&acct).unwrap();
+    assert!(
+        held.iter()
+            .any(|h| h.original_rel_path == local_file && h.reason == "shared_access_revoked"),
+        "expected handbook.pdf quarantined in Holding with shared_access_revoked, got {held:?}"
+    );
+}
+
+#[test]
+fn quiet_shared_drives_poll_less_often_and_force_poll_runs_immediately() {
+    let now = base_time();
+    let active_row = gdrox_core::SharedDriveRow {
+        account_id: AccountId("a".into()),
+        drive_id: FileId("sd1".into()),
+        name: "Active".into(),
+        enabled: true,
+        last_polled_at: Some(now - Duration::seconds(45)),
+        last_activity_at: Some(now - Duration::minutes(2)),
+    };
+    let quiet_row = gdrox_core::SharedDriveRow {
+        account_id: AccountId("a".into()),
+        drive_id: FileId("sd2".into()),
+        name: "Quiet".into(),
+        enabled: true,
+        last_polled_at: Some(now - Duration::seconds(45)),
+        last_activity_at: Some(now - Duration::hours(2)),
+    };
+
+    assert!(should_poll_shared_drive(&active_row, now, false));
+    assert!(!should_poll_shared_drive(&quiet_row, now, false));
+    assert!(should_poll_shared_drive(&quiet_row, now, true));
+    assert!(should_poll_shared_drive(
+        &quiet_row,
+        now + Duration::minutes(6),
+        false
+    ));
+}

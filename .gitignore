@@ -1,0 +1,13 @@
+/target
+macos/.build
+macos/.swiftpm
+.DS_Store
+*.swp
+*.swo
+.env
+.env.local
+.env.*.local
+*.secret
+*.pem
+*.p12
+specs/.scratch*

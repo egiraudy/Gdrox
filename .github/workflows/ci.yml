@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  check-core-and-drive:
+    strategy:
+      matrix:
+        os: [macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Format check
+        run: cargo fmt --all -- --check
+      - name: Check portable crates
+        run: cargo check -p gdrox-core -p gdrox-drive -p gdrox-ipc -p gdrox-sim --tests
+      - name: Test portable crates
+        run: cargo test -p gdrox-core -p gdrox-drive -p gdrox-ipc -p gdrox-sim
+      - name: Clippy (portable crates)
+        run: cargo clippy -p gdrox-core -p gdrox-drive -p gdrox-ipc -p gdrox-sim --all-targets -- -D warnings
+
+  check-macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Build and test macOS workspace
+        run: cargo test --workspace
+      - name: Clippy (macOS workspace)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Build and test macOS Swift shells
+        run: cd macos && swift build && swift test

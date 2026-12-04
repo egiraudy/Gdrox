@@ -1,0 +1,1227 @@
+import AppKit
+import GdroxIPC
+import SwiftUI
+
+@MainActor
+final class GdroxAppDelegate: NSObject, NSApplicationDelegate {
+    var onWillTerminate: (@MainActor () -> Void)?
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        // Ensure normal macOS window focus & Dock/Cmd+Tab icon even when launched via `swift run`.
+        NSApp.setActivationPolicy(.regular)
+        if let icon = GdroxAppIcon.load() {
+            NSApp.applicationIconImage = icon
+        }
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        onWillTerminate?()
+    }
+
+    func application(_ application: NSApplication, open urls: [URL]) {
+        for url in urls where url.isFileURL && StubFileOpener.isStubFile(url) {
+            do {
+                let googleURL = try StubFileOpener.resolveOpenURL(fileURL: url)
+                NSWorkspace.shared.open(googleURL)
+            } catch {
+                let alert = NSAlert()
+                alert.alertStyle = .warning
+                alert.messageText = "Cannot Open Google Workspace Stub"
+                alert.informativeText = "\(url.lastPathComponent): \(error.localizedDescription)"
+                alert.runModal()
+            }
+        }
+    }
+}
+
+enum GdroxAppIcon {
+    static func load() -> NSImage? {
+        if let url = Bundle.module.url(forResource: "AppIcon", withExtension: "png"),
+           let img = NSImage(contentsOf: url) {
+            return img
+        }
+        return nil
+    }
+
+    /// Renders a crisp 18x18pt Retina menu-bar icon from the bundled Gdrox app icon,
+    /// with optional dimming and a subtle corner status dot (paused / safety hold).
+    static func menuBarImage(dimmed: Bool = false, badgeColor: NSColor? = nil) -> NSImage? {
+        guard let base = load() else { return nil }
+        let ptSize = NSSize(width: 18, height: 18)
+        let rendered = NSImage(size: ptSize, flipped: false) { rect in
+            NSGraphicsContext.current?.imageInterpolation = .high
+            // Zoom slightly past the Dock drop-shadow padding so the squircle fills the 18pt slot cleanly.
+            let drawRect = rect.insetBy(dx: -1.6, dy: -1.6)
+            base.draw(
+                in: drawRect,
+                from: .zero,
+                operation: .sourceOver,
+                fraction: dimmed ? 0.45 : 1.0
+            )
+            if let badgeColor {
+                let dotSize: CGFloat = 6.0
+                let dotRect = NSRect(
+                    x: rect.maxX - dotSize,
+                    y: rect.minY,
+                    width: dotSize,
+                    height: dotSize
+                )
+                NSColor.black.withAlphaComponent(0.55).setFill()
+                NSBezierPath(ovalIn: dotRect.insetBy(dx: -0.7, dy: -0.7)).fill()
+                badgeColor.setFill()
+                NSBezierPath(ovalIn: dotRect).fill()
+            }
+            return true
+        }
+        rendered.isTemplate = false
+        return rendered
+    }
+}
+
+@MainActor
+private func bringDashboardToFront(openWindow: OpenWindowAction) {
+    openWindow(id: "dashboard")
+    let focusWindow: @MainActor () -> Void = {
+        if NSApp.activationPolicy() != .regular {
+            NSApp.setActivationPolicy(.regular)
+        }
+        NSRunningApplication.current.activate(options: [.activateAllWindows])
+        NSApp.activate()
+        if let win = NSApp.windows.first(where: {
+            $0.identifier?.rawValue == "dashboard" || $0.title == "Gdrox Dashboard"
+        }) {
+            if win.isMiniaturized {
+                win.deminiaturize(nil)
+            }
+            win.orderFrontRegardless()
+            win.makeKeyAndOrderFront(nil)
+        }
+    }
+    // Run immediately on the next tick and again briefly after the MenuBarExtra popover dismisses
+    // so popover teardown cannot steal key focus back from the dashboard window.
+    DispatchQueue.main.async { focusWindow() }
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { focusWindow() }
+}
+
+@main
+struct GdroxApp: App {
+    @NSApplicationDelegateAdaptor(GdroxAppDelegate.self) private var appDelegate
+    @StateObject private var vm = GdroxViewModel()
+
+    var body: some Scene {
+        MenuBarExtra {
+            MenuBarPopoverView(vm: vm)
+                .frame(width: 340)
+                .padding(12)
+                .onAppear {
+                    let viewModel = vm
+                    appDelegate.onWillTerminate = { [weak viewModel] in
+                        viewModel?.stopManagedAgentsIfNotSupervised()
+                    }
+                    vm.refreshAll()
+                }
+        } label: {
+            if let icon = menuBarIconImage {
+                Image(nsImage: icon)
+                    .accessibilityLabel("Gdrox")
+            } else {
+                Image(systemName: "checkmark.icloud")
+            }
+        }
+        .menuBarExtraStyle(.window)
+
+        Window("Gdrox Dashboard", id: "dashboard") {
+            DashboardView(vm: vm)
+                .frame(minWidth: 780, minHeight: 540)
+                .onAppear {
+                    let viewModel = vm
+                    appDelegate.onWillTerminate = { [weak viewModel] in
+                        viewModel?.stopManagedAgentsIfNotSupervised()
+                    }
+                    vm.refreshAll()
+                }
+        }
+    }
+
+    private var menuBarIconImage: NSImage? {
+        guard let st = vm.status else {
+            return GdroxAppIcon.menuBarImage(dimmed: true, badgeColor: nil)
+        }
+        if st.pending_safety_holds > 0 {
+            return GdroxAppIcon.menuBarImage(dimmed: false, badgeColor: .systemRed)
+        }
+        if st.paused {
+            return GdroxAppIcon.menuBarImage(dimmed: true, badgeColor: .systemOrange)
+        }
+        if st.queue.active_transfers > 0 {
+            return GdroxAppIcon.menuBarImage(dimmed: false, badgeColor: .systemBlue)
+        }
+        return GdroxAppIcon.menuBarImage(dimmed: false, badgeColor: nil)
+    }
+}
+
+struct MenuBarPopoverView: View {
+    @ObservedObject var vm: GdroxViewModel
+    @Environment(\.openWindow) private var openWindow
+    private let appIcon = GdroxAppIcon.load()
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                if let appIcon {
+                    Image(nsImage: appIcon)
+                        .resizable()
+                        .interpolation(.high)
+                        .frame(width: 22, height: 22)
+                }
+                Text("Gdrox").font(.headline)
+                Spacer()
+                if !vm.profiles.isEmpty {
+                    Picker("Profile", selection: $vm.selectedProfileID) {
+                        ForEach(vm.profiles) { p in
+                            Text(p.profile_id).tag(p.profile_id)
+                        }
+                    }
+                    .labelsHidden()
+                    .frame(width: 130)
+                    .onChange(of: vm.selectedProfileID) { _, _ in vm.refreshAll() }
+                }
+            }
+
+            Divider()
+
+            if let st = vm.status {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(st.account_email ?? "Authenticated").font(.subheadline).bold()
+                    HStack(spacing: 6) {
+                        Text("Mode: \(st.sync_mode) • \(st.paused ? "Paused" : (st.queue.active_transfers > 0 ? "Syncing…" : "Active"))")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        if !st.paused && st.queue.active_transfers > 0 {
+                            ProgressView().controlSize(.mini)
+                        }
+                    }
+                    if let last = st.last_sync_pst {
+                        Text("Last sync: \(last)").font(.caption2).foregroundStyle(.secondary)
+                    }
+                    HStack(spacing: 12) {
+                        Label("\(st.queue.queued_downloads) ↓ (\(formatByteCount(st.queue.queued_download_bytes)))", systemImage: "arrow.down.circle")
+                        Label("\(st.queue.queued_uploads) ↑ (\(formatByteCount(st.queue.queued_upload_bytes)))", systemImage: "arrow.up.circle")
+                    }
+                    .font(.caption)
+                    .padding(.top, 4)
+
+                    if st.pending_safety_holds > 0 {
+                        Text("Safety Gate: \(st.pending_safety_holds) hold(s) require review")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                    }
+                    if st.open_conflicts > 0 {
+                        Text("Conflicts: \(st.open_conflicts) open item(s) need review")
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                    }
+                    if !st.network_online {
+                        Text("Network offline — sync paused automatically")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    } else if st.pause_on_metered && st.network_metered {
+                        Text("Metered / Low Data Mode — sync paused")
+                            .font(.caption2)
+                            .foregroundStyle(.orange)
+                    }
+                }
+
+                HStack {
+                    Button(st.paused ? "Resume" : "Pause") { vm.togglePause() }
+                    Button("Sync Now") { vm.syncNow() }.disabled(st.paused)
+                    Spacer()
+                    Button("Dashboard…") {
+                        bringDashboardToFront(openWindow: openWindow)
+                    }
+                }
+            } else {
+                Text("Agent not running for '\(vm.selectedProfileID)'.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                if let err = vm.lastError {
+                    Text(err).font(.caption2).foregroundStyle(.red).lineLimit(3)
+                }
+                HStack {
+                    Button("Start Agent") { vm.startAgentForSelectedProfile() }
+                        .buttonStyle(.borderedProminent)
+                    Button("Retry") { vm.refreshAll() }
+                    Spacer()
+                    Button("Dashboard…") {
+                        bringDashboardToFront(openWindow: openWindow)
+                    }
+                }
+            }
+
+            Divider()
+            HStack {
+                Button("Quit Gdrox") { NSApp.terminate(nil) }
+                Spacer()
+                Button("Refresh") { vm.refreshAll() }
+            }
+            .buttonStyle(.link)
+            .font(.caption)
+        }
+    }
+}
+
+struct DashboardView: View {
+    @ObservedObject var vm: GdroxViewModel
+    @State private var showOnboarding = false
+    private let appIcon = GdroxAppIcon.load()
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 10) {
+                if let appIcon {
+                    Image(nsImage: appIcon)
+                        .resizable()
+                        .interpolation(.high)
+                        .frame(width: 28, height: 28)
+                }
+                Text("Gdrox — Google Drive Sync").font(.title3).bold()
+                Spacer()
+                if !vm.profiles.isEmpty {
+                    Picker("Profile", selection: $vm.selectedProfileID) {
+                        ForEach(vm.profiles) { p in
+                            Text("\(p.profile_id) (\(p.account_email ?? "unauthenticated"))")
+                                .tag(p.profile_id)
+                        }
+                    }
+                    .frame(width: 260)
+                    .onChange(of: vm.selectedProfileID) { _, _ in vm.refreshAll() }
+                }
+                Button {
+                    showOnboarding = true
+                } label: {
+                    Label("Add Account", systemImage: "person.badge.plus")
+                }
+                Button("Refresh") { vm.refreshAll() }
+            }
+            .padding()
+            .sheet(isPresented: $showOnboarding) {
+                OnboardingSheet(vm: vm)
+            }
+
+            if let msg = vm.bannerMessage {
+                Text(msg)
+                    .font(.caption)
+                    .foregroundStyle(.green)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal)
+                    .padding(.bottom, 4)
+            }
+            if let err = vm.lastError {
+                Text(err)
+                    .font(.caption)
+                    .foregroundStyle(.red)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal)
+                    .padding(.bottom, 4)
+            }
+
+            TabView {
+                StatusQueueTab(vm: vm)
+                    .tabItem { Label("Status & Queue", systemImage: "gauge") }
+                SelectiveSyncTab(vm: vm)
+                    .tabItem { Label("Folders", systemImage: "folder") }
+                ConflictsTab(vm: vm)
+                    .tabItem { Label("Conflicts", systemImage: "exclamationmark.triangle") }
+                DisambiguatedTab(vm: vm)
+                    .tabItem {
+                        Label(
+                            vm.disambiguatedItems.isEmpty ? "Duplicate Names" : "Duplicates (\(vm.disambiguatedItems.count))",
+                            systemImage: "doc.on.doc"
+                        )
+                    }
+                JournalTab(vm: vm)
+                    .tabItem { Label("Journal (45d PST)", systemImage: "list.bullet.rectangle") }
+                HoldingTab(vm: vm)
+                    .tabItem { Label("Holding (30d)", systemImage: "archivebox") }
+                SafetyGateTab(vm: vm)
+                    .tabItem { Label("Safety Gate", systemImage: "shield.lefthalf.filled") }
+                SettingsTab(vm: vm)
+                    .tabItem { Label("Settings", systemImage: "gearshape") }
+            }
+            .padding()
+        }
+    }
+}
+
+struct StatusQueueTab: View {
+    @ObservedObject var vm: GdroxViewModel
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            if let st = vm.status {
+                GroupBox("Profile & Queue") {
+                    Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 6) {
+                        GridRow { Text("Account:").bold(); Text(st.account_email ?? "-") }
+                        GridRow { Text("Sync Root:").bold(); Text(st.sync_root ?? "-") }
+                        GridRow { Text("Sync Mode:").bold(); Text(st.sync_mode) }
+                        GridRow {
+                            Text("State:").bold()
+                            HStack(spacing: 6) {
+                                Text(st.paused ? "Paused" : (st.queue.active_transfers > 0 ? "Syncing…" : "Active"))
+                                if !st.paused && st.queue.active_transfers > 0 {
+                                    ProgressView().controlSize(.small)
+                                }
+                            }
+                        }
+                        GridRow { Text("Last Sync:").bold(); Text(st.last_sync_pst ?? "Not yet run") }
+                        GridRow { Text("Active Transfers:").bold(); Text("\(st.queue.active_transfers)") }
+                        GridRow {
+                            Text("Queued Downloads:").bold()
+                            Text("\(st.queue.queued_downloads) items (\(formatByteCount(st.queue.queued_download_bytes)))")
+                        }
+                        GridRow {
+                            Text("Queued Uploads:").bold()
+                            Text("\(st.queue.queued_uploads) items (\(formatByteCount(st.queue.queued_upload_bytes)))")
+                        }
+                        GridRow { Text("Open Conflicts:").bold(); Text("\(st.open_conflicts)") }
+                        GridRow { Text("Held Items (30d):").bold(); Text("\(st.held_count)") }
+                        GridRow { Text("Pending Safety Holds:").bold(); Text("\(st.pending_safety_holds)") }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(6)
+                }
+
+                HStack {
+                    Button(st.paused ? "Resume Sync" : "Pause Sync") { vm.togglePause() }
+                    Button("Sync Now") { vm.syncNow() }.disabled(st.paused)
+                    Button("Dry-Run Diff Report") { vm.loadDryRunReport() }
+                    if st.sync_mode == "DryRunPendingReview" {
+                        Button("Approve Read-Only") { vm.approveInitialReport(enableWrite: false) }
+                            .buttonStyle(.borderedProminent)
+                    } else if st.sync_mode == "ReadOnly" {
+                        Button("Enable Write Mode") { vm.setWriteMode(enabled: true) }
+                            .help("Allow uploading new local files, edits, moves, and Safety-Gated Drive Trash")
+                    } else if st.sync_mode == "ReadWrite" {
+                        Button("Switch to Read-Only") { vm.setWriteMode(enabled: false) }
+                    }
+                }
+            } else {
+                HStack(spacing: 10) {
+                    Text("Agent is not currently running for '\(vm.selectedProfileID)'.")
+                        .foregroundStyle(.secondary)
+                    Button("Start Agent") { vm.startAgentForSelectedProfile() }
+                        .buttonStyle(.borderedProminent)
+                    Button("Retry") { vm.refreshAll() }
+                }
+            }
+
+            if let rep = vm.report {
+                GroupBox("Dry-Run Plan Report (Zero Writes Executed)") {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Adopt identical: \(rep.adopt_count)")
+                        Text("Download: \(rep.download_count) items (\(formatByteCount(rep.download_bytes)))")
+                        Text("Local-only (Write Mode): \(rep.upload_count) items (\(formatByteCount(rep.upload_bytes)))")
+                        Text("Conflicts (both preserved): \(rep.conflict_count)")
+                        Text("Name disambiguations: \(rep.disambiguation_count)")
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(6)
+                }
+            }
+
+            Toggle("Start Gdrox Supervisor at Login (SMAppService)", isOn: Binding(
+                get: { vm.supervisorRegistered },
+                set: { vm.toggleSupervisor(enable: $0) }
+            ))
+            Spacer()
+        }
+    }
+}
+
+private struct VisibleFolderRow: Identifiable {
+    let node: FolderTreeNodeDTO
+    let depth: Int
+    var id: String { node.folder_id }
+}
+
+struct SelectiveSyncTab: View {
+    @ObservedObject var vm: GdroxViewModel
+    @State private var searchText: String = ""
+    @State private var expandedFolderIDs: Set<String> = []
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if !vm.sharedDrives.isEmpty {
+                GroupBox("Google Shared Drives (per-drive feed; quiet drives polled less often)") {
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(vm.sharedDrives) { drive in
+                            HStack(spacing: 8) {
+                                Image(systemName: "externaldrive.connected.to.line.below")
+                                    .foregroundStyle(drive.enabled ? .blue : .secondary)
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text(drive.name).bold()
+                                    Text("ID: \(drive.drive_id) • Last polled: \(drive.last_polled_pst ?? "never")")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                if drive.enabled {
+                                    Button("Poll Now") {
+                                        vm.pollSharedDriveNow(driveID: drive.drive_id)
+                                    }
+                                    .controlSize(.small)
+                                }
+                                Toggle("", isOn: Binding(
+                                    get: { drive.enabled },
+                                    set: { vm.toggleSharedDrive(driveID: drive.drive_id, enabled: $0) }
+                                ))
+                                .labelsHidden()
+                                .toggleStyle(.switch)
+                            }
+                        }
+                    }
+                    .padding(4)
+                }
+            }
+
+            HStack {
+                TextField("Filter folders or subdirectories…", text: $searchText)
+                    .textFieldStyle(.roundedBorder)
+                Text("Select at any folder or subdirectory level")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            if visibleRows.isEmpty {
+                ContentUnavailableView(
+                    "No Folders Cached",
+                    systemImage: "folder",
+                    description: Text("Run `gdrox config` to index Drive folders, then refresh.")
+                )
+            } else {
+                List(visibleRows) { row in
+                    let isSearching = !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    let isExpanded = isSearching || expandedFolderIDs.contains(row.node.folder_id)
+                    FolderTreeRow(
+                        node: row.node,
+                        depth: row.depth,
+                        isExpanded: isExpanded,
+                        onToggleExpand: { toggleExpanded(row.node.folder_id) },
+                        vm: vm
+                    )
+                }
+                .listStyle(.inset(alternatesRowBackgrounds: true))
+            }
+        }
+    }
+
+    private func toggleExpanded(_ folderID: String) {
+        if expandedFolderIDs.contains(folderID) {
+            expandedFolderIDs.remove(folderID)
+        } else {
+            expandedFolderIDs.insert(folderID)
+        }
+    }
+
+    private var visibleRows: [VisibleFolderRow] {
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let tree = query.isEmpty ? vm.folderTree : filterNodes(vm.folderTree, query: query)
+        let forceExpand = !query.isEmpty
+        var rows: [VisibleFolderRow] = []
+        flatten(tree, depth: 0, forceExpand: forceExpand, into: &rows)
+        return rows
+    }
+
+    private func flatten(
+        _ nodes: [FolderTreeNodeDTO],
+        depth: Int,
+        forceExpand: Bool,
+        into out: inout [VisibleFolderRow]
+    ) {
+        for node in nodes {
+            out.append(VisibleFolderRow(node: node, depth: depth))
+            if !node.children.isEmpty && (forceExpand || expandedFolderIDs.contains(node.folder_id)) {
+                flatten(node.children, depth: depth + 1, forceExpand: forceExpand, into: &out)
+            }
+        }
+    }
+
+    private func filterNodes(_ nodes: [FolderTreeNodeDTO], query: String) -> [FolderTreeNodeDTO] {
+        var out: [FolderTreeNodeDTO] = []
+        for n in nodes {
+            let matchingChildren = filterNodes(n.children, query: query)
+            if n.name.lowercased().contains(query) || !matchingChildren.isEmpty {
+                out.append(
+                    FolderTreeNodeDTO(
+                        folder_id: n.folder_id,
+                        name: n.name,
+                        total_files: n.total_files,
+                        total_bytes: n.total_bytes,
+                        rule: n.rule,
+                        has_explicit_rule: n.has_explicit_rule,
+                        children: matchingChildren
+                    )
+                )
+            }
+        }
+        return out
+    }
+}
+
+struct FolderTreeRow: View {
+    let node: FolderTreeNodeDTO
+    let depth: Int
+    let isExpanded: Bool
+    let onToggleExpand: () -> Void
+    @ObservedObject var vm: GdroxViewModel
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 6) {
+            if !node.children.isEmpty {
+                Button(action: onToggleExpand) {
+                    Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 18, height: 22, alignment: .center)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            } else {
+                Color.clear.frame(width: 18, height: 22)
+            }
+
+            Image(systemName: folderIcon)
+                .foregroundStyle(ruleColor)
+
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text(node.name).fontWeight(node.rule == "include" ? .semibold : .regular)
+                    Text(node.rule)
+                        .font(.caption2)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 1)
+                        .background(ruleColor.opacity(0.15))
+                        .foregroundStyle(ruleColor)
+                        .clipShape(Capsule())
+                }
+                Text("\(node.total_files) files • \(formatByteCount(node.total_bytes))")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+
+            Spacer()
+
+            HStack(spacing: 4) {
+                Button("Include") {
+                    vm.selectFolder(folderID: node.folder_id, mode: "include", apply: true)
+                }
+                .controlSize(.small)
+                .disabled(node.rule == "include")
+
+                Button("Exclude") {
+                    vm.selectFolder(folderID: node.folder_id, mode: "exclude")
+                }
+                .controlSize(.small)
+                .disabled(node.rule == "exclude")
+
+                Button("Detach") {
+                    vm.selectFolder(folderID: node.folder_id, mode: "detach")
+                }
+                .controlSize(.small)
+                .disabled(node.rule == "detached")
+                .help("Keep local copies on disk and stop syncing this folder in either direction")
+
+                if node.has_explicit_rule {
+                    Button("Inherit") {
+                        vm.selectFolder(folderID: node.folder_id, mode: "inherit")
+                    }
+                    .controlSize(.small)
+                    .help("Clear explicit override and inherit parent folder rule")
+                }
+            }
+        }
+        .padding(.leading, CGFloat(depth) * 20)
+        .padding(.vertical, 2)
+    }
+
+    private var folderIcon: String {
+        switch node.rule {
+        case "include": return "folder.fill"
+        case "detached": return "folder.badge.questionmark"
+        default: return "folder"
+        }
+    }
+
+    private var ruleColor: Color {
+        switch node.rule {
+        case "include": return .green
+        case "detached": return .orange
+        default: return .secondary
+        }
+    }
+}
+
+struct ConflictsTab: View {
+    @ObservedObject var vm: GdroxViewModel
+
+    var body: some View {
+        if vm.conflicts.isEmpty {
+            ContentUnavailableView(
+                "No Sync Conflicts",
+                systemImage: "checkmark.circle",
+                description: Text("When local and Google Drive edits collide, both versions are preserved here for review.")
+            )
+        } else {
+            List(vm.conflicts) { conflict in
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text("Conflict #\(conflict.id) [\(conflict.status)] — \(conflict.kind)")
+                            .bold()
+                        Spacer()
+                        if conflict.status == "open" {
+                            if conflict.kind == "edit_vs_delete" {
+                                Button("Keep Edited File") { vm.resolveConflict(id: conflict.id, resolution: "keep_both") }
+                                    .controlSize(.small)
+                                Button("Delete Again", role: .destructive) {
+                                    vm.resolveConflict(id: conflict.id, resolution: "delete_again")
+                                }
+                                .controlSize(.small)
+                                .help("Move the preserved file to Local Holding and Google Drive Trash via Safety Gate")
+                            } else {
+                                Button("Open Both") { openBoth(conflict) }
+                                    .controlSize(.small)
+                                Button("Keep Both") { vm.resolveConflict(id: conflict.id, resolution: "keep_both") }
+                                    .controlSize(.small)
+                                Button("Keep Remote") { vm.resolveConflict(id: conflict.id, resolution: "keep_remote") }
+                                    .controlSize(.small)
+                                Button("Keep Local") { vm.resolveConflict(id: conflict.id, resolution: "keep_local") }
+                                    .controlSize(.small)
+                                    .buttonStyle(.borderedProminent)
+                            }
+                        }
+                    }
+                    Text("Detected: \(conflict.detected_at_pst)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    if let orig = conflict.original_path {
+                        Text("Remote / original: \(orig)").font(.caption2).foregroundStyle(.secondary)
+                    }
+                    if let copy = conflict.conflicted_copy_path {
+                        Text("Local copy: \(copy)").font(.caption2).foregroundStyle(.secondary)
+                    }
+                }
+                .padding(.vertical, 4)
+            }
+        }
+    }
+
+    private func openBoth(_ conflict: ConflictDTO) {
+        guard let root = vm.status?.sync_root else { return }
+        let rootURL = URL(fileURLWithPath: root)
+        if let orig = conflict.original_path {
+            NSWorkspace.shared.open(rootURL.appendingPathComponent(orig))
+        }
+        if let copy = conflict.conflicted_copy_path {
+            NSWorkspace.shared.open(rootURL.appendingPathComponent(copy))
+        }
+    }
+}
+
+struct JournalTab: View {
+    @ObservedObject var vm: GdroxViewModel
+    private let commonActions: [(String, String)] = [
+        ("All Actions", ""),
+        ("Downloads (new)", "download_new"),
+        ("Downloads (replace)", "download_replace"),
+        ("Uploads (new)", "upload_new"),
+        ("Uploads (update)", "upload_update"),
+        ("Drive Trash", "trash_remote"),
+        ("Local Holding", "hold_local"),
+        ("Conflicts", "conflict_edit_edit"),
+        ("Safety Holds", "safety_hold_approved"),
+        ("Stub Exports", "export_offline_copy"),
+    ]
+
+    var body: some View {
+        VStack(spacing: 8) {
+            HStack(spacing: 8) {
+                Picker("Window", selection: $vm.journalDays) {
+                    Text("24h").tag(1)
+                    Text("7 days").tag(7)
+                    Text("30 days").tag(30)
+                    Text("45 days").tag(45)
+                }
+                .frame(width: 140)
+                .onChange(of: vm.journalDays) { _, _ in vm.applyJournalFilters() }
+
+                Picker("Action", selection: $vm.journalActionFilter) {
+                    ForEach(commonActions, id: \.1) { label, val in
+                        Text(label).tag(val)
+                    }
+                }
+                .frame(width: 190)
+                .onChange(of: vm.journalActionFilter) { _, _ in vm.applyJournalFilters() }
+
+                TextField("Filter by path or detail…", text: $vm.journalPathFilter)
+                    .textFieldStyle(.roundedBorder)
+                    .onSubmit { vm.applyJournalFilters() }
+
+                Button("Filter") { vm.applyJournalFilters() }
+                if !vm.journalActionFilter.isEmpty || !vm.journalPathFilter.isEmpty || vm.journalDays != 45 {
+                    Button("Reset") {
+                        vm.journalDays = 45
+                        vm.journalActionFilter = ""
+                        vm.journalPathFilter = ""
+                        vm.applyJournalFilters()
+                    }
+                }
+            }
+
+            List(vm.activityLog) { entry in
+                HStack {
+                    Text(entry.timestamp_pst).font(.system(.caption, design: .monospaced)).frame(width: 170, alignment: .leading)
+                    Text(entry.action).bold().frame(width: 140, alignment: .leading)
+                    Text(entry.outcome).font(.caption).frame(width: 75, alignment: .leading)
+                    Text(entry.rel_path ?? entry.detail ?? "-").lineLimit(1)
+                    Spacer()
+                    if let b = entry.bytes {
+                        Text(formatByteCount(b)).font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+            }
+        }
+    }
+}
+
+struct HoldingTab: View {
+    @ObservedObject var vm: GdroxViewModel
+    @State private var itemPendingDelete: HeldItemDTO?
+
+    var body: some View {
+        Group {
+            if vm.heldItems.isEmpty {
+                ContentUnavailableView(
+                    "Holding Area Is Empty",
+                    systemImage: "archivebox",
+                    description: Text("Items removed remotely are kept safely here for 30 days so you can restore or permanently delete them.")
+                )
+            } else {
+                List(vm.heldItems) { item in
+                    HStack {
+                        VStack(alignment: .leading) {
+                            Text(item.original_path).bold()
+                            Text("\(formatByteCount(item.size_bytes)) • held \(item.held_at_pst) • expires \(item.expires_at_pst) • \(item.reason)")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        HStack(spacing: 8) {
+                            Button("Restore") { vm.restoreHeldItem(id: item.id) }
+                            Button("Delete", role: .destructive) {
+                                itemPendingDelete = item
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .alert(
+            "Permanently Delete Held Item?",
+            isPresented: Binding(
+                get: { itemPendingDelete != nil },
+                set: { if !$0 { itemPendingDelete = nil } }
+            ),
+            presenting: itemPendingDelete
+        ) { item in
+            Button("Cancel", role: .cancel) { itemPendingDelete = nil }
+            Button("Delete Permanently", role: .destructive) {
+                let id = item.id
+                itemPendingDelete = nil
+                vm.deleteHeldItem(id: id)
+            }
+        } message: { item in
+            Text("This will permanently remove \"\(item.original_path)\" (\(formatByteCount(item.size_bytes))) from the local holding area. This cannot be undone.")
+        }
+    }
+}
+
+struct SafetyGateTab: View {
+    @ObservedObject var vm: GdroxViewModel
+    @State private var expandedHoldIDs: Set<Int64> = []
+
+    var body: some View {
+        if vm.safetyHolds.isEmpty {
+            ContentUnavailableView(
+                "No Safety Gate Holds",
+                systemImage: "checkmark.shield",
+                description: Text("Mass deletions, top-level folder removals, stub deletions, and ransomware bursts pause here for your review.")
+            )
+        } else {
+            List(vm.safetyHolds) { hold in
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text("Hold #\(hold.id) [\(hold.status)] — \(hold.item_count) items (\(formatByteCount(hold.total_bytes)))")
+                            .bold()
+                        Text(directionLabel(hold.direction))
+                            .font(.caption2)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(directionColor(hold.direction).opacity(0.15))
+                            .foregroundStyle(directionColor(hold.direction))
+                            .clipShape(Capsule())
+                        Spacer()
+                        if hold.status == "pending" {
+                            Button(hold.direction == "upload_ransomware_guard" ? "Keep Paused" : "Restore / Keep Files") {
+                                vm.resolveSafetyHold(id: hold.id, approve: false)
+                            }
+                            Button(approveButtonLabel(hold.direction)) {
+                                vm.resolveSafetyHold(id: hold.id, approve: true)
+                            }
+                            .buttonStyle(.borderedProminent)
+                        }
+                    }
+                    Text("Reason: \(hold.reason) • \(hold.created_at_pst)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    let isExpanded = expandedHoldIDs.contains(hold.id)
+                    let visiblePaths = isExpanded ? hold.sample_paths : Array(hold.sample_paths.prefix(5))
+                    ForEach(visiblePaths, id: \.self) { path in
+                        Text("• \(path)").font(.caption2).foregroundStyle(.secondary)
+                    }
+                    if hold.sample_paths.count > 5 {
+                        Button(isExpanded ? "Hide Full List" : "Review Full List (\(hold.sample_paths.count) sample paths)") {
+                            if isExpanded {
+                                expandedHoldIDs.remove(hold.id)
+                            } else {
+                                expandedHoldIDs.insert(hold.id)
+                            }
+                        }
+                        .buttonStyle(.link)
+                        .font(.caption2)
+                    }
+                }
+                .padding(.vertical, 4)
+            }
+        }
+    }
+
+    private func approveButtonLabel(_ dir: String) -> String {
+        switch dir {
+        case "local_to_remote": return "Move to Drive Trash"
+        case "upload_ransomware_guard": return "Allow Uploads"
+        default: return "Delete as Shown"
+        }
+    }
+
+    private func directionLabel(_ dir: String) -> String {
+        switch dir {
+        case "local_to_remote": return "Mac → Google Drive Trash"
+        case "remote_to_local": return "Google Drive → Local Holding"
+        case "upload_ransomware_guard": return "Upload Guard (Ransomware)"
+        default: return dir
+        }
+    }
+
+    private func directionColor(_ dir: String) -> Color {
+        switch dir {
+        case "local_to_remote": return .red
+        case "upload_ransomware_guard": return .purple
+        default: return .orange
+        }
+    }
+}
+
+struct DisambiguatedTab: View {
+    @ObservedObject var vm: GdroxViewModel
+    @State private var itemToRename: DisambiguatedItemDTO?
+    @State private var newNameInput: String = ""
+
+    var body: some View {
+        Group {
+            if vm.disambiguatedItems.isEmpty {
+                ContentUnavailableView(
+                    "No Duplicate / Disambiguated Names",
+                    systemImage: "doc.on.doc",
+                    description: Text("When Drive has sibling items with identical or case/Unicode-colliding names, Gdrox gives them stable local suffixes and lists them here so you can rename them cleanly.")
+                )
+            } else {
+                List(vm.disambiguatedItems) { item in
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(item.local_name).bold()
+                            Text("Drive name: \"\(item.drive_name)\" • Path: \(item.rel_path)")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Button("Rename…") {
+                            itemToRename = item
+                            newNameInput = item.local_name
+                        }
+                        .disabled(vm.status?.sync_mode != "ReadWrite")
+                    }
+                }
+            }
+        }
+        .sheet(item: $itemToRename) { item in
+            VStack(alignment: .leading, spacing: 12) {
+                Text("Rename Disambiguated Item").font(.headline)
+                Text("Original Drive name: \(item.drive_name)").font(.caption).foregroundStyle(.secondary)
+                Text("Current local path: \(item.rel_path)").font(.caption).foregroundStyle(.secondary)
+                TextField("New filename", text: $newNameInput)
+                    .textFieldStyle(.roundedBorder)
+                HStack {
+                    Spacer()
+                    Button("Cancel") { itemToRename = nil }
+                    Button("Rename on Mac & Drive") {
+                        let targetName = newNameInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let fid = item.file_id
+                        itemToRename = nil
+                        if !targetName.isEmpty {
+                            vm.renameDisambiguated(fileID: fid, newName: targetName)
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(newNameInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+            .padding(16)
+            .frame(width: 420)
+        }
+    }
+}
+
+struct SettingsTab: View {
+    @ObservedObject var vm: GdroxViewModel
+    @State private var pauseOnMetered: Bool = false
+    @State private var downloadLimitEnabled: Bool = false
+    @State private var downloadKBpsText: String = "2048"
+    @State private var uploadLimitEnabled: Bool = false
+    @State private var uploadKBpsText: String = "1024"
+    @State private var loadedFromAgent: Bool = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            GroupBox("Network & Power Status (Live macOS Sensing)") {
+                if let st = vm.status {
+                    Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 6) {
+                        GridRow {
+                            Text("Network:").bold()
+                            Text(st.network_online ? (st.network_metered ? "Online (Metered / Low Data Mode)" : "Online") : "Offline")
+                        }
+                        GridRow {
+                            Text("Power:").bold()
+                            Text(st.on_battery ? "Battery Power (reduced poll cadence)" : "AC Power")
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(6)
+                } else {
+                    Text("Connect to an active profile agent to inspect live host status.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .padding(6)
+                }
+            }
+
+            GroupBox("Bandwidth & Metered Network Controls") {
+                VStack(alignment: .leading, spacing: 10) {
+                    Toggle("Pause sync automatically on metered or Low Data Mode networks", isOn: $pauseOnMetered)
+
+                    HStack {
+                        Toggle("Limit download speed (KiB/s):", isOn: $downloadLimitEnabled)
+                            .frame(width: 240, alignment: .leading)
+                        TextField("KiB/s", text: $downloadKBpsText)
+                            .textFieldStyle(.roundedBorder)
+                            .frame(width: 110)
+                            .disabled(!downloadLimitEnabled)
+                    }
+
+                    HStack {
+                        Toggle("Limit upload speed (KiB/s):", isOn: $uploadLimitEnabled)
+                            .frame(width: 240, alignment: .leading)
+                        TextField("KiB/s", text: $uploadKBpsText)
+                            .textFieldStyle(.roundedBorder)
+                            .frame(width: 110)
+                            .disabled(!uploadLimitEnabled)
+                    }
+
+                    HStack {
+                        Button("Apply Settings") {
+                            let dl = downloadLimitEnabled ? UInt64(downloadKBpsText.trimmingCharacters(in: .whitespaces)) : nil
+                            let ul = uploadLimitEnabled ? UInt64(uploadKBpsText.trimmingCharacters(in: .whitespaces)) : nil
+                            vm.saveSettings(
+                                pauseOnMetered: pauseOnMetered,
+                                maxDownloadKBps: dl,
+                                maxUploadKBps: ul
+                            )
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(vm.status == nil)
+                        Text("Changes apply immediately to the running agent without restarting.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(6)
+            }
+
+            GroupBox("macOS Login Item (SMAppService)") {
+                Toggle("Start Gdrox Supervisor automatically at Login", isOn: Binding(
+                    get: { vm.supervisorRegistered },
+                    set: { vm.toggleSupervisor(enable: $0) }
+                ))
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(6)
+            }
+
+            GroupBox("Signed Software Updates (Developer ID & Notarized)") {
+                VStack(alignment: .leading, spacing: 6) {
+                    let curVer = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.1.0"
+                    HStack {
+                        Text("Current version: v\(curVer)").font(.caption)
+                        Spacer()
+                        Button("Check for Updates") { vm.checkForUpdates() }
+                    }
+                    if let msg = vm.updateStatusMessage {
+                        Text(msg).font(.caption2).foregroundStyle(.secondary)
+                    }
+                    if let upd = vm.availableUpdate,
+                       let url = try? UpdateManifestValidator.validateDownloadURL(upd.download_url) {
+                        HStack {
+                            Text("SHA-256: \(upd.sha256.prefix(16))…").font(.system(.caption2, design: .monospaced))
+                            Spacer()
+                            Button("Download Verified Release") {
+                                NSWorkspace.shared.open(url)
+                            }
+                            .controlSize(.small)
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(6)
+            }
+            Spacer()
+        }
+        .onAppear { syncFieldsFromSettings() }
+        .onChange(of: vm.settings) { _, _ in syncFieldsFromSettings() }
+    }
+
+    private func syncFieldsFromSettings() {
+        guard let s = vm.settings else { return }
+        pauseOnMetered = s.pause_on_metered
+        if let dl = s.max_download_bytes_per_sec, dl > 0 {
+            downloadLimitEnabled = true
+            downloadKBpsText = "\(max(1, dl / 1024))"
+        } else if !loadedFromAgent {
+            downloadLimitEnabled = false
+        }
+        if let ul = s.max_upload_bytes_per_sec, ul > 0 {
+            uploadLimitEnabled = true
+            uploadKBpsText = "\(max(1, ul / 1024))"
+        } else if !loadedFromAgent {
+            uploadLimitEnabled = false
+        }
+        loadedFromAgent = true
+    }
+}
+
+struct OnboardingSheet: View {
+    @ObservedObject var vm: GdroxViewModel
+    @Environment(\.dismiss) private var dismiss
+    @State private var profileName: String = "work"
+    @State private var syncRootPath: String = ""
+
+    private var profileValid: Bool {
+        let trimmed = profileName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !trimmed.isEmpty, trimmed.count <= 16 else { return false }
+        return trimmed.allSatisfy { ($0 >= "a" && $0 <= "z") || ($0 >= "0" && $0 <= "9") || $0 == "-" || $0 == "_" }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Add Google Drive Account").font(.title3).bold()
+            Text("Each account runs in an isolated Gdrox profile with its own database, lock, Keychain namespace, and sync folder.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
+            GroupBox("1. Profile Name & Google Sign-In") {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Text("Profile ID:").frame(width: 90, alignment: .leading)
+                        TextField("e.g. personal or work", text: $profileName)
+                            .textFieldStyle(.roundedBorder)
+                        Button("Sign in with Google") {
+                            vm.runOnboardingSignIn(profileID: profileName)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(!profileValid || vm.onboardingBusy)
+                    }
+                    Text("1–16 lowercase letters, digits, '-' or '_'. Opens your browser directly for one-click OAuth.")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(6)
+            }
+
+            GroupBox("2. Local Sync Directory (Dry-Run First)") {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        TextField("Choose an APFS folder (may be non-empty)…", text: $syncRootPath)
+                            .textFieldStyle(.roundedBorder)
+                        Button("Choose…") {
+                            let panel = NSOpenPanel()
+                            panel.canChooseDirectories = true
+                            panel.canChooseFiles = false
+                            panel.canCreateDirectories = true
+                            panel.allowsMultipleSelection = false
+                            if panel.runModal() == .OK, let url = panel.url {
+                                syncRootPath = url.path
+                            }
+                        }
+                    }
+                    HStack {
+                        Button("Generate Dry-Run Report & Start Agent") {
+                            vm.runOnboardingConfigure(profileID: profileName, syncRoot: syncRootPath)
+                        }
+                        .disabled(!profileValid || syncRootPath.isEmpty || vm.onboardingBusy)
+                        if vm.onboardingBusy {
+                            ProgressView().controlSize(.small)
+                        }
+                    }
+                    Text("Zero writes occur until you review and approve the dry-run report on the Status & Queue tab.")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(6)
+            }
+
+            if !vm.onboardingLog.isEmpty {
+                ScrollView {
+                    Text(vm.onboardingLog)
+                        .font(.system(.caption, design: .monospaced))
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .frame(height: 110)
+                .padding(6)
+                .background(Color.secondary.opacity(0.08))
+                .clipShape(RoundedRectangle(cornerRadius: 6))
+            }
+
+            HStack {
+                Spacer()
+                Button("Done") {
+                    vm.refreshAll()
+                    dismiss()
+                }
+            }
+        }
+        .padding(18)
+        .frame(width: 560)
+    }
+}

@@ -1,0 +1,439 @@
+Gdrox, Google Drive client: portable core, macOS first
+
+Nov 29, 2026 (updated Dec 3, 2026) · @Etienne
+
+## Summary
+
+Build the sync engine as a portable Rust core with a thin shell per platform: macOS first, Windows and Linux later. It mirrors chosen Drive folders into an ordinary local folder, as classic Dropbox did. Unchecked folders do not exist on disk, unless the user chooses to keep a detached copy. Checked folders are fully local and work offline.
+
+| Option | What you get | Cost | Verdict |
+| --- | --- | --- | --- |
+| Plain folder + file watcher | Real files on a local volume, full control of sync timing and deletes, the same model on all three platforms | You build change detection, conflict handling and Finder badges | **Choose** |
+| [File Provider](https://developer.apple.com/tutorials/data/documentation/fileprovider/replicated-file-provider-extension.md) | Online-only placeholders, system-managed replication | macOS controls eviction and sync pacing; [Dropbox documents](https://help.dropbox.com/installs/macos-support-for-expected-changes) a fixed CloudStorage location and package limitations | Revisit only if placeholders become a requirement |
+| FUSE-style virtual disk | Streaming access | Third-party filesystem layer, poor offline behavior | Reject |
+
+Three invariants drive every choice below:
+
+1. No byte of user content is destroyed unless a verified copy exists elsewhere or it is recoverable from a trash.
+2. Uncertainty (unmounted disk, partial listing, lost database) pauses or merges. It never deletes.
+3. Drive file ID is identity. Paths and local names are only a projection.
+
+Assumed scope: your own multiple accounts first, possibly open-sourced later for single users, each of whom may run several instances. My Drive first, shared drives later. macOS first (current releases, outside the Mac App Store, binaries signed with Developer ID and notarized); Windows and Linux are long-term targets.
+
+## Components and data model
+
+Per profile, one background agent hosts the Rust core and owns the database and all sync-root and network writes. Shells (a menu bar or tray app, a command-line tool and a file-manager extension) only send it requests, using one versioned protocol over a Unix domain socket (macOS, Linux) or a named pipe (Windows) that accepts only the same OS user. When the agent is running, mutating CLI commands forward over IPC; only when the agent is stopped does the CLI acquire the profile lock (`ProfileLock`) directly. On macOS the app is SwiftUI, the extension is Finder Sync (badges, copy link, save offline copy), a lightweight `GdroxSupervisor` spawns/supervises one `gdrox-agent` per profile with clean `SIGTERM`/`SIGINT` child teardown and crash-loop backoff, and the agent is registered with SMAppService.
+
+&#91;embedded content: component architecture and operation flow\]
+
+Both observers write facts into the database; only journaled, gate-approved operations change either side.
+
+### State database
+
+SQLite in WAL mode, with `synchronous=FULL` and `fullfsync=ON`, stored in the profile's data directory (Application Support on macOS), never inside the synced folder. It keeps three trees, so the planner can tell which side changed.
+
+| Table | Key fields | Meaning |
+| --- | --- | --- |
+| remote\_node | fileId, parentId, driveName, mimeType, sha256 / md5, size, headRevisionId, version, trashed, capabilities, resourceKey, shortcut target | Last known Drive state, including excluded folders (metadata only) |
+| local\_node | account, volume ID, local file ID, parent, on-disk name, name key, size, mtime, hash | Last observed disk state |
+| synced\_node | account, fileId ↔ local file ID, agreed parent, local name, content hash, revision | The merge base: what both sides last agreed on |
+| selection\_rule | account, folderId, include / exclude / detached, local file ID when detached | Selective sync, by ID so renames and moves keep the rule |
+| conflict | id, fileId, conflicted-copy fileId and inode, kind, base / local / remote revision, detected time, status | Unresolved conflicts, kept across restarts |
+| op\_journal | op id, type, preconditions, state, pre-generated fileId, upload session secret key, staging path | Crash recovery (bearer session URIs are persisted in the OS secret store, never in SQLite) |
+| cursor | account, one changes page token per feed (user and each shared drive), watcher resume token if the platform has one | Resume points |
+| shared\_drive | account, drive ID, name, enabled flag, last polled time, last activity time | Per-drive Shared Drive discovery & adaptive quiet-drive polling (schema v2) |
+| held\_item / safety\_hold | held paths, expiration, reason; pending/approved/rejected bidirectional safety holds & manifests | 30-day Holding area & unbypassable Safety Gate state |
+| activity\_log / audit\_log | 45-day user-facing sync activity journal; append-only destructive-action audit trail | Visibility, troubleshooting and forensic safety audit |
+
+Every row is keyed by account, because one file ID can appear in two accounts. Local file and volume IDs are opaque values supplied by the platform layer. The planner is a pure function of these trees: no I/O, no clock, no platform calls. That makes it testable with millions of generated histories.
+
+### Storage-provider interface
+
+The engine reaches Drive only through one trait. The production implementation wraps the API client and quota governor, both in the core; the simulator supplies a fake with scripted failures. This is a test seam, not a promise to support other providers.
+
+```rust
+#[allow(async_fn_in_trait)] // statically dispatched
+pub trait RemoteProvider {
+    async fn start_token(&self, feed: &FeedId) -> Result<PageToken, RemoteError>;
+    async fn changes(&self, feed: &FeedId, after: &PageToken) -> Result<ChangePage, RemoteError>;
+    async fn list(&self, feed: &FeedId, page: Option<&PageToken>) -> Result<ItemPage, RemoteError>;
+    async fn metadata(&self, id: &FileId) -> Result<RemoteItem, RemoteError>;
+    async fn revisions(&self, id: &FileId) -> Result<Vec<Revision>, RemoteError>;
+    async fn reserve_ids(&self, count: u32) -> Result<Vec<FileId>, RemoteError>;
+    async fn download(&self, id: &FileId, rev: &RevisionId, offset: u64, to: &mut Staged)
+        -> Result<(), RemoteError>;
+    async fn upload(&self, req: &UploadRequest, resume: Option<&UploadSession>,
+        journal: &dyn SessionJournal) -> Result<RemoteItem, RemoteError>;
+    async fn update_metadata(&self, id: &FileId, change: &MetadataChange)
+        -> Result<RemoteItem, RemoteError>;
+    async fn copy(&self, id: &FileId, to: &CopyTarget, op: OpId)
+        -> Result<RemoteItem, RemoteError>;
+    async fn find_by_operation(&self, op: OpId) -> Result<Vec<RemoteItem>, RemoteError>;
+    async fn export(&self, id: &FileId, kind: ExportType, to: &mut Staged)
+        -> Result<(), RemoteError>;
+    async fn set_trashed(&self, id: &FileId, trashed: bool) -> Result<(), RemoteError>;
+}
+```
+
+The interface has no permanent delete. In the implementation, `download`, `upload`, and `export` also take `fs: &dyn LocalFs` so staging writes and snapshot reads flow strictly through the filesystem abstraction. `journal` (`HostSessionJournal`) persists the bearer upload session URI into the OS secret store (`Host::set_secret`) before bytes are sent, recording only the secret key in `op_journal`.
+
+## Portable core and platform interfaces
+
+The Rust core holds everything with a decision in it: planner, safety gate, executor, journal, database, Drive client, quota governor, naming policy, conflict rules and the simulator. It never calls an OS API. It sees the platform only through three interfaces, written as guarantees rather than as macOS primitives, so a platform that cannot meet a guarantee says so through `probe` and the core refuses that root.
+
+- `LocalFs`: scan, stat, stage, snapshot, create (never clobbers), replace (returns the displaced version), rename, hold and restore, durability, item tags.
+- `Watcher`: dirty paths plus an explicit `Lost` event, so overflow always means rescan.
+- `Host`: secret store, power and network conditions, opening URLs, data directory.
+
+```rust
+pub trait LocalFs: Send + Sync {
+    fn probe(&self, root: &Path) -> Result<RootInfo, FsError>; // identity + capabilities
+    fn scan(&self, dir: &RelPath, depth: Depth) -> Result<Scan, FsError>; // says if complete
+    fn stat(&self, path: &RelPath) -> Result<Option<Entry>, FsError>;
+    fn open_staging(&self, op: OpId) -> Result<Staged, FsError>; // same volume as root
+    fn snapshot(&self, path: &RelPath, op: OpId) -> Result<Snapshot, FsError>;
+    fn create(&self, staged: &Staged, to: &RelPath) -> Result<Installed, FsError>; // never clobbers
+    fn replace(&self, staged: &Staged, to: &RelPath, expected: &Fingerprint)
+        -> Result<Replaced, FsError>;
+    fn rename(&self, from: &RelPath, to: &RelPath, expected: &Fingerprint)
+        -> Result<(), FsError>; // never clobbers
+    fn hold(&self, path: &RelPath, op: OpId) -> Result<Held, FsError>; // no unlink here
+    fn restore(&self, held: &Held, to: &RelPath) -> Result<(), FsError>;
+    fn purge(&self, held: &Held, permit: PurgePermit) -> Result<(), FsError>;
+    fn set_tag(&self, path: &RelPath, tag: &ItemTag) -> Result<(), FsError>; // best effort
+    fn make_durable(&self, items: &[DurableItem]) -> Result<(), FsError>;
+}
+
+pub enum Replaced {
+    Done { new: Fingerprint, displaced: Held }, // caller must inspect `displaced`
+    Stale,                                      // target changed; nothing happened
+    Busy,                                       // another process holds it; retry
+    Partial { leftovers: Vec<RelPath> },        // stopped midway; recovery examines these
+}
+
+pub enum WatchEvent {
+    Dirty { path: RelPath, recursive: bool },
+    Lost,        // overflow or gap: rescan
+    RootChanged, // pause and re-probe
+}
+```
+
+The signatures compile against stub types (Rust 1.97). `purge` needs a `PurgePermit` that only the safety gate can mint, and no method unlinks user data, so the gate stays unbypassable across platforms. `RelPath` is a sequence of names, not a string, so each platform applies its own separators and length limits. The planner and executor are tested against an in-memory `LocalFs` that can inject `Partial`, `Busy` and `Lost`.
+
+The core is a library with no UI. Three crates sit above it: the agent (core plus the real `LocalFs`, `Watcher` and `Host` for one OS), the command-line shell (the first and reference client) and the per-OS native shells.
+
+### Platform matrix
+
+| Concern | macOS (first) | Windows | Linux |
+| --- | --- | --- | --- |
+| Atomic replace | `renameatx_np` swap: exact, keeps both files | [`ReplaceFileW`](https://learn.microsoft.com/windows/win32/api/winbase/nf-winbase-replacefilew) with a backup name: several steps, new file ID, can stop midway (errors 1175 to 1177), so return `Partial` | [`renameat2`](https://man7.org/linux/man-pages/man2/rename.2.html) `RENAME_EXCHANGE` where the filesystem supports it, else the same recovery path as Windows |
+| Create without clobber | `RENAME_EXCL` | exclusive create then move | `RENAME_NOREPLACE`, filesystem-dependent |
+| Change watching | FSEvents with a persisted event ID | [`ReadDirectoryChangesW`](https://learn.microsoft.com/windows/win32/api/winbase/nf-winbase-readdirectorychangesw): a buffer overflow discards everything, so rescan; no resume token | inotify: one watch per directory, a user watch limit, [queue overflow loses events](https://lwn.net/Articles/605128/); no resume token |
+| File identity | volume UUID + inode | volume serial + file index | device + inode |
+| Name rules | Table below | [Reserved characters and device names (CON, NUL, COM1...), no trailing space or dot](https://learn.microsoft.com/windows/win32/FileIO/naming-a-file), path length limits | Only `/` and NUL; case-sensitive by default |
+| Snapshot | APFS clone | Copy, discard if the source changed | Reflink where supported, else copy |
+| Secrets | Keychain | Credential Manager | Secret Service, with an encrypted file fallback |
+| Shell | Finder Sync, menu bar | Explorer overlay handlers, tray | Per file manager, tray |
+
+Core consequences: the naming policy is a core module that takes a per-volume rule set from `probe` (case sensitivity, normalization, reserved names, length) rather than hardcoding macOS. Windows reserved names and trailing dots get the same mapped-and-stored treatment as `:` does today. A Linux volume that is case-sensitive can hold two Drive names differing only by case, but a root that may later be copied to macOS or Windows should still use the strictest key, which is a per-profile option. Recovery treats `Partial` as a first-class state, which also covers the macOS crash-after-swap case.
+
+## Sync engine and selective sync
+
+Every cycle runs observe → plan → safety gate → execute → commit. Events only say where to look; the planner acts on state.
+
+### Remote observation
+
+1. Call `changes.getStartPageToken` **before** the first listing, so nothing slips between them.
+2. Build the tree with a flat `files.list` (pageSize 1000, narrow `fields`), not one query per folder. Hold nodes whose parent has not arrived yet.
+3. Poll `changes.list`. Apply a page and save its next token in one transaction.
+4. A folder move or trash can change many effective paths. Derive descendants from the tree; do not expect one change per child.
+5. Treat `removed` (deleted or access lost) as a remote deletion, subject to the safety gate.
+6. Reconcile with a full listing weekly and after errors. Never infer deletion from a partial or `incompleteSearch` result.
+7. Shared drives: keep one feed and token per drive (driveId, supportsAllDrives, includeItemsFromAllDrives) beside the user feed, and deduplicate by file ID. Quota grows with each feed: ten shared drives plus the user feed, all polled every 30 s, cost 2,200 units per user per minute. Poll quiet drives less often, and at once when the user opens them in the app.
+
+### Local observation
+
+- Watcher events only mark paths dirty. On overflow, a gap, a changed root or an unusable resume token, rescan. macOS uses FSEvents with file-level flags and a persisted event ID; a platform with no resume token rescans at every start.
+- Compare local file ID, size and mtime at the volume's precision; hash only when they differ.
+- Editors that save by rename create a new file ID. Same path + old file ID gone = new content of the **same Drive file**, which preserves sharing links.
+- Upload after a file has been quiet for a few seconds. Snapshot it (a copy-on-write clone where the volume supports it, otherwise a copy that is discarded if the source changed meanwhile), then hash and upload the snapshot.
+- Echo suppression: before a rename or swap, journal the expected path, file ID, mtime and size. An event whose observed state matches all of them is the agent's own write; anything else, including a later save to the same path, is processed normally. Match own uploads in the changes feed by file ID and revision the same way.
+
+### Conflict rules
+
+| Local | Remote | Result |
+| --- | --- | --- |
+| Edit | Edit, different hash | Remote keeps the name; local becomes `name (conflicted copy, device, date).ext` and uploads as a new file |
+| Same hash | Same hash | Record as synced, transfer nothing |
+| Delete | Edit | Edit wins: download again |
+| Edit | Delete | Edit wins: upload as a new file, tell the user |
+| Move / rename | Different move / rename | Remote wins; local item follows |
+| Move | Edit | Apply both |
+| New file | New file, same name key | Keep both, disambiguate locally |
+
+Drive v3 exposes no ETag for a conditional overwrite ([one client falls back to v2 for it](https://github.com/openclaw/gogcli/pull/929)). So re-read metadata just before an update, then check the revision list afterwards. If an unknown revision landed between your base and your upload, download it as a conflicted copy.
+
+Order operations by dependency: create parents first, apply moves, then transfers, then deletes bottom-up. Break rename cycles through a temporary name.
+
+**Reviewing conflicts.** Each conflict is saved until resolved. Edit-versus-delete entries record that the edit won and offer to delete the file again, through the safety gate. The app lists them. For two competing versions it offers **Open both**, **Keep both**, **Keep remote** or **Keep local**. Keeping local uploads it as a new revision of the original file. The version not kept goes to the holding area, and its Drive copy to Drive trash through the safety gate. Each resolution is a journaled operation that stops if either version has changed since it was shown.
+
+### Selective sync rules
+
+- A folder tree with checkboxes, showing sizes computed from cached metadata. A child inherits its parent unless it has its own rule.
+- New top-level folders: user setting (default off above a size threshold). New subfolders inherit.
+- **Unchecking:** require every local descendant to be clean and uploaded. Commit the exclusion to the database first, move the folder to the app's holding area, verify it again, then purge. Dirty or ignored files are kept and reported. This path can never emit a remote delete.
+- **Keep local copies, stop syncing:** a second choice when unchecking; removal stays the default. Commit a detached rule first and leave the files in place. Nothing is uploaded, downloaded or deleted in either direction, and the rule follows the folder's file ID if it is renamed or moved inside the sync root. The conflict rename below does not apply to it. Moving a synced item into it stops syncing that item and keeps the Drive copy, with a notice. Moving an item out into a synced folder uploads it as a new file. Badge the folder as not syncing, and mark it with an item tag (an extended attribute on macOS) so a database rebuild does not upload it.
+- **Re-checking a detached folder:** merge by relative path and hash, with no deletes. Identical files are adopted, differences become conflicts with the remote version keeping the name, and files found on one side are copied to the other. Preview the uploads first, since some may have been deleted on Drive on purpose.
+- **Checking:** verify free disk space, then queue downloads.
+- A local folder created where an excluded one lives is renamed `name (selective sync conflict)` before upload. A brand-new local top-level folder or file that does not collide with any excluded remote item is automatically granted an `Include` rule upon upload when the sync root itself is excluded, so locally created items sync normally.
+- Moving a synced item into an excluded folder on the web removes only the local copy. Moving the sync root's content out locally counts as deletion and goes through the gate.
+- **Never trash a remote folder that holds excluded or detached descendants.** The user never saw them. Trash only the synced children and keep the folder.
+
+## API rate limits
+
+With a Cloud project per user, only that user's accounts and instances share it, so the per-user limit is normally the one that binds. Figures are from the [Drive quota page](https://developers.google.com/workspace/drive/api/guides/quotas), updated 2026-11-27.
+
+| Limit | Value |
+| --- | --- |
+| Per project per minute | 1,000,000 units |
+| Per user per project per minute | 325,000 units |
+| Egress per project per day | 1 TiB, announced but not yet enforced |
+| Upload and copy per Workspace user per day | 750 GB |
+
+| Call | Units | Theoretical maximum per user per minute |
+| --- | --- | --- |
+| files.get (metadata) | 5 | 65,000 |
+| create, update, trash | 50 | 6,500 |
+| files.list, changes.list, changes.watch | 100 | 3,250 |
+| download, export | 200 | 1,625 |
+
+What this means (derived from the table):
+
+- Polling one feed every 30 s costs 200 units per user per minute, well under 0.1% of the per-user limit. A client shared by many users would be different: about 5,000 idle users would fill one project.
+- A first sync of 100,000 files needs 20 million download units: at least 62 minutes for one user (about 88 at the 70% budget below), longer when others share the project.
+- Listing 500,000 items at 1,000 per page is only about 50,000 units.
+
+Per-user projects start on the free Standard Tier, which needs no billing account. New [usage tiers](https://developers.google.com/workspace/guides/quota-usage-tiers) matter too. Since November 24, 2026, quota increases require the Scaled Tier or an internal-use exception. From April 1, 2027, unenrolled projects are held to Standard limits and throttled; Scaled Tier projects pay per request above daily allowances.
+
+### Quota governor
+
+Every request passes through one component.
+
+- Token buckets in quota units, per user, set to about 70% of the limit.
+- Priority lanes: change polling > user-initiated > metadata writes > small files > bulk transfers.
+- Adaptive concurrency: add slowly on success, halve on throttling. Start at 4–8 transfers.
+- Pace writes to a few per second, serialized within a folder. This is a tunable precaution, not a limit on the current quota page.
+- Retry 429, 5xx and rate-limit 403s with `min(2^n s + jitter, 64 s)`. Read the 403 `reason`: permission, storage-full and similar errors are not retryable. Honor `Retry-After` if present.
+- Adaptive polling: about 10–30 s while active, minutes when idle, on battery or asleep; poll at once on wake or when the app is opened. Add server-driven jitter so clients do not synchronize.
+- Push (`changes.watch`) needs a public HTTPS webhook and channel renewal. Skip it in v1; add a relay that carries only "something changed" pings if polling cost demands it.
+- Instances of one user that share a project cannot see each other's request counts. Give each profile a configurable share of the budget and let backoff absorb the rest.
+
+### Bandwidth controls
+
+- Separate upload and download speed limits: unlimited, fixed or automatic. They throttle transfer streams, independently of quota units.
+- A pause button, plus optional pausing on metered or low-data networks, as reported by the host layer (on macOS by `NWPathMonitor`).
+- Speed limits exempt change polling and metadata calls. Pause stops file transfers but keeps staging files and upload sessions for resuming.
+
+## Google Docs and other Workspace files
+
+Yes, handle them as URL pointers: write a tiny JSON stub per document and never sync its contents back. These files have no downloadable bytes or content checksum.
+
+```json
+{ "doc_id": "1AbC…", "url": "https://docs.google.com/document/d/1AbC…/edit",
+  "resource_key": "", "email": "user@example.com" }
+```
+
+| Drive type (`application/vnd.google-apps.*`) | Local item |
+| --- | --- |
+| document, spreadsheet, presentation | `.gdoc`, `.gsheet`, `.gslides` |
+| drawing, form, site, map, other native types | `.gdraw`, `.gform`, `.gsite`, `.gmap`, `.glink` |
+| shortcut | `.gshortcut` stub pointing at `targetId`; never follow it, which avoids cycles and double sync |
+| folder | Real directory |
+
+The app registers these extensions and opens the URL in the default browser, with the account hint. If Google's Drive app may coexist, use your own extensions or offer the platform's plain link file (`.webloc` on macOS, .url on Windows, .desktop on Linux), which opens without this app. Validate that the host is a Google domain before opening.
+
+| Local action on a stub | Sync behavior |
+| --- | --- |
+| Rename or move | Rename or move the Drive file |
+| Delete | Trash it, with confirmation: the stub is tiny but the document is not |
+| Edit the JSON | Restore the stub; upload nothing |
+| Copy or duplicate | Offer `files.copy`, tagged with an operation ID (see Idempotent uploads); otherwise leave it local and flag it |
+| Drag out of the sync root | Counts as delete; warn that the file outside is only a link |
+
+Identity comes from the database and the item tag, never from JSON a user can edit.
+
+### On-demand offline export
+
+A file-manager action, **Save offline copy** (DOCX, XLSX, PPTX or PDF), exports once to a destination the user picks, outside the sync root by default. A copy saved inside the root uploads as an ordinary new file and never updates the original. Nothing refreshes automatically, so each export spends 200 units only when asked. `files.export` [caps output at 10 MB](https://developers.google.com/drive/api/guides/manage-downloads?hl=pt); larger files may need `exportLinks` or the [long-running download method](https://developers.google.com/drive/api/guides/long-running-operations), which Vids requires. Report failures explicitly. Exports are not backups: comments, history and some features are lost.
+
+## Naming: duplicates, special characters, case
+
+Drive names are labels, not paths: siblings may share a name and names may contain `/`. Store both the Drive name and the assigned local name. A local disambiguation is **never** pushed back as a Drive rename.
+
+| Case | Local rule | Upload rule |
+| --- | --- | --- |
+| Duplicate siblings (file or folder) | Oldest by createdTime (then file ID) first gets the name; others get a short hash of their file ID, e.g. `Budget (a3f9).pdf`, lengthened if two match | Unchanged remotely |
+| `Report` vs `report` | Same collision on case-insensitive APFS: suffix | Unchanged |
+| Precomposed vs decomposed accents | Same collision after Unicode normalization: suffix | Preserve original bytes; new local names go up as NFC |
+| `/` in a Drive name | Write `:` on disk, which Finder displays as `/` | A local `:` maps to `/` |
+| Literal `:` in a Drive name | Substitute the look-alike `꞉` (U+A789) | Reverse only through the stored mapping |
+| NUL, control characters, `.`, `..`, empty | Replace with `_` | Unchanged |
+| Over 255 UTF-8 bytes | Truncate at a character boundary, add short ID hash, keep extension | Unchanged |
+| Stub names | Append extension, then resolve collisions | Strip the added extension on rename |
+| A real Notes.gdoc file beside a Google Doc named Notes | Only items recorded as stubs behave as stubs; whichever arrives second gets the ID suffix | The real file uploads its bytes and keeps .gdoc; only a stub has the extension stripped |
+| `.DS_Store`, `._*`, `Icon\r`, editor lock and temp files | Ignore | Never upload |
+| Symlinks | Do not follow | Skip and report |
+
+- **Name key:** derived from the volume's case and normalization rules (on default APFS, normalized to NFD and case-folded). Enforce uniqueness on (parent, name key) in SQLite, and still create files exclusively so the filesystem has the last word.
+- **Stability:** once assigned, a local name does not shift when a sibling disappears.
+- **User renames:** if the user edits a suffixed name, that new name is an intentional rename and goes to Drive.
+- Duplicate names view: the menu bar app lists every disambiguated item with its Drive name and local name, with a rename action.
+- **Bundles** (`.key`, `.pages` packages, `.app`): sync as folders but apply a package's changes as one group. This is macOS-only. Warn that Drive does not preserve all macOS metadata.
+- **Parents and limits:** model one parent per item. My Drive allows [100 folder levels and 500,000 items per folder](https://knowledge.workspace.google.com/admin/drive/storage-and-upload-limits-for-google-workspace) (root excepted); report violations per item.
+- **Shared with me:** items outside My Drive appear only through a shortcut or an explicitly added virtual root.
+
+## Atomic writes and crash recovery
+
+Every operation is journaled with its preconditions before it touches disk or Drive, and every step is safe to repeat.
+
+### Download and replace
+
+1. Journal the intent: fileId, revision, expected hash, expected current local state.
+2. Stream to a hidden staging directory on the **same volume**; resume with HTTP Range, pinned to the same revision. All steps below go through the platform filesystem interface.
+3. Verify size and SHA-256 (MD5 if that is all there is). Carry over local metadata from the file being replaced (extended attributes and Finder tags on macOS), then set mtime.
+4. Make the staged file durable (`F_FULLFSYNC` on macOS). Batch this for many small files, before the journal advances.
+5. New file: create without overwriting. Existing file: replace and keep the displaced version, using the platform's method (see the platform matrix).
+6. Inspect the displaced file. If its content is not the expected base, someone saved during the race: keep it as a conflicted copy. If only its tags or attributes changed, carry them over.
+7. Commit synced\_node and journal in one transaction. Keep the old version in the holding area for a grace period, since an app may still have it open and write to it.
+
+**File coordination (macOS).** Take upload snapshots inside an `NSFileCoordinator` coordinated read using `.withoutChanges`, so it does not force apps to save. Do replacements and renames inside a coordinated write, off the main thread, with a cancellation timeout. Coordination only reaches apps that take part, so snapshots, replacement that keeps the old version and the inspection afterwards remain the safeguards.
+
+Probe each root at setup and require local storage with exclusive create; version 1 on macOS also requires APFS and tests swap support. A developer has [reported `RENAME_SWAP` losing data on FSKit volumes](https://developer.apple.com/forums/thread/842736) in a macOS 27 beta. Rename durability across power loss is [a subtle area](https://developer.apple.com/forums/thread/849633), so recovery verifies the disk rather than trusting the journal.
+
+### Idempotent uploads
+
+- Create: get an ID from `files.generateIds` and journal it first. A retry of a successful create returns [409 instead of a duplicate](https://developers.google.com/drive/api/guides/manage-uploads); verify the checksum.
+- Large files: [resumable upload](https://developers.google.com/drive/api/guides/manage-uploads) in multiples of 256 KiB. Persist the session URI as a secret; it expires after a week. On restart, ask for the received range. If the session is gone, start a new one.
+- Copies: journal an operation ID and send it as appProperties.clientOpId on files.copy. After a lost reply, search for that value before retrying. If the search finds nothing, wait and search again before reissuing, and flag any extra copy instead of deleting it.
+- If the source changed mid-upload, the clone keeps this upload consistent; queue the newer version next.
+
+### Recovery on launch
+
+| Found state | Action |
+| --- | --- |
+| Journal planned, nothing staged | Re-check preconditions, re-plan |
+| Partial staging file | Resume if the revision still matches, else discard |
+| Staged and verified | Re-check the destination, then swap |
+| Swapped, not committed | Identify both files by hash; finish commit or preserve the unexpected one |
+| Remote write sent, no reply | `files.get` by ID (copies: search by operation ID); compare hash, parent, name |
+| Move or trash pending | Compare current state; apply only if preconditions still hold |
+| Database corrupt or missing | Rebuild by matching paths and hashes in **union mode**: no deletes either way; mismatches become conflicts |
+
+A replacement that stopped midway, possible on Windows, is resolved by examining the target, the backup and the staged file; nothing is removed until each is identified. One lock per profile, periodic `PRAGMA quick_check`, and a database backup before each schema migration. After any unclean shutdown, rescan the tree before planning.
+
+## Mass-delete protection
+
+The safety gate sits between planner and executor, covers both directions, and cannot be bypassed by any code path.
+
+### 1. Preconditions before any delete is believed
+
+- Sync root exists with the same volume ID, folder ID and marker file, and the marker names this instance and account. If not, pause and ask the user to locate it.
+- The latest scan or listing completed with no permission or I/O errors.
+- The signed-in account matches the database.
+- No rebuild or first-time merge is in progress.
+
+### 2. Classify before counting
+
+- Hold local disappearances 30–60 s and match them by file ID, then hash, so moves are not delete + create.
+- Selective sync removals are a separate operation type and never reach Drive.
+- Count every descendant. Trashing one folder is one API call but may remove 40,000 files.
+
+### 3. Thresholds (starting values, tune in beta)
+
+| Trigger | Response |
+| --- | --- |
+| More than 100 items, more than 5 GB, or more than 10% of synced items (minimum 20), in a rolling 10 minutes | Pause deletes in that direction and ask |
+| A top-level folder disappears | Ask |
+| More than 500 items or 25% in 24 hours | Ask, catching slow drips |
+| Burst of rewrites with new extensions or random-looking content (default: ≥20 extension changes in a cycle) | Pause uploads (`upload_ransomware_guard`); possible ransomware |
+| Account loses access to a shared drive or folder | Quarantine local copies and explain |
+
+The dialog offers **Restore files**, **Delete as shown** and **Review list**, with counts, sample paths and the origin (this computer or Drive). Approval covers that exact set only. Non-destructive work keeps syncing. An unanswered prompt stays paused.
+
+### 4. Reversibility
+
+- Remote: only `trashed=true`. The client contains no call to `files.delete` or `emptyTrash`. Drive [purges trash after 30 days](https://developers.google.com/workspace/drive/api/guides/delete).
+- Only an owner can trash a My Drive file. Otherwise restore it locally and explain, or offer to remove it from view.
+- Pull changes immediately before trashing a folder, so newly added remote files are not swept up.
+- Local: remote-initiated removals move to the app's holding area for 30 days, with a Restore view and an explicit confirmation-gated **Delete permanently** action (which still mints a `PurgePermit` through `SafetyGate` and logs to `audit_log`). Never unlink directly. Never purge automatically while a pause or pending safety hold is active.
+- Rejecting / restoring a `LocalToRemote` safety hold cancels the Drive trash and re-downloads the missing local files/folders from Google Drive.
+- Keep an append-only audit log of every destructive operation and its cause.
+
+## Accounts, instances and open source
+
+The unit of isolation is a **profile**: one OS user, one Google account, one sync root, one database, one lock, one secret-store namespace and one agent. Your several accounts are several profiles, not one process juggling accounts, so a failure, pause or safety-gate hold in one cannot touch another. A single user running several instances of the app is the same thing. The command-line shell lists and controls profiles, and the app shows them side by side.
+
+Two profiles may never share a sync root or be nested. Setup checks the marker file and refuses an overlap, because two agents writing one folder would defeat the single-writer rule.
+
+For open source, the constraint is Google's, not technical. Google's [API terms](https://developers.google.com/terms/2020) say developer credentials may not be embedded in open source projects, and for an installed app [the client secret is not treated as a secret](https://developers.google.com/identity/protocols/oauth2). Therefore the open-source repository commits **no client ID or secret**:
+- **Distributed / personal builds** inject an app-owned Desktop OAuth Client ID (and client secret, if required) at build time via `GDROX_OAUTH_CLIENT_ID` / `GDROX_OAUTH_CLIENT_SECRET`, enabling one-click browser OAuth without the end user ever visiting Google Cloud Console (matching [Gdrox user stories.md](Gdrox%20user%20stories.md) and [docs/oauth-setup.md](../docs/oauth-setup.md)).
+- **Self-builders from source** may supply their own Cloud project Desktop OAuth Client ID via runtime env vars or `--client-id` CLI flags. Quota is then the user's own on the free Standard Tier, and Google's [verification help](https://support.google.com/cloud/answer/13464323) allows an app used only by its owner (or a small testing group up to 100 users) to run without public verification.
+
+Two traps to document in setup: refresh tokens for an external app left in Testing status [expire after 7 days](https://developers.google.com/identity/protocols/oauth2), so move the app out of Testing (or use an Internal Workspace app); and Workspace accounts may have an admin policy that blocks unverified apps, which only that admin can lift. A hosted multi-tenant relay/service that stores user data is out of scope.
+
+## Auth, testing, build plan and open risks
+
+Sign-in uses build-time injected OAuth client credentials for distributed builds, or the user's own OAuth client via env vars / CLI flags when building from source (see Accounts, instances and open source).
+
+- Sync needs the full `drive` scope; `drive.file` covers only files the app created or the user picked. `drive` is restricted and needs [restricted-scope verification](https://developers.google.com/identity/protocols/oauth2/production-readiness/restricted-scope-verification). That matters if you ever ship one shared client. An annual security assessment also applies when restricted data passes through or is stored on your servers.
+- [Desktop OAuth flow](https://developers.google.com/accounts/docs/OAuth2InstalledApp): system browser, PKCE, loopback redirect. Refresh tokens go in the OS secret store, under the profile's own namespace. On `invalid_grant`, pause; never treat it as an empty Drive.
+- Redact tokens, session URIs and file names from diagnostics by default.
+
+### Testing
+
+- Deterministic simulator with a fake Drive and fake filesystem: random concurrent edits, reordering, throttling, partial listings. Assert the three invariants and eventual convergence.
+- `kill -9` and power-loss injection between every journal state.
+- Real-filesystem suite for names, packages, editor save patterns, disk full, unmounted volumes, run on each supported platform and filesystem. The core builds and passes the simulator on all three platforms in CI from the first commit.
+
+### Mandatory failure scenarios
+
+Each scenario is a release blocker for the build step that introduces the behavior.
+
+| Scenario | Expected behavior |
+| --- | --- |
+| Crash during download | Resume or discard the staging file; destination untouched |
+| Crash after swap, before database commit | Identify both files by hash and finish or preserve |
+| Upload succeeds but the reply is lost | No duplicate file |
+| Disk fills during download | Existing file intact; pause and report |
+| API returns 429 or a rate-limit 403 | Back off with no busy loop |
+| OAuth access revoked | Pause; local data intact; no deletes |
+| Change token rejected | Rebuild the index with no inferred deletes |
+| Sync root disappears or volume unmounts | Pause; no remote deletes |
+| 5,000 files disappear locally | Safety gate holds every remote trash |
+| Large remote deletion | Safety gate holds every local removal |
+| Parent with excluded or detached subfolders deleted locally | Those remote folders survive |
+| Folder unchecked or detached, including a crash midway | No remote delete |
+| Shared access revoked | Quarantine local copies and explain |
+| File changes during upload | Upload the clone, then queue the newer version |
+| Remote file deleted during upload | Preserve the edit and record a conflict |
+| App saves during a download swap | Both versions preserved |
+| Case-only rename | Same file ID |
+| Duplicate or normalization-colliding names | Both files exist; no overwrite |
+
+### Build order & current status
+
+1. **[Done]** Portable core, platform interfaces, simulator and command-line shell, and read-only macOS mirror: multiple accounts and profiles, metadata, naming, stubs (with `file_id` xattr tags, UTI document registration, and IPC-backed browser opening with `authuser` & `resourcekey` hints), atomic downloads, macOS `NSFileCoordinator` (`.withoutChanges` read, coordinated write/move with cancellation timeout), `NWPathMonitor` + IOKit battery sensing & adaptive polling, quota governor (priority-lane reserves, live adaptive concurrency, write pacing), live bandwidth limits & pause-on-metered, echo suppression, corrupt-DB union rebuild, and dry-run approval gate.
+2. **[Done — core, CLI, SwiftUI, `SMAppService` & `.app` bundle script; Xcode `.appex` Finder Sync signing target pending]** Selective sync (recursive folder tree with Include/Exclude/Detach/Inherit buttons in SwiftUI & CLI), bidirectional Safety Gate (including stub-deletion confirmation, ransomware extension-burst guard, shared-access revocation quarantine, and full-list review UI), 30-day Holding area (Restore + confirmation-gated permanent delete), macOS `.pages`/`.key`/`.numbers`/`.rtfd`/`.bundle` package sync, Duplicate Names view with inline Mac+Drive rename, filterable 45-day PST Journal, live Settings/Bandwidth panel, guided Add-Account onboarding sheet, and Finder Sync controller + IPC endpoints for badges, Open in Drive, Copy Link, and Save Offline Copy.
+3. **[Done]** Uploads (pre-generated IDs, resumable upload sessions persisted in Keychain, chunk retries with offset re-query), moves/renames (including case-only and cycle-breaking), conflicts and resolution UI/CLI (`Open both`, `Keep both`, `Keep remote`, `Keep local`, `Delete again`, journaled with stale-modification guard and Safety-Gated Drive trash), and live upload/download speed limits.
+4. **[Done]** Remote trash propagation (`trashed=true` only, 30 s local disappearance grace period, pre-trash change pull, excluded/detached parent preservation, bidirectional Safety Gate approval & Drive restore).
+5. **[Done]** Shared drives (per-drive `FeedId::SharedDrive` feeds & cursors, `drives.list` discovery defaulting to excluded, `supportsAllDrives=true` across API ops, quiet-drive adaptive polling with on-demand immediate poll, `shared_access_revoked` quarantine on access loss, CLI `gdrox drives` & SwiftUI controls), Hardened Runtime Developer ID / notarization `.app` + `.appex` packaging ([build-macos-app.sh](../scripts/build-macos-app.sh)), and signed/SHA-256 HTTPS release manifest auto-update verification (`gdrox update check` & SwiftUI Settings).
+6. **[Not started]** Later: Linux, command-line first, then Windows. Each port ships read-only first and repeats the steps above.
+
+### Open risks
+
+- [x] Verify live behavior: change events for descendants of moved or trashed folders, idempotent `files.generateIds` `409 Conflict`, revision list & checksums, and HTTP `206` Range downloads on `revisions.get?alt=media` (verified Dec 2, 2026 in [drive-api-verified.md](drive-api-verified.md)).
+- [x] Confirm the sign-in setup with a real personal account (`egiraudy@gmail.com`); Workspace admin restriction check remains applicable per Workspace tenant.
+- [ ] Portability: Windows replacement is not a single atomic swap, Linux guarantees depend on the filesystem, and interfaces designed against one platform tend to leak its assumptions. Build a small Linux implementation of the filesystem interface early, as a test of the design.
+- [ ] Out of scope for v1: LAN sync, block-level deltas (Drive re-uploads whole files), online-only placeholders, syncing file tags or OS permissions to Drive (local tags and attributes survive replacement).
+
+Facts were originally checked Nov 29, 2026; implementation status and Phase 0 verification were updated Dec 3, 2026. Numbers such as thresholds, polling intervals and concurrency are proposed defaults.

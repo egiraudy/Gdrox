@@ -1,0 +1,173 @@
+import AppKit
+import FinderSync
+import Foundation
+import GdroxIPC
+
+/// Sandboxed macOS Finder Sync extension (`FIFinderSync`).
+///
+/// Communicates exclusively with per-profile `gdrox-agent` processes over the single
+/// short-path App Group Unix socket, never blocking Finder's main thread.
+public final class GdroxFinderSyncController: FIFinderSync {
+    private let ipcQueue = DispatchQueue(label: "com.gdrox.findersync.ipc", qos: .utility)
+    private var rootToProfile: [URL: String] = [:]
+
+    public override init() {
+        super.init()
+        configureBadges()
+        refreshMonitoredRoots()
+    }
+
+    private func configureBadges() {
+        let ctrl = FIFinderSyncController.default()
+        if let syncedImg = NSImage(systemSymbolName: "checkmark.circle.fill", accessibilityDescription: "Synced") {
+            ctrl.setBadgeImage(syncedImg, label: "Synced", forBadgeIdentifier: BadgeState.synced.rawValue)
+        }
+        if let syncingImg = NSImage(systemSymbolName: "arrow.triangle.2.circlepath.circle", accessibilityDescription: "Syncing") {
+            ctrl.setBadgeImage(syncingImg, label: "Syncing", forBadgeIdentifier: BadgeState.syncing.rawValue)
+        }
+        if let detachedImg = NSImage(systemSymbolName: "link.badge.plus", accessibilityDescription: "Not Syncing (Detached)") {
+            ctrl.setBadgeImage(detachedImg, label: "Not Syncing", forBadgeIdentifier: BadgeState.detached.rawValue)
+        }
+        if let conflictImg = NSImage(systemSymbolName: "exclamationmark.triangle.fill", accessibilityDescription: "Conflict") {
+            ctrl.setBadgeImage(conflictImg, label: "Conflict", forBadgeIdentifier: BadgeState.conflict.rawValue)
+        }
+        if let pausedImg = NSImage(systemSymbolName: "pause.circle.fill", accessibilityDescription: "Paused") {
+            ctrl.setBadgeImage(pausedImg, label: "Paused", forBadgeIdentifier: BadgeState.paused.rawValue)
+        }
+    }
+
+    public func refreshMonitoredRoots() {
+        let profiles = GdroxIPCClient.discoverProfiles()
+        var urls: Set<URL> = []
+        var mapping: [URL: String] = [:]
+        for p in profiles {
+            if let root = p.sync_root {
+                let url = URL(fileURLWithPath: root).standardizedFileURL
+                urls.insert(url)
+                mapping[url] = p.profile_id
+            }
+        }
+        self.rootToProfile = mapping
+        FIFinderSyncController.default().directoryURLs = urls
+    }
+
+    private func resolveProfileAndRelPath(for url: URL) -> (String, String)? {
+        let std = url.standardizedFileURL.path
+        for (rootURL, profileID) in rootToProfile {
+            let rootPath = rootURL.path
+            if std.hasPrefix(rootPath + "/") {
+                let rel = String(std.dropFirst(rootPath.count + 1))
+                return (profileID, rel)
+            }
+        }
+        return nil
+    }
+
+    public override func requestBadgeIdentifier(for url: URL) {
+        guard let (profileID, relPath) = resolveProfileAndRelPath(for: url) else {
+            return
+        }
+        ipcQueue.async {
+            let client = GdroxIPCClient(profileID: profileID)
+            let state = (try? client.badgeStatus(relPath: relPath)) ?? .unknown
+            let badgeID = state == .unknown ? "" : state.rawValue
+            DispatchQueue.main.async {
+                FIFinderSyncController.default().setBadgeIdentifier(badgeID, for: url)
+            }
+        }
+    }
+
+    public override func menu(for menuKind: FIMenuKind) -> NSMenu? {
+        guard menuKind == .contextualMenuForItems || menuKind == .contextualMenuForContainer else {
+            return nil
+        }
+        let menu = NSMenu(title: "Gdrox")
+        menu.addItem(
+            withTitle: "Open in Google Drive",
+            action: #selector(openInDrive(_:)),
+            keyEquivalent: ""
+        )
+        menu.addItem(
+            withTitle: "Copy Google Drive Link",
+            action: #selector(copyDriveLink(_:)),
+            keyEquivalent: ""
+        )
+
+        let exportItem = NSMenuItem(title: "Save Offline Copy", action: nil, keyEquivalent: "")
+        let sub = NSMenu(title: "Save Offline Copy")
+        for (title, format) in [("PDF (.pdf)", "pdf"), ("Word (.docx)", "docx"), ("Excel (.xlsx)", "xlsx"), ("PowerPoint (.pptx)", "pptx")] {
+            let item = NSMenuItem(title: title, action: #selector(saveOfflineCopy(_:)), keyEquivalent: "")
+            item.representedObject = format
+            sub.addItem(item)
+        }
+        exportItem.submenu = sub
+        menu.addItem(exportItem)
+        return menu
+    }
+
+    @objc private func openInDrive(_ sender: AnyObject?) {
+        guard let target = FIFinderSyncController.default().selectedItemURLs()?.first,
+              let (profileID, relPath) = resolveProfileAndRelPath(for: target)
+        else { return }
+
+        ipcQueue.async {
+            let client = GdroxIPCClient(profileID: profileID)
+            guard let url = try? client.driveLink(relPath: relPath) else { return }
+            DispatchQueue.main.async {
+                NSWorkspace.shared.open(url)
+            }
+        }
+    }
+
+    @objc private func copyDriveLink(_ sender: AnyObject?) {
+        guard let target = FIFinderSyncController.default().selectedItemURLs()?.first,
+              let (profileID, relPath) = resolveProfileAndRelPath(for: target)
+        else { return }
+
+        ipcQueue.async {
+            let client = GdroxIPCClient(profileID: profileID)
+            guard let url = try? client.driveLink(relPath: relPath) else { return }
+            DispatchQueue.main.async {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(url.absoluteString, forType: .string)
+            }
+        }
+    }
+
+    @MainActor
+    @objc private func saveOfflineCopy(_ sender: NSMenuItem) {
+        guard let format = sender.representedObject as? String,
+              let target = FIFinderSyncController.default().selectedItemURLs()?.first,
+              let (profileID, relPath) = resolveProfileAndRelPath(for: target)
+        else { return }
+
+        let queue = self.ipcQueue
+        let panel = NSSavePanel()
+        let baseName = target.deletingPathExtension().lastPathComponent
+        panel.nameFieldStringValue = "\(baseName).\(format)"
+        panel.directoryURL = FileManager.default.urls(for: .desktopDirectory, in: .userDomainMask).first
+        panel.begin { response in
+            guard response == .OK, let destURL = panel.url else { return }
+            let destPath = destURL.path
+            queue.async {
+                let client = GdroxIPCClient(profileID: profileID)
+                do {
+                    _ = try client.exportOfflineCopy(
+                        relPath: relPath,
+                        format: format,
+                        destPath: destPath
+                    )
+                } catch {
+                    let errMsg = error.localizedDescription
+                    DispatchQueue.main.async {
+                        let alert = NSAlert()
+                        alert.alertStyle = .warning
+                        alert.messageText = "Save Offline Copy Failed"
+                        alert.informativeText = errMsg
+                        alert.runModal()
+                    }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,1059 @@
+//! Real macOS APFS implementation of [`gdrox_core::LocalFs`].
+//!
+//! Enforces same-volume staging and holding, `renameatx_np` (`RENAME_EXCL` & `RENAME_SWAP`),
+//! APFS `clonefile` snapshots, `F_FULLFSYNC` durability, `lstat`-only symlink safety,
+//! xattr/Finder-tag preservation, and inode-preserving case-only renames.
+
+use std::ffi::{CStr, CString, OsStr};
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
+use std::os::unix::io::AsRawFd;
+use std::path::{Path, PathBuf};
+
+use gdrox_core::{
+    Depth, DualHasher, DurableItem, Entry, EntryKind, Fingerprint, FsError, Held, Installed,
+    ItemTag, LocalFileId, LocalFs, OpId, PurgePermit, RelPath, Replaced, RootInfo, Scan, Snapshot,
+    Staged, VolumeId, VolumeRules,
+};
+
+#[cfg(target_os = "macos")]
+const RENAME_SWAP: libc::c_uint = 0x0000_0002;
+#[cfg(target_os = "macos")]
+const RENAME_EXCL: libc::c_uint = 0x0000_0004;
+
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    fn renameatx_np(
+        fromfd: libc::c_int,
+        from: *const libc::c_char,
+        tofd: libc::c_int,
+        to: *const libc::c_char,
+        flags: libc::c_uint,
+    ) -> libc::c_int;
+
+    fn clonefile(src: *const libc::c_char, dst: *const libc::c_char, flags: u32) -> libc::c_int;
+}
+
+#[derive(Debug, Clone)]
+pub struct CachedFileHash {
+    pub size: u64,
+    pub mtime_nanos: i128,
+    pub sha256: Option<String>,
+    pub md5: Option<String>,
+}
+
+pub struct MacOsLocalFs {
+    root: PathBuf,
+    staging_dir: PathBuf,
+    holding_dir: PathBuf,
+}
+
+impl MacOsLocalFs {
+    /// Creates a `MacOsLocalFs` rooted at `root`, verifying that `staging_dir` and `holding_dir`
+    /// reside on the exact same volume (`st_dev`) so swaps and holds are always atomic.
+    pub fn new(root: PathBuf, staging_dir: PathBuf, holding_dir: PathBuf) -> Result<Self, FsError> {
+        fs::create_dir_all(&root).map_err(map_io_err)?;
+        fs::create_dir_all(&staging_dir).map_err(map_io_err)?;
+        fs::create_dir_all(&holding_dir).map_err(map_io_err)?;
+
+        let root_dev = fs::symlink_metadata(&root).map_err(map_io_err)?.dev();
+        let staging_dev = fs::symlink_metadata(&staging_dir)
+            .map_err(map_io_err)?
+            .dev();
+        let holding_dev = fs::symlink_metadata(&holding_dir)
+            .map_err(map_io_err)?
+            .dev();
+
+        if root_dev != staging_dev || root_dev != holding_dev {
+            return Err(FsError::Unsupported(
+                "staging and holding directories must live on the same volume as the sync root"
+                    .into(),
+            ));
+        }
+
+        Ok(Self {
+            root,
+            staging_dir,
+            holding_dir,
+        })
+    }
+
+    /// Convenience constructor placing staging & holding inside `<root>/.gdrox-internal/`.
+    pub fn with_internal_dirs(root: PathBuf) -> Result<Self, FsError> {
+        let internal = root.join(".gdrox-internal");
+        Self::new(root, internal.join("staging"), internal.join("holding"))
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Writes or validates `.gdrox-marker` inside the sync root and checks ancestor directories
+    /// so two profiles can never share or nest sync roots.
+    pub fn claim_or_verify_marker(
+        &self,
+        profile_id: &gdrox_core::ProfileId,
+        account_id: &gdrox_core::AccountId,
+    ) -> Result<(), FsError> {
+        let expected = format!(
+            "profile={}\naccount={}\n",
+            profile_id.as_str(),
+            account_id.0
+        );
+
+        // Refuse if any ancestor directory already contains a Gdrox marker (nested roots).
+        if let Ok(canon) = fs::canonicalize(&self.root) {
+            let mut cur = canon.parent();
+            while let Some(dir) = cur {
+                if dir.join(".gdrox-marker").exists() {
+                    return Err(FsError::Unsupported(format!(
+                        "sync root cannot be nested inside another Gdrox root ({})",
+                        dir.display()
+                    )));
+                }
+                cur = dir.parent();
+            }
+        }
+
+        let marker = self.root.join(".gdrox-marker");
+        if marker.exists() {
+            let existing = fs::read_to_string(&marker).map_err(map_io_err)?;
+            if existing != expected {
+                return Err(FsError::Unsupported(
+                    "sync root already belongs to a different Gdrox profile or account".into(),
+                ));
+            }
+        } else {
+            fs::write(&marker, &expected).map_err(map_io_err)?;
+        }
+        Ok(())
+    }
+
+    /// Scans the sync root and produces [`gdrox_core::db::LocalNodeRow`] entries, reusing cached
+    /// hashes whenever `(local_file_id, size, mtime_nanos)` matches (hashing ONLY new or changed
+    /// files, per the architecture spec). Returns `(rows, complete, hashed_count, cached_count)`.
+    pub fn scan_local_rows_cached(
+        &self,
+        account_id: &gdrox_core::AccountId,
+        volume_id: &VolumeId,
+        rules: &VolumeRules,
+        scan_gen: i64,
+        cached_hashes: &std::collections::HashMap<LocalFileId, CachedFileHash>,
+    ) -> Result<(Vec<gdrox_core::db::LocalNodeRow>, bool, usize, usize), FsError> {
+        let scan = self.scan(&RelPath::root(), Depth::Infinite)?;
+        let mut rows = Vec::with_capacity(scan.entries.len());
+        let mut hashed_count = 0usize;
+        let mut cached_count = 0usize;
+
+        for entry in scan.entries {
+            let disk_name = entry
+                .rel_path
+                .segments()
+                .last()
+                .cloned()
+                .unwrap_or_default();
+            let key = gdrox_core::name_key(&disk_name, rules);
+            let (sha256, md5) = if entry.kind == EntryKind::File {
+                if let Some(c) = cached_hashes.get(&entry.fingerprint.local_file_id)
+                    && c.size == entry.fingerprint.size
+                    && c.mtime_nanos == entry.fingerprint.mtime_nanos
+                    && (c.sha256.is_some() || c.md5.is_some())
+                {
+                    cached_count += 1;
+                    (c.sha256.clone(), c.md5.clone())
+                } else {
+                    hashed_count += 1;
+                    let abs = self.resolve(&entry.rel_path)?;
+                    match hash_file_dual(&abs) {
+                        Ok((_, s, m)) => (Some(s), Some(m)),
+                        Err(_) => (None, None),
+                    }
+                }
+            } else {
+                (None, None)
+            };
+            rows.push(gdrox_core::db::LocalNodeRow {
+                account_id: account_id.clone(),
+                local_file_id: entry.fingerprint.local_file_id,
+                volume_id: volume_id.clone(),
+                parent_local_id: None,
+                rel_path: entry.rel_path,
+                disk_name,
+                name_key: key,
+                kind: entry.kind,
+                size: entry.fingerprint.size,
+                mtime_nanos: entry.fingerprint.mtime_nanos,
+                sha256,
+                md5,
+                item_tag: entry
+                    .item_tag
+                    .map(|t| format!("{}={}", t.key, String::from_utf8_lossy(&t.value))),
+                last_scan_gen: scan_gen,
+                disappeared_at: None,
+            });
+        }
+        Ok((rows, scan.complete, hashed_count, cached_count))
+    }
+
+    fn resolve(&self, rel: &RelPath) -> Result<PathBuf, FsError> {
+        let mut p = self.root.clone();
+        for seg in rel.segments() {
+            if seg.is_empty() || seg == "." || seg == ".." || seg.contains('/') {
+                return Err(FsError::Io(format!("invalid path segment '{seg}'")));
+            }
+            p.push(seg);
+        }
+        Ok(p)
+    }
+
+    fn scan_recursive(
+        &self,
+        abs_dir: &Path,
+        rel_dir: &RelPath,
+        depth: Depth,
+        entries: &mut Vec<Entry>,
+        complete: &mut bool,
+    ) {
+        let read_dir = match fs::read_dir(abs_dir) {
+            Ok(rd) => rd,
+            Err(_) => {
+                *complete = false;
+                return;
+            }
+        };
+
+        for item in read_dir {
+            let entry = match item {
+                Ok(e) => e,
+                Err(_) => {
+                    *complete = false;
+                    continue;
+                }
+            };
+            let name_os = entry.file_name();
+            let Some(name_str) = name_os.to_str() else {
+                *complete = false;
+                continue;
+            };
+            // Always skip Gdrox internal state directory & root marker.
+            if name_str == ".gdrox-internal" || name_str == ".gdrox-marker" {
+                continue;
+            }
+
+            let abs_path = entry.path();
+            let rel_path = rel_dir.join(name_str);
+            let meta = match fs::symlink_metadata(&abs_path) {
+                Ok(m) => m,
+                Err(_) => {
+                    *complete = false;
+                    continue;
+                }
+            };
+
+            let kind = classify_metadata(&abs_path, &meta);
+            let fp = metadata_to_fingerprint(&meta);
+            entries.push(Entry {
+                rel_path: rel_path.clone(),
+                kind,
+                fingerprint: fp,
+                item_tag: read_detached_tag(&abs_path),
+            });
+
+            if depth == Depth::Infinite && matches!(kind, EntryKind::Directory | EntryKind::Package)
+            {
+                self.scan_recursive(&abs_path, &rel_path, depth, entries, complete);
+            }
+        }
+    }
+}
+
+impl LocalFs for MacOsLocalFs {
+    fn probe(&self, root: &Path) -> Result<RootInfo, FsError> {
+        let meta = fs::symlink_metadata(root).map_err(map_io_err)?;
+        if !meta.is_dir() {
+            return Err(FsError::Unsupported("sync root is not a directory".into()));
+        }
+
+        let (fs_type, volume_id, is_local) = probe_volume_statfs(root)?;
+        if !is_local {
+            return Err(FsError::Unsupported(format!(
+                "sync root must be on local storage (detected non-local filesystem '{fs_type}')"
+            )));
+        }
+        if fs_type != "apfs" {
+            return Err(FsError::Unsupported(format!(
+                "macOS v1 requires APFS; detected '{fs_type}'"
+            )));
+        }
+
+        // Empirically verify RENAME_EXCL and RENAME_SWAP on this volume (protects against FSKit bugs).
+        let (supports_excl, supports_swap) = verify_rename_capabilities(&self.staging_dir)?;
+        if !supports_excl || !supports_swap {
+            return Err(FsError::Unsupported(format!(
+                "volume lacks required atomic rename guarantees (excl={supports_excl}, swap={supports_swap})"
+            )));
+        }
+
+        Ok(RootInfo {
+            volume_id,
+            root_file_id: LocalFileId(meta.ino().to_le_bytes().to_vec()),
+            volume_rules: VolumeRules::macos_apfs_default(),
+            supports_atomic_swap: supports_swap,
+            supports_exclusive_create: supports_excl,
+            supports_cow_clone: true,
+            fs_type,
+        })
+    }
+
+    fn scan(&self, dir: &RelPath, depth: Depth) -> Result<Scan, FsError> {
+        let abs = self.resolve(dir)?;
+        let mut entries = Vec::new();
+        let mut complete = true;
+        self.scan_recursive(&abs, dir, depth, &mut entries, &mut complete);
+        Ok(Scan { entries, complete })
+    }
+
+    fn stat(&self, path: &RelPath) -> Result<Option<Entry>, FsError> {
+        let abs = self.resolve(path)?;
+        match fs::symlink_metadata(&abs) {
+            Ok(meta) => Ok(Some(Entry {
+                rel_path: path.clone(),
+                kind: classify_metadata(&abs, &meta),
+                fingerprint: metadata_to_fingerprint(&meta),
+                item_tag: read_detached_tag(&abs),
+            })),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(map_io_err(e)),
+        }
+    }
+
+    fn open_staging(&self, op: OpId) -> Result<Staged, FsError> {
+        fs::create_dir_all(&self.staging_dir).map_err(map_io_err)?;
+        let path = self.staging_dir.join(format!("op-{}.stage", op.0));
+        OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(&path)
+            .map_err(map_io_err)?;
+        Ok(Staged { op, path })
+    }
+
+    fn write_staged(&self, staged: &Staged, offset: u64, data: &[u8]) -> Result<(), FsError> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .open(&staged.path)
+            .map_err(map_io_err)?;
+        file.seek(SeekFrom::Start(offset)).map_err(map_io_err)?;
+        file.write_all(data).map_err(map_io_err)?;
+        Ok(())
+    }
+
+    fn staged_len(&self, staged: &Staged) -> Result<u64, FsError> {
+        let meta = fs::symlink_metadata(&staged.path).map_err(map_io_err)?;
+        Ok(meta.len())
+    }
+
+    fn hash_staged(&self, staged: &Staged) -> Result<(u64, String, String), FsError> {
+        hash_file_dual(&staged.path)
+    }
+
+    fn hash_held(&self, held: &Held) -> Result<(u64, String, String), FsError> {
+        hash_file_dual(&held.path)
+    }
+
+    fn prepare_staged_metadata(
+        &self,
+        staged: &Staged,
+        copy_from: Option<&RelPath>,
+        mtime_nanos: Option<i128>,
+    ) -> Result<(), FsError> {
+        if let Some(src_rel) = copy_from {
+            let src_abs = self.resolve(src_rel)?;
+            if src_abs.exists() {
+                let _ = copy_xattrs(&src_abs, &staged.path);
+            }
+        }
+        if let Some(nanos) = mtime_nanos {
+            let _ = set_file_mtime(&staged.path, nanos);
+        }
+        Ok(())
+    }
+
+    fn discard_staged(&self, staged: &Staged) -> Result<(), FsError> {
+        match fs::remove_file(&staged.path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(map_io_err(e)),
+        }
+    }
+
+    fn snapshot(&self, path: &RelPath, op: OpId) -> Result<Snapshot, FsError> {
+        let src_abs = self.resolve(path)?;
+        let snap_path = self.staging_dir.join(format!("op-{}.snap", op.0));
+        let _ = fs::remove_file(&snap_path);
+
+        // Take upload snapshot inside an NSFileCoordinator coordinated read using
+        // `.withoutChanges` (never forces apps to save; bounded by cancellation timeout).
+        let before = crate::bridge::coordinate_read_without_changes(
+            &src_abs,
+            crate::bridge::DEFAULT_COORDINATION_TIMEOUT_MS,
+            |coord_src| {
+                let before = fs::symlink_metadata(coord_src).map_err(map_io_err)?;
+                #[cfg(target_os = "macos")]
+                {
+                    let c_src = path_to_cstring(coord_src)?;
+                    let c_dst = path_to_cstring(&snap_path)?;
+                    let rc = unsafe { clonefile(c_src.as_ptr(), c_dst.as_ptr(), 0) };
+                    if rc != 0 {
+                        // Fallback to regular copy if clonefile is unavailable on this entry.
+                        fs::copy(coord_src, &snap_path).map_err(map_io_err)?;
+                    }
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    fs::copy(coord_src, &snap_path).map_err(map_io_err)?;
+                }
+
+                let after = fs::symlink_metadata(coord_src).map_err(map_io_err)?;
+                if metadata_to_fingerprint(&before) != metadata_to_fingerprint(&after) {
+                    let _ = fs::remove_file(&snap_path);
+                    return Err(FsError::Io("source file changed during snapshot".into()));
+                }
+                Ok(before)
+            },
+        )?;
+
+        Ok(Snapshot {
+            op,
+            path: snap_path,
+            fingerprint: metadata_to_fingerprint(&before),
+        })
+    }
+
+    fn hash_snapshot(&self, snapshot: &Snapshot) -> Result<(u64, String, String), FsError> {
+        hash_file_dual(&snapshot.path)
+    }
+
+    fn read_snapshot_range(
+        &self,
+        snapshot: &Snapshot,
+        offset: u64,
+        max_len: usize,
+    ) -> Result<Vec<u8>, FsError> {
+        let mut f = File::open(&snapshot.path).map_err(map_io_err)?;
+        f.seek(SeekFrom::Start(offset)).map_err(map_io_err)?;
+        let mut buf = vec![0u8; max_len];
+        let mut filled = 0usize;
+        while filled < max_len {
+            let n = f.read(&mut buf[filled..]).map_err(map_io_err)?;
+            if n == 0 {
+                break;
+            }
+            filled += n;
+        }
+        buf.truncate(filled);
+        Ok(buf)
+    }
+
+    fn discard_snapshot(&self, snapshot: &Snapshot) -> Result<(), FsError> {
+        match fs::symlink_metadata(&snapshot.path) {
+            Ok(meta) if meta.is_dir() => fs::remove_dir_all(&snapshot.path).map_err(map_io_err),
+            Ok(_) => fs::remove_file(&snapshot.path).map_err(map_io_err),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(map_io_err(e)),
+        }
+    }
+
+    fn create(&self, staged: &Staged, to: &RelPath) -> Result<Installed, FsError> {
+        let dst = self.resolve(to)?;
+        if let Some(parent) = dst.parent() {
+            fs::create_dir_all(parent).map_err(map_io_err)?;
+        }
+        rename_excl(&staged.path, &dst)?;
+        let meta = fs::symlink_metadata(&dst).map_err(map_io_err)?;
+        Ok(Installed {
+            fingerprint: metadata_to_fingerprint(&meta),
+        })
+    }
+
+    fn create_dir(&self, path: &RelPath) -> Result<Installed, FsError> {
+        let dst = self.resolve(path)?;
+        fs::create_dir(&dst).map_err(map_io_err)?;
+        let meta = fs::symlink_metadata(&dst).map_err(map_io_err)?;
+        Ok(Installed {
+            fingerprint: metadata_to_fingerprint(&meta),
+        })
+    }
+
+    fn remove_empty_dir(&self, path: &RelPath) -> Result<(), FsError> {
+        let dst = self.resolve(path)?;
+        fs::remove_dir(&dst).map_err(map_io_err)
+    }
+
+    fn replace(
+        &self,
+        staged: &Staged,
+        to: &RelPath,
+        expected: &Fingerprint,
+    ) -> Result<Replaced, FsError> {
+        let dst = self.resolve(to)?;
+        // Perform replacement inside an NSFileCoordinator coordinated write with cancellation timeout.
+        match crate::bridge::coordinate_write_for_replacing(
+            &dst,
+            crate::bridge::DEFAULT_COORDINATION_TIMEOUT_MS,
+            |coord_dst| {
+                let current_meta = match fs::symlink_metadata(coord_dst) {
+                    Ok(m) => m,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        return Ok(Replaced::Stale);
+                    }
+                    Err(e) => return Err(map_io_err(e)),
+                };
+                if &metadata_to_fingerprint(&current_meta) != expected {
+                    return Ok(Replaced::Stale);
+                }
+
+                // Atomically swap staged <-> dst on APFS: dst gets the new content and `staged.path`
+                // now holds the exact displaced old file (zero unlinks!).
+                rename_swap(&staged.path, coord_dst)?;
+
+                fs::create_dir_all(&self.holding_dir).map_err(map_io_err)?;
+                let held_path = self
+                    .holding_dir
+                    .join(format!("displaced-op-{}", staged.op.0));
+                rename_excl(&staged.path, &held_path)?;
+
+                let new_meta = fs::symlink_metadata(coord_dst).map_err(map_io_err)?;
+                Ok(Replaced::Done {
+                    new: metadata_to_fingerprint(&new_meta),
+                    displaced: Held {
+                        op: staged.op,
+                        path: held_path,
+                        original_path: to.clone(),
+                    },
+                })
+            },
+        ) {
+            Ok(r) => Ok(r),
+            Err(FsError::Busy) => Ok(Replaced::Busy),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn rename(&self, from: &RelPath, to: &RelPath, expected: &Fingerprint) -> Result<(), FsError> {
+        let src = self.resolve(from)?;
+        let dst = self.resolve(to)?;
+        let src_meta = fs::symlink_metadata(&src).map_err(map_io_err)?;
+        if &metadata_to_fingerprint(&src_meta) != expected {
+            return Err(FsError::Io(
+                "source fingerprint changed before rename".into(),
+            ));
+        }
+
+        // Case-only rename on case-insensitive APFS: `src` and `dst` resolve to the SAME inode!
+        if let Ok(dst_meta) = fs::symlink_metadata(&dst) {
+            if src_meta.dev() == dst_meta.dev() && src_meta.ino() == dst_meta.ino() {
+                return crate::bridge::coordinate_write_for_replacing(
+                    &src,
+                    crate::bridge::DEFAULT_COORDINATION_TIMEOUT_MS,
+                    |coord_src| rename_same_inode(coord_src, &dst),
+                );
+            }
+            return Err(FsError::AlreadyExists);
+        }
+
+        crate::bridge::coordinate_write_for_moving(
+            &src,
+            &dst,
+            crate::bridge::DEFAULT_COORDINATION_TIMEOUT_MS,
+            rename_excl,
+        )
+    }
+
+    fn hold(&self, path: &RelPath, op: OpId) -> Result<Held, FsError> {
+        let src = self.resolve(path)?;
+        fs::create_dir_all(&self.holding_dir).map_err(map_io_err)?;
+        let held_path = self.holding_dir.join(format!("hold-op-{}", op.0));
+        rename_excl(&src, &held_path)?;
+        Ok(Held {
+            op,
+            path: held_path,
+            original_path: path.clone(),
+        })
+    }
+
+    fn restore(&self, held: &Held, to: &RelPath) -> Result<(), FsError> {
+        let dst = self.resolve(to)?;
+        if let Some(parent) = dst.parent() {
+            fs::create_dir_all(parent).map_err(map_io_err)?;
+        }
+        rename_excl(&held.path, &dst)
+    }
+
+    fn purge(&self, held: &Held, _permit: PurgePermit) -> Result<(), FsError> {
+        let meta = match fs::symlink_metadata(&held.path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(map_io_err(e)),
+        };
+        if meta.is_dir() {
+            fs::remove_dir_all(&held.path).map_err(map_io_err)
+        } else {
+            fs::remove_file(&held.path).map_err(map_io_err)
+        }
+    }
+
+    fn set_tag(&self, path: &RelPath, tag: &ItemTag) -> Result<(), FsError> {
+        let abs = self.resolve(path)?;
+        let xattr_name = format!("com.gdrox.{}", tag.key);
+        set_xattr(&abs, &xattr_name, &tag.value)
+    }
+
+    fn make_durable(&self, items: &[DurableItem]) -> Result<(), FsError> {
+        for item in items {
+            let path = match item {
+                DurableItem::Staged(p) => p.clone(),
+                DurableItem::Dir(rel) => self.resolve(rel)?,
+            };
+            let file = File::open(&path).map_err(map_io_err)?;
+            full_fsync(&file)?;
+        }
+        Ok(())
+    }
+}
+
+fn metadata_to_fingerprint(meta: &fs::Metadata) -> Fingerprint {
+    let mtime_nanos = i128::from(meta.mtime()) * 1_000_000_000 + i128::from(meta.mtime_nsec());
+    Fingerprint {
+        local_file_id: LocalFileId(meta.ino().to_le_bytes().to_vec()),
+        size: meta.len(),
+        mtime_nanos,
+    }
+}
+
+fn classify_metadata(path: &Path, meta: &fs::Metadata) -> EntryKind {
+    if meta.file_type().is_symlink() {
+        EntryKind::Symlink
+    } else if meta.is_dir() {
+        let is_pkg = path
+            .extension()
+            .and_then(OsStr::to_str)
+            .map(|e| matches!(e, "pages" | "key" | "numbers" | "app" | "rtfd" | "bundle"))
+            .unwrap_or(false);
+        if is_pkg {
+            EntryKind::Package
+        } else {
+            EntryKind::Directory
+        }
+    } else {
+        EntryKind::File
+    }
+}
+
+fn hash_file_dual(path: &Path) -> Result<(u64, String, String), FsError> {
+    let mut file = File::open(path).map_err(map_io_err)?;
+    let mut hasher = DualHasher::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf).map_err(map_io_err)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher.finalize())
+}
+
+fn path_to_cstring(p: &Path) -> Result<CString, FsError> {
+    CString::new(p.as_os_str().as_bytes())
+        .map_err(|_| FsError::Io("path contains interior NUL byte".into()))
+}
+
+#[cfg(target_os = "macos")]
+fn rename_excl(from: &Path, to: &Path) -> Result<(), FsError> {
+    let c_from = path_to_cstring(from)?;
+    let c_to = path_to_cstring(to)?;
+    let rc = unsafe {
+        renameatx_np(
+            libc::AT_FDCWD,
+            c_from.as_ptr(),
+            libc::AT_FDCWD,
+            c_to.as_ptr(),
+            RENAME_EXCL,
+        )
+    };
+    if rc != 0 {
+        return Err(map_io_err(std::io::Error::last_os_error()));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn rename_swap(a: &Path, b: &Path) -> Result<(), FsError> {
+    let c_a = path_to_cstring(a)?;
+    let c_b = path_to_cstring(b)?;
+    let rc = unsafe {
+        renameatx_np(
+            libc::AT_FDCWD,
+            c_a.as_ptr(),
+            libc::AT_FDCWD,
+            c_b.as_ptr(),
+            RENAME_SWAP,
+        )
+    };
+    if rc != 0 {
+        return Err(map_io_err(std::io::Error::last_os_error()));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn rename_same_inode(from: &Path, to: &Path) -> Result<(), FsError> {
+    let c_from = path_to_cstring(from)?;
+    let c_to = path_to_cstring(to)?;
+    let rc = unsafe {
+        renameatx_np(
+            libc::AT_FDCWD,
+            c_from.as_ptr(),
+            libc::AT_FDCWD,
+            c_to.as_ptr(),
+            0,
+        )
+    };
+    if rc != 0 {
+        return Err(map_io_err(std::io::Error::last_os_error()));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn full_fsync(file: &File) -> Result<(), FsError> {
+    let rc = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_FULLFSYNC) };
+    if rc == -1 {
+        // Fallback to standard fsync if F_FULLFSYNC is not supported on a test volume.
+        file.sync_all().map_err(map_io_err)?;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn probe_volume_statfs(root: &Path) -> Result<(String, VolumeId, bool), FsError> {
+    let c_path = path_to_cstring(root)?;
+    let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::statfs(c_path.as_ptr(), &mut stat) };
+    if rc != 0 {
+        return Err(map_io_err(std::io::Error::last_os_error()));
+    }
+    let fs_type = unsafe { CStr::from_ptr(stat.f_fstypename.as_ptr()) }
+        .to_string_lossy()
+        .into_owned();
+    let is_local = (stat.f_flags & (libc::MNT_LOCAL as u32)) != 0;
+    let vol_bytes = unsafe {
+        std::slice::from_raw_parts(
+            (&stat.f_fsid as *const libc::fsid_t).cast::<u8>(),
+            std::mem::size_of::<libc::fsid_t>(),
+        )
+        .to_vec()
+    };
+    Ok((fs_type, VolumeId(vol_bytes), is_local))
+}
+
+#[cfg(target_os = "macos")]
+fn verify_rename_capabilities(staging_dir: &Path) -> Result<(bool, bool), FsError> {
+    fs::create_dir_all(staging_dir).map_err(map_io_err)?;
+    let a = staging_dir.join(".gdrox-probe-a");
+    let b = staging_dir.join(".gdrox-probe-b");
+    let _ = fs::remove_file(&a);
+    let _ = fs::remove_file(&b);
+
+    fs::write(&a, b"probe-a").map_err(map_io_err)?;
+    fs::write(&b, b"probe-b").map_err(map_io_err)?;
+
+    // RENAME_EXCL must fail with AlreadyExists when destination exists.
+    let excl_ok = matches!(rename_excl(&a, &b), Err(FsError::AlreadyExists));
+
+    // RENAME_SWAP must exchange contents cleanly.
+    let swap_ok = if rename_swap(&a, &b).is_ok() {
+        let a_now = fs::read(&a).unwrap_or_default();
+        let b_now = fs::read(&b).unwrap_or_default();
+        a_now == b"probe-b" && b_now == b"probe-a"
+    } else {
+        false
+    };
+
+    let _ = fs::remove_file(&a);
+    let _ = fs::remove_file(&b);
+    Ok((excl_ok, swap_ok))
+}
+
+#[cfg(target_os = "macos")]
+fn set_xattr(path: &Path, name: &str, value: &[u8]) -> Result<(), FsError> {
+    let c_path = path_to_cstring(path)?;
+    let c_name =
+        CString::new(name).map_err(|_| FsError::Io("xattr name contains interior NUL".into()))?;
+    let rc = unsafe {
+        libc::setxattr(
+            c_path.as_ptr(),
+            c_name.as_ptr(),
+            value.as_ptr().cast(),
+            value.len(),
+            0,
+            libc::XATTR_NOFOLLOW,
+        )
+    };
+    if rc != 0 {
+        return Err(map_io_err(std::io::Error::last_os_error()));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn read_detached_tag(path: &Path) -> Option<ItemTag> {
+    let c_path = path_to_cstring(path).ok()?;
+    let c_name = CString::new("com.gdrox.detached").ok()?;
+    let size = unsafe {
+        libc::getxattr(
+            c_path.as_ptr(),
+            c_name.as_ptr(),
+            std::ptr::null_mut(),
+            0,
+            0,
+            libc::XATTR_NOFOLLOW,
+        )
+    };
+    if size <= 0 {
+        return None;
+    }
+    let mut buf = vec![0u8; size as usize];
+    let read = unsafe {
+        libc::getxattr(
+            c_path.as_ptr(),
+            c_name.as_ptr(),
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+            0,
+            libc::XATTR_NOFOLLOW,
+        )
+    };
+    if read <= 0 {
+        return None;
+    }
+    buf.truncate(read as usize);
+    Some(ItemTag {
+        key: "detached".into(),
+        value: buf,
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn copy_xattrs(from: &Path, to: &Path) -> Result<(), FsError> {
+    let c_from = path_to_cstring(from)?;
+    let list_len = unsafe {
+        libc::listxattr(
+            c_from.as_ptr(),
+            std::ptr::null_mut(),
+            0,
+            libc::XATTR_NOFOLLOW,
+        )
+    };
+    if list_len <= 0 {
+        return Ok(());
+    }
+    let mut list_buf = vec![0u8; list_len as usize];
+    let actual = unsafe {
+        libc::listxattr(
+            c_from.as_ptr(),
+            list_buf.as_mut_ptr().cast(),
+            list_buf.len(),
+            libc::XATTR_NOFOLLOW,
+        )
+    };
+    if actual <= 0 {
+        return Ok(());
+    }
+    for name_bytes in list_buf[..actual as usize].split(|&b| b == 0) {
+        if name_bytes.is_empty() {
+            continue;
+        }
+        let Ok(name_str) = std::str::from_utf8(name_bytes) else {
+            continue;
+        };
+        let Ok(c_name) = CString::new(name_str) else {
+            continue;
+        };
+        let vlen = unsafe {
+            libc::getxattr(
+                c_from.as_ptr(),
+                c_name.as_ptr(),
+                std::ptr::null_mut(),
+                0,
+                0,
+                libc::XATTR_NOFOLLOW,
+            )
+        };
+        if vlen < 0 {
+            continue;
+        }
+        let mut vbuf = vec![0u8; vlen as usize];
+        let vread = unsafe {
+            libc::getxattr(
+                c_from.as_ptr(),
+                c_name.as_ptr(),
+                vbuf.as_mut_ptr().cast(),
+                vbuf.len(),
+                0,
+                libc::XATTR_NOFOLLOW,
+            )
+        };
+        if vread >= 0 {
+            let _ = set_xattr(to, name_str, &vbuf[..vread as usize]);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn set_file_mtime(path: &Path, mtime_nanos: i128) -> Result<(), FsError> {
+    let c_path = path_to_cstring(path)?;
+    let secs = (mtime_nanos / 1_000_000_000) as libc::time_t;
+    let nsecs = (mtime_nanos % 1_000_000_000) as libc::c_long;
+    let times = [
+        libc::timespec {
+            tv_sec: 0,
+            tv_nsec: libc::UTIME_OMIT,
+        },
+        libc::timespec {
+            tv_sec: secs,
+            tv_nsec: nsecs,
+        },
+    ];
+    let rc = unsafe { libc::utimensat(libc::AT_FDCWD, c_path.as_ptr(), times.as_ptr(), 0) };
+    if rc != 0 {
+        return Err(map_io_err(std::io::Error::last_os_error()));
+    }
+    Ok(())
+}
+
+fn map_io_err(err: std::io::Error) -> FsError {
+    match err.kind() {
+        std::io::ErrorKind::AlreadyExists => FsError::AlreadyExists,
+        std::io::ErrorKind::NotFound => FsError::NotFound,
+        std::io::ErrorKind::PermissionDenied => FsError::PermissionDenied,
+        _ => {
+            if err.raw_os_error() == Some(libc::ENOSPC) {
+                FsError::DiskFull
+            } else {
+                FsError::Io(err.to_string())
+            }
+        }
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn real_apfs_probe_create_swap_xattr_case_rename_and_cow_snapshot() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fs = MacOsLocalFs::with_internal_dirs(tmp.path().to_path_buf()).unwrap();
+
+        // 1. Probe verifies APFS + RENAME_EXCL + RENAME_SWAP on live macOS volume.
+        let info = fs.probe(tmp.path()).unwrap();
+        assert_eq!(info.fs_type, "apfs");
+        assert!(info.supports_atomic_swap);
+        assert!(info.supports_exclusive_create);
+
+        // 2. Exclusive create never clobbers.
+        let rel = RelPath::new(vec!["report.txt".into()]);
+        let st1 = fs.open_staging(OpId(1)).unwrap();
+        fs.write_staged(&st1, 0, b"v1-bytes").unwrap();
+        fs.make_durable(&[DurableItem::Staged(st1.path.clone())])
+            .unwrap();
+        let installed1 = fs.create(&st1, &rel).unwrap();
+
+        let st_clobber = fs.open_staging(OpId(2)).unwrap();
+        fs.write_staged(&st_clobber, 0, b"should-not-overwrite")
+            .unwrap();
+        assert!(matches!(
+            fs.create(&st_clobber, &rel),
+            Err(FsError::AlreadyExists)
+        ));
+        fs.discard_staged(&st_clobber).unwrap();
+
+        // Attach an extended attribute before replace and ensure it carries over.
+        fs.set_tag(
+            &rel,
+            &ItemTag {
+                key: "detached".into(),
+                value: b"tag-v1".to_vec(),
+            },
+        )
+        .unwrap();
+
+        // 3. Atomic RENAME_SWAP replace preserves displaced file AND carries over xattrs.
+        let st2 = fs.open_staging(OpId(3)).unwrap();
+        fs.write_staged(&st2, 0, b"v2-bytes-updated").unwrap();
+        fs.prepare_staged_metadata(&st2, Some(&rel), None).unwrap();
+        let replaced = fs.replace(&st2, &rel, &installed1.fingerprint).unwrap();
+        let (new_fp, displaced) = match replaced {
+            Replaced::Done { new, displaced } => (new, displaced),
+            other => panic!("expected Replaced::Done, got {other:?}"),
+        };
+        assert_eq!(
+            std::fs::read(tmp.path().join("report.txt")).unwrap(),
+            b"v2-bytes-updated"
+        );
+        let (disp_len, _, _) = fs.hash_held(&displaced).unwrap();
+        assert_eq!(disp_len, 8); // "v1-bytes"
+        assert_eq!(
+            fs.stat(&rel).unwrap().unwrap().item_tag.unwrap().value,
+            b"tag-v1"
+        );
+
+        // 4. Case-only rename on APFS preserves exact inode!
+        let upper_rel = RelPath::new(vec!["Report.txt".into()]);
+        fs.rename(&rel, &upper_rel, &new_fp).unwrap();
+        let after_rename = fs.stat(&upper_rel).unwrap().unwrap();
+        assert_eq!(after_rename.fingerprint.local_file_id, new_fp.local_file_id);
+
+        // 5. APFS COW snapshot is isolated from subsequent edits to the source file.
+        let snap = fs.snapshot(&upper_rel, OpId(4)).unwrap();
+        std::fs::write(tmp.path().join("Report.txt"), b"edited-after-snapshot").unwrap();
+        assert_eq!(std::fs::read(&snap.path).unwrap(), b"v2-bytes-updated");
+
+        // 6. Cached local scan skips hashing when (inode, size, mtime) is unchanged.
+        let acct = gdrox_core::AccountId("acct-test".into());
+        let empty_cache = std::collections::HashMap::new();
+        let (rows1, complete1, hashed1, cached1) = fs
+            .scan_local_rows_cached(&acct, &info.volume_id, &info.volume_rules, 1, &empty_cache)
+            .unwrap();
+        assert!(complete1);
+        assert_eq!(hashed1, 1);
+        assert_eq!(cached1, 0);
+
+        let cache: std::collections::HashMap<_, _> = rows1
+            .iter()
+            .map(|r| {
+                (
+                    r.local_file_id.clone(),
+                    CachedFileHash {
+                        size: r.size,
+                        mtime_nanos: r.mtime_nanos,
+                        sha256: r.sha256.clone(),
+                        md5: r.md5.clone(),
+                    },
+                )
+            })
+            .collect();
+        let (_rows2, complete2, hashed2, cached2) = fs
+            .scan_local_rows_cached(&acct, &info.volume_id, &info.volume_rules, 2, &cache)
+            .unwrap();
+        assert!(complete2);
+        assert_eq!(hashed2, 0);
+        assert_eq!(cached2, 1);
+    }
+}

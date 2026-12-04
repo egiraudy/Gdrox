@@ -1,0 +1,444 @@
+use std::collections::HashMap;
+
+use chrono::{DateTime, Duration, Utc};
+use gdrox_core::{
+    AccountId, FeedId, FileId, LocalFs, PlanContext, ProfileId, ProfileSyncMode, RelPath,
+    SafetyGate, SelectionMode, SelectiveCrashPoint, SelectiveError, StateDb, SyncController,
+    TreeState, UncheckOutcome, VolumeRules, compute_top_level_folder_sizes, detach_folder,
+    execute_plan, plan, purge_expired_held_items, recheck_folder_preview, restore_held_item,
+    uncheck_folder,
+};
+use gdrox_sim::{SimFs, SimRemote};
+
+fn base_ctx(now: DateTime<Utc>, mode: ProfileSyncMode) -> PlanContext {
+    PlanContext {
+        now,
+        device_name: "MacBook".into(),
+        account_email: "user@example.com".into(),
+        volume_rules: VolumeRules::macos_apfs_default(),
+        sync_mode: mode,
+        root_folder_id: FileId("root".into()),
+    }
+}
+
+fn ts(sec: i64) -> DateTime<Utc> {
+    DateTime::from_timestamp(sec, 0).unwrap()
+}
+
+#[tokio::test]
+async fn scenario_large_remote_deletion_held_by_safety_gate_while_non_destructive_sync_continues() {
+    let acct = AccountId("acct1".into());
+    let db = StateDb::open_in_memory().unwrap();
+    let fs = SimFs::new(VolumeRules::macos_apfs_default());
+    let remote = SimRemote::new();
+    let now = ts(1_800_000_000);
+    let ctx = base_ctx(now, ProfileSyncMode::ReadOnly);
+    let ctrl = SyncController::new();
+
+    // Sync a folder containing 120 files (>100 rolling 10m threshold).
+    remote.put_folder("dir-work", "root", "Work", ts(10));
+    for i in 0..120 {
+        remote.put_file(
+            &format!("f-{i}"),
+            "dir-work",
+            &format!("file-{i:03}.txt"),
+            "r1",
+            format!("payload-{i}").into_bytes(),
+            ts(20 + i),
+        );
+    }
+
+    let state1 = TreeState {
+        remote: remote.all_items(),
+        local: fs.snapshot_local_rows(&acct, 1),
+        synced: db.list_synced_nodes(&acct).unwrap(),
+        selection_rules: HashMap::new(),
+    };
+    let p1 = plan(&ctx, &state1);
+    execute_plan(&ctx, &acct, &p1, &db, &fs, &remote, &ctrl, None)
+        .await
+        .unwrap();
+    assert_eq!(fs.all_paths().len(), 121);
+
+    // Remotely trash 110 files AND add 1 brand new file in the same sync cycle!
+    for i in 0..110 {
+        remote.mark_trashed_remotely(&format!("f-{i}"));
+    }
+    remote.put_file(
+        "f-brand-new",
+        "dir-work",
+        "new-arrival.txt",
+        "r1",
+        b"important-new-data".to_vec(),
+        ts(500),
+    );
+
+    let state2 = TreeState {
+        remote: remote.all_items(),
+        local: fs.snapshot_local_rows(&acct, 2),
+        synced: db.list_synced_nodes(&acct).unwrap(),
+        selection_rules: HashMap::new(),
+    };
+    let p2 = plan(&ctx, &state2);
+    let summary = execute_plan(&ctx, &acct, &p2, &db, &fs, &remote, &ctrl, None)
+        .await
+        .unwrap();
+
+    // Safety Gate MUST hold ALL 110 local removals while still downloading the new file!
+    let hold_id = summary.safety_hold_id.expect("safety hold must trigger");
+    assert_eq!(summary.safety_held_deletes, 110);
+    assert_eq!(
+        fs.read_file(&RelPath::new(vec!["Work".into(), "new-arrival.txt".into()]))
+            .unwrap(),
+        b"important-new-data"
+    );
+    // Every one of the 110 files is STILL intact on disk!
+    for i in 0..110 {
+        assert!(
+            fs.read_file(&RelPath::new(vec![
+                "Work".into(),
+                format!("file-{i:03}.txt")
+            ]))
+            .is_some()
+        );
+    }
+
+    // Explicitly approve this exact hold -> next cycle moves those 110 files to 30-day holding area!
+    SafetyGate::approve_hold(&db, &acct, hold_id, now).unwrap();
+    let state3 = TreeState {
+        remote: remote.all_items(),
+        local: fs.snapshot_local_rows(&acct, 3),
+        synced: db.list_synced_nodes(&acct).unwrap(),
+        selection_rules: HashMap::new(),
+    };
+    let p3 = plan(&ctx, &state3);
+    let summary3 = execute_plan(&ctx, &acct, &p3, &db, &fs, &remote, &ctrl, None)
+        .await
+        .unwrap();
+    assert_eq!(summary3.safety_held_deletes, 0);
+    assert_eq!(fs.held_count(), 110);
+
+    // Restoring a held item brings it right back onto disk intact!
+    let held_items = db.list_held_items(&acct).unwrap();
+    let first = &held_items[0];
+    let restored_path = restore_held_item(&acct, first.id, now, 255, &db, &fs).unwrap();
+    assert!(fs.read_file(&restored_path).is_some());
+}
+
+#[tokio::test]
+async fn scenario_folder_uncheck_cleans_os_junk_blocks_dirty_and_survives_midway_crash_with_zero_remote_deletes()
+ {
+    let acct = AccountId("acct1".into());
+    let db = StateDb::open_in_memory().unwrap();
+    let fs = SimFs::new(VolumeRules::macos_apfs_default());
+    let remote = SimRemote::new();
+    let now = ts(1_800_000_000);
+    let ctx = base_ctx(now, ProfileSyncMode::ReadOnly);
+    let ctrl = SyncController::new();
+
+    remote.put_folder("dir-docs", "root", "Docs", ts(10));
+    remote.put_file(
+        "f-clean",
+        "dir-docs",
+        "manual.pdf",
+        "r1",
+        b"pdf-bytes".to_vec(),
+        ts(20),
+    );
+    for item in remote.all_items() {
+        db.upsert_remote_node(&acct, &FeedId::MyDrive, &item, Some(1))
+            .unwrap();
+    }
+
+    let state = TreeState {
+        remote: remote.all_items(),
+        local: vec![],
+        synced: vec![],
+        selection_rules: HashMap::new(),
+    };
+    let p = plan(&ctx, &state);
+    execute_plan(&ctx, &acct, &p, &db, &fs, &remote, &ctrl, None)
+        .await
+        .unwrap();
+
+    // Add Finder `.DS_Store` (disposable OS metadata) AND an unsynced dirty draft!
+    fs.seed_file(
+        RelPath::new(vec!["Docs".into(), ".DS_Store".into()]),
+        b"finder-junk".to_vec(),
+    );
+    fs.seed_file(
+        RelPath::new(vec!["Docs".into(), "unsaved-draft.txt".into()]),
+        b"local-only-work".to_vec(),
+    );
+
+    // Uncheck MUST refuse while dirty file is present and report its path!
+    let blocked = uncheck_folder(
+        &acct,
+        &FileId("dir-docs".into()),
+        &RelPath::new(vec!["Docs".into()]),
+        now,
+        &db,
+        &fs,
+        None,
+    )
+    .unwrap();
+    match blocked {
+        UncheckOutcome::BlockedDirty { dirty_paths } => {
+            assert_eq!(
+                dirty_paths,
+                vec![RelPath::new(vec![
+                    "Docs".into(),
+                    "unsaved-draft.txt".into()
+                ])]
+            );
+        }
+        other => panic!("expected BlockedDirty, got {other:?}"),
+    }
+
+    // Remove the dirty draft (leaving `.DS_Store`!), then simulate a crash RIGHT AFTER Exclude commits!
+    fs.hold(
+        &RelPath::new(vec!["Docs".into(), "unsaved-draft.txt".into()]),
+        gdrox_core::OpId(999),
+    )
+    .unwrap();
+
+    let crash_err = uncheck_folder(
+        &acct,
+        &FileId("dir-docs".into()),
+        &RelPath::new(vec!["Docs".into()]),
+        now,
+        &db,
+        &fs,
+        Some(SelectiveCrashPoint::AfterExcludeCommitted),
+    )
+    .unwrap_err();
+    assert!(matches!(
+        crash_err,
+        SelectiveError::InjectedCrash(SelectiveCrashPoint::AfterExcludeCommitted)
+    ));
+    // Exclusion is ALREADY persisted in DB so no remote delete can ever be emitted on restart!
+    assert_eq!(
+        db.list_selection_rules(&acct)
+            .unwrap()
+            .get(&FileId("dir-docs".into())),
+        Some(&SelectionMode::Exclude)
+    );
+
+    // Re-running uncheck completes cleanly (ignoring `.DS_Store`), purges held copy via PurgePermit!
+    let ok = uncheck_folder(
+        &acct,
+        &FileId("dir-docs".into()),
+        &RelPath::new(vec!["Docs".into()]),
+        now,
+        &db,
+        &fs,
+        None,
+    )
+    .unwrap();
+    assert!(matches!(ok, UncheckOutcome::ExcludedAndPurged { .. }));
+    assert!(
+        fs.stat(&RelPath::new(vec!["Docs".into()]))
+            .unwrap()
+            .is_none()
+    );
+    // Remote Drive folder and file remain completely untouched!
+    assert!(remote.all_items().iter().all(|i| !i.trashed));
+}
+
+#[tokio::test]
+async fn scenario_detach_tags_folder_keeps_files_and_recheck_produces_union_merge_preview() {
+    let profile_id = ProfileId::new("personal").unwrap();
+    let acct = AccountId("acct1".into());
+    let db = StateDb::open_in_memory().unwrap();
+    let fs = SimFs::new(VolumeRules::macos_apfs_default());
+    let remote = SimRemote::new();
+    let now = ts(1_800_000_000);
+    let ctx = base_ctx(now, ProfileSyncMode::ReadOnly);
+    let ctrl = SyncController::new();
+
+    remote.put_folder("dir-photos", "root", "Photos", ts(10));
+    remote.put_file(
+        "f-img1",
+        "dir-photos",
+        "beach.jpg",
+        "r1",
+        b"jpeg-bytes-1".to_vec(),
+        ts(20),
+    );
+    remote.put_file(
+        "f-img2",
+        "dir-photos",
+        "mountain.jpg",
+        "r1",
+        b"jpeg-bytes-2".to_vec(),
+        ts(30),
+    );
+    for item in remote.all_items() {
+        db.upsert_remote_node(&acct, &FeedId::MyDrive, &item, Some(1))
+            .unwrap();
+    }
+
+    let state = TreeState {
+        remote: remote.all_items(),
+        local: vec![],
+        synced: vec![],
+        selection_rules: HashMap::new(),
+    };
+    let p = plan(&ctx, &state);
+    execute_plan(&ctx, &acct, &p, &db, &fs, &remote, &ctrl, None)
+        .await
+        .unwrap();
+
+    // Detach folder -> keeps all local files, tags folder with `com.gdrox.detached`, removes synced rows.
+    let detached = detach_folder(
+        &profile_id,
+        &acct,
+        &FileId("dir-photos".into()),
+        &RelPath::new(vec!["Photos".into()]),
+        now,
+        &db,
+        &fs,
+    )
+    .unwrap();
+    assert!(detached.local_copy_present);
+    assert!(
+        detached
+            .tag_value
+            .as_deref()
+            .unwrap()
+            .starts_with("personal:dir-photos:")
+    );
+
+    // Detaching a folder that is NOT present on disk succeeds gracefully (warning, not error).
+    let absent_detach = detach_folder(
+        &profile_id,
+        &acct,
+        &FileId("dir-never-downloaded".into()),
+        &RelPath::new(vec!["AbsentFolder".into()]),
+        now,
+        &db,
+        &fs,
+    )
+    .unwrap();
+    assert!(!absent_detach.local_copy_present);
+    assert!(absent_detach.tag_value.is_none());
+    assert_eq!(
+        db.list_selection_rules(&acct)
+            .unwrap()
+            .get(&FileId("dir-never-downloaded".into())),
+        Some(&SelectionMode::Detached)
+    );
+    assert_eq!(
+        fs.read_file(&RelPath::new(vec!["Photos".into(), "beach.jpg".into()]))
+            .unwrap(),
+        b"jpeg-bytes-1"
+    );
+    let folder_stat = fs
+        .stat(&RelPath::new(vec!["Photos".into()]))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        folder_stat.item_tag.as_ref().map(|t| t.key.as_str()),
+        Some("detached")
+    );
+
+    // While detached, user adds a new local file inside Photos; Drive adds a new remote file.
+    fs.seed_file(
+        RelPath::new(vec!["Photos".into(), "local-extra.jpg".into()]),
+        b"added-offline".to_vec(),
+    );
+    let cloud_extra = remote.put_file(
+        "f-img3",
+        "dir-photos",
+        "sunset.jpg",
+        "r1",
+        b"added-on-web".to_vec(),
+        ts(60),
+    );
+    db.upsert_remote_node(&acct, &FeedId::MyDrive, &cloud_extra, Some(2))
+        .unwrap();
+
+    // Re-check preview: union merge adopts identical beach.jpg & mountain.jpg + dir,
+    // plans download for sunset.jpg, previews upload for local-extra.jpg, ZERO deletes!
+    let preview = recheck_folder_preview(
+        &base_ctx(now, ProfileSyncMode::DryRunPendingReview),
+        &acct,
+        &FileId("dir-photos".into()),
+        fs.snapshot_local_rows(&acct, 3),
+        &db,
+    )
+    .unwrap();
+    assert_eq!(preview.report.adopt_count, 3); // Photos dir + beach.jpg + mountain.jpg
+    assert_eq!(preview.report.download_count, 1); // sunset.jpg
+    assert_eq!(preview.report.upload_count, 1); // local-extra.jpg
+    assert_eq!(preview.report.conflict_count, 0);
+
+    // Cached folder size helper computes total size from remote_node metadata.
+    let sizes = compute_top_level_folder_sizes(
+        &db.list_remote_nodes(&acct).unwrap(),
+        &FileId("root".into()),
+        &db.list_selection_rules(&acct).unwrap(),
+    );
+    assert_eq!(sizes.len(), 1);
+    assert_eq!(sizes[0].name, "Photos");
+    assert_eq!(sizes[0].total_files, 3);
+    assert_eq!(sizes[0].effective_rule, SelectionMode::Detached);
+}
+
+#[tokio::test]
+async fn scenario_holding_expiration_purge_is_suspended_while_paused_or_safety_hold_pending() {
+    let acct = AccountId("acct1".into());
+    let db = StateDb::open_in_memory().unwrap();
+    let fs = SimFs::new(VolumeRules::macos_apfs_default());
+    let now = ts(1_800_000_000);
+
+    fs.seed_file(RelPath::new(vec!["old.txt".into()]), b"hello".to_vec());
+    let held = fs
+        .hold(&RelPath::new(vec!["old.txt".into()]), gdrox_core::OpId(1))
+        .unwrap();
+    db.record_held_item(&gdrox_core::HeldItemRow {
+        id: 0,
+        account_id: acct.clone(),
+        file_id: Some(FileId("f1".into())),
+        original_rel_path: RelPath::new(vec!["old.txt".into()]),
+        held_path: held.path.display().to_string(),
+        reason: "remote_deleted".into(),
+        size_bytes: 5,
+        held_at: now - Duration::days(35),
+        expires_at: now - Duration::days(5),
+    })
+    .unwrap();
+
+    // While paused -> MUST purge 0 items!
+    assert_eq!(
+        purge_expired_held_items(&acct, true, now, &db, &fs).unwrap(),
+        0
+    );
+    assert_eq!(fs.held_count(), 1);
+
+    // While a pending safety hold exists -> MUST purge 0 items!
+    let hold_id = db
+        .insert_safety_hold(
+            &acct,
+            "remote_to_local",
+            "mass delete",
+            150,
+            9999,
+            "{}",
+            now,
+        )
+        .unwrap();
+    assert_eq!(
+        purge_expired_held_items(&acct, false, now, &db, &fs).unwrap(),
+        0
+    );
+    assert_eq!(fs.held_count(), 1);
+
+    // Once unpaused AND no pending safety hold -> expired item purges cleanly via PurgePermit!
+    db.update_safety_hold_status(hold_id, "restored").unwrap();
+    assert_eq!(
+        purge_expired_held_items(&acct, false, now, &db, &fs).unwrap(),
+        1
+    );
+    assert_eq!(fs.held_count(), 0);
+}

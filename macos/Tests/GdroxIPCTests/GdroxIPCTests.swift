@@ -1,0 +1,287 @@
+import Foundation
+import Testing
+@testable import GdroxIPC
+
+@Test func decodesRustStatusResponseEnvelope() throws {
+    let json = """
+    {
+      "version": 1,
+      "ok": true,
+      "payload": {
+        "kind": "status",
+        "profile_id": "personal",
+        "account_email": "user@example.com",
+        "sync_root": "/Users/test/GdroxTest",
+        "sync_mode": "ReadOnly",
+        "paused": false,
+        "last_sync_pst": "2026-12-01 21:45:00 PST",
+        "queue": {
+          "paused": false,
+          "queued_downloads": 3,
+          "queued_download_bytes": 4096,
+          "queued_uploads": 0,
+          "queued_upload_bytes": 0,
+          "queued_metadata_ops": 0,
+          "active_transfers": 0,
+          "bytes_per_sec_down": 0,
+          "bytes_per_sec_up": 0
+        },
+        "open_conflicts": 0,
+        "held_count": 2,
+        "pending_safety_holds": 1
+      }
+    }
+    """
+    let env = try JSONDecoder().decode(ResponseEnvelopeDTO.self, from: Data(json.utf8))
+    #expect(env.ok == true)
+    let status = env.payload?.asStatus()
+    #expect(status?.profile_id == "personal")
+    #expect(status?.queue.queued_downloads == 3)
+    #expect(status?.pending_safety_holds == 1)
+}
+
+@Test func socketPathRespectsMacOSSunPathLimit() throws {
+    let client = GdroxIPCClient(profileID: "personal", appGroupID: nil)
+    let path = try client.socketPath()
+    #expect(path.utf8.count <= GdroxProtocol.maxSunPathBytes)
+
+    let huge = GdroxIPCClient(profileID: "personal", appGroupID: String(repeating: "A", count: 100))
+    #expect(throws: GdroxIPCError.self) {
+        _ = try huge.socketPath()
+    }
+}
+
+@Test func stubURLValidatorAllowsOnlyHttpsGoogleDomains() throws {
+    let valid = try StubURLValidator.validateGoogleURL("https://docs.google.com/document/d/123/edit")
+    #expect(valid.host == "docs.google.com")
+
+    #expect(throws: GdroxIPCError.self) {
+        _ = try StubURLValidator.validateGoogleURL("http://docs.google.com/document/d/123/edit")
+    }
+    #expect(throws: GdroxIPCError.self) {
+        _ = try StubURLValidator.validateGoogleURL("https://evil.example.com/phish")
+    }
+}
+
+@Test func decodesRecursiveFolderTreeResponse() throws {
+    let json = """
+    {
+      "version": 1,
+      "ok": true,
+      "payload": {
+        "kind": "folder_tree",
+        "nodes": [
+          {
+            "folder_id": "work",
+            "name": "Work",
+            "total_files": 5,
+            "total_bytes": 1024,
+            "rule": "include",
+            "has_explicit_rule": true,
+            "children": [
+              {
+                "folder_id": "archive",
+                "name": "Archive",
+                "total_files": 2,
+                "total_bytes": 512,
+                "rule": "exclude",
+                "has_explicit_rule": true,
+                "children": []
+              }
+            ]
+          }
+        ]
+      }
+    }
+    """
+    let env = try JSONDecoder().decode(ResponseEnvelopeDTO.self, from: Data(json.utf8))
+    #expect(env.ok == true)
+    let nodes = env.payload?.nodes ?? []
+    #expect(nodes.count == 1)
+    #expect(nodes[0].name == "Work")
+    #expect(nodes[0].optionalChildren?.count == 1)
+    #expect(nodes[0].children[0].name == "Archive")
+    #expect(nodes[0].children[0].optionalChildren == nil)
+}
+
+@Test func decodesConflictsResponseEnvelope() throws {
+    let json = """
+    {
+      "version": 1,
+      "ok": true,
+      "payload": {
+        "kind": "conflicts",
+        "conflicts": [
+          {
+            "id": 7,
+            "kind": "edit_edit_conflict",
+            "file_id": "f-shared",
+            "original_path": "Work/shared.txt",
+            "conflicted_copy_path": "Work/shared (conflicted copy, MacBook, 2026-12-02).txt",
+            "detected_at_pst": "2026-12-02 09:50:00 PST",
+            "status": "open"
+          }
+        ]
+      }
+    }
+    """
+    let env = try JSONDecoder().decode(ResponseEnvelopeDTO.self, from: Data(json.utf8))
+    #expect(env.ok == true)
+    let list = env.payload?.conflicts ?? []
+    #expect(list.count == 1)
+    #expect(list[0].id == 7)
+    #expect(list[0].kind == "edit_edit_conflict")
+    #expect(list[0].original_path == "Work/shared.txt")
+}
+
+@Test func stubFileOpenerPrefersIPCIdentityAndValidatesFallbackJSON() throws {
+    #expect(StubFileOpener.isStubFile(URL(fileURLWithPath: "/tmp/Notes.gdoc")))
+    #expect(StubFileOpener.isStubFile(URL(fileURLWithPath: "/tmp/Budget.gsheet")))
+    #expect(StubFileOpener.isStubFile(URL(fileURLWithPath: "/tmp/Link.gshortcut")))
+    #expect(!StubFileOpener.isStubFile(URL(fileURLWithPath: "/tmp/Report.pdf")))
+
+    let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("gdrox-stub-test-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+    // 1. Even if JSON inside a synced root was tampered to point at an evil URL,
+    //    StubFileOpener resolves canonical identity from IPC first!
+    let tamperedFile = tmpDir.appendingPathComponent("Notes.gdoc")
+    let tamperedJSON = """
+    {"doc_id":"evil","url":"https://evil.example.com/phish","resource_key":"","email":"user@example.com"}
+    """
+    try tamperedJSON.write(to: tamperedFile, atomically: true, encoding: .utf8)
+
+    let profile = ProfileMetadataFile(
+        profile_id: "personal",
+        account_email: "user@example.com",
+        sync_root: tmpDir.path,
+        sync_mode: "ReadWrite",
+        paused: false
+    )
+    let resolvedViaIPC = try StubFileOpener.resolveOpenURL(
+        fileURL: tamperedFile,
+        profiles: [profile],
+        ipcLookup: { pid, rel in
+            #expect(pid == "personal")
+            #expect(rel == "Notes.gdoc")
+            return URL(string: "https://docs.google.com/document/d/REAL_ID/edit?authuser=user%40example.com")!
+        }
+    )
+    #expect(resolvedViaIPC.absoluteString == "https://docs.google.com/document/d/REAL_ID/edit?authuser=user%40example.com")
+
+    // 2. When offline / outside sync root, tampered non-Google URL is strictly rejected.
+    #expect(throws: GdroxIPCError.self) {
+        _ = try StubFileOpener.resolveOpenURL(fileURL: tamperedFile, profiles: [])
+    }
+
+    // 3. Valid stub JSON outside sync root appends authuser + resourcekey hints.
+    let validFile = tmpDir.appendingPathComponent("Sheet.gsheet")
+    let validJSON = """
+    {"doc_id":"abc123","url":"https://docs.google.com/spreadsheets/d/abc123/edit","resource_key":"rk-9","email":"user@example.com"}
+    """
+    try validJSON.write(to: validFile, atomically: true, encoding: .utf8)
+    let fallbackURL = try StubFileOpener.resolveOpenURL(fileURL: validFile, profiles: [])
+    #expect(fallbackURL.host == "docs.google.com")
+    #expect(fallbackURL.absoluteString.contains("authuser=user@example.com") || fallbackURL.absoluteString.contains("authuser=user%40example.com"))
+    #expect(fallbackURL.absoluteString.contains("resourcekey=rk-9"))
+}
+
+@Test func decodesDisambiguatedAndSettingsEnvelopes() throws {
+    let disambJSON = """
+    {
+      "version": 1,
+      "ok": true,
+      "payload": {
+        "kind": "disambiguated",
+        "items": [
+          {
+            "file_id": "f-2",
+            "drive_name": "Budget.pdf",
+            "local_name": "Budget (a3f9).pdf",
+            "rel_path": "Finance/Budget (a3f9).pdf",
+            "is_stub": false
+          }
+        ]
+      }
+    }
+    """
+    let disambEnv = try JSONDecoder().decode(ResponseEnvelopeDTO.self, from: Data(disambJSON.utf8))
+    #expect(disambEnv.ok == true)
+    let items = disambEnv.payload?.disambiguated_items ?? []
+    #expect(items.count == 1)
+    #expect(items[0].drive_name == "Budget.pdf")
+    #expect(items[0].local_name == "Budget (a3f9).pdf")
+
+    let settingsJSON = """
+    {
+      "version": 1,
+      "ok": true,
+      "payload": {
+        "kind": "settings",
+        "pause_on_metered": true,
+        "max_download_bytes_per_sec": 2097152,
+        "max_upload_bytes_per_sec": null
+      }
+    }
+    """
+    let settingsEnv = try JSONDecoder().decode(ResponseEnvelopeDTO.self, from: Data(settingsJSON.utf8))
+    #expect(settingsEnv.ok == true)
+    let settings = settingsEnv.payload?.asSettings()
+    #expect(settings?.pause_on_metered == true)
+    #expect(settings?.max_download_bytes_per_sec == 2_097_152)
+    #expect(settings?.max_upload_bytes_per_sec == nil)
+}
+
+@Test func decodesSharedDrivesAndValidatesReleaseManifest() throws {
+    let drivesJSON = """
+    {
+      "version": 1,
+      "ok": true,
+      "payload": {
+        "kind": "shared_drives",
+        "drives": [
+          {
+            "drive_id": "0AEngDrive",
+            "name": "Engineering",
+            "enabled": true,
+            "last_polled_pst": "2026-12-03 16:00:00 PST",
+            "last_activity_pst": "2026-12-03 15:55:00 PST"
+          }
+        ]
+      }
+    }
+    """
+    let env = try JSONDecoder().decode(ResponseEnvelopeDTO.self, from: Data(drivesJSON.utf8))
+    #expect(env.ok == true)
+    #expect(env.payload?.drives?.count == 1)
+    #expect(env.payload?.drives?[0].name == "Engineering")
+
+    let sha = String(repeating: "a", count: 64)
+    let goodManifest = """
+    {
+      "version": "0.2.0",
+      "download_url": "https://github.com/gdrox/gdrox/releases/download/v0.2.0/Gdrox-0.2.0-arm64.zip",
+      "sha256": "\(sha)"
+    }
+    """
+    let upgrade = try UpdateManifestValidator.evaluate(
+        currentVersion: "0.1.0",
+        manifestData: Data(goodManifest.utf8)
+    )
+    #expect(upgrade?.version == "0.2.0")
+
+    let noDowngrade = try UpdateManifestValidator.evaluate(
+        currentVersion: "0.2.0",
+        manifestData: Data(goodManifest.utf8)
+    )
+    #expect(noDowngrade == nil)
+
+    let httpManifest = goodManifest.replacingOccurrences(of: "https://", with: "http://")
+    #expect(throws: GdroxIPCError.self) {
+        _ = try UpdateManifestValidator.evaluate(
+            currentVersion: "0.1.0",
+            manifestData: Data(httpManifest.utf8)
+        )
+    }
+}

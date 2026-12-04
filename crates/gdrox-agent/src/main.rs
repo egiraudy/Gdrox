@@ -1,0 +1,2372 @@
+use std::collections::HashMap;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail};
+use chrono::{DateTime, FixedOffset, Utc};
+use clap::Parser;
+use gdrox_core::{
+    AccountId, ConflictResolution, EchoTracker, EntryKind, ExecOptions, ExportType, FeedId, FileId,
+    Host, LocalFileId, LocalFs, MetadataChange, OpId, PlanContext, ProfileConfig, ProfileId,
+    ProfileSyncMode, RelPath, RemoteProvider, SafetyGate, SafetyHoldManifest, SafetyPreconditions,
+    SelectionMode, StateDb, StubKind, SyncController, TreeState, UncheckOutcome,
+    append_google_url_hints, build_folder_tree, compute_top_level_folder_sizes, delete_held_item,
+    detach_folder, execute_plan_with_options, local_name_to_drive_name, name_key, plan,
+    purge_expired_held_items, rebuild_remote_index_no_deletes, recheck_folder_preview,
+    recover_on_launch_with_host, resolve_conflict, resolve_conflict_paths, resolve_folder_rel_path,
+    restore_held_item, should_poll_shared_drive, sync_shared_drives_discovery, uncheck_folder,
+};
+use gdrox_drive::oauth::load_tokens;
+use gdrox_drive::{DriveClient, DriveProvider, QuotaConfig, QuotaGovernor};
+use gdrox_ipc::{
+    ActivityItemDto, BadgeState, ConflictDto, DisambiguatedItemDto, FolderSizeDto,
+    FolderTreeNodeDto, HeldItemDto, PROTOCOL_VERSION, ProfileSettingsDto, ProfileStatusDto,
+    Request, Response, ResponseEnvelope, SafetyHoldDto, SharedDriveDto, read_frame,
+    verify_peer_same_uid, write_frame,
+};
+use gdrox_platform_macos::{
+    CachedFileHash, MacOsHost, MacOsLocalFs, MacOsWatcher, ProfileLock, ProfileStore,
+};
+use tokio::io::BufReader;
+use tokio::net::{UnixListener, UnixStream};
+use tokio::signal::unix::{SignalKind, signal};
+use tokio::sync::{Mutex, Notify};
+use tracing::{debug, error, info, warn};
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "gdrox-agent",
+    version,
+    about = "Per-profile Gdrox background sync daemon"
+)]
+struct Args {
+    /// Short profile identifier (1..=16 lowercase ASCII chars)
+    #[arg(long, default_value = "default")]
+    profile: String,
+    /// Active Drive change polling interval in seconds
+    #[arg(long, default_value_t = 30)]
+    poll_secs: u64,
+    /// Optional download bandwidth limit in KiB/s
+    #[arg(long)]
+    download_limit_kbps: Option<u64>,
+    /// Optional upload bandwidth limit in KiB/s
+    #[arg(long)]
+    upload_limit_kbps: Option<u64>,
+    /// Enable debug logging (logs all Drive API calls and local scan timings in PST)
+    #[arg(long, short = 'd')]
+    debug: bool,
+}
+
+struct AgentState {
+    profile_id: ProfileId,
+    host: Arc<MacOsHost>,
+    profiles: ProfileStore,
+    db: Arc<StateDb>,
+    provider: Arc<DriveProvider>,
+    root_folder_id: FileId,
+    controller: Arc<SyncController>,
+    echo: Arc<EchoTracker>,
+    rebuild_in_progress: AtomicBool,
+    sync_lock: Mutex<()>,
+    last_sync: Mutex<Option<DateTime<Utc>>>,
+    last_quick_check: Mutex<Instant>,
+    last_full_reconcile: Mutex<Instant>,
+    last_shared_drive_discovery: Mutex<Option<Instant>>,
+    sync_trigger: Notify,
+    interrupt: Arc<Notify>,
+    shutdown: Notify,
+}
+
+/// RAII guard that preempts an in-progress background sync cycle so interactive UI/CLI
+/// commands (`SelectFolder`, `RestoreHolding`) acquire `sync_lock` immediately instead of
+/// waiting for a long download queue.
+struct PreemptGuard {
+    state: Arc<AgentState>,
+    resume_sync_on_drop: bool,
+}
+
+impl PreemptGuard {
+    fn acquire(state: Arc<AgentState>, resume_sync_on_drop: bool) -> Self {
+        state.controller.begin_preempt();
+        state.interrupt.notify_waiters();
+        Self {
+            state,
+            resume_sync_on_drop,
+        }
+    }
+}
+
+impl Drop for PreemptGuard {
+    fn drop(&mut self) {
+        self.state.controller.end_preempt();
+        if self.resume_sync_on_drop
+            && !self.state.controller.is_paused()
+            && !self.state.controller.is_shutting_down()
+        {
+            self.state.sync_trigger.notify_one();
+        }
+    }
+}
+
+/// Wraps `DriveProvider` so in-flight HTTP calls and streaming media downloads abort promptly
+/// when paused, preempted by a UI command, or shutting down (leaving `.staging` intact for
+/// HTTP Range resume on the next pass).
+struct InterruptibleProvider {
+    inner: Arc<DriveProvider>,
+    controller: Arc<SyncController>,
+    interrupt: Arc<Notify>,
+}
+
+impl InterruptibleProvider {
+    async fn race<T, F>(&self, fut: F) -> Result<T, gdrox_core::RemoteError>
+    where
+        F: std::future::Future<Output = Result<T, gdrox_core::RemoteError>>,
+    {
+        if self.controller.should_stop() {
+            return Err(gdrox_core::RemoteError::Interrupted);
+        }
+        let stop_fut = async {
+            loop {
+                let notified = self.interrupt.notified();
+                if self.controller.should_stop() {
+                    return;
+                }
+                notified.await;
+                if self.controller.should_stop() {
+                    return;
+                }
+            }
+        };
+        tokio::select! {
+            biased;
+            _ = stop_fut => Err(gdrox_core::RemoteError::Interrupted),
+            res = fut => res,
+        }
+    }
+}
+
+impl RemoteProvider for InterruptibleProvider {
+    async fn list_shared_drives(
+        &self,
+    ) -> Result<Vec<gdrox_core::SharedDriveInfo>, gdrox_core::RemoteError> {
+        self.race(self.inner.list_shared_drives()).await
+    }
+
+    async fn start_token(
+        &self,
+        feed: &FeedId,
+    ) -> Result<gdrox_core::PageToken, gdrox_core::RemoteError> {
+        self.race(self.inner.start_token(feed)).await
+    }
+
+    async fn changes(
+        &self,
+        feed: &FeedId,
+        after: &gdrox_core::PageToken,
+    ) -> Result<gdrox_core::ChangePage, gdrox_core::RemoteError> {
+        self.race(self.inner.changes(feed, after)).await
+    }
+
+    async fn list(
+        &self,
+        feed: &FeedId,
+        page: Option<&gdrox_core::PageToken>,
+    ) -> Result<gdrox_core::ItemPage, gdrox_core::RemoteError> {
+        self.race(self.inner.list(feed, page)).await
+    }
+
+    async fn metadata(
+        &self,
+        id: &FileId,
+    ) -> Result<gdrox_core::RemoteItem, gdrox_core::RemoteError> {
+        self.race(self.inner.metadata(id)).await
+    }
+
+    async fn revisions(
+        &self,
+        id: &FileId,
+    ) -> Result<Vec<gdrox_core::Revision>, gdrox_core::RemoteError> {
+        self.race(self.inner.revisions(id)).await
+    }
+
+    async fn reserve_ids(&self, count: u32) -> Result<Vec<FileId>, gdrox_core::RemoteError> {
+        self.race(self.inner.reserve_ids(count)).await
+    }
+
+    async fn create_folder(
+        &self,
+        reserved_id: &FileId,
+        parent_id: &FileId,
+        name: &str,
+    ) -> Result<gdrox_core::RemoteItem, gdrox_core::RemoteError> {
+        self.race(self.inner.create_folder(reserved_id, parent_id, name))
+            .await
+    }
+
+    async fn download(
+        &self,
+        id: &FileId,
+        rev: &gdrox_core::RevisionId,
+        offset: u64,
+        fs: &dyn LocalFs,
+        to: &gdrox_core::Staged,
+    ) -> Result<u64, gdrox_core::RemoteError> {
+        self.race(self.inner.download(id, rev, offset, fs, to))
+            .await
+    }
+
+    async fn upload(
+        &self,
+        req: &gdrox_core::UploadRequest,
+        fs: &dyn LocalFs,
+        resume: Option<&gdrox_core::UploadSession>,
+        journal: &dyn gdrox_core::SessionJournal,
+    ) -> Result<gdrox_core::RemoteItem, gdrox_core::RemoteError> {
+        self.race(self.inner.upload(req, fs, resume, journal)).await
+    }
+
+    async fn update_metadata(
+        &self,
+        id: &FileId,
+        change: &gdrox_core::MetadataChange,
+    ) -> Result<gdrox_core::RemoteItem, gdrox_core::RemoteError> {
+        self.race(self.inner.update_metadata(id, change)).await
+    }
+
+    async fn copy(
+        &self,
+        id: &FileId,
+        to: &gdrox_core::CopyTarget,
+        op: OpId,
+    ) -> Result<gdrox_core::RemoteItem, gdrox_core::RemoteError> {
+        self.race(self.inner.copy(id, to, op)).await
+    }
+
+    async fn find_by_operation(
+        &self,
+        op: OpId,
+    ) -> Result<Vec<gdrox_core::RemoteItem>, gdrox_core::RemoteError> {
+        self.race(self.inner.find_by_operation(op)).await
+    }
+
+    async fn export(
+        &self,
+        id: &FileId,
+        kind: ExportType,
+        fs: &dyn LocalFs,
+        to: &gdrox_core::Staged,
+    ) -> Result<u64, gdrox_core::RemoteError> {
+        self.race(self.inner.export(id, kind, fs, to)).await
+    }
+
+    async fn set_trashed(&self, id: &FileId, trashed: bool) -> Result<(), gdrox_core::RemoteError> {
+        self.race(self.inner.set_trashed(id, trashed)).await
+    }
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let args = Args::parse();
+    init_logging(args.debug);
+
+    let profile_id = ProfileId::new(args.profile)?;
+    let host = Arc::new(MacOsHost::from_env());
+    let profiles = ProfileStore::for_host(host.as_ref())?;
+    let cfg = profiles.load(&profile_id)?.with_context(|| {
+        format!("profile '{profile_id}' not found; sign in and configure first")
+    })?;
+
+    // Acquire exclusive single-writer profile lock (`agent.lock`).
+    let lock_path = profiles.profile_dir(&profile_id).join("agent.lock");
+    let _profile_lock = ProfileLock::acquire(&lock_path)?;
+
+    let Some(tokens) = load_tokens(host.as_ref(), &profile_id)? else {
+        bail!("profile '{profile_id}' has no stored OAuth tokens");
+    };
+    let http = reqwest::Client::builder()
+        .user_agent(concat!("gdrox-agent/", env!("CARGO_PKG_VERSION")))
+        .build()?;
+    let client = Arc::new(DriveClient::new(
+        http,
+        host.clone(),
+        profile_id.clone(),
+        tokens,
+    ));
+    let governor = Arc::new(QuotaGovernor::new(QuotaConfig {
+        max_download_bytes_per_sec: args
+            .download_limit_kbps
+            .map(|k| k.saturating_mul(1024))
+            .or(cfg.max_download_bytes_per_sec),
+        max_upload_bytes_per_sec: args
+            .upload_limit_kbps
+            .map(|k| k.saturating_mul(1024))
+            .or(cfg.max_upload_bytes_per_sec),
+        ..QuotaConfig::default()
+    }));
+    let provider = Arc::new(DriveProvider::new(client, governor));
+    let root_folder_id = provider
+        .resolve_my_drive_root_id()
+        .await
+        .context("resolving My Drive root ID")?;
+
+    let (db_raw, rebuilt_from_corrupt) = open_db(&profiles, &profile_id)?;
+    let _ = db_raw.set_clean_shutdown(false);
+    if rebuilt_from_corrupt {
+        warn!(
+            profile = %profile_id,
+            "corrupt state database detected on launch; rebuilt in union mode (zero deletes)"
+        );
+    }
+    let db = Arc::new(db_raw);
+
+    let controller = SyncController::new();
+    if cfg.paused {
+        controller.pause();
+    }
+
+    // Bind short-path Unix domain socket (<= 103 bytes sun_path) with 0700 dir / 0600 socket.
+    let socket_path = host.socket_path(&profile_id)?;
+    if let Some(parent) = socket_path.parent() {
+        fs::create_dir_all(parent)?;
+        let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+    }
+    let _ = fs::remove_file(&socket_path);
+    let listener = UnixListener::bind(&socket_path)
+        .with_context(|| format!("binding IPC socket {}", socket_path.display()))?;
+    let _ = fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600));
+
+    info!(
+        profile = %profile_id,
+        socket = %socket_path.display(),
+        poll_secs = args.poll_secs,
+        "gdrox-agent started"
+    );
+
+    // Start macOS FSEvents watcher if sync root is configured.
+    let watcher = if let Some(root) = &cfg.sync_root {
+        let since_id = cfg
+            .account_id
+            .as_ref()
+            .and_then(|a| db.load_cursor(a, &FeedId::MyDrive).ok().flatten())
+            .and_then(|(_, w)| w)
+            .and_then(|s| s.parse::<u64>().ok());
+        match MacOsWatcher::start(root, since_id) {
+            Ok(w) => {
+                info!(root = %root.display(), "FSEvents watcher active");
+                Some(Arc::new(w))
+            }
+            Err(e) => {
+                warn!(error = %e, "could not start FSEvents watcher; relying on polling");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let state = Arc::new(AgentState {
+        profile_id: profile_id.clone(),
+        host: host.clone(),
+        profiles,
+        db,
+        provider,
+        root_folder_id,
+        controller,
+        echo: Arc::new(EchoTracker::default()),
+        rebuild_in_progress: AtomicBool::new(rebuilt_from_corrupt),
+        sync_lock: Mutex::new(()),
+        last_sync: Mutex::new(None),
+        last_quick_check: Mutex::new(Instant::now()),
+        last_full_reconcile: Mutex::new(Instant::now()),
+        last_shared_drive_discovery: Mutex::new(None),
+        sync_trigger: Notify::new(),
+        interrupt: Arc::new(Notify::new()),
+        shutdown: Notify::new(),
+    });
+
+    // Background adaptive polling + FSEvents loop (honors battery, offline, and metered conditions).
+    let bg_state = state.clone();
+    let bg_watcher = watcher.clone();
+    let base_poll_secs = args.poll_secs.max(5);
+    let bg_task = tokio::spawn(async move {
+        let mut watch_tick = tokio::time::interval(Duration::from_secs(1));
+        let mut last_dirty_at: Option<Instant> = None;
+        let mut last_activity_at = Instant::now();
+        let mut next_poll_at = Instant::now() + Duration::from_secs(base_poll_secs);
+        let mut jitter_seq: u64 = 1;
+        const QUIET_PERIOD: Duration = Duration::from_secs(2);
+        loop {
+            if bg_state.controller.is_shutting_down() {
+                break;
+            }
+            let sleep_until = tokio::time::Instant::from_std(next_poll_at);
+            tokio::select! {
+                biased;
+                _ = bg_state.shutdown.notified() => break,
+                _ = bg_state.sync_trigger.notified() => {
+                    last_dirty_at = None;
+                    last_activity_at = Instant::now();
+                    if !bg_state.controller.should_stop()
+                        && let Err(e) = run_sync_cycle(&bg_state, bg_watcher.as_deref()).await
+                    {
+                        warn!(error = %e, "sync cycle error");
+                    }
+                    jitter_seq = jitter_seq.wrapping_add(1);
+                    next_poll_at = Instant::now() + adaptive_poll_delay(base_poll_secs, &bg_state.host.conditions(), last_activity_at, jitter_seq);
+                }
+                _ = tokio::time::sleep_until(sleep_until) => {
+                    if !bg_state.controller.should_stop()
+                        && let Err(e) = run_sync_cycle(&bg_state, bg_watcher.as_deref()).await
+                    {
+                        warn!(error = %e, "scheduled sync cycle error");
+                    }
+                    jitter_seq = jitter_seq.wrapping_add(1);
+                    next_poll_at = Instant::now() + adaptive_poll_delay(base_poll_secs, &bg_state.host.conditions(), last_activity_at, jitter_seq);
+                }
+                _ = watch_tick.tick() => {
+                    if let Some(w) = &bg_watcher {
+                        let mut saw_dirty = false;
+                        while let Some(ev) = w.try_next_event() {
+                            match ev {
+                                gdrox_core::WatchEvent::RootChanged => {
+                                    warn!("FSEvents reported RootChanged; pausing profile");
+                                    bg_state.controller.pause();
+                                    bg_state.interrupt.notify_waiters();
+                                }
+                                gdrox_core::WatchEvent::Lost => {
+                                    debug!("FSEvents overflow/gap; scheduling full rescan");
+                                    saw_dirty = true;
+                                }
+                                gdrox_core::WatchEvent::Dirty { path, .. } => {
+                                    // Echo suppression: ignore FSEvents whose current on-disk
+                                    // fingerprint exactly matches the agent's own recent write.
+                                    let is_own_echo = load_cfg(&bg_state)
+                                        .ok()
+                                        .and_then(|c| c.sync_root)
+                                        .and_then(|r| MacOsLocalFs::with_internal_dirs(r).ok())
+                                        .and_then(|fs| fs.stat(&path).ok().flatten())
+                                        .is_some_and(|entry| {
+                                            bg_state
+                                                .echo
+                                                .consume_local_echo(&path, &entry.fingerprint)
+                                        });
+                                    if is_own_echo {
+                                        debug!(path = %path, "suppressed agent-initiated FSEvents echo");
+                                    } else {
+                                        debug!(path = %path, "FSEvents dirty path");
+                                        saw_dirty = true;
+                                    }
+                                }
+                            }
+                        }
+                        if saw_dirty {
+                            last_dirty_at = Some(Instant::now());
+                        } else if let Some(since) = last_dirty_at
+                            && since.elapsed() >= QUIET_PERIOD
+                            && !bg_state.controller.should_stop()
+                        {
+                            last_dirty_at = None;
+                            bg_state.sync_trigger.notify_one();
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    // Main IPC accept loop + OS signal handling (SIGINT / SIGTERM / IPC Shutdown).
+    let mut sigterm = signal(SignalKind::terminate())?;
+    let ipc_state = state.clone();
+    loop {
+        tokio::select! {
+            biased;
+            _ = tokio::signal::ctrl_c() => {
+                info!("received Ctrl-C; interrupting active transfers and shutting down cleanly");
+                ipc_state.controller.request_shutdown();
+                ipc_state.interrupt.notify_waiters();
+                ipc_state.shutdown.notify_waiters();
+                break;
+            }
+            _ = sigterm.recv() => {
+                info!("received SIGTERM; interrupting active transfers and shutting down cleanly");
+                ipc_state.controller.request_shutdown();
+                ipc_state.interrupt.notify_waiters();
+                ipc_state.shutdown.notify_waiters();
+                break;
+            }
+            _ = ipc_state.shutdown.notified() => {
+                info!("received IPC shutdown; exiting cleanly");
+                ipc_state.controller.request_shutdown();
+                ipc_state.interrupt.notify_waiters();
+                break;
+            }
+            accept_res = listener.accept() => {
+                match accept_res {
+                    Ok((stream, _)) => {
+                        let st = ipc_state.clone();
+                        let w = watcher.clone();
+                        tokio::spawn(async move {
+                            if let Err(e) = handle_ipc_connection(stream, st, w).await {
+                                debug!(error = %e, "IPC connection error");
+                            }
+                        });
+                    }
+                    Err(e) => {
+                        error!(error = %e, "UnixListener accept error");
+                    }
+                }
+            }
+        }
+    }
+
+    // Give the background sync loop up to 3 seconds to exit cleanly (or abort immediately on a second Ctrl-C).
+    let bg_abort = bg_task.abort_handle();
+    tokio::select! {
+        _ = bg_task => {}
+        _ = tokio::signal::ctrl_c() => {
+            warn!("received second Ctrl-C; forcing immediate shutdown");
+            bg_abort.abort();
+        }
+        _ = tokio::time::sleep(Duration::from_secs(3)) => {
+            warn!("background sync did not stop within 3s grace period; aborting task");
+            bg_abort.abort();
+        }
+    }
+
+    let _ = state.db.set_clean_shutdown(true);
+    let _ = fs::remove_file(&socket_path);
+    info!(profile = %state.profile_id, "gdrox-agent stopped cleanly");
+    Ok(())
+}
+
+async fn handle_ipc_connection(
+    stream: UnixStream,
+    state: Arc<AgentState>,
+    watcher: Option<Arc<MacOsWatcher>>,
+) -> Result<()> {
+    verify_peer_same_uid(&stream)?;
+    let (read_half, mut write_half) = stream.into_split();
+    let mut reader = BufReader::new(read_half);
+
+    let Some(env): Option<gdrox_ipc::protocol::RequestEnvelope> = read_frame(&mut reader).await?
+    else {
+        return Ok(());
+    };
+
+    if env.version != PROTOCOL_VERSION {
+        let resp = ResponseEnvelope::err(format!(
+            "protocol version mismatch: expected {PROTOCOL_VERSION}, got {}",
+            env.version
+        ));
+        write_frame(&mut write_half, &resp).await?;
+        return Ok(());
+    }
+
+    let req_label = request_label(&env.request);
+    let log_info = is_mutating_request(&env.request);
+    let resp = match dispatch_request(env.request, state, watcher).await {
+        Ok(payload) => {
+            if log_info {
+                info!(request = req_label, "IPC request succeeded");
+            } else {
+                debug!(request = req_label, "IPC request succeeded");
+            }
+            ResponseEnvelope::ok(payload)
+        }
+        Err(err) => {
+            warn!(request = req_label, error = %err, "IPC request failed");
+            ResponseEnvelope::err(err.to_string())
+        }
+    };
+    write_frame(&mut write_half, &resp).await?;
+    Ok(())
+}
+
+fn request_label(req: &Request) -> &'static str {
+    match req {
+        Request::Ping => "ping",
+        Request::Status => "status",
+        Request::Pause => "pause",
+        Request::Resume => "resume",
+        Request::SyncNow => "sync_now",
+        Request::Report => "report",
+        Request::Approve { .. } => "approve",
+        Request::QueryActivityLog { .. } => "activity_log",
+        Request::ListFoldersWithSizes => "list_folders",
+        Request::GetFolderTree => "folder_tree",
+        Request::SelectFolder { .. } => "select_folder",
+        Request::ListHolding => "list_holding",
+        Request::RestoreHolding { .. } => "restore_holding",
+        Request::DeleteHolding { .. } => "delete_holding",
+        Request::ListSafetyHolds => "list_safety_holds",
+        Request::ApproveSafetyHold { .. } => "approve_safety_hold",
+        Request::RestoreSafetyHold { .. } => "restore_safety_hold",
+        Request::ListConflicts => "list_conflicts",
+        Request::ResolveConflict { .. } => "resolve_conflict",
+        Request::ListDisambiguated => "list_disambiguated",
+        Request::RenameDisambiguated { .. } => "rename_disambiguated",
+        Request::ListSharedDrives => "list_shared_drives",
+        Request::EnableSharedDrive { .. } => "enable_shared_drive",
+        Request::PollSharedDriveNow { .. } => "poll_shared_drive_now",
+        Request::GetSettings => "get_settings",
+        Request::UpdateSettings { .. } => "update_settings",
+        Request::SetWriteMode { .. } => "set_write_mode",
+        Request::BadgeStatus { .. } => "badge_status",
+        Request::DriveLink { .. } => "drive_link",
+        Request::ExportOfflineCopy { .. } => "export_offline_copy",
+        Request::Shutdown => "shutdown",
+    }
+}
+
+fn is_mutating_request(req: &Request) -> bool {
+    matches!(
+        req,
+        Request::Pause
+            | Request::Resume
+            | Request::SyncNow
+            | Request::Approve { .. }
+            | Request::SelectFolder { .. }
+            | Request::RestoreHolding { .. }
+            | Request::DeleteHolding { .. }
+            | Request::ApproveSafetyHold { .. }
+            | Request::RestoreSafetyHold { .. }
+            | Request::ResolveConflict { .. }
+            | Request::RenameDisambiguated { .. }
+            | Request::EnableSharedDrive { .. }
+            | Request::PollSharedDriveNow { .. }
+            | Request::UpdateSettings { .. }
+            | Request::SetWriteMode { .. }
+            | Request::ExportOfflineCopy { .. }
+            | Request::Shutdown
+    )
+}
+
+async fn dispatch_request(
+    req: Request,
+    state: Arc<AgentState>,
+    _watcher: Option<Arc<MacOsWatcher>>,
+) -> Result<Response> {
+    match req {
+        Request::Ping => Ok(Response::Pong {
+            profile_id: state.profile_id.to_string(),
+        }),
+        Request::Status => Ok(Response::Status(build_status_dto(&state).await?)),
+        Request::Pause => {
+            state.controller.pause();
+            state.interrupt.notify_waiters();
+            let st = state.clone();
+            tokio::task::spawn_blocking(move || -> Result<()> {
+                if let Some(mut cfg) = st.profiles.load(&st.profile_id)? {
+                    cfg.paused = true;
+                    cfg.updated_at = Utc::now();
+                    st.profiles.save(&cfg)?;
+                    if let Some(acct) = &cfg.account_id {
+                        st.db.record_activity(
+                            acct,
+                            Utc::now(),
+                            "pause",
+                            None,
+                            None,
+                            None,
+                            "ok",
+                            None,
+                        )?;
+                    }
+                }
+                Ok(())
+            })
+            .await??;
+            Ok(Response::Status(build_status_dto(&state).await?))
+        }
+        Request::Resume => {
+            state.controller.resume();
+            let st = state.clone();
+            tokio::task::spawn_blocking(move || -> Result<()> {
+                if let Some(mut cfg) = st.profiles.load(&st.profile_id)? {
+                    cfg.paused = false;
+                    cfg.updated_at = Utc::now();
+                    st.profiles.save(&cfg)?;
+                    if let Some(acct) = &cfg.account_id {
+                        st.db.record_activity(
+                            acct,
+                            Utc::now(),
+                            "resume",
+                            None,
+                            None,
+                            None,
+                            "ok",
+                            None,
+                        )?;
+                    }
+                }
+                Ok(())
+            })
+            .await??;
+            state.sync_trigger.notify_one();
+            Ok(Response::Status(build_status_dto(&state).await?))
+        }
+        Request::SyncNow => {
+            // Trigger the background sync loop asynchronously so UI/CLI callers never hang
+            // while a large download queue runs.
+            state.sync_trigger.notify_one();
+            Ok(Response::Status(build_status_dto(&state).await?))
+        }
+        Request::Report => {
+            let st = state.clone();
+            let report = tokio::task::spawn_blocking(move || -> Result<_> {
+                let cfg = load_cfg(&st)?;
+                let root = cfg.sync_root.as_ref().context("sync_root not configured")?;
+                let acct = cfg.account_id.as_ref().context("account_id missing")?;
+                let fs = MacOsLocalFs::with_internal_dirs(root.clone())?;
+                let info = fs.probe(root)?;
+                let p = compute_plan_cached(&cfg, acct, &st.db, &fs, &st.root_folder_id, &info)?;
+                Ok(p.report)
+            })
+            .await??;
+            Ok(Response::Report(report))
+        }
+        Request::Approve { enable_write } => {
+            let st = state.clone();
+            tokio::task::spawn_blocking(move || -> Result<()> {
+                let mut cfg = load_cfg(&st)?;
+                cfg.sync_mode = if enable_write {
+                    ProfileSyncMode::ReadWrite
+                } else {
+                    ProfileSyncMode::ReadOnly
+                };
+                cfg.updated_at = Utc::now();
+                st.profiles.save(&cfg)?;
+                if let Some(acct) = &cfg.account_id {
+                    st.db.record_activity(
+                        acct,
+                        Utc::now(),
+                        "mode_approved",
+                        None,
+                        None,
+                        None,
+                        "ok",
+                        Some(&format!("sync_mode={:?}", cfg.sync_mode)),
+                    )?;
+                }
+                Ok(())
+            })
+            .await??;
+            state.sync_trigger.notify_one();
+            Ok(Response::Status(build_status_dto(&state).await?))
+        }
+        Request::QueryActivityLog {
+            days,
+            action,
+            path_contains,
+            limit,
+        } => {
+            let st = state.clone();
+            let entries = tokio::task::spawn_blocking(move || -> Result<_> {
+                let cfg = load_cfg(&st)?;
+                let acct = cfg.account_id.as_ref().context("account_id missing")?;
+                let since = Utc::now() - chrono::Duration::days(days.clamp(1, 45));
+                let needle = path_contains
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_ascii_lowercase());
+                let fetch_limit = if needle.is_some() {
+                    500
+                } else {
+                    limit.min(500)
+                };
+                let rows =
+                    st.db
+                        .query_activity(acct, Some(since), action.as_deref(), fetch_limit)?;
+                Ok(rows
+                    .into_iter()
+                    .filter(|r| {
+                        let Some(ref q) = needle else { return true };
+                        r.rel_path
+                            .as_ref()
+                            .is_some_and(|p| p.to_string().to_ascii_lowercase().contains(q))
+                            || r.detail
+                                .as_ref()
+                                .is_some_and(|d| d.to_ascii_lowercase().contains(q))
+                            || r.action.to_ascii_lowercase().contains(q)
+                    })
+                    .take(limit.min(500))
+                    .map(|r| ActivityItemDto {
+                        id: r.id,
+                        timestamp_pst: format_pst(r.timestamp),
+                        action: r.action,
+                        rel_path: r.rel_path.map(|p| p.to_string()),
+                        bytes: r.bytes,
+                        outcome: r.outcome,
+                        detail: r.detail,
+                    })
+                    .collect())
+            })
+            .await??;
+            Ok(Response::ActivityLog { entries })
+        }
+        Request::ListFoldersWithSizes => {
+            let st = state.clone();
+            let folders = tokio::task::spawn_blocking(move || -> Result<_> {
+                let cfg = load_cfg(&st)?;
+                let acct = cfg.account_id.as_ref().context("account_id missing")?;
+                let remote = st.db.list_remote_nodes(acct)?;
+                let rules = st.db.list_selection_rules(acct)?;
+                let summaries = compute_top_level_folder_sizes(&remote, &st.root_folder_id, &rules);
+                Ok(summaries
+                    .into_iter()
+                    .map(|s| FolderSizeDto {
+                        folder_id: s.folder_id.0,
+                        name: s.name,
+                        total_files: s.total_files,
+                        total_bytes: s.total_bytes,
+                        rule: s.effective_rule.as_str().to_string(),
+                    })
+                    .collect())
+            })
+            .await??;
+            Ok(Response::Folders { folders })
+        }
+        Request::GetFolderTree => {
+            let st = state.clone();
+            let nodes = tokio::task::spawn_blocking(move || -> Result<_> {
+                let cfg = load_cfg(&st)?;
+                let acct = cfg.account_id.as_ref().context("account_id missing")?;
+                let remote = st.db.list_remote_nodes(acct)?;
+                let rules = st.db.list_selection_rules(acct)?;
+                let tree = build_folder_tree(&remote, &st.root_folder_id, &rules);
+                Ok(tree.into_iter().map(folder_node_to_dto).collect())
+            })
+            .await??;
+            Ok(Response::FolderTree { nodes })
+        }
+        Request::SelectFolder {
+            folder,
+            mode,
+            apply,
+        } => {
+            // Preempt any in-progress download queue so the folder rule change executes immediately.
+            let _preempt = PreemptGuard::acquire(state.clone(), true);
+            let _guard = state.sync_lock.lock().await;
+            let st = state.clone();
+            tokio::task::spawn_blocking(move || -> Result<Response> {
+                let cfg = load_cfg(&st)?;
+                let acct = cfg.account_id.as_ref().context("account_id missing")?;
+                let root = cfg.sync_root.as_ref().context("sync_root missing")?;
+                let fs = MacOsLocalFs::with_internal_dirs(root.clone())?;
+                let info = fs.probe(root)?;
+                let remote = st.db.list_remote_nodes(acct)?;
+                let synced = st.db.list_synced_nodes(acct)?;
+                let item = remote
+                    .iter()
+                    .find(|r| r.id.0 == folder || r.name == folder)
+                    .with_context(|| format!("folder '{folder}' not found"))?;
+                let rel_path =
+                    resolve_folder_rel_path(&remote, &synced, &st.root_folder_id, &item.id)
+                        .unwrap_or_else(|| RelPath::new(vec![item.name.clone()]));
+                let now = Utc::now();
+
+                let msg = match mode.as_str() {
+                    "exclude" => {
+                        match uncheck_folder(acct, &item.id, &rel_path, now, &st.db, &fs, None)? {
+                            UncheckOutcome::ExcludedAndPurged { purged_items } => {
+                                format!(
+                                    "Excluded '{}' and purged {purged_items} clean local item(s).",
+                                    item.name
+                                )
+                            }
+                            UncheckOutcome::ExcludedAlreadyAbsent => {
+                                format!("Excluded '{}' (no local copy present).", item.name)
+                            }
+                            UncheckOutcome::BlockedDirty { dirty_paths } => {
+                                let all_paths: Vec<String> =
+                                    dirty_paths.iter().map(|p| p.to_string()).collect();
+                                warn!(
+                                    folder = %item.name,
+                                    folder_id = %item.id.0,
+                                    count = all_paths.len(),
+                                    dirty_paths = ?all_paths,
+                                    "exclude blocked by dirty/unsynced local files"
+                                );
+                                let sample = all_paths
+                                    .iter()
+                                    .take(5)
+                                    .cloned()
+                                    .collect::<Vec<_>>()
+                                    .join(", ");
+                                let more = if all_paths.len() > 5 {
+                                    format!(" (+{} more)", all_paths.len() - 5)
+                                } else {
+                                    String::new()
+                                };
+                                bail!(
+                                    "dirty/unsynced local files block exclude of '{}' ({} item(s)): {}{more}. Use Detach to keep local copies and stop syncing.",
+                                    item.name,
+                                    all_paths.len(),
+                                    sample
+                                );
+                            }
+                        }
+                    }
+                    "detach" => {
+                        let out = detach_folder(
+                            &st.profile_id,
+                            acct,
+                            &item.id,
+                            &rel_path,
+                            now,
+                            &st.db,
+                            &fs,
+                        )?;
+                        if out.local_copy_present {
+                            format!("Detached '{}' (local copies kept).", item.name)
+                        } else {
+                            format!("Marked '{}' detached (no local copy on disk).", item.name)
+                        }
+                    }
+                    "include" => {
+                        let local_rows = scan_local_cached(acct, &st.db, &fs, &info)?;
+                        let ctx = PlanContext {
+                            now,
+                            device_name: host_device_name(),
+                            account_email: cfg.account_email.clone().unwrap_or_default(),
+                            volume_rules: info.volume_rules,
+                            sync_mode: ProfileSyncMode::DryRunPendingReview,
+                            root_folder_id: st.root_folder_id.clone(),
+                        };
+                        let preview =
+                            recheck_folder_preview(&ctx, acct, &item.id, local_rows, &st.db)?;
+                        if apply {
+                            st.db
+                                .set_selection_rule(acct, &item.id, SelectionMode::Include, None)?;
+                            format!(
+                                "Included '{}' (adopt={}, download={}, upload={}, conflict={}).",
+                                item.name,
+                                preview.report.adopt_count,
+                                preview.report.download_count,
+                                preview.report.upload_count,
+                                preview.report.conflict_count
+                            )
+                        } else {
+                            return Ok(Response::Report(preview.report));
+                        }
+                    }
+                    "inherit" => {
+                        st.db.delete_selection_rule(acct, &item.id)?;
+                        st.db.record_activity(
+                            acct,
+                            now,
+                            "selective_inherit",
+                            Some(&item.id),
+                            Some(&rel_path),
+                            None,
+                            "ok",
+                            Some("cleared explicit rule; inheriting from parent"),
+                        )?;
+                        format!(
+                            "Cleared explicit rule on '{}' (now inherits parent rule).",
+                            item.name
+                        )
+                    }
+                    other => bail!("unsupported select mode '{other}'"),
+                };
+                Ok(Response::Message { text: msg })
+            })
+            .await?
+        }
+        Request::ListHolding => {
+            let st = state.clone();
+            let items = tokio::task::spawn_blocking(move || -> Result<_> {
+                let cfg = load_cfg(&st)?;
+                let acct = cfg.account_id.as_ref().context("account_id missing")?;
+                Ok(st
+                    .db
+                    .list_held_items(acct)?
+                    .into_iter()
+                    .map(|h| HeldItemDto {
+                        id: h.id,
+                        original_path: h.original_rel_path.to_string(),
+                        reason: h.reason,
+                        size_bytes: h.size_bytes,
+                        held_at_pst: format_pst(h.held_at),
+                        expires_at_pst: format_pst(h.expires_at),
+                    })
+                    .collect())
+            })
+            .await??;
+            Ok(Response::HoldingList { items })
+        }
+        Request::RestoreHolding { id } => {
+            let _preempt = PreemptGuard::acquire(state.clone(), false);
+            let _guard = state.sync_lock.lock().await;
+            let st = state.clone();
+            let restored = tokio::task::spawn_blocking(move || -> Result<_> {
+                let cfg = load_cfg(&st)?;
+                let acct = cfg.account_id.as_ref().context("account_id missing")?;
+                let root = cfg.sync_root.as_ref().context("sync_root missing")?;
+                let fs = MacOsLocalFs::with_internal_dirs(root.clone())?;
+                Ok(restore_held_item(acct, id, Utc::now(), 255, &st.db, &fs)?)
+            })
+            .await??;
+            Ok(Response::Message {
+                text: format!("Restored #{id} to {restored}"),
+            })
+        }
+        Request::DeleteHolding { id } => {
+            let _preempt = PreemptGuard::acquire(state.clone(), false);
+            let _guard = state.sync_lock.lock().await;
+            let st = state.clone();
+            let deleted = tokio::task::spawn_blocking(move || -> Result<_> {
+                let cfg = load_cfg(&st)?;
+                let acct = cfg.account_id.as_ref().context("account_id missing")?;
+                let root = cfg.sync_root.as_ref().context("sync_root missing")?;
+                let fs = MacOsLocalFs::with_internal_dirs(root.clone())?;
+                Ok(delete_held_item(acct, id, Utc::now(), &st.db, &fs)?)
+            })
+            .await??;
+            Ok(Response::Message {
+                text: format!("Deleted holding #{id} ({})", deleted.original_rel_path),
+            })
+        }
+        Request::ListSafetyHolds => {
+            let st = state.clone();
+            let holds = tokio::task::spawn_blocking(move || -> Result<_> {
+                let cfg = load_cfg(&st)?;
+                let acct = cfg.account_id.as_ref().context("account_id missing")?;
+                Ok(st
+                    .db
+                    .list_safety_holds(acct, None)?
+                    .into_iter()
+                    .map(|h| {
+                        let sample_paths =
+                            serde_json::from_str::<SafetyHoldManifest>(&h.manifest_json)
+                                .map(|m| m.sample_paths)
+                                .unwrap_or_default();
+                        SafetyHoldDto {
+                            id: h.id,
+                            status: h.status,
+                            direction: h.direction,
+                            reason: h.reason,
+                            item_count: h.item_count,
+                            total_bytes: h.total_bytes,
+                            created_at_pst: format_pst(h.created_at),
+                            sample_paths,
+                        }
+                    })
+                    .collect())
+            })
+            .await??;
+            Ok(Response::SafetyHolds { holds })
+        }
+        Request::ApproveSafetyHold { id } => {
+            let st = state.clone();
+            tokio::task::spawn_blocking(move || -> Result<()> {
+                let cfg = load_cfg(&st)?;
+                let acct = cfg.account_id.as_ref().context("account_id missing")?;
+                SafetyGate::approve_hold(&st.db, acct, id, Utc::now())?;
+                Ok(())
+            })
+            .await??;
+            state.sync_trigger.notify_one();
+            Ok(Response::Message {
+                text: format!("Approved safety hold #{id}"),
+            })
+        }
+        Request::RestoreSafetyHold { id } => {
+            let st = state.clone();
+            tokio::task::spawn_blocking(move || -> Result<()> {
+                let cfg = load_cfg(&st)?;
+                let acct = cfg.account_id.as_ref().context("account_id missing")?;
+                SafetyGate::restore_hold(&st.db, acct, id, Utc::now())?;
+                Ok(())
+            })
+            .await??;
+            state.sync_trigger.notify_one();
+            Ok(Response::Message {
+                text: format!("Rejected safety hold #{id}; files kept/restoring"),
+            })
+        }
+        Request::ListConflicts => {
+            let st = state.clone();
+            let conflicts = tokio::task::spawn_blocking(move || -> Result<_> {
+                let cfg = load_cfg(&st)?;
+                let acct = cfg.account_id.as_ref().context("account_id missing")?;
+                let root = cfg.sync_root.as_ref();
+                let fs = root
+                    .map(|r| MacOsLocalFs::with_internal_dirs(r.clone()))
+                    .transpose()?;
+                let rows = st.db.list_conflicts(acct, None)?;
+                let mut out = Vec::with_capacity(rows.len());
+                for c in rows {
+                    let (orig, copy) = if let Some(ref local_fs) = fs {
+                        match resolve_conflict_paths(acct, &c, &st.db, local_fs) {
+                            Ok(p) => (
+                                p.original_path.map(|x| x.to_string()),
+                                p.conflicted_copy_path.map(|x| x.to_string()),
+                            ),
+                            Err(_) => (None, None),
+                        }
+                    } else {
+                        (None, None)
+                    };
+                    out.push(ConflictDto {
+                        id: c.id,
+                        kind: c.kind,
+                        file_id: c.file_id.0,
+                        original_path: orig,
+                        conflicted_copy_path: copy,
+                        detected_at_pst: format_pst(c.detected_at),
+                        status: c.status,
+                    });
+                }
+                Ok(out)
+            })
+            .await??;
+            Ok(Response::Conflicts { conflicts })
+        }
+        Request::ResolveConflict { id, resolution } => {
+            let res = ConflictResolution::parse(&resolution)
+                .with_context(|| format!("unsupported conflict resolution '{resolution}'"))?;
+            let _preempt = PreemptGuard::acquire(state.clone(), true);
+            let _guard = state.sync_lock.lock().await;
+            let cfg = load_cfg(&state)?;
+            let acct = cfg.account_id.clone().context("account_id missing")?;
+            let root = cfg.sync_root.clone().context("sync_root missing")?;
+            let fs = MacOsLocalFs::with_internal_dirs(root)?;
+            let msg = resolve_conflict(
+                &acct,
+                id,
+                res,
+                cfg.sync_mode,
+                Utc::now(),
+                &state.db,
+                &fs,
+                state.provider.as_ref(),
+            )
+            .await?;
+            Ok(Response::Message { text: msg })
+        }
+        Request::ListDisambiguated => {
+            let st = state.clone();
+            let items = tokio::task::spawn_blocking(move || -> Result<_> {
+                let cfg = load_cfg(&st)?;
+                let acct = cfg.account_id.as_ref().context("account_id missing")?;
+                let synced = st.db.list_synced_nodes(acct)?;
+                let remote = st.db.list_remote_nodes(acct)?;
+                let local = st.db.list_local_nodes(acct)?;
+                let local_by_id: HashMap<LocalFileId, RelPath> = local
+                    .into_iter()
+                    .map(|l| (l.local_file_id, l.rel_path))
+                    .collect();
+                let mut out = Vec::new();
+                for s in &synced {
+                    if !s.was_disambiguated {
+                        continue;
+                    }
+                    let rel = local_by_id
+                        .get(&s.local_file_id)
+                        .cloned()
+                        .or_else(|| {
+                            resolve_folder_rel_path(
+                                &remote,
+                                &synced,
+                                &st.root_folder_id,
+                                &s.file_id,
+                            )
+                        })
+                        .unwrap_or_else(|| RelPath::new(vec![s.agreed_local_name.clone()]));
+                    out.push(DisambiguatedItemDto {
+                        file_id: s.file_id.0.clone(),
+                        drive_name: s.agreed_drive_name.clone(),
+                        local_name: s.agreed_local_name.clone(),
+                        rel_path: rel.to_string(),
+                        is_stub: s.is_stub,
+                    });
+                }
+                out.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+                Ok(out)
+            })
+            .await??;
+            Ok(Response::Disambiguated { items })
+        }
+        Request::RenameDisambiguated { file_id, new_name } => {
+            let trimmed = new_name.trim().to_string();
+            if trimmed.is_empty()
+                || trimmed == "."
+                || trimmed == ".."
+                || trimmed.contains('/')
+                || trimmed.contains('\0')
+            {
+                bail!("invalid target filename '{new_name}'");
+            }
+            let _preempt = PreemptGuard::acquire(state.clone(), true);
+            let _guard = state.sync_lock.lock().await;
+            let cfg = load_cfg(&state)?;
+            if cfg.sync_mode != ProfileSyncMode::ReadWrite {
+                bail!("Write Mode must be enabled to rename disambiguated items on Google Drive");
+            }
+            let acct = cfg.account_id.clone().context("account_id missing")?;
+            let root = cfg.sync_root.clone().context("sync_root missing")?;
+            let fs = MacOsLocalFs::with_internal_dirs(root.clone())?;
+            let info = fs.probe(&root)?;
+            let fid = FileId(file_id.clone());
+            let synced_list = state.db.list_synced_nodes(&acct)?;
+            let mut synced = synced_list
+                .iter()
+                .find(|s| s.file_id == fid)
+                .cloned()
+                .with_context(|| format!("synced item '{file_id}' not found"))?;
+            let remote_list = state.db.list_remote_nodes(&acct)?;
+            let local_list = state.db.list_local_nodes(&acct)?;
+            let old_rel = local_list
+                .iter()
+                .find(|l| l.local_file_id == synced.local_file_id)
+                .map(|l| l.rel_path.clone())
+                .or_else(|| {
+                    resolve_folder_rel_path(&remote_list, &synced_list, &state.root_folder_id, &fid)
+                })
+                .with_context(|| format!("could not resolve local path for '{file_id}'"))?;
+            let parent_rel = old_rel.parent().unwrap_or_else(RelPath::root);
+            let new_rel = if parent_rel.is_root() {
+                RelPath::new(vec![trimmed.clone()])
+            } else {
+                parent_rel.join(&trimmed)
+            };
+            let cur_entry = fs
+                .stat(&old_rel)?
+                .with_context(|| format!("local item '{old_rel}' not found on disk"))?;
+            let stub_kind = if synced.is_stub {
+                remote_list
+                    .iter()
+                    .find(|r| r.id == fid)
+                    .and_then(|r| StubKind::from_mime_type(&r.mime_type))
+            } else {
+                None
+            };
+            let new_drive_name = local_name_to_drive_name(&trimmed, stub_kind, &info.volume_rules);
+            let new_nk = name_key(&trimmed, &info.volume_rules);
+
+            // Rename locally (exclusive, coordinated via NSFileCoordinator) and remotely on Drive.
+            fs.rename(&old_rel, &new_rel, &cur_entry.fingerprint)?;
+            if let Some(after) = fs.stat(&new_rel)? {
+                state.echo.record_local_write(&new_rel, &after.fingerprint);
+            }
+            let updated_remote = match state
+                .provider
+                .update_metadata(
+                    &fid,
+                    &MetadataChange {
+                        name: Some(new_drive_name.clone()),
+                        add_parent: None,
+                        remove_parent: None,
+                    },
+                )
+                .await
+            {
+                Ok(item) => item,
+                Err(e) => {
+                    // Roll back local rename if remote Drive rename failed.
+                    if let Some(after) = fs.stat(&new_rel).ok().flatten() {
+                        let _ = fs.rename(&new_rel, &old_rel, &after.fingerprint);
+                    }
+                    return Err(e.into());
+                }
+            };
+            state
+                .db
+                .upsert_remote_node(&acct, &FeedId::MyDrive, &updated_remote, None)?;
+            synced.agreed_drive_name = updated_remote.name.clone();
+            synced.agreed_local_name = trimmed.clone();
+            synced.name_key = new_nk;
+            synced.was_disambiguated = false;
+            state.db.upsert_synced_node(&synced)?;
+            state.db.record_activity(
+                &acct,
+                Utc::now(),
+                "rename_disambiguated",
+                Some(&fid),
+                Some(&new_rel),
+                None,
+                "ok",
+                Some(&format!("renamed '{old_rel}' -> '{new_rel}'")),
+            )?;
+            Ok(Response::Message {
+                text: format!("Renamed to '{trimmed}' on Mac and Google Drive."),
+            })
+        }
+        Request::ListSharedDrives => {
+            let cfg = load_cfg(&state)?;
+            let acct = cfg.account_id.clone().context("account_id missing")?;
+            let rows = match sync_shared_drives_discovery(
+                &acct,
+                &state.root_folder_id,
+                Utc::now(),
+                &state.db,
+                state.provider.as_ref(),
+            )
+            .await
+            {
+                Ok(list) => {
+                    *state.last_shared_drive_discovery.lock().await = Some(Instant::now());
+                    list
+                }
+                Err(_) => state.db.list_shared_drives(&acct)?,
+            };
+            let drives = rows
+                .into_iter()
+                .map(|r| SharedDriveDto {
+                    drive_id: r.drive_id.0,
+                    name: r.name,
+                    enabled: r.enabled,
+                    last_polled_pst: r.last_polled_at.map(format_pst),
+                    last_activity_pst: r.last_activity_at.map(format_pst),
+                })
+                .collect();
+            Ok(Response::SharedDrives { drives })
+        }
+        Request::EnableSharedDrive { drive_id, enabled } => {
+            let _preempt = PreemptGuard::acquire(state.clone(), true);
+            let _guard = state.sync_lock.lock().await;
+            let cfg = load_cfg(&state)?;
+            let acct = cfg.account_id.clone().context("account_id missing")?;
+            let did = FileId(drive_id.clone());
+            // Ensure drive exists in DB before toggling.
+            if !state.db.set_shared_drive_enabled(&acct, &did, enabled)? {
+                let _ = sync_shared_drives_discovery(
+                    &acct,
+                    &state.root_folder_id,
+                    Utc::now(),
+                    &state.db,
+                    state.provider.as_ref(),
+                )
+                .await;
+                if !state.db.set_shared_drive_enabled(&acct, &did, enabled)? {
+                    bail!("Shared Drive '{drive_id}' not found");
+                }
+            }
+            if enabled {
+                state
+                    .db
+                    .set_selection_rule(&acct, &did, SelectionMode::Include, None)?;
+                let feed = FeedId::SharedDrive(drive_id.clone());
+                let _ =
+                    poll_feed_changes_into_db(&state, state.provider.as_ref(), &acct, &feed, None)
+                        .await;
+                let _ = state
+                    .db
+                    .touch_shared_drive_poll(&acct, &did, Utc::now(), true);
+                state.sync_trigger.notify_one();
+                Ok(Response::Message {
+                    text: format!("Enabled Shared Drive '{drive_id}' and queued sync."),
+                })
+            } else {
+                state
+                    .db
+                    .set_selection_rule(&acct, &did, SelectionMode::Exclude, None)?;
+                Ok(Response::Message {
+                    text: format!("Disabled Shared Drive '{drive_id}' (excluded from sync)."),
+                })
+            }
+        }
+        Request::PollSharedDriveNow { drive_id } => {
+            let _preempt = PreemptGuard::acquire(state.clone(), true);
+            let _guard = state.sync_lock.lock().await;
+            let cfg = load_cfg(&state)?;
+            let acct = cfg.account_id.clone().context("account_id missing")?;
+            let did = FileId(drive_id.clone());
+            let feed = FeedId::SharedDrive(drive_id.clone());
+            let had_changes =
+                poll_feed_changes_into_db(&state, state.provider.as_ref(), &acct, &feed, None)
+                    .await?;
+            state
+                .db
+                .touch_shared_drive_poll(&acct, &did, Utc::now(), had_changes)?;
+            state.sync_trigger.notify_one();
+            Ok(Response::Message {
+                text: format!("Polled Shared Drive '{drive_id}' now."),
+            })
+        }
+        Request::GetSettings => {
+            let cfg = load_cfg(&state)?;
+            Ok(Response::Settings(ProfileSettingsDto {
+                pause_on_metered: cfg.pause_on_metered,
+                max_download_bytes_per_sec: cfg.max_download_bytes_per_sec,
+                max_upload_bytes_per_sec: cfg.max_upload_bytes_per_sec,
+            }))
+        }
+        Request::UpdateSettings {
+            pause_on_metered,
+            max_download_bytes_per_sec,
+            max_upload_bytes_per_sec,
+        } => {
+            let dl = max_download_bytes_per_sec.filter(|&v| v > 0);
+            let ul = max_upload_bytes_per_sec.filter(|&v| v > 0);
+            let st = state.clone();
+            tokio::task::spawn_blocking(move || -> Result<()> {
+                let mut cfg = load_cfg(&st)?;
+                cfg.pause_on_metered = pause_on_metered;
+                cfg.max_download_bytes_per_sec = dl;
+                cfg.max_upload_bytes_per_sec = ul;
+                cfg.updated_at = Utc::now();
+                st.profiles.save(&cfg)?;
+                if let Some(acct) = &cfg.account_id {
+                    st.db.record_activity(
+                        acct,
+                        Utc::now(),
+                        "settings_updated",
+                        None,
+                        None,
+                        None,
+                        "ok",
+                        Some(&format!(
+                            "pause_on_metered={pause_on_metered}, dl={dl:?}, ul={ul:?}"
+                        )),
+                    )?;
+                }
+                Ok(())
+            })
+            .await??;
+            // Apply live bandwidth caps to the running QuotaGovernor immediately!
+            state.provider.governor().set_bandwidth_limits(dl, ul);
+            Ok(Response::Settings(ProfileSettingsDto {
+                pause_on_metered,
+                max_download_bytes_per_sec: dl,
+                max_upload_bytes_per_sec: ul,
+            }))
+        }
+        Request::SetWriteMode { enabled } => {
+            let st = state.clone();
+            tokio::task::spawn_blocking(move || -> Result<()> {
+                let mut cfg = load_cfg(&st)?;
+                if matches!(
+                    cfg.sync_mode,
+                    ProfileSyncMode::Unconfigured | ProfileSyncMode::DryRunPendingReview
+                ) {
+                    bail!("initial dry-run report must be reviewed and approved before changing write mode");
+                }
+                cfg.sync_mode = if enabled {
+                    ProfileSyncMode::ReadWrite
+                } else {
+                    ProfileSyncMode::ReadOnly
+                };
+                cfg.updated_at = Utc::now();
+                st.profiles.save(&cfg)?;
+                if let Some(acct) = &cfg.account_id {
+                    st.db.record_activity(
+                        acct,
+                        Utc::now(),
+                        "mode_changed",
+                        None,
+                        None,
+                        None,
+                        "ok",
+                        Some(&format!("sync_mode={:?}", cfg.sync_mode)),
+                    )?;
+                }
+                Ok(())
+            })
+            .await??;
+            if enabled {
+                state.sync_trigger.notify_one();
+            }
+            Ok(Response::Status(build_status_dto(&state).await?))
+        }
+        Request::BadgeStatus { rel_path } => {
+            let st = state.clone();
+            let badge =
+                tokio::task::spawn_blocking(move || lookup_badge_state(&st, &rel_path)).await??;
+            Ok(Response::Badge { state: badge })
+        }
+        Request::DriveLink { rel_path } => {
+            let st = state.clone();
+            let url =
+                tokio::task::spawn_blocking(move || lookup_drive_link(&st, &rel_path)).await??;
+            Ok(Response::DriveLink { url })
+        }
+        Request::ExportOfflineCopy {
+            rel_path,
+            format,
+            dest_path,
+        } => {
+            let st = state.clone();
+            let rel_clone = rel_path.clone();
+            let (acct, file_id, is_exportable) =
+                tokio::task::spawn_blocking(move || -> Result<_> {
+                    let cfg = load_cfg(&st)?;
+                    let acct = cfg.account_id.clone().context("account_id missing")?;
+                    let fid = lookup_file_id_by_rel_path(&st, &rel_clone)?;
+                    let remote = st.db.list_remote_nodes(&acct)?;
+                    let item = remote.into_iter().find(|r| r.id == fid);
+                    let exportable = item
+                        .as_ref()
+                        .and_then(|i| StubKind::from_mime_type(&i.mime_type))
+                        .is_some_and(|k| !matches!(k, StubKind::Shortcut));
+                    Ok((acct, fid, exportable))
+                })
+                .await??;
+            if !is_exportable {
+                bail!(
+                    "'{rel_path}' is not an exportable Google Workspace document (only Docs, Sheets, Slides, and Drawings can be exported)"
+                );
+            }
+            let kind = match format.to_lowercase().as_str() {
+                "pdf" => ExportType::Pdf,
+                "docx" => ExportType::Docx,
+                "xlsx" => ExportType::Xlsx,
+                "pptx" => ExportType::Pptx,
+                other => bail!("unsupported export format '{other}'"),
+            };
+            let dest = PathBuf::from(&dest_path);
+            let parent = dest.parent().unwrap_or_else(|| Path::new("."));
+            fs::create_dir_all(parent)?;
+            let tmp_dir = parent.join(".gdrox-export-tmp");
+            let local_fs =
+                MacOsLocalFs::new(parent.to_path_buf(), tmp_dir.clone(), tmp_dir.clone())?;
+            let staged = local_fs.open_staging(OpId(Utc::now().timestamp_millis() as u64))?;
+            let bytes = match state
+                .provider
+                .export(&file_id, kind, &local_fs, &staged)
+                .await
+            {
+                Ok(n) => n,
+                Err(e) => {
+                    let _ = local_fs.discard_staged(&staged);
+                    let _ = fs::remove_dir(&tmp_dir);
+                    let msg = e.to_string();
+                    if msg.contains("exportSizeLimitExceeded") || msg.contains("too large") {
+                        bail!(
+                            "Google Drive export failed: document exceeds the 10 MB files.export limit ({msg})"
+                        );
+                    }
+                    return Err(e.into());
+                }
+            };
+            fs::rename(&staged.path, &dest)?;
+            let _ = fs::remove_dir(&tmp_dir);
+            let _ = state.db.record_activity(
+                &acct,
+                Utc::now(),
+                "export_offline_copy",
+                Some(&file_id),
+                Some(&RelPath::new(
+                    rel_path
+                        .split('/')
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .collect(),
+                )),
+                Some(bytes),
+                "ok",
+                Some(&format!("exported {format} to {dest_path}")),
+            );
+            Ok(Response::Message {
+                text: format!("Exported {bytes} bytes to {dest_path}"),
+            })
+        }
+        Request::Shutdown => {
+            state.controller.request_shutdown();
+            state.interrupt.notify_waiters();
+            state.shutdown.notify_waiters();
+            Ok(Response::Message {
+                text: "shutting down".into(),
+            })
+        }
+    }
+}
+
+async fn run_sync_cycle(state: &Arc<AgentState>, watcher: Option<&MacOsWatcher>) -> Result<()> {
+    if state.controller.should_stop() {
+        return Ok(());
+    }
+    let _guard = state.sync_lock.lock().await;
+    if state.controller.should_stop() {
+        return Ok(());
+    }
+    let cfg = load_cfg(state)?;
+    if cfg.paused || state.controller.should_stop() {
+        return Ok(());
+    }
+    let cond = state.host.conditions();
+    if !cond.network_online {
+        debug!("host network offline; skipping sync cycle");
+        return Ok(());
+    }
+    if cfg.pause_on_metered && cond.network_metered {
+        debug!(
+            "network is metered/Low Data Mode and pause_on_metered is enabled; skipping sync cycle"
+        );
+        return Ok(());
+    }
+    if matches!(
+        cfg.sync_mode,
+        ProfileSyncMode::Unconfigured | ProfileSyncMode::DryRunPendingReview
+    ) {
+        return Ok(());
+    }
+
+    let root = cfg.sync_root.clone().context("sync_root not configured")?;
+    let acct = cfg.account_id.clone().context("account_id missing")?;
+    let email = cfg.account_email.clone().unwrap_or_default();
+
+    let fs = MacOsLocalFs::with_internal_dirs(root.clone())?;
+    let info = match fs.probe(&root) {
+        Ok(i) => i,
+        Err(e) => {
+            warn!(error = %e, "sync root probe failed (unmounted or inaccessible); pausing profile");
+            pause_profile_due_to_error(state, &acct, "root_unmounted_paused", &e.to_string())?;
+            return Ok(());
+        }
+    };
+    if let Err(e) = fs.claim_or_verify_marker(&state.profile_id, &acct) {
+        warn!(error = %e, "sync root marker verification failed; pausing profile");
+        pause_profile_due_to_error(state, &acct, "root_marker_mismatch", &e.to_string())?;
+        return Ok(());
+    }
+
+    // Periodic PRAGMA quick_check (every 24h) to catch database corruption early.
+    const QUICK_CHECK_INTERVAL: Duration = Duration::from_secs(24 * 3600);
+    {
+        let mut last_qc = state.last_quick_check.lock().await;
+        if last_qc.elapsed() >= QUICK_CHECK_INTERVAL {
+            if let Err(e) = state.db.quick_check() {
+                warn!(error = %e, "periodic SQLite quick_check failed; pausing profile");
+                pause_profile_due_to_error(state, &acct, "db_corrupt_paused", &e.to_string())?;
+                return Ok(());
+            }
+            *last_qc = Instant::now();
+        }
+    }
+
+    state.db.prune_expired_activity(Utc::now())?;
+
+    let ctx = PlanContext {
+        now: Utc::now(),
+        device_name: host_device_name(),
+        account_email: email,
+        volume_rules: info.volume_rules.clone(),
+        sync_mode: cfg.sync_mode,
+        root_folder_id: state.root_folder_id.clone(),
+    };
+
+    let remote = InterruptibleProvider {
+        inner: state.provider.clone(),
+        controller: state.controller.clone(),
+        interrupt: state.interrupt.clone(),
+    };
+
+    match recover_on_launch_with_host(
+        &ctx,
+        &acct,
+        &state.db,
+        &fs,
+        &remote,
+        Some((state.host.as_ref(), &state.profile_id)),
+    )
+    .await
+    {
+        Ok(_) => {}
+        Err(gdrox_core::ExecError::Remote(gdrox_core::RemoteError::Interrupted)) => {
+            debug!("recovery interrupted cleanly (paused, preempted, or shutting down)");
+            return Ok(());
+        }
+        Err(gdrox_core::ExecError::Remote(gdrox_core::RemoteError::AuthRevoked)) => {
+            warn!("OAuth access revoked during recovery; pausing profile with zero deletes");
+            pause_profile_due_to_error(
+                state,
+                &acct,
+                "auth_revoked_paused",
+                "OAuth token revoked (invalid_grant); sign in again to resume",
+            )?;
+            return Ok(());
+        }
+        Err(e) => return Err(e.into()),
+    }
+
+    if state.controller.should_stop() {
+        return Ok(());
+    }
+
+    // Weekly full listing reconciliation (no inferred deletes).
+    const WEEKLY_RECONCILE_INTERVAL: Duration = Duration::from_secs(7 * 24 * 3600);
+    let do_weekly_reconcile = {
+        let last_rec = state.last_full_reconcile.lock().await;
+        last_rec.elapsed() >= WEEKLY_RECONCILE_INTERVAL
+    };
+    if do_weekly_reconcile {
+        let watcher_tok = watcher.map(|w| w.latest_event_id().to_string());
+        match rebuild_remote_index_no_deletes(
+            &acct,
+            &FeedId::MyDrive,
+            watcher_tok.as_deref(),
+            Utc::now(),
+            &state.db,
+            &remote,
+        )
+        .await
+        {
+            Ok(n) => {
+                info!(
+                    items = n,
+                    "weekly full remote index reconciliation complete"
+                );
+                *state.last_full_reconcile.lock().await = Instant::now();
+            }
+            Err(gdrox_core::ExecError::Remote(gdrox_core::RemoteError::AuthRevoked)) => {
+                pause_profile_due_to_error(
+                    state,
+                    &acct,
+                    "auth_revoked_paused",
+                    "OAuth token revoked during weekly reconciliation",
+                )?;
+                return Ok(());
+            }
+            Err(gdrox_core::ExecError::Remote(gdrox_core::RemoteError::Interrupted)) => {
+                return Ok(());
+            }
+            Err(e) => {
+                warn!(error = %e, "weekly reconciliation failed; continuing with changes feed")
+            }
+        }
+    }
+
+    if let Err(e) = poll_changes_into_db(state, &remote, &acct, watcher).await {
+        if let Some(gdrox_core::RemoteError::AuthRevoked) =
+            e.downcast_ref::<gdrox_core::RemoteError>()
+        {
+            warn!("OAuth access revoked; pausing profile with zero deletes");
+            pause_profile_due_to_error(
+                state,
+                &acct,
+                "auth_revoked_paused",
+                "OAuth token revoked (invalid_grant); sign in again to resume",
+            )?;
+            return Ok(());
+        }
+        return Err(e);
+    }
+
+    if state.controller.should_stop() {
+        return Ok(());
+    }
+
+    // Run local disk scan & planning on Tokio's blocking pool so Ctrl-C and IPC stay responsive.
+    let plan_cfg = cfg.clone();
+    let plan_acct = acct.clone();
+    let plan_db = state.db.clone();
+    let plan_root = root.clone();
+    let plan_root_id = state.root_folder_id.clone();
+    let plan_info = info.clone();
+    let sync_plan = tokio::task::spawn_blocking(move || -> Result<_> {
+        let scan_fs = MacOsLocalFs::with_internal_dirs(plan_root)?;
+        compute_plan_cached(
+            &plan_cfg,
+            &plan_acct,
+            &plan_db,
+            &scan_fs,
+            &plan_root_id,
+            &plan_info,
+        )
+    })
+    .await??;
+
+    if state.controller.should_stop() {
+        return Ok(());
+    }
+
+    let rebuild_active = state.rebuild_in_progress.load(Ordering::SeqCst);
+    let exec_opts = ExecOptions {
+        crash_at: None,
+        preconditions: SafetyPreconditions {
+            root_verified: true,
+            scan_complete: true,
+            account_matches: true,
+            rebuild_in_progress: rebuild_active,
+        },
+        echo: Some(state.echo.as_ref()),
+        host: Some((state.host.as_ref(), &state.profile_id)),
+    };
+    let summary = match execute_plan_with_options(
+        &ctx,
+        &acct,
+        &sync_plan,
+        &state.db,
+        &fs,
+        &remote,
+        &state.controller,
+        &exec_opts,
+    )
+    .await
+    {
+        Ok(s) => s,
+        Err(gdrox_core::ExecError::Remote(gdrox_core::RemoteError::AuthRevoked)) => {
+            warn!("OAuth access revoked during sync execution; pausing profile");
+            pause_profile_due_to_error(
+                state,
+                &acct,
+                "auth_revoked_paused",
+                "OAuth token revoked (invalid_grant); sign in again to resume",
+            )?;
+            return Ok(());
+        }
+        Err(e) => return Err(e.into()),
+    };
+    if rebuild_active && !summary.stopped_because_paused {
+        state.rebuild_in_progress.store(false, Ordering::SeqCst);
+    }
+
+    if summary.completed_ops > 0 || summary.conflicts_recorded > 0 || summary.stopped_because_paused
+    {
+        info!(
+            completed = summary.completed_ops,
+            deferred = summary.deferred_ops,
+            conflicts = summary.conflicts_recorded,
+            interrupted = summary.stopped_because_paused,
+            "sync cycle update"
+        );
+    } else if summary.deferred_ops > 0 {
+        debug!(
+            deferred = summary.deferred_ops,
+            sync_mode = ?cfg.sync_mode,
+            "sync cycle deferred operations (write mode disabled or parent pending)"
+        );
+    }
+
+    if !state.controller.should_stop() {
+        let purge_acct = acct.clone();
+        let purge_db = state.db.clone();
+        let purge_root = root.clone();
+        let is_paused = state.controller.is_paused();
+        let _ = tokio::task::spawn_blocking(move || -> Result<_> {
+            let pfs = MacOsLocalFs::with_internal_dirs(purge_root)?;
+            Ok(purge_expired_held_items(
+                &purge_acct,
+                is_paused,
+                Utc::now(),
+                &purge_db,
+                &pfs,
+            )?)
+        })
+        .await??;
+        *state.last_sync.lock().await = Some(Utc::now());
+    }
+    Ok(())
+}
+
+fn pause_profile_due_to_error(
+    state: &AgentState,
+    acct: &AccountId,
+    action: &str,
+    detail: &str,
+) -> Result<()> {
+    state.controller.pause();
+    state.interrupt.notify_waiters();
+    if let Ok(Some(mut cfg)) = state.profiles.load(&state.profile_id) {
+        cfg.paused = true;
+        cfg.updated_at = Utc::now();
+        let _ = state.profiles.save(&cfg);
+    }
+    let _ = state.db.record_activity(
+        acct,
+        Utc::now(),
+        action,
+        None,
+        None,
+        None,
+        "paused",
+        Some(detail),
+    );
+    Ok(())
+}
+
+async fn poll_changes_into_db<R: RemoteProvider>(
+    state: &AgentState,
+    provider: &R,
+    acct: &AccountId,
+    watcher: Option<&MacOsWatcher>,
+) -> Result<()> {
+    // 1. Always poll the user's primary My Drive feed.
+    let _ = poll_feed_changes_into_db(state, provider, acct, &FeedId::MyDrive, watcher).await?;
+
+    // 2. Periodically discover Shared Drives (every 15 min) and poll enabled drives adaptively
+    //    (active drives every 30 s, quiet drives every 5 min).
+    let should_discover = {
+        let g = state.last_shared_drive_discovery.lock().await;
+        g.is_none_or(|t| t.elapsed() >= Duration::from_secs(15 * 60))
+    };
+    if should_discover {
+        match sync_shared_drives_discovery(
+            acct,
+            &state.root_folder_id,
+            Utc::now(),
+            &state.db,
+            provider,
+        )
+        .await
+        {
+            Ok(_) => {
+                *state.last_shared_drive_discovery.lock().await = Some(Instant::now());
+            }
+            Err(gdrox_core::ExecError::Remote(gdrox_core::RemoteError::Interrupted)) => {
+                return Ok(());
+            }
+            Err(e) => {
+                debug!(error = %e, "shared drives discovery skipped/failed");
+            }
+        }
+    }
+
+    let now = Utc::now();
+    let drives = state.db.list_shared_drives(acct)?;
+    for sd in drives {
+        if !should_poll_shared_drive(&sd, now, false) {
+            continue;
+        }
+        let feed = FeedId::SharedDrive(sd.drive_id.0.clone());
+        match poll_feed_changes_into_db(state, provider, acct, &feed, None).await {
+            Ok(had_changes) => {
+                let _ =
+                    state
+                        .db
+                        .touch_shared_drive_poll(acct, &sd.drive_id, Utc::now(), had_changes);
+            }
+            Err(e) => {
+                debug!(drive_id = %sd.drive_id.0, error = %e, "shared drive poll error");
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn poll_feed_changes_into_db<R: RemoteProvider>(
+    state: &AgentState,
+    provider: &R,
+    acct: &AccountId,
+    feed: &FeedId,
+    watcher: Option<&MacOsWatcher>,
+) -> Result<bool> {
+    let watcher_tok = watcher.map(|w| w.latest_event_id().to_string());
+    let Some((mut token, _)) = state.db.load_cursor(acct, feed)? else {
+        // Missing cursor (e.g. after DB rebuild or newly enabled Shared Drive): initialize via
+        // full index rebuild with zero inferred deletes.
+        let count = rebuild_remote_index_no_deletes(
+            acct,
+            feed,
+            watcher_tok.as_deref(),
+            Utc::now(),
+            &state.db,
+            provider,
+        )
+        .await?;
+        return Ok(count > 0);
+    };
+    let mut had_changes = false;
+    loop {
+        let page = match provider.changes(feed, &token).await {
+            Ok(p) => p,
+            Err(gdrox_core::RemoteError::InvalidChangeToken) => {
+                warn!(
+                    feed = ?feed,
+                    "Drive change token rejected; rebuilding remote index with zero inferred deletes"
+                );
+                rebuild_remote_index_no_deletes(
+                    acct,
+                    feed,
+                    watcher_tok.as_deref(),
+                    Utc::now(),
+                    &state.db,
+                    provider,
+                )
+                .await?;
+                return Ok(true);
+            }
+            Err(gdrox_core::RemoteError::Interrupted) => return Ok(had_changes),
+            Err(e) => return Err(e.into()),
+        };
+
+        if !page.changes.is_empty() {
+            had_changes = true;
+        }
+        for ch in &page.changes {
+            if let Some(ref item) = ch.item
+                && let Some(ref rev) = item.head_revision_id
+                && state.echo.consume_remote_echo(&item.id, rev)
+            {
+                debug!(file_id = %item.id.0, "matched agent-initiated upload in Drive changes feed");
+            }
+        }
+
+        let next_tok = page
+            .next_page_token
+            .as_ref()
+            .or(page.new_start_page_token.as_ref());
+        // Apply the entire change page (including `removed=true` with `file=null`) AND save
+        // its next cursor token in ONE atomic SQLite transaction.
+        state.db.apply_change_page_tx(
+            acct,
+            feed,
+            &page.changes,
+            next_tok,
+            watcher_tok.as_deref(),
+        )?;
+
+        if let Some(next) = page.next_page_token {
+            token = next;
+        } else {
+            break;
+        }
+    }
+    Ok(had_changes)
+}
+
+async fn build_status_dto(state: &Arc<AgentState>) -> Result<ProfileStatusDto> {
+    let last_sync_pst = state.last_sync.lock().await.map(format_pst);
+    let st = state.clone();
+    tokio::task::spawn_blocking(move || -> Result<ProfileStatusDto> {
+        let cfg = load_cfg(&st)?;
+        let (open_conflicts, held_count, pending_safety_holds, disambiguated_count) =
+            if let Some(acct) = &cfg.account_id {
+                let disamb = st
+                    .db
+                    .list_synced_nodes(acct)?
+                    .into_iter()
+                    .filter(|s| s.was_disambiguated)
+                    .count() as u64;
+                (
+                    st.db.count_open_conflicts(acct)?,
+                    st.db.list_held_items(acct)?.len() as u64,
+                    st.db.list_safety_holds(acct, Some("pending"))?.len() as u64,
+                    disamb,
+                )
+            } else {
+                (0, 0, 0, 0)
+            };
+        let cond = st.host.conditions();
+        Ok(ProfileStatusDto {
+            profile_id: st.profile_id.to_string(),
+            account_email: cfg.account_email,
+            sync_root: cfg.sync_root.map(|p| p.display().to_string()),
+            sync_mode: cfg.sync_mode,
+            paused: st.controller.is_paused(),
+            last_sync_pst,
+            queue: st.controller.snapshot(),
+            open_conflicts,
+            held_count,
+            pending_safety_holds,
+            disambiguated_count,
+            pause_on_metered: cfg.pause_on_metered,
+            network_online: cond.network_online,
+            network_metered: cond.network_metered,
+            on_battery: cond.on_battery,
+        })
+    })
+    .await?
+}
+
+fn lookup_badge_state(state: &AgentState, rel_path: &str) -> Result<BadgeState> {
+    if state.controller.is_paused() {
+        return Ok(BadgeState::Paused);
+    }
+    let cfg = load_cfg(state)?;
+    let Some(acct) = cfg.account_id.as_ref() else {
+        return Ok(BadgeState::Unknown);
+    };
+    let Some(root) = cfg.sync_root.as_ref() else {
+        return Ok(BadgeState::Unknown);
+    };
+    let fs = MacOsLocalFs::with_internal_dirs(root.clone())?;
+    let rel = RelPath::new(
+        rel_path
+            .split('/')
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect(),
+    );
+    if let Some(entry) = fs.stat(&rel)? {
+        if entry
+            .item_tag
+            .as_ref()
+            .map(|t| t.key == "detached")
+            .unwrap_or(false)
+        {
+            return Ok(BadgeState::Detached);
+        }
+        let synced = state.db.list_synced_nodes(acct)?;
+        if synced
+            .iter()
+            .any(|s| s.local_file_id == entry.fingerprint.local_file_id)
+        {
+            return Ok(BadgeState::Synced);
+        }
+    }
+    Ok(BadgeState::Unknown)
+}
+
+fn lookup_file_id_by_rel_path(state: &AgentState, rel_path: &str) -> Result<FileId> {
+    let cfg = load_cfg(state)?;
+    let acct = cfg.account_id.as_ref().context("account_id missing")?;
+    let root = cfg.sync_root.as_ref().context("sync_root missing")?;
+    let fs = MacOsLocalFs::with_internal_dirs(root.clone())?;
+    let rel = RelPath::new(
+        rel_path
+            .split('/')
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect(),
+    );
+    let entry = fs
+        .stat(&rel)?
+        .with_context(|| format!("file not found locally: {rel_path}"))?;
+    let synced = state.db.list_synced_nodes(acct)?;
+    synced
+        .into_iter()
+        .find(|s| s.local_file_id == entry.fingerprint.local_file_id)
+        .map(|s| s.file_id)
+        .with_context(|| format!("'{rel_path}' is not a synced Drive item"))
+}
+
+fn adaptive_poll_delay(
+    base_poll_secs: u64,
+    cond: &gdrox_core::HostConditions,
+    last_activity_at: Instant,
+    seq: u64,
+) -> Duration {
+    let base = if cond.on_battery {
+        base_poll_secs.saturating_mul(4).clamp(60, 180)
+    } else if last_activity_at.elapsed() < Duration::from_secs(120) {
+        base_poll_secs
+    } else {
+        base_poll_secs.saturating_mul(2).clamp(30, 90)
+    };
+    // Deterministic small jitter (0..=20% of base) so multiple profiles don't synchronize.
+    let jitter_max = (base / 5).max(1);
+    let jitter = (seq.wrapping_mul(2654435761) >> 16) % (jitter_max + 1);
+    Duration::from_secs(base + jitter)
+}
+
+fn lookup_drive_link(state: &AgentState, rel_path: &str) -> Result<String> {
+    let file_id = lookup_file_id_by_rel_path(state, rel_path)?;
+    let cfg = load_cfg(state)?;
+    let acct = cfg.account_id.as_ref().context("account_id missing")?;
+    let email = cfg.account_email.as_deref().filter(|s| !s.is_empty());
+    let remote = state.db.list_remote_nodes(acct)?;
+    if let Some(item) = remote.iter().find(|r| r.id == file_id) {
+        if let Some(kind) = StubKind::from_mime_type(&item.mime_type) {
+            return Ok(kind.open_url_with_hints(
+                &item.id,
+                item.shortcut_target_id.as_ref(),
+                email,
+                item.resource_key.as_deref(),
+            ));
+        }
+        return Ok(append_google_url_hints(
+            &format!("https://drive.google.com/open?id={}", file_id.0),
+            email,
+            item.resource_key.as_deref(),
+        ));
+    }
+    Ok(append_google_url_hints(
+        &format!("https://drive.google.com/open?id={}", file_id.0),
+        email,
+        None,
+    ))
+}
+
+fn scan_local_cached(
+    acct: &AccountId,
+    db: &StateDb,
+    fs: &MacOsLocalFs,
+    info: &gdrox_core::RootInfo,
+) -> Result<Vec<gdrox_core::db::LocalNodeRow>> {
+    let started = Instant::now();
+    let now = Utc::now();
+    let synced_nodes = db.list_synced_nodes(acct)?;
+    let prev_local_rows = db.list_local_nodes(acct)?;
+
+    let mut cache: HashMap<LocalFileId, CachedFileHash> = HashMap::new();
+    for s in &synced_nodes {
+        cache.insert(
+            s.local_file_id.clone(),
+            CachedFileHash {
+                size: s.size,
+                mtime_nanos: s.mtime_nanos,
+                sha256: s.content_sha256.clone(),
+                md5: s.content_md5.clone(),
+            },
+        );
+    }
+    let mut prev_local_by_id: HashMap<LocalFileId, gdrox_core::db::LocalNodeRow> = HashMap::new();
+    for l in prev_local_rows {
+        if l.sha256.is_some() || l.md5.is_some() {
+            cache.insert(
+                l.local_file_id.clone(),
+                CachedFileHash {
+                    size: l.size,
+                    mtime_nanos: l.mtime_nanos,
+                    sha256: l.sha256.clone(),
+                    md5: l.md5.clone(),
+                },
+            );
+        }
+        prev_local_by_id.insert(l.local_file_id.clone(), l);
+    }
+    let (mut rows, complete, hashed, cached) = fs.scan_local_rows_cached(
+        acct,
+        &info.volume_id,
+        &info.volume_rules,
+        now.timestamp(),
+        &cache,
+    )?;
+    if !complete {
+        bail!("local scan incomplete");
+    }
+    let present_ids: std::collections::HashSet<LocalFileId> =
+        rows.iter().map(|r| r.local_file_id.clone()).collect();
+
+    for r in &rows {
+        let was_disappeared = prev_local_by_id
+            .get(&r.local_file_id)
+            .and_then(|p| p.disappeared_at)
+            .is_some();
+        if hashed > 0 || was_disappeared {
+            db.upsert_local_node(r)?;
+        }
+    }
+
+    // Track local disappearances with a persisted `disappeared_at` timestamp so the planner
+    // enforces the 30s hold window before propagating a local deletion to Drive Trash.
+    let mut seen_missing: std::collections::HashSet<LocalFileId> = std::collections::HashSet::new();
+    for s in &synced_nodes {
+        if present_ids.contains(&s.local_file_id) || !seen_missing.insert(s.local_file_id.clone()) {
+            continue;
+        }
+        let missing_row = if let Some(mut prev) = prev_local_by_id.remove(&s.local_file_id) {
+            if prev.disappeared_at.is_none() {
+                prev.disappeared_at = Some(now);
+                db.upsert_local_node(&prev)?;
+            }
+            prev
+        } else {
+            let synthetic = gdrox_core::db::LocalNodeRow {
+                account_id: acct.clone(),
+                local_file_id: s.local_file_id.clone(),
+                volume_id: info.volume_id.clone(),
+                parent_local_id: None,
+                rel_path: RelPath::new(vec![s.agreed_local_name.clone()]),
+                disk_name: s.agreed_local_name.clone(),
+                name_key: s.name_key.clone(),
+                kind: EntryKind::File,
+                size: s.size,
+                mtime_nanos: s.mtime_nanos,
+                sha256: s.content_sha256.clone(),
+                md5: s.content_md5.clone(),
+                item_tag: None,
+                last_scan_gen: now.timestamp(),
+                disappeared_at: Some(now),
+            };
+            db.upsert_local_node(&synthetic)?;
+            synthetic
+        };
+        rows.push(missing_row);
+    }
+
+    debug!(
+        entries = rows.len(),
+        hashed,
+        cached,
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        "agent local scan complete"
+    );
+    Ok(rows)
+}
+
+fn compute_plan_cached(
+    cfg: &ProfileConfig,
+    acct: &AccountId,
+    db: &StateDb,
+    fs: &MacOsLocalFs,
+    root_folder_id: &FileId,
+    info: &gdrox_core::RootInfo,
+) -> Result<gdrox_core::SyncPlan> {
+    let local = scan_local_cached(acct, db, fs, info)?;
+    let state = TreeState {
+        remote: db.list_remote_nodes(acct)?,
+        local,
+        synced: db.list_synced_nodes(acct)?,
+        selection_rules: db.list_selection_rules(acct)?,
+    };
+    let ctx = PlanContext {
+        now: Utc::now(),
+        device_name: host_device_name(),
+        account_email: cfg.account_email.clone().unwrap_or_default(),
+        volume_rules: info.volume_rules.clone(),
+        sync_mode: cfg.sync_mode,
+        root_folder_id: root_folder_id.clone(),
+    };
+    Ok(plan(&ctx, &state))
+}
+
+fn open_db(profiles: &ProfileStore, profile_id: &ProfileId) -> Result<(StateDb, bool)> {
+    let db_path = profiles.profile_dir(profile_id).join("state.db");
+    Ok(StateDb::open_or_rebuild_union(&db_path)?)
+}
+
+fn load_cfg(state: &AgentState) -> Result<ProfileConfig> {
+    state
+        .profiles
+        .load(&state.profile_id)?
+        .with_context(|| format!("profile '{}' not found", state.profile_id))
+}
+
+fn pst_offset() -> FixedOffset {
+    FixedOffset::west_opt(8 * 3600).expect("valid PST offset")
+}
+
+fn format_pst(ts: DateTime<Utc>) -> String {
+    ts.with_timezone(&pst_offset())
+        .format("%Y-%m-%d %H:%M:%S PST")
+        .to_string()
+}
+
+fn folder_node_to_dto(n: gdrox_core::FolderTreeNode) -> FolderTreeNodeDto {
+    FolderTreeNodeDto {
+        folder_id: n.folder_id.0,
+        name: n.name,
+        total_files: n.total_files,
+        total_bytes: n.total_bytes,
+        rule: n.effective_rule.as_str().to_string(),
+        has_explicit_rule: n.has_explicit_rule,
+        children: n.children.into_iter().map(folder_node_to_dto).collect(),
+    }
+}
+
+fn host_device_name() -> String {
+    std::env::var("HOSTNAME").unwrap_or_else(|_| "Mac".into())
+}
+
+struct PstTimer;
+impl tracing_subscriber::fmt::time::FormatTime for PstTimer {
+    fn format_time(&self, w: &mut tracing_subscriber::fmt::format::Writer<'_>) -> std::fmt::Result {
+        let now_pst = Utc::now().with_timezone(&pst_offset());
+        write!(w, "{}", now_pst.format("%Y-%m-%d %H:%M:%S%.3f PST"))
+    }
+}
+
+fn init_logging(debug_flag: bool) {
+    let lvl = if debug_flag { "debug" } else { "info" };
+    let filter = format!("gdrox_agent={lvl},gdrox_drive={lvl},gdrox_core={lvl},gdrox_ipc={lvl}");
+    let env_filter = if debug_flag {
+        tracing_subscriber::EnvFilter::new(filter)
+    } else {
+        tracing_subscriber::EnvFilter::try_from_default_env()
+            .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(filter))
+    };
+    tracing_subscriber::fmt()
+        .with_env_filter(env_filter)
+        .with_timer(PstTimer)
+        .with_writer(std::io::stderr)
+        .init();
+}

@@ -1,0 +1,46 @@
+## User Stories
+
+### Onboarding & Authentication
+- As a user, I want to sign in to my Google Drive account directly via a one-click browser OAuth callout (system browser + PKCE loopback) without ever having to visit Google Cloud / Admin Console or create an OAuth client ID.
+  - Clicking "Sign in with Google" (or running `gdrox auth login`) opens the browser directly to Google's consent screen and automatically completes sign-in.
+  - Refresh tokens are stored in the OS secret store (Keychain on macOS) scoped per profile.
+  - Supports multiple isolated profiles/accounts side by side.
+  - *(Advanced / self-build optional)* Power users building from source may still supply their own OAuth Client ID via CLI flags/env vars.
+
+### Configuration, Initial Dry-Run & Write Mode
+- As a user, I want to configure the local directory and select which directories from my Google Drive will be synced via an expandable folder treeview down to the subdirectory level (with Include, Exclude, Detach, and Inherit overrides at any depth).
+  - The local directory can be non-empty (existing matching files are adopted; differences are surfaced without deleting anything).
+  - Upon configuration save, Gdrox generates a dry-run report of the diffs and planned synchronization actions (downloads, uploads, adoptions, disambiguations, conflicts, item counts, and byte volumes).
+  - No write sync events (local or remote) happen before I have reviewed and approved the initial report, and remote writes remain disabled until I explicitly enable write mode.
+
+### Visibility, Logs & Control
+- As a user, I want to access a journal log of synchronization actions.
+  - The journal retains 45 days of logs (queryable by profile, time range, path, and action type), with timestamps displayed in PST.
+- As a user, I want to see live info on the synchronization queue (items in the queue, breakdown by action type, total data volume, active transfers, and throttling/pause state).
+- As a user, I want to be able to pause synchronization at any time (preserving staged files and resumable upload sessions for clean resume), configure download/upload bandwidth caps, and optionally pause automatically on metered / Low Data Mode networks (with reduced polling frequency on battery power).
+- As a user, I want to enable a debug log level where all Google Drive API calls (endpoint, method, query, status, latency, errors) are logged with PST timestamps and tokens/secrets redacted so I can troubleshoot sync behavior.
+
+### Two-Way Sync, Conflicts & Workspace Files
+- As a user, when I create, edit, move, or rename files, folders, and macOS document packages (`.pages`, `.key`, `.numbers`, `.rtfd`, `.bundle`) in my local sync directory (with write mode enabled), I want them automatically synced to Google Drive—including new top-level folders/files I create locally when selective sync is active—while coordinating with open macOS apps via `NSFileCoordinator`.
+- As a user, when the same file is modified on both my Mac and Google Drive (or edited on one side and deleted on the other), I want both versions preserved safely and surfaced in a Conflicts view so I can choose **Open both**, **Keep both**, **Keep remote**, **Keep local**, or (for edit-vs-delete) **Delete again**.
+  - Discarded copies go through the Holding area and Safety-Gated Drive Trash rather than permanent deletion, and resolution aborts safely if either file changed since it was shown.
+- As a user, I want Google Docs, Sheets, Slides, Drawings, Forms, Sites, Maps, and Drive shortcuts represented locally as clickable stub files (`.gdoc`, `.gsheet`, `.gslides`, `.gshortcut`, etc.) that double-click open directly in my default browser with my account hint (`authuser`), protect against tampered JSON or accidental upload of locally duplicated stubs, require Safety Gate confirmation before deleting a stub, and support on-demand **Save offline copy** export (DOCX, XLSX, PPTX, PDF).
+- As a user, when Drive contains duplicate sibling names or case/Unicode collisions, I want both items preserved locally with stable disambiguated names, listed in a dedicated **Duplicate Names** view in the Dashboard, and renameable cleanly on both my Mac and Google Drive.
+
+- As a user, I want to discover and selectively enable Google Shared Drives alongside My Drive (excluded by default so team drives never download unexpectedly), with quiet Shared Drives polled less often to conserve API quota, an instant "Poll Now" action when I open one, and automatic quarantine to Holding if my account loses access to a Shared Drive.
+- As a user, I want signed and notarized macOS releases with an in-app and CLI update checker that validates HTTPS release manifests, SemVer ordering (no downgrades), and SHA-256 checksums before downloading an update.
+
+### Safety Gate & Deletion Protection
+- As a user, I want destructive changes in either direction—large deletions, top-level folder disappearances, or ransomware-like mass extension rewrites—to pause automatically in a **Safety Gate** review screen while non-destructive sync continues.
+  - Each safety hold clearly shows its direction (`Mac → Google Drive Trash` vs `Google Drive → Local Holding`), reason, item count, total byte size, and sample paths.
+  - Approving a `Mac → Google Drive Trash` hold moves only those exact items to Google Drive Trash (never permanently deleting them, and never trashing a remote folder containing excluded or detached subfolders).
+  - Rejecting / Restoring a hold cancels the deletion and keeps or re-downloads the files.
+- As a user, when I delete a file or folder locally, I want a brief grace period (30 s) before Drive Trash is proposed so local moves/renames are recognized as moves rather than delete + re-upload.
+
+### 30-Day Holding Area
+- As a user, when a synced file is deleted remotely or displaced locally, I want it moved to a local **30-day Holding Area** instead of being permanently unlinked.
+- As a user, I want to browse held items (original path, reason, size, held/expiration times in PST), **Restore** any held item back to my sync folder, or explicitly **Delete** an entry from Holding permanently after confirmation.
+- As a user, I want automatic 30-day expiration purges suspended whenever sync is paused or a Safety Gate hold is pending review.
+
+
+

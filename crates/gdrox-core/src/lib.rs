@@ -1,0 +1,64 @@
+//! Portable Gdrox sync engine core.
+//!
+//! Contains all domain types, portable platform/provider traits, safety gate
+//! primitives, and profile state definitions. This crate must never directly
+//! invoke OS APIs or perform network I/O.
+
+pub mod conflicts;
+pub mod db;
+pub mod executor;
+pub mod hash;
+pub mod holding;
+pub mod naming;
+pub mod planner;
+pub mod profile;
+pub mod safety;
+pub mod selective;
+pub mod stubs;
+pub mod traits;
+pub mod types;
+pub mod updater;
+
+pub use conflicts::{
+    ConflictError, ConflictPaths, ConflictResolution, resolve_conflict, resolve_conflict_paths,
+};
+pub use db::{
+    ACTIVITY_LOG_RETENTION_DAYS, ConflictRow, DbError, HeldItemRow, SafetyHoldRow, SelectionMode,
+    SharedDriveRow, StateDb,
+};
+pub use executor::{
+    CrashPoint, EchoTracker, ExecError, ExecOptions, ExecutionSummary, SyncController,
+    execute_plan, execute_plan_with_options, rebuild_remote_index_no_deletes, recover_on_launch,
+    recover_on_launch_with_host, should_poll_shared_drive, sync_shared_drives_discovery,
+};
+pub use hash::{DualHasher, hash_bytes};
+pub use holding::{HoldingError, delete_held_item, purge_expired_held_items, restore_held_item};
+pub use naming::{
+    AssignedName, IgnoreKind, SiblingCandidate, classify_ignore, local_name_to_drive_name, name_key,
+};
+pub use planner::{
+    LOCAL_DISAPPEARANCE_HOLD_SECS, PlanContext, PlannedOp, SyncPlan, TreeState, plan,
+};
+pub use profile::{ProfileConfig, ProfileSyncMode};
+pub use safety::{
+    DeleteDirection, GateDecision, PurgePermit, SafetyGate, SafetyHoldManifest,
+    SafetyPreconditions, SafetyThresholds,
+};
+pub use selective::{
+    DetachOutcome, FolderSizeSummary, FolderTreeNode, SelectiveCrashPoint, SelectiveError,
+    UncheckOutcome, build_folder_tree, compute_top_level_folder_sizes, detach_folder,
+    recheck_folder_preview, resolve_folder_rel_path, uncheck_folder,
+};
+pub use stubs::{
+    FOLDER_MIME_TYPE, SHORTCUT_MIME_TYPE, StubKind, StubPayload, append_google_url_hints,
+    is_drive_folder,
+};
+pub use traits::{
+    FsError, Host, HostConditions, HostError, LocalFs, RemoteError, RemoteProvider, SessionJournal,
+    Watcher,
+};
+pub use types::*;
+pub use updater::{
+    ReleaseManifest, SemVer, UpdateCheckOutcome, UpdateError, evaluate_release_manifest,
+    validate_update_url, verify_artifact_sha256,
+};

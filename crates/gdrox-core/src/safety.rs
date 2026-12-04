@@ -1,0 +1,665 @@
+//! Unbypassable Safety Gate & `PurgePermit` capability minting.
+//!
+//! Sits between the pure planner and the executor, covering both directions:
+//! - Enforces preconditions before any deletion is believed.
+//! - Enforces rolling 10-minute, top-level folder, and rolling 24-hour mass-delete thresholds
+//!   persisted across restarts in `delete_ledger` and `safety_hold`.
+//! - Allows non-destructive operations to continue syncing while held deletes await approval
+//!   for their exact manifest.
+//! - Exclusively mints [`PurgePermit`] for verified clean selective-sync unchecks and
+//!   non-paused 30-day holding-area expirations.
+
+use std::collections::BTreeSet;
+
+use chrono::{DateTime, Duration, Utc};
+use serde::{Deserialize, Serialize};
+
+use crate::db::{DbError, HeldItemRow, StateDb};
+use crate::planner::PlannedOp;
+use crate::types::{AccountId, FileId};
+
+/// Zero-sized capability token required by [`crate::LocalFs::purge`].
+///
+/// Private field guarantees only [`SafetyGate`] inside `gdrox-core::safety` can mint it.
+#[derive(Debug)]
+pub struct PurgePermit {
+    _private: (),
+}
+
+impl PurgePermit {
+    fn mint() -> Self {
+        Self { _private: () }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeleteDirection {
+    /// Remote deletion / exclusion removing local files (moves to 30-day holding area).
+    RemoteToLocal,
+    /// Local deletion trashing remote Drive items (Phase 4).
+    LocalToRemote,
+}
+
+impl DeleteDirection {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::RemoteToLocal => "remote_to_local",
+            Self::LocalToRemote => "local_to_remote",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SafetyPreconditions {
+    pub root_verified: bool,
+    pub scan_complete: bool,
+    pub account_matches: bool,
+    pub rebuild_in_progress: bool,
+}
+
+impl SafetyPreconditions {
+    pub fn all_satisfied(self) -> bool {
+        self.root_verified
+            && self.scan_complete
+            && self.account_matches
+            && !self.rebuild_in_progress
+    }
+}
+
+impl Default for SafetyPreconditions {
+    fn default() -> Self {
+        Self {
+            root_verified: true,
+            scan_complete: true,
+            account_matches: true,
+            rebuild_in_progress: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SafetyThresholds {
+    pub window_10m_max_items: u64,
+    pub window_10m_max_bytes: u64,
+    pub window_10m_max_percent: u64,
+    pub window_10m_min_percent_items: u64,
+    pub window_24h_max_items: u64,
+    pub window_24h_max_percent: u64,
+    pub pause_on_top_level_folder: bool,
+    /// Burst of local renames changing file extensions in a single pass (possible ransomware).
+    pub ransomware_ext_change_burst: u64,
+}
+
+impl Default for SafetyThresholds {
+    fn default() -> Self {
+        Self {
+            window_10m_max_items: 100,
+            window_10m_max_bytes: 5 * 1024 * 1024 * 1024, // 5 GiB
+            window_10m_max_percent: 10,
+            window_10m_min_percent_items: 20,
+            window_24h_max_items: 500,
+            window_24h_max_percent: 25,
+            pause_on_top_level_folder: true,
+            ransomware_ext_change_burst: 20,
+        }
+    }
+}
+
+/// Exact set of items covered by a safety-gate hold/approval.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SafetyHoldManifest {
+    pub file_ids: Vec<String>,
+    pub sample_paths: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct GateDecision {
+    /// Non-destructive ops plus any deletes approved by thresholds or explicit user approval.
+    pub allowed_ops: Vec<PlannedOp>,
+    /// Destructive ops held back pending user review.
+    pub held_delete_ops: Vec<PlannedOp>,
+    /// Database ID of the pending `safety_hold` if deletes were paused.
+    pub hold_id: Option<i64>,
+    pub hold_reason: Option<String>,
+}
+
+#[derive(Default)]
+pub struct SafetyGate {
+    pub thresholds: SafetyThresholds,
+}
+
+impl SafetyGate {
+    pub fn new(thresholds: SafetyThresholds) -> Self {
+        Self { thresholds }
+    }
+
+    /// Evaluates planned operations through preconditions, persisted rolling thresholds,
+    /// and exact-manifest approval checks for BOTH directions (`RemoteToLocal` and `LocalToRemote`).
+    pub fn evaluate_plan(
+        &self,
+        db: &StateDb,
+        account_id: &AccountId,
+        now: DateTime<Utc>,
+        preconditions: SafetyPreconditions,
+        ops: &[PlannedOp],
+    ) -> Result<GateDecision, DbError> {
+        let mut allowed_ops = Vec::new();
+        let mut remote_to_local_deletes = Vec::new();
+        let mut local_to_remote_deletes = Vec::new();
+        let mut upload_ops = Vec::new();
+        let mut ext_change_count = 0u64;
+        let mut ext_change_ids = BTreeSet::new();
+        let mut ext_change_samples = Vec::new();
+
+        for op in ops {
+            match op {
+                PlannedOp::HoldLocal { .. } => remote_to_local_deletes.push(op.clone()),
+                PlannedOp::TrashRemote { .. } => local_to_remote_deletes.push(op.clone()),
+                PlannedOp::MoveOrRenameRemote {
+                    file_id,
+                    rel_path,
+                    old_drive_name,
+                    new_drive_name,
+                    ..
+                } => {
+                    if file_extension_changed(old_drive_name, new_drive_name) {
+                        ext_change_count += 1;
+                        ext_change_ids.insert(file_id.0.clone());
+                        if ext_change_samples.len() < 10 {
+                            ext_change_samples.push(rel_path.to_string());
+                        }
+                    }
+                    upload_ops.push(op.clone());
+                }
+                PlannedOp::UploadNew { .. } | PlannedOp::UploadUpdate { .. } => {
+                    upload_ops.push(op.clone());
+                }
+                _ => allowed_ops.push(op.clone()),
+            }
+        }
+
+        let mut held_delete_ops = Vec::new();
+        let mut first_hold_id = None;
+        let mut first_hold_reason = None;
+
+        // Ransomware burst heuristic: sudden mass rewrites/renames changing file extensions pause uploads.
+        if self.thresholds.ransomware_ext_change_burst > 0
+            && ext_change_count >= self.thresholds.ransomware_ext_change_burst
+        {
+            let manifest = SafetyHoldManifest {
+                file_ids: ext_change_ids.into_iter().collect(),
+                sample_paths: ext_change_samples,
+            };
+            let dir = "upload_ransomware_guard";
+            if let Some(approved_id) = find_approved_manifest(db, account_id, dir, &manifest)? {
+                db.update_safety_hold_status(approved_id, "executed")?;
+                allowed_ops.extend(upload_ops);
+            } else {
+                let reason = format!(
+                    "burst of {ext_change_count} file extension changes detected (possible ransomware); uploads paused"
+                );
+                let hold_id = create_or_reuse_hold(
+                    db,
+                    account_id,
+                    dir,
+                    &reason,
+                    ext_change_count,
+                    0,
+                    &manifest,
+                    now,
+                )?;
+                first_hold_id = Some(hold_id);
+                first_hold_reason = Some(reason);
+                held_delete_ops.extend(upload_ops);
+            }
+        } else {
+            allowed_ops.extend(upload_ops);
+        }
+
+        for (direction, batch) in [
+            (DeleteDirection::RemoteToLocal, remote_to_local_deletes),
+            (DeleteDirection::LocalToRemote, local_to_remote_deletes),
+        ] {
+            if batch.is_empty() {
+                continue;
+            }
+            match self.evaluate_direction(db, account_id, now, preconditions, direction, &batch)? {
+                DirectionOutcome::Allowed => {
+                    allowed_ops.extend(batch);
+                }
+                DirectionOutcome::Held { hold_id, reason } => {
+                    if first_hold_id.is_none() {
+                        first_hold_id = Some(hold_id);
+                        first_hold_reason = Some(reason);
+                    }
+                    held_delete_ops.extend(batch);
+                }
+            }
+        }
+
+        Ok(GateDecision {
+            allowed_ops,
+            held_delete_ops,
+            hold_id: first_hold_id,
+            hold_reason: first_hold_reason,
+        })
+    }
+
+    fn evaluate_direction(
+        &self,
+        db: &StateDb,
+        account_id: &AccountId,
+        now: DateTime<Utc>,
+        preconditions: SafetyPreconditions,
+        direction: DeleteDirection,
+        batch: &[PlannedOp],
+    ) -> Result<DirectionOutcome, DbError> {
+        let (batch_items, batch_bytes, top_level_disappeared, stub_deletions, manifest) =
+            summarize_delete_ops(batch);
+        let dir = direction.as_str();
+
+        // 1. Preconditions: if anything is uncertain, pause deletes (never delete on uncertainty).
+        if !preconditions.all_satisfied() {
+            let reason = format!(
+                "preconditions not met (root_verified={}, scan_complete={}, account_matches={}, rebuild={})",
+                preconditions.root_verified,
+                preconditions.scan_complete,
+                preconditions.account_matches,
+                preconditions.rebuild_in_progress
+            );
+            let hold_id = create_or_reuse_hold(
+                db,
+                account_id,
+                dir,
+                &reason,
+                batch_items,
+                batch_bytes,
+                &manifest,
+                now,
+            )?;
+            return Ok(DirectionOutcome::Held { hold_id, reason });
+        }
+
+        // 2. Check if the user explicitly approved THIS EXACT manifest already.
+        if let Some(approved_id) = find_approved_manifest(db, account_id, dir, &manifest)? {
+            db.update_safety_hold_status(approved_id, "executed")?;
+            db.record_delete_ledger(account_id, dir, now, batch_items, batch_bytes)?;
+            return Ok(DirectionOutcome::Allowed);
+        }
+
+        // 3. Evaluate thresholds against rolling 10-minute and 24-hour persisted ledgers.
+        let total_synced = db.count_synced_items(account_id)?.max(batch_items);
+        let (items_10m, bytes_10m) =
+            db.sum_delete_ledger(account_id, dir, now - Duration::minutes(10))?;
+        let (items_24h, _) = db.sum_delete_ledger(account_id, dir, now - Duration::hours(24))?;
+
+        let proj_10m_items = items_10m + batch_items;
+        let proj_10m_bytes = bytes_10m + batch_bytes;
+        let proj_24h_items = items_24h + batch_items;
+
+        let t = self.thresholds;
+        let mut tripped_reason: Option<String> = None;
+
+        if t.pause_on_top_level_folder && top_level_disappeared {
+            tripped_reason = Some("a top-level folder disappeared".into());
+        } else if direction == DeleteDirection::LocalToRemote && stub_deletions > 0 {
+            tripped_reason = Some(format!(
+                "deleting {stub_deletions} Google Workspace stub(s) requires confirmation (the stub is tiny, the cloud document is not)"
+            ));
+        } else if proj_10m_items > t.window_10m_max_items {
+            tripped_reason = Some(format!(
+                "10-minute delete count ({proj_10m_items}) exceeds limit ({})",
+                t.window_10m_max_items
+            ));
+        } else if proj_10m_bytes > t.window_10m_max_bytes {
+            tripped_reason = Some(format!(
+                "10-minute delete volume ({proj_10m_bytes} B) exceeds limit ({} B)",
+                t.window_10m_max_bytes
+            ));
+        } else if proj_10m_items >= t.window_10m_min_percent_items
+            && total_synced > 0
+            && proj_10m_items.saturating_mul(100)
+                > total_synced.saturating_mul(t.window_10m_max_percent)
+        {
+            tripped_reason = Some(format!(
+                "10-minute delete ratio ({proj_10m_items}/{total_synced}) exceeds {}%",
+                t.window_10m_max_percent
+            ));
+        } else if proj_24h_items > t.window_24h_max_items {
+            tripped_reason = Some(format!(
+                "24-hour delete count ({proj_24h_items}) exceeds limit ({})",
+                t.window_24h_max_items
+            ));
+        } else if proj_24h_items >= t.window_10m_min_percent_items
+            && total_synced > 0
+            && proj_24h_items.saturating_mul(100)
+                > total_synced.saturating_mul(t.window_24h_max_percent)
+        {
+            tripped_reason = Some(format!(
+                "24-hour delete ratio ({proj_24h_items}/{total_synced}) exceeds {}%",
+                t.window_24h_max_percent
+            ));
+        }
+
+        if let Some(reason) = tripped_reason {
+            let hold_id = create_or_reuse_hold(
+                db,
+                account_id,
+                dir,
+                &reason,
+                batch_items,
+                batch_bytes,
+                &manifest,
+                now,
+            )?;
+            return Ok(DirectionOutcome::Held { hold_id, reason });
+        }
+
+        // Within thresholds: record in rolling ledger and allow.
+        db.record_delete_ledger(account_id, dir, now, batch_items, batch_bytes)?;
+        Ok(DirectionOutcome::Allowed)
+    }
+
+    /// Approves a specific pending safety hold so its exact manifest executes on the next sync.
+    pub fn approve_hold(
+        db: &StateDb,
+        account_id: &AccountId,
+        hold_id: i64,
+        now: DateTime<Utc>,
+    ) -> Result<(), DbError> {
+        let hold = db
+            .get_safety_hold(hold_id)?
+            .ok_or_else(|| DbError::InvalidData(format!("safety hold #{hold_id} not found")))?;
+        if &hold.account_id != account_id {
+            return Err(DbError::InvalidData(
+                "safety hold belongs to another account".into(),
+            ));
+        }
+        if hold.status != "pending" {
+            return Err(DbError::InvalidData(format!(
+                "safety hold #{hold_id} is not pending (status={})",
+                hold.status
+            )));
+        }
+        db.update_safety_hold_status(hold_id, "approved")?;
+        db.append_audit_log(
+            account_id,
+            now,
+            "safety_hold_approved",
+            None,
+            None,
+            &format!(
+                "hold_id={hold_id}, items={}, bytes={}",
+                hold.item_count, hold.total_bytes
+            ),
+        )?;
+        db.record_activity(
+            account_id,
+            now,
+            "safety_hold_approved",
+            None,
+            None,
+            Some(hold.total_bytes),
+            "approved",
+            Some(&format!("hold #{hold_id} ({} items)", hold.item_count)),
+        )?;
+        Ok(())
+    }
+
+    /// Dismisses a pending safety hold in favor of keeping/restoring the items.
+    pub fn restore_hold(
+        db: &StateDb,
+        account_id: &AccountId,
+        hold_id: i64,
+        now: DateTime<Utc>,
+    ) -> Result<(), DbError> {
+        let hold = db
+            .get_safety_hold(hold_id)?
+            .ok_or_else(|| DbError::InvalidData(format!("safety hold #{hold_id} not found")))?;
+        if &hold.account_id != account_id {
+            return Err(DbError::InvalidData(
+                "safety hold belongs to another account".into(),
+            ));
+        }
+        db.update_safety_hold_status(hold_id, "restored")?;
+        // For local-to-remote delete holds, restoring means re-downloading the missing local files
+        // from Google Drive on the next sync pass (so remove their old synced_node bindings).
+        if hold.direction == DeleteDirection::LocalToRemote.as_str()
+            && let Ok(manifest) = serde_json::from_str::<SafetyHoldManifest>(&hold.manifest_json)
+        {
+            for fid in manifest.file_ids {
+                let _ = db.delete_synced_node(account_id, &FileId(fid));
+            }
+        }
+        db.append_audit_log(
+            account_id,
+            now,
+            "safety_hold_restored",
+            None,
+            None,
+            &format!("hold_id={hold_id}, items={}", hold.item_count),
+        )?;
+        db.record_activity(
+            account_id,
+            now,
+            "safety_hold_restored",
+            None,
+            None,
+            None,
+            "restored",
+            Some(&format!("hold #{hold_id} rejected; files kept")),
+        )?;
+        Ok(())
+    }
+
+    /// Mints a [`PurgePermit`] ONLY for a selective-sync folder uncheck that has already
+    /// committed its `Exclude` rule in SQLite and verified zero dirty descendants.
+    pub(crate) fn mint_for_verified_uncheck(
+        db: &StateDb,
+        account_id: &AccountId,
+        folder_id: &FileId,
+        all_descendants_verified_clean: bool,
+    ) -> Result<Option<PurgePermit>, DbError> {
+        if !all_descendants_verified_clean {
+            return Ok(None);
+        }
+        let rules = db.list_selection_rules(account_id)?;
+        if rules.get(folder_id) != Some(&crate::db::SelectionMode::Exclude) {
+            return Ok(None);
+        }
+        Ok(Some(PurgePermit::mint()))
+    }
+
+    /// Mints a [`PurgePermit`] ONLY for a 30-day holding-area item whose retention period
+    /// has expired AND while the profile is NOT paused and has NO pending safety holds.
+    pub(crate) fn mint_for_expired_holding(
+        db: &StateDb,
+        account_id: &AccountId,
+        item: &HeldItemRow,
+        paused: bool,
+        now: DateTime<Utc>,
+    ) -> Result<Option<PurgePermit>, DbError> {
+        if paused || db.has_pending_safety_holds(account_id)? {
+            return Ok(None);
+        }
+        if item.expires_at > now {
+            return Ok(None);
+        }
+        Ok(Some(PurgePermit::mint()))
+    }
+
+    /// Mints a [`PurgePermit`] ONLY for an explicit user-confirmed deletion of a specific
+    /// item currently stored in the 30-day holding area.
+    pub(crate) fn mint_for_user_holding_delete(
+        db: &StateDb,
+        account_id: &AccountId,
+        held_id: i64,
+    ) -> Result<Option<PurgePermit>, DbError> {
+        let Some(row) = db.get_held_item(held_id)? else {
+            return Ok(None);
+        };
+        if &row.account_id != account_id {
+            return Ok(None);
+        }
+        Ok(Some(PurgePermit::mint()))
+    }
+}
+
+enum DirectionOutcome {
+    Allowed,
+    Held { hold_id: i64, reason: String },
+}
+
+fn file_extension_changed(old_name: &str, new_name: &str) -> bool {
+    let ext = |s: &str| {
+        s.rsplit_once('.')
+            .map(|(_, e)| e.to_ascii_lowercase())
+            .filter(|e| !e.is_empty() && e.len() <= 16)
+    };
+    let old_ext = ext(old_name);
+    let new_ext = ext(new_name);
+    new_ext.is_some() && old_ext != new_ext
+}
+
+fn summarize_delete_ops(ops: &[PlannedOp]) -> (u64, u64, bool, u64, SafetyHoldManifest) {
+    let mut ids = BTreeSet::new();
+    let mut sample_paths = Vec::new();
+    let mut total_bytes = 0u64;
+    let mut top_level_folder = false;
+    let mut stub_deletions = 0u64;
+
+    for op in ops {
+        match op {
+            PlannedOp::HoldLocal {
+                file_id,
+                rel_path,
+                size,
+                ..
+            } => {
+                ids.insert(file_id.0.clone());
+                total_bytes = total_bytes.saturating_add(*size);
+                if sample_paths.len() < 10 {
+                    sample_paths.push(rel_path.to_string());
+                }
+                // A top-level folder has segment depth == 1 and size == 0.
+                if rel_path.segments().len() == 1 && *size == 0 {
+                    top_level_folder = true;
+                }
+            }
+            PlannedOp::TrashRemote {
+                file_id,
+                rel_path,
+                size,
+                is_dir,
+                is_stub,
+            } => {
+                ids.insert(file_id.0.clone());
+                total_bytes = total_bytes.saturating_add(*size);
+                if sample_paths.len() < 10 {
+                    sample_paths.push(rel_path.to_string());
+                }
+                if *is_dir && rel_path.segments().len() == 1 {
+                    top_level_folder = true;
+                }
+                if *is_stub {
+                    stub_deletions += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let manifest = SafetyHoldManifest {
+        file_ids: ids.into_iter().collect(),
+        sample_paths,
+    };
+    (
+        ops.len() as u64,
+        total_bytes,
+        top_level_folder,
+        stub_deletions,
+        manifest,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn create_or_reuse_hold(
+    db: &StateDb,
+    account_id: &AccountId,
+    direction: &str,
+    reason: &str,
+    item_count: u64,
+    total_bytes: u64,
+    manifest: &SafetyHoldManifest,
+    now: DateTime<Utc>,
+) -> Result<i64, DbError> {
+    let manifest_json =
+        serde_json::to_string(manifest).map_err(|e| DbError::InvalidData(e.to_string()))?;
+
+    // Avoid duplicate pending holds for the exact same manifest on repeated sync cycles.
+    for existing in db.list_safety_holds(account_id, Some("pending"))? {
+        if existing.direction == direction && existing.manifest_json == manifest_json {
+            return Ok(existing.id);
+        }
+    }
+
+    let id = db.insert_safety_hold(
+        account_id,
+        direction,
+        reason,
+        item_count,
+        total_bytes,
+        &manifest_json,
+        now,
+    )?;
+    db.append_audit_log(
+        account_id,
+        now,
+        "safety_hold_triggered",
+        None,
+        None,
+        &format!("hold_id={id}, direction={direction}, items={item_count}, reason={reason}"),
+    )?;
+    db.record_activity(
+        account_id,
+        now,
+        "safety_hold",
+        None,
+        None,
+        Some(total_bytes),
+        "paused_for_review",
+        Some(&format!("hold #{id}: {reason}")),
+    )?;
+    Ok(id)
+}
+
+fn find_approved_manifest(
+    db: &StateDb,
+    account_id: &AccountId,
+    direction: &str,
+    manifest: &SafetyHoldManifest,
+) -> Result<Option<i64>, DbError> {
+    let expected_ids: BTreeSet<&str> = manifest.file_ids.iter().map(String::as_str).collect();
+    for hold in db.list_safety_holds(account_id, Some("approved"))? {
+        if hold.direction != direction {
+            continue;
+        }
+        if let Ok(stored) = serde_json::from_str::<SafetyHoldManifest>(&hold.manifest_json) {
+            let stored_ids: BTreeSet<&str> = stored.file_ids.iter().map(String::as_str).collect();
+            if stored_ids == expected_ids {
+                return Ok(Some(hold.id));
+            }
+        }
+    }
+    Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn purge_permit_can_be_minted_internally() {
+        let _permit = PurgePermit::mint();
+    }
+}

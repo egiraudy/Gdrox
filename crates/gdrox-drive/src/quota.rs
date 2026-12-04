@@ -1,0 +1,481 @@
+//! Google Drive quota governor and independent transfer bandwidth limiter.
+//!
+//! Enforces per-user Drive quota unit budgets (default 70% of 325,000 units/min),
+//! adaptive transfer concurrency, exponential backoff with jitter (`min(2^n + jitter, 64s)`),
+//! and optional download/upload speed caps in bytes/sec.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use gdrox_core::{FileId, RemoteError};
+use rand::Rng;
+use tokio::sync::{Mutex as AsyncMutex, Notify, OwnedMutexGuard};
+
+/// Configurable Drive quota unit costs (defaults match Google Drive Nov 2026 quota table).
+#[derive(Debug, Clone)]
+pub struct QuotaConfig {
+    /// Allowed units per minute for this profile (default: 70% of 325,000 = 227,500).
+    pub units_per_minute: u64,
+    pub cost_metadata: u64,
+    pub cost_write: u64,
+    pub cost_list_or_changes: u64,
+    pub cost_download_or_export: u64,
+    pub initial_concurrency: usize,
+    pub max_concurrency: usize,
+    /// Minimum spacing between write calls in milliseconds (tunable write pacing; 0 = disabled).
+    pub min_write_interval_ms: u64,
+    /// Optional download speed limit in bytes/sec (`None` = unlimited).
+    pub max_download_bytes_per_sec: Option<u64>,
+    /// Optional upload speed limit in bytes/sec (`None` = unlimited).
+    pub max_upload_bytes_per_sec: Option<u64>,
+}
+
+impl Default for QuotaConfig {
+    fn default() -> Self {
+        Self {
+            units_per_minute: 227_500,
+            cost_metadata: 5,
+            cost_write: 50,
+            cost_list_or_changes: 100,
+            cost_download_or_export: 200,
+            initial_concurrency: 6,
+            max_concurrency: 12,
+            min_write_interval_ms: 100,
+            max_download_bytes_per_sec: None,
+            max_upload_bytes_per_sec: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PriorityLane {
+    ChangePolling = 0,
+    UserInitiated = 1,
+    MetadataWrites = 2,
+    SmallFiles = 3,
+    BulkTransfers = 4,
+}
+
+#[derive(Debug)]
+struct TokenBucket {
+    capacity: f64,
+    tokens: f64,
+    refill_per_sec: f64,
+    last_refill: Instant,
+}
+
+impl TokenBucket {
+    fn new(per_minute: u64) -> Self {
+        let cap = per_minute as f64;
+        Self {
+            capacity: cap,
+            tokens: cap,
+            refill_per_sec: cap / 60.0,
+            last_refill: Instant::now(),
+        }
+    }
+
+    fn take_or_wait(&mut self, cost: u64, reserve_floor: f64) -> Duration {
+        let now = Instant::now();
+        let elapsed = now.duration_since(self.last_refill).as_secs_f64();
+        self.tokens = (self.tokens + elapsed * self.refill_per_sec).min(self.capacity);
+        self.last_refill = now;
+
+        let needed = cost as f64;
+        let available = (self.tokens - reserve_floor).max(0.0);
+        if available >= needed {
+            self.tokens -= needed;
+            Duration::ZERO
+        } else {
+            let deficit = needed - available;
+            if reserve_floor == 0.0 {
+                self.tokens = 0.0;
+            }
+            Duration::from_secs_f64((deficit / self.refill_per_sec).max(0.01))
+        }
+    }
+}
+
+#[derive(Debug)]
+struct BandwidthBucket {
+    bytes_per_sec: Option<u64>,
+    tokens: f64,
+    last_refill: Instant,
+}
+
+impl BandwidthBucket {
+    fn new(bytes_per_sec: Option<u64>) -> Self {
+        Self {
+            bytes_per_sec,
+            tokens: bytes_per_sec.unwrap_or(0) as f64,
+            last_refill: Instant::now(),
+        }
+    }
+
+    fn set_limit(&mut self, bytes_per_sec: Option<u64>) {
+        self.bytes_per_sec = bytes_per_sec.filter(|&v| v > 0);
+        self.tokens = self.bytes_per_sec.unwrap_or(0) as f64;
+        self.last_refill = Instant::now();
+    }
+
+    fn take_or_wait(&mut self, bytes: u64) -> Duration {
+        let Some(rate) = self.bytes_per_sec else {
+            return Duration::ZERO;
+        };
+        if rate == 0 {
+            return Duration::ZERO;
+        }
+        let now = Instant::now();
+        let elapsed = now.duration_since(self.last_refill).as_secs_f64();
+        let cap = rate as f64;
+        self.tokens = (self.tokens + elapsed * cap).min(cap);
+        self.last_refill = now;
+
+        let need = bytes as f64;
+        if self.tokens >= need {
+            self.tokens -= need;
+            Duration::ZERO
+        } else {
+            let deficit = need - self.tokens;
+            self.tokens = 0.0;
+            Duration::from_secs_f64(deficit / cap)
+        }
+    }
+}
+
+/// RAII permit holding one adaptive transfer concurrency slot.
+pub struct TransferSlotGuard {
+    state: Arc<Mutex<(usize, usize)>>,
+    notify: Arc<Notify>,
+}
+
+impl Drop for TransferSlotGuard {
+    fn drop(&mut self) {
+        if let Ok(mut g) = self.state.lock() {
+            g.0 = g.0.saturating_sub(1);
+        }
+        self.notify.notify_one();
+    }
+}
+
+pub struct QuotaGovernor {
+    pub config: QuotaConfig,
+    unit_bucket: Mutex<TokenBucket>,
+    download_bw: Mutex<BandwidthBucket>,
+    upload_bw: Mutex<BandwidthBucket>,
+    folder_write_locks: Mutex<HashMap<FileId, Arc<AsyncMutex<()>>>>,
+    last_write_at: Mutex<Option<Instant>>,
+    /// `(active_transfers, current_concurrency_limit)`
+    concurrency_state: Arc<Mutex<(usize, usize)>>,
+    concurrency_notify: Arc<Notify>,
+}
+
+impl QuotaGovernor {
+    pub fn new(config: QuotaConfig) -> Self {
+        let unit_bucket = TokenBucket::new(config.units_per_minute);
+        let download_bw = BandwidthBucket::new(config.max_download_bytes_per_sec);
+        let upload_bw = BandwidthBucket::new(config.max_upload_bytes_per_sec);
+        let initial = config.initial_concurrency.max(1);
+        Self {
+            config,
+            unit_bucket: Mutex::new(unit_bucket),
+            download_bw: Mutex::new(download_bw),
+            upload_bw: Mutex::new(upload_bw),
+            folder_write_locks: Mutex::new(HashMap::new()),
+            last_write_at: Mutex::new(None),
+            concurrency_state: Arc::new(Mutex::new((0, initial))),
+            concurrency_notify: Arc::new(Notify::new()),
+        }
+    }
+
+    /// Dynamically updates live download/upload bandwidth limits without restarting the agent.
+    pub fn set_bandwidth_limits(
+        &self,
+        max_download_bytes_per_sec: Option<u64>,
+        max_upload_bytes_per_sec: Option<u64>,
+    ) {
+        if let Ok(mut dl) = self.download_bw.lock() {
+            dl.set_limit(max_download_bytes_per_sec);
+        }
+        if let Ok(mut ul) = self.upload_bw.lock() {
+            ul.set_limit(max_upload_bytes_per_sec);
+        }
+    }
+
+    pub fn set_download_limit(&self, bytes_per_sec: Option<u64>) {
+        if let Ok(mut g) = self.download_bw.lock() {
+            *g = BandwidthBucket::new(bytes_per_sec);
+        }
+    }
+
+    pub fn set_upload_limit(&self, bytes_per_sec: Option<u64>) {
+        if let Ok(mut g) = self.upload_bw.lock() {
+            *g = BandwidthBucket::new(bytes_per_sec);
+        }
+    }
+
+    /// Acquires `units` from the per-user quota bucket, preserving a 15% priority headroom
+    /// for high-priority lanes (`ChangePolling`, `UserInitiated`, `MetadataWrites`) so bulk
+    /// transfers can never starve change polling or interactive commands.
+    pub async fn acquire_units(&self, units: u64, lane: PriorityLane) {
+        let reserve_fraction = match lane {
+            PriorityLane::ChangePolling
+            | PriorityLane::UserInitiated
+            | PriorityLane::MetadataWrites => 0.0,
+            PriorityLane::SmallFiles => 0.10,
+            PriorityLane::BulkTransfers => 0.15,
+        };
+        loop {
+            let wait = {
+                let mut bucket = self.unit_bucket.lock().unwrap();
+                let floor = bucket.capacity * reserve_fraction;
+                bucket.take_or_wait(units, floor)
+            };
+            if wait.is_zero() {
+                return;
+            }
+            tokio::time::sleep(wait).await;
+            // After waiting, retry on low-priority lanes; high-priority already accounted.
+            if reserve_fraction == 0.0 {
+                return;
+            }
+        }
+    }
+
+    /// Enforces write pacing (`min_write_interval_ms`) across mutating Drive API requests.
+    pub async fn pace_write(&self) {
+        if self.config.min_write_interval_ms == 0 {
+            return;
+        }
+        let min_gap = Duration::from_millis(self.config.min_write_interval_ms);
+        let sleep_dur = {
+            let mut last = self.last_write_at.lock().unwrap();
+            let now = Instant::now();
+            match *last {
+                Some(prev) if now.duration_since(prev) < min_gap => {
+                    let wait = min_gap - now.duration_since(prev);
+                    *last = Some(now + wait);
+                    wait
+                }
+                _ => {
+                    *last = Some(now);
+                    Duration::ZERO
+                }
+            }
+        };
+        if !sleep_dur.is_zero() {
+            tokio::time::sleep(sleep_dur).await;
+        }
+    }
+
+    /// Throttles a downloaded byte chunk according to the user's configured download speed cap.
+    pub async fn throttle_download_bytes(&self, bytes: u64) {
+        let wait = self.download_bw.lock().unwrap().take_or_wait(bytes);
+        if !wait.is_zero() {
+            tokio::time::sleep(wait).await;
+        }
+    }
+
+    /// Throttles an uploaded byte chunk according to the user's configured upload speed cap.
+    pub async fn throttle_upload_bytes(&self, bytes: u64) {
+        let wait = self.upload_bw.lock().unwrap().take_or_wait(bytes);
+        if !wait.is_zero() {
+            tokio::time::sleep(wait).await;
+        }
+    }
+
+    /// Serializes writes targeting the same parent folder to avoid Drive folder contention.
+    pub async fn acquire_folder_write_lock(&self, parent_id: &FileId) -> OwnedMutexGuard<()> {
+        let lock = {
+            let mut map = self.folder_write_locks.lock().unwrap();
+            map.entry(parent_id.clone())
+                .or_insert_with(|| Arc::new(AsyncMutex::new(())))
+                .clone()
+        };
+        lock.lock_owned().await
+    }
+
+    /// Acquires one transfer slot governed by the live adaptive `concurrency_limit`.
+    pub async fn acquire_transfer_slot(&self) -> TransferSlotGuard {
+        loop {
+            let notified = self.concurrency_notify.notified();
+            {
+                let mut g = self.concurrency_state.lock().unwrap();
+                if g.0 < g.1 {
+                    g.0 += 1;
+                    return TransferSlotGuard {
+                        state: self.concurrency_state.clone(),
+                        notify: self.concurrency_notify.clone(),
+                    };
+                }
+            }
+            notified.await;
+        }
+    }
+
+    pub fn on_throttled(&self) {
+        if let Ok(mut g) = self.concurrency_state.lock() {
+            g.1 = (g.1 / 2).max(1);
+        }
+    }
+
+    pub fn on_success(&self) {
+        let grew = if let Ok(mut g) = self.concurrency_state.lock() {
+            if g.1 < self.config.max_concurrency {
+                g.1 += 1;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if grew {
+            self.concurrency_notify.notify_waiters();
+        }
+    }
+
+    pub fn current_concurrency(&self) -> usize {
+        self.concurrency_state.lock().unwrap().1
+    }
+
+    /// Computes retry backoff: honors `Retry-After` if present, else `min(2^attempt + jitter, 64s)`.
+    pub fn retry_backoff(attempt: u32, retry_after_secs: Option<u64>) -> Duration {
+        if let Some(secs) = retry_after_secs {
+            return Duration::from_secs(secs.clamp(1, 120));
+        }
+        let exp = 1u64.checked_shl(attempt.min(6)).unwrap_or(64).min(64);
+        let jitter_ms: u64 = rand::rng().random_range(0..1000);
+        let total = Duration::from_secs(exp) + Duration::from_millis(jitter_ms);
+        total.min(Duration::from_secs(64))
+    }
+
+    /// Runs an async Drive operation with quota-governed retries on 429 / rate-limit 403 / 5xx.
+    pub async fn run_with_retry<T, F, Fut>(
+        &self,
+        units: u64,
+        lane: PriorityLane,
+        max_attempts: u32,
+        mut f: F,
+    ) -> Result<T, RemoteError>
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = Result<T, RemoteError>>,
+    {
+        for attempt in 0..max_attempts {
+            self.acquire_units(units, lane).await;
+            match f().await {
+                Ok(val) => {
+                    self.on_success();
+                    return Ok(val);
+                }
+                Err(RemoteError::RateLimited {
+                    retry_after_secs,
+                    message,
+                }) => {
+                    self.on_throttled();
+                    if attempt + 1 >= max_attempts {
+                        return Err(RemoteError::RateLimited {
+                            retry_after_secs,
+                            message,
+                        });
+                    }
+                    let delay = Self::retry_backoff(attempt, retry_after_secs);
+                    tokio::time::sleep(delay).await;
+                }
+                Err(RemoteError::Transient { status, message }) => {
+                    if attempt + 1 >= max_attempts {
+                        return Err(RemoteError::Transient { status, message });
+                    }
+                    let delay = Self::retry_backoff(attempt, None);
+                    tokio::time::sleep(delay).await;
+                }
+                Err(non_retryable) => return Err(non_retryable),
+            }
+        }
+        unreachable!("max_attempts must be >= 1")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn adaptive_concurrency_halves_on_throttle_and_recovers_slowly() {
+        let gov = QuotaGovernor::new(QuotaConfig {
+            initial_concurrency: 8,
+            max_concurrency: 10,
+            ..Default::default()
+        });
+        assert_eq!(gov.current_concurrency(), 8);
+        gov.on_throttled();
+        assert_eq!(gov.current_concurrency(), 4);
+        gov.on_throttled();
+        assert_eq!(gov.current_concurrency(), 2);
+        gov.on_success();
+        assert_eq!(gov.current_concurrency(), 3);
+    }
+
+    #[test]
+    fn retry_backoff_honors_retry_after_and_caps_at_64s() {
+        assert_eq!(
+            QuotaGovernor::retry_backoff(0, Some(15)),
+            Duration::from_secs(15)
+        );
+        let capped = QuotaGovernor::retry_backoff(10, None);
+        assert!(capped <= Duration::from_secs(64));
+    }
+
+    #[tokio::test]
+    async fn adaptive_concurrency_slot_guard_enforces_live_halved_limit() {
+        let gov = Arc::new(QuotaGovernor::new(QuotaConfig {
+            initial_concurrency: 2,
+            max_concurrency: 4,
+            min_write_interval_ms: 0,
+            ..Default::default()
+        }));
+
+        // Halve concurrency from 2 -> 1; only 1 transfer slot can now be held simultaneously.
+        gov.on_throttled();
+        assert_eq!(gov.current_concurrency(), 1);
+
+        let slot1 = gov.acquire_transfer_slot().await;
+        let blocked =
+            tokio::time::timeout(Duration::from_millis(40), gov.acquire_transfer_slot()).await;
+        assert!(blocked.is_err(), "second slot must block while limit == 1");
+
+        // Growing concurrency on success wakes waiters immediately.
+        gov.on_success();
+        assert_eq!(gov.current_concurrency(), 2);
+        let slot2 = tokio::time::timeout(Duration::from_millis(100), gov.acquire_transfer_slot())
+            .await
+            .expect("second slot should acquire once concurrency grows to 2");
+
+        drop(slot1);
+        drop(slot2);
+    }
+
+    #[tokio::test]
+    async fn set_bandwidth_limits_updates_throttling_live() {
+        let gov = QuotaGovernor::new(QuotaConfig::default());
+        // Unlimited initially -> instant.
+        let t0 = Instant::now();
+        gov.throttle_download_bytes(10_000).await;
+        assert!(t0.elapsed() < Duration::from_millis(20));
+
+        // Dynamically set 200 KB/s -> draining initial bucket + 10 KB takes ~50ms.
+        gov.set_bandwidth_limits(Some(200_000), None);
+        gov.throttle_download_bytes(200_000).await; // consumes initial burst
+        let t1 = Instant::now();
+        gov.throttle_download_bytes(10_000).await;
+        assert!(t1.elapsed() >= Duration::from_millis(35));
+
+        // Dynamically clear limit -> instant again.
+        gov.set_bandwidth_limits(None, None);
+        let t2 = Instant::now();
+        gov.throttle_download_bytes(1_000_000).await;
+        assert!(t2.elapsed() < Duration::from_millis(20));
+    }
+}

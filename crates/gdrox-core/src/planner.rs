@@ -1,0 +1,1641 @@
+//! Pure, deterministic sync planner.
+//!
+//! Takes the three state trees (`remote_node`, `local_node`, `synced_node`), selective-sync
+//! rules, and an explicit [`PlanContext`] (no I/O, no system clock, no platform calls).
+//! Produces both an ordered operation list and a [`SyncPlanReport`] for dry-run review.
+
+use std::collections::{HashMap, HashSet};
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+
+use crate::db::{LocalNodeRow, SelectionMode, SyncedNodeRow};
+use crate::naming::{
+    AssignedName, IgnoreKind, SiblingCandidate, classify_ignore, local_name_to_drive_name,
+    name_key, resolve_sibling_names, truncate_with_suffix,
+};
+use crate::profile::ProfileSyncMode;
+use crate::stubs::{StubKind, is_drive_folder};
+use crate::types::{
+    EntryKind, FileId, LocalFileId, QueueSnapshot, RelPath, RemoteItem, RevisionId, SyncPlanReport,
+    VolumeRules,
+};
+
+/// Minimum seconds a locally disappeared synced item is held before emitting a remote trash
+/// operation (prevents cross-folder moves or slow saves from being treated as delete + create).
+pub const LOCAL_DISAPPEARANCE_HOLD_SECS: i64 = 30;
+
+#[derive(Debug, Clone)]
+pub struct PlanContext {
+    pub now: DateTime<Utc>,
+    pub device_name: String,
+    pub account_email: String,
+    pub volume_rules: VolumeRules,
+    pub sync_mode: ProfileSyncMode,
+    pub root_folder_id: FileId,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct TreeState {
+    pub remote: Vec<RemoteItem>,
+    pub local: Vec<LocalNodeRow>,
+    pub synced: Vec<SyncedNodeRow>,
+    pub selection_rules: HashMap<FileId, SelectionMode>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PlannedOp {
+    /// Existing local directory matches a remote directory; record in `synced_node` without disk writes.
+    AdoptDir {
+        file_id: FileId,
+        parent_file_id: Option<FileId>,
+        local_file_id: LocalFileId,
+        rel_path: RelPath,
+        drive_name: String,
+        local_name: String,
+        name_key: String,
+        was_disambiguated: bool,
+    },
+    /// Existing local file has the same content hash as remote; record in `synced_node` with zero transfer.
+    AdoptFile {
+        file_id: FileId,
+        parent_file_id: Option<FileId>,
+        local_file_id: LocalFileId,
+        rel_path: RelPath,
+        drive_name: String,
+        local_name: String,
+        name_key: String,
+        was_disambiguated: bool,
+        sha256: Option<String>,
+        md5: Option<String>,
+        revision_id: Option<RevisionId>,
+        size: u64,
+        mtime_nanos: i128,
+    },
+    CreateLocalDir {
+        file_id: FileId,
+        parent_file_id: Option<FileId>,
+        rel_path: RelPath,
+        drive_name: String,
+        local_name: String,
+        name_key: String,
+        was_disambiguated: bool,
+    },
+    WriteLocalStub {
+        file_id: FileId,
+        parent_file_id: Option<FileId>,
+        rel_path: RelPath,
+        drive_name: String,
+        local_name: String,
+        name_key: String,
+        was_disambiguated: bool,
+        stub_kind: StubKind,
+        resource_key: Option<String>,
+        shortcut_target_id: Option<FileId>,
+        replacing_existing: bool,
+    },
+    DownloadNew {
+        file_id: FileId,
+        parent_file_id: Option<FileId>,
+        rel_path: RelPath,
+        drive_name: String,
+        local_name: String,
+        name_key: String,
+        was_disambiguated: bool,
+        revision_id: RevisionId,
+        expected_sha256: Option<String>,
+        expected_md5: Option<String>,
+        size: u64,
+        modified_time: Option<DateTime<Utc>>,
+    },
+    DownloadReplace {
+        file_id: FileId,
+        parent_file_id: Option<FileId>,
+        rel_path: RelPath,
+        drive_name: String,
+        local_name: String,
+        name_key: String,
+        was_disambiguated: bool,
+        revision_id: RevisionId,
+        expected_sha256: Option<String>,
+        expected_md5: Option<String>,
+        base_sha256: Option<String>,
+        base_md5: Option<String>,
+        size: u64,
+        modified_time: Option<DateTime<Utc>>,
+    },
+    /// Non-empty local directory had a different file at the same path as remote:
+    /// preserve local bytes under a conflicted-copy name, then download remote to original path.
+    ResolveInitialConflict {
+        file_id: FileId,
+        parent_file_id: Option<FileId>,
+        rel_path: RelPath,
+        conflicted_copy_path: RelPath,
+        drive_name: String,
+        local_name: String,
+        name_key: String,
+        was_disambiguated: bool,
+        revision_id: RevisionId,
+        expected_sha256: Option<String>,
+        expected_md5: Option<String>,
+        size: u64,
+        modified_time: Option<DateTime<Utc>>,
+    },
+    RenameLocal {
+        file_id: FileId,
+        parent_file_id: Option<FileId>,
+        from: RelPath,
+        to: RelPath,
+        drive_name: String,
+        local_name: String,
+        name_key: String,
+        was_disambiguated: bool,
+    },
+    /// Move locally-synced item into the 30-day holding area (never unlinks user data directly).
+    HoldLocal {
+        file_id: FileId,
+        rel_path: RelPath,
+        size: u64,
+        reason: String,
+    },
+    /// Local deletion propagated to Google Drive Trash (`trashed = true`, never permanent delete).
+    /// Must pass `SafetyGate` (`LocalToRemote`) before execution.
+    TrashRemote {
+        file_id: FileId,
+        rel_path: RelPath,
+        size: u64,
+        is_dir: bool,
+        is_stub: bool,
+    },
+    /// Create a new Drive folder for a local-only directory (executed only in `ReadWrite` mode).
+    CreateRemoteDir {
+        rel_path: RelPath,
+        local_file_id: LocalFileId,
+        parent_file_id: Option<FileId>,
+        parent_rel_path: RelPath,
+        drive_name: String,
+        local_name: String,
+        name_key: String,
+    },
+    /// Local-only file discovered on disk; included in dry-run report, executed only in `ReadWrite` mode.
+    UploadNew {
+        rel_path: RelPath,
+        local_file_id: LocalFileId,
+        parent_file_id: Option<FileId>,
+        parent_rel_path: RelPath,
+        drive_name: String,
+        local_name: String,
+        name_key: String,
+        size: u64,
+        is_dir: bool,
+    },
+    /// Local edit to an already-synced file when remote has not changed (executed only in `ReadWrite` mode).
+    UploadUpdate {
+        file_id: FileId,
+        parent_file_id: Option<FileId>,
+        rel_path: RelPath,
+        local_file_id: LocalFileId,
+        drive_name: String,
+        local_name: String,
+        name_key: String,
+        was_disambiguated: bool,
+        base_revision_id: Option<RevisionId>,
+        size: u64,
+    },
+    /// Local move or rename (including case-only renames preserving `file_id`) when remote did not move.
+    MoveOrRenameRemote {
+        file_id: FileId,
+        rel_path: RelPath,
+        local_file_id: LocalFileId,
+        old_parent_file_id: Option<FileId>,
+        new_parent_file_id: Option<FileId>,
+        new_parent_rel_path: RelPath,
+        old_drive_name: String,
+        new_drive_name: String,
+        new_local_name: String,
+        name_key: String,
+        is_stub: bool,
+        is_case_only: bool,
+    },
+    /// Both local and remote edited the same file with different content hashes:
+    /// remote keeps original name; local becomes `name (conflicted copy, device, date).ext`
+    /// and uploads as a new file in `ReadWrite` mode.
+    ResolveEditConflict {
+        file_id: FileId,
+        parent_file_id: Option<FileId>,
+        rel_path: RelPath,
+        conflicted_copy_path: RelPath,
+        drive_name: String,
+        local_name: String,
+        name_key: String,
+        was_disambiguated: bool,
+        remote_revision_id: RevisionId,
+        expected_sha256: Option<String>,
+        expected_md5: Option<String>,
+        remote_size: u64,
+        remote_modified_time: Option<DateTime<Utc>>,
+        local_file_id: LocalFileId,
+        local_size: u64,
+    },
+    /// Local file was edited while its Drive copy was trashed/deleted remotely:
+    /// edit wins — keep local file, upload as new file in `ReadWrite` mode, record conflict.
+    ResolveEditVsDelete {
+        original_file_id: FileId,
+        parent_file_id: Option<FileId>,
+        parent_rel_path: RelPath,
+        rel_path: RelPath,
+        local_file_id: LocalFileId,
+        drive_name: String,
+        local_name: String,
+        name_key: String,
+        local_size: u64,
+    },
+    /// Local symlink skipped (never followed).
+    SkipSymlink { rel_path: RelPath },
+    /// Both remote item (trashed/excluded) and local inode are already gone; remove the stale
+    /// `synced_node` row so its `(parent, name_key)` slot never triggers UNIQUE constraint errors.
+    PruneOrphanSynced { file_id: FileId },
+}
+
+#[derive(Debug, Clone)]
+pub struct SyncPlan {
+    pub ops: Vec<PlannedOp>,
+    pub report: SyncPlanReport,
+    pub queue_preview: QueueSnapshot,
+}
+
+#[derive(Debug, Clone)]
+struct ProjectedRemote {
+    item: RemoteItem,
+    parent_file_id: Option<FileId>,
+    rel_path: RelPath,
+    assigned: AssignedName,
+    is_dir: bool,
+    stub_kind: Option<StubKind>,
+}
+
+/// Pure planning function: computes the ordered operation plan and dry-run diff report.
+pub fn plan(ctx: &PlanContext, state: &TreeState) -> SyncPlan {
+    let synced_by_file: HashMap<&FileId, &SyncedNodeRow> =
+        state.synced.iter().map(|s| (&s.file_id, s)).collect();
+    let synced_by_local: HashMap<&LocalFileId, &SyncedNodeRow> =
+        state.synced.iter().map(|s| (&s.local_file_id, s)).collect();
+    let remote_by_id: HashMap<&FileId, &RemoteItem> =
+        state.remote.iter().map(|r| (&r.id, r)).collect();
+    let local_by_id: HashMap<&LocalFileId, &LocalNodeRow> = state
+        .local
+        .iter()
+        .filter(|l| l.disappeared_at.is_none())
+        .map(|l| (&l.local_file_id, l))
+        .collect();
+    let local_by_key_path: HashMap<Vec<String>, &LocalNodeRow> = state
+        .local
+        .iter()
+        .filter(|l| l.disappeared_at.is_none())
+        .map(|l| (normalized_path_key(&l.rel_path, &ctx.volume_rules), l))
+        .collect();
+    let disappeared_by_id: HashMap<&LocalFileId, DateTime<Utc>> = state
+        .local
+        .iter()
+        .filter_map(|l| l.disappeared_at.map(|ts| (&l.local_file_id, ts)))
+        .collect();
+
+    // Collect normalized path keys of all detached local directories so neither they
+    // nor any item moved into them is ever uploaded or pushed to Drive.
+    let detached_prefixes: Vec<Vec<String>> = state
+        .local
+        .iter()
+        .filter(|l| {
+            l.disappeared_at.is_none()
+                && l.item_tag
+                    .as_deref()
+                    .is_some_and(|t| t.starts_with("detached="))
+        })
+        .map(|l| normalized_path_key(&l.rel_path, &ctx.volume_rules))
+        .collect();
+
+    // 1. Project effective included remote tree from root_folder_id.
+    let projected = project_remote_tree(ctx, state, &synced_by_file);
+    let projected_by_id: HashMap<&FileId, &ProjectedRemote> =
+        projected.iter().map(|p| (&p.item.id, p)).collect();
+
+    // Map normalized path -> FileId for all known projected & synced directories so we can
+    // resolve parent FileIds for local moves and new uploads.
+    let mut dir_id_by_path_key: HashMap<Vec<String>, FileId> = HashMap::new();
+    dir_id_by_path_key.insert(Vec::new(), ctx.root_folder_id.clone());
+    for node in &projected {
+        if node.is_dir {
+            dir_id_by_path_key.insert(
+                normalized_path_key(&node.rel_path, &ctx.volume_rules),
+                node.item.id.clone(),
+            );
+        }
+    }
+    for s in &state.synced {
+        if projected_by_id.contains_key(&s.file_id)
+            && let Some(loc) = local_by_id.get(&s.local_file_id)
+            && is_dir_like(loc.kind)
+        {
+            dir_id_by_path_key.insert(
+                normalized_path_key(&loc.rel_path, &ctx.volume_rules),
+                s.file_id.clone(),
+            );
+        }
+    }
+
+    // Track excluded remote folder name keys per parent so a newly created local folder
+    // colliding with an excluded remote folder is renamed `<name> (selective sync conflict)`.
+    // Also track every remote folder that has ANY excluded or detached non-trashed descendant
+    // so we NEVER trash a remote parent containing unseen descendants.
+    let mut excluded_folder_keys: HashSet<(FileId, String)> = HashSet::new();
+    let mut folders_with_unseen_descendants: HashSet<FileId> = HashSet::new();
+    for item in &state.remote {
+        if !item.trashed && !projected_by_id.contains_key(&item.id) {
+            if is_drive_folder(&item.mime_type)
+                && let Some(parent) = &item.parent_id
+            {
+                excluded_folder_keys
+                    .insert((parent.clone(), name_key(&item.name, &ctx.volume_rules)));
+            }
+            let mut cur_parent = item.parent_id.as_ref();
+            let mut guard = 0usize;
+            while let Some(pid) = cur_parent {
+                if !folders_with_unseen_descendants.insert(pid.clone()) || guard > 256 {
+                    break;
+                }
+                cur_parent = remote_by_id.get(pid).and_then(|r| r.parent_id.as_ref());
+                guard += 1;
+            }
+        }
+    }
+
+    let mut dir_creates = Vec::new();
+    let mut remote_dir_creates = Vec::new();
+    let mut adoptions = Vec::new();
+    let mut renames = Vec::new();
+    let mut remote_moves = Vec::new();
+    let mut transfers = Vec::new();
+    let mut holds = Vec::new();
+    let mut remote_trashes = Vec::new();
+    let mut uploads = Vec::new();
+    let mut skips = Vec::new();
+
+    let mut matched_local_ids: HashSet<LocalFileId> = HashSet::new();
+    let mut report = SyncPlanReport {
+        generated_at: Some(ctx.now),
+        ..SyncPlanReport::default()
+    };
+
+    // 2. Plan Drive <-> Local operations (and union adoptions on non-empty local roots).
+    for node in &projected {
+        if node.assigned.was_disambiguated {
+            report.disambiguation_count += 1;
+        }
+        let path_key = normalized_path_key(&node.rel_path, &ctx.volume_rules);
+
+        if let Some(synced) = synced_by_file.get(&node.item.id) {
+            matched_local_ids.insert(synced.local_file_id.clone());
+            let mut inode_replaced = false;
+            let current_local = match local_by_id.get(&synced.local_file_id).copied() {
+                Some(loc) => Some(loc),
+                None => {
+                    // Save-by-rename detection: old inode gone, new file lives at exact same path
+                    // and is not already owned by another synced item -> same Drive file!
+                    if let Some(candidate) = local_by_key_path.get(&path_key).copied()
+                        && !synced_by_local.contains_key(&candidate.local_file_id)
+                        && ((node.is_dir && is_dir_like(candidate.kind))
+                            || (!node.is_dir && candidate.kind == EntryKind::File))
+                    {
+                        matched_local_ids.insert(candidate.local_file_id.clone());
+                        inode_replaced = true;
+                        Some(candidate)
+                    } else {
+                        None
+                    }
+                }
+            };
+
+            // Determine remote move/rename vs local move/rename.
+            let remote_moved = node.parent_file_id != synced.agreed_parent_file_id
+                || node.item.name != synced.agreed_drive_name;
+
+            let mut local_moved = false;
+            if let Some(loc) = current_local {
+                let loc_path_key = normalized_path_key(&loc.rel_path, &ctx.volume_rules);
+                let moved_into_detached = is_under_prefix(&loc_path_key, &detached_prefixes);
+
+                if remote_moved {
+                    // Remote wins move-vs-move (or remote-only move).
+                    if loc_path_key != path_key || loc.disk_name != node.assigned.local_name {
+                        renames.push(PlannedOp::RenameLocal {
+                            file_id: node.item.id.clone(),
+                            parent_file_id: node.parent_file_id.clone(),
+                            from: loc.rel_path.clone(),
+                            to: node.rel_path.clone(),
+                            drive_name: node.item.name.clone(),
+                            local_name: node.assigned.local_name.clone(),
+                            name_key: node.assigned.name_key.clone(),
+                            was_disambiguated: node.assigned.was_disambiguated,
+                        });
+                    }
+                } else if !moved_into_detached {
+                    let loc_parent_rel = loc.rel_path.parent().unwrap_or_else(RelPath::root);
+                    let loc_parent_key = normalized_path_key(&loc_parent_rel, &ctx.volume_rules);
+                    let loc_parent_file_id = dir_id_by_path_key.get(&loc_parent_key).cloned();
+                    let parent_changed = loc_parent_file_id.is_some()
+                        && loc_parent_file_id != synced.agreed_parent_file_id;
+                    let name_changed = loc.disk_name != synced.agreed_local_name;
+
+                    if parent_changed || name_changed {
+                        local_moved = true;
+                        let is_case_only = !parent_changed
+                            && name_changed
+                            && name_key(&loc.disk_name, &ctx.volume_rules) == synced.name_key;
+                        let new_drive_name = local_name_to_drive_name(
+                            &loc.disk_name,
+                            if synced.is_stub { node.stub_kind } else { None },
+                            &ctx.volume_rules,
+                        );
+                        remote_moves.push(PlannedOp::MoveOrRenameRemote {
+                            file_id: node.item.id.clone(),
+                            rel_path: loc.rel_path.clone(),
+                            local_file_id: loc.local_file_id.clone(),
+                            old_parent_file_id: synced.agreed_parent_file_id.clone(),
+                            new_parent_file_id: loc_parent_file_id,
+                            new_parent_rel_path: loc_parent_rel,
+                            old_drive_name: synced.agreed_drive_name.clone(),
+                            new_drive_name,
+                            new_local_name: loc.disk_name.clone(),
+                            name_key: name_key(&loc.disk_name, &ctx.volume_rules),
+                            is_stub: synced.is_stub,
+                            is_case_only,
+                        });
+                    }
+                }
+            }
+
+            // Determine remote vs local content edits for files, and handle missing/replaced items.
+            let can_trash_remotely = ctx.sync_mode == ProfileSyncMode::ReadWrite
+                && (node.item.owned_by_me || node.item.can_trash);
+            let disappearance_pending = ctx.sync_mode == ProfileSyncMode::ReadWrite
+                && disappeared_by_id
+                    .get(&synced.local_file_id)
+                    .is_some_and(|since| {
+                        (ctx.now - *since).num_seconds() < LOCAL_DISAPPEARANCE_HOLD_SECS
+                    });
+
+            if node.is_dir {
+                match current_local {
+                    None if disappearance_pending => {
+                        // Hold local disappearance for 30s so moves don't become delete + create.
+                    }
+                    None if can_trash_remotely
+                        && !folders_with_unseen_descendants.contains(&node.item.id) =>
+                    {
+                        remote_trashes.push(PlannedOp::TrashRemote {
+                            file_id: node.item.id.clone(),
+                            rel_path: node.rel_path.clone(),
+                            size: 0,
+                            is_dir: true,
+                            is_stub: false,
+                        });
+                    }
+                    None => {
+                        // ReadOnly, non-owner/non-trashable, or folder contains excluded/detached
+                        // descendants (user never saw them): keep Drive folder alive and restore locally.
+                        dir_creates.push(PlannedOp::CreateLocalDir {
+                            file_id: node.item.id.clone(),
+                            parent_file_id: node.parent_file_id.clone(),
+                            rel_path: node.rel_path.clone(),
+                            drive_name: node.item.name.clone(),
+                            local_name: node.assigned.local_name.clone(),
+                            name_key: node.assigned.name_key.clone(),
+                            was_disambiguated: node.assigned.was_disambiguated,
+                        });
+                        report.download_count += 1;
+                    }
+                    Some(loc) if inode_replaced => {
+                        // Directory exists at the expected path under a new inode: adopt it so
+                        // `synced_node.local_file_id` stays in sync with disk.
+                        adoptions.push(PlannedOp::AdoptDir {
+                            file_id: node.item.id.clone(),
+                            parent_file_id: node.parent_file_id.clone(),
+                            local_file_id: loc.local_file_id.clone(),
+                            rel_path: node.rel_path.clone(),
+                            drive_name: node.item.name.clone(),
+                            local_name: node.assigned.local_name.clone(),
+                            name_key: node.assigned.name_key.clone(),
+                            was_disambiguated: node.assigned.was_disambiguated,
+                        });
+                        report.adopt_count += 1;
+                    }
+                    Some(_) => {}
+                }
+            } else {
+                let effective_rel_path = if local_moved && !remote_moved {
+                    current_local
+                        .map(|l| l.rel_path.clone())
+                        .unwrap_or_else(|| node.rel_path.clone())
+                } else {
+                    node.rel_path.clone()
+                };
+
+                if let Some(stub_kind) = node.stub_kind {
+                    if current_local.is_none() && disappearance_pending {
+                        // Hold disappearance for 30s before trashing Drive document.
+                    } else if current_local.is_none()
+                        && can_trash_remotely
+                        && synced.agreed_drive_name == node.item.name
+                    {
+                        remote_trashes.push(PlannedOp::TrashRemote {
+                            file_id: node.item.id.clone(),
+                            rel_path: node.rel_path.clone(),
+                            size: synced.size,
+                            is_dir: false,
+                            is_stub: true,
+                        });
+                    } else {
+                        let stub_tampered = current_local
+                            .map(|l| l.size != synced.size || l.mtime_nanos != synced.mtime_nanos)
+                            .unwrap_or(true);
+                        if !synced.is_stub
+                            || synced.agreed_drive_name != node.item.name
+                            || stub_tampered
+                        {
+                            transfers.push(PlannedOp::WriteLocalStub {
+                                file_id: node.item.id.clone(),
+                                parent_file_id: node.parent_file_id.clone(),
+                                rel_path: effective_rel_path,
+                                drive_name: node.item.name.clone(),
+                                local_name: node.assigned.local_name.clone(),
+                                name_key: node.assigned.name_key.clone(),
+                                was_disambiguated: node.assigned.was_disambiguated,
+                                stub_kind,
+                                resource_key: node.item.resource_key.clone(),
+                                shortcut_target_id: node.item.shortcut_target_id.clone(),
+                                replacing_existing: current_local.is_some(),
+                            });
+                            report.download_count += 1;
+                        }
+                    }
+                } else {
+                    let remote_changed = content_differs_from_synced(&node.item, synced);
+                    let local_changed = current_local
+                        .map(|loc| local_content_differs_from_synced(loc, synced))
+                        .unwrap_or(false);
+
+                    match (current_local, local_changed, remote_changed) {
+                        (None, _, _) if disappearance_pending => {
+                            // Hold local disappearance for 30s before trashing on Drive.
+                        }
+                        (None, _, false) if can_trash_remotely => {
+                            remote_trashes.push(PlannedOp::TrashRemote {
+                                file_id: node.item.id.clone(),
+                                rel_path: node.rel_path.clone(),
+                                size: synced.size,
+                                is_dir: false,
+                                is_stub: false,
+                            });
+                        }
+                        (None, _, _) => {
+                            // ReadOnly, non-owner/non-trashable, or Delete vs Edit (edit wins):
+                            // restore/re-download from Drive.
+                            let rev = node
+                                .item
+                                .head_revision_id
+                                .clone()
+                                .unwrap_or_else(|| RevisionId("head".into()));
+                            let size = node.item.size.unwrap_or(0);
+                            transfers.push(PlannedOp::DownloadNew {
+                                file_id: node.item.id.clone(),
+                                parent_file_id: node.parent_file_id.clone(),
+                                rel_path: node.rel_path.clone(),
+                                drive_name: node.item.name.clone(),
+                                local_name: node.assigned.local_name.clone(),
+                                name_key: node.assigned.name_key.clone(),
+                                was_disambiguated: node.assigned.was_disambiguated,
+                                revision_id: rev,
+                                expected_sha256: node.item.sha256.clone(),
+                                expected_md5: node.item.md5.clone(),
+                                size,
+                                modified_time: node.item.modified_time,
+                            });
+                            report.download_count += 1;
+                            report.download_bytes += size;
+                        }
+                        (Some(loc), true, true) => {
+                            if hashes_match(&node.item, loc) {
+                                // Same hash on both sides: record synced, transfer nothing.
+                                adoptions.push(PlannedOp::AdoptFile {
+                                    file_id: node.item.id.clone(),
+                                    parent_file_id: node.parent_file_id.clone(),
+                                    local_file_id: loc.local_file_id.clone(),
+                                    rel_path: effective_rel_path,
+                                    drive_name: node.item.name.clone(),
+                                    local_name: node.assigned.local_name.clone(),
+                                    name_key: node.assigned.name_key.clone(),
+                                    was_disambiguated: node.assigned.was_disambiguated,
+                                    sha256: node.item.sha256.clone().or(loc.sha256.clone()),
+                                    md5: node.item.md5.clone().or(loc.md5.clone()),
+                                    revision_id: node.item.head_revision_id.clone(),
+                                    size: loc.size,
+                                    mtime_nanos: loc.mtime_nanos,
+                                });
+                                report.adopt_count += 1;
+                            } else {
+                                // Edit vs Edit (different hash): remote keeps name, local becomes conflicted copy.
+                                let conflict_path = conflicted_copy_path(
+                                    &effective_rel_path,
+                                    &ctx.device_name,
+                                    ctx.now,
+                                    ctx.volume_rules.max_name_bytes,
+                                );
+                                let rev = node
+                                    .item
+                                    .head_revision_id
+                                    .clone()
+                                    .unwrap_or_else(|| RevisionId("head".into()));
+                                let remote_size = node.item.size.unwrap_or(0);
+                                transfers.push(PlannedOp::ResolveEditConflict {
+                                    file_id: node.item.id.clone(),
+                                    parent_file_id: node.parent_file_id.clone(),
+                                    rel_path: effective_rel_path,
+                                    conflicted_copy_path: conflict_path,
+                                    drive_name: node.item.name.clone(),
+                                    local_name: node.assigned.local_name.clone(),
+                                    name_key: node.assigned.name_key.clone(),
+                                    was_disambiguated: node.assigned.was_disambiguated,
+                                    remote_revision_id: rev,
+                                    expected_sha256: node.item.sha256.clone(),
+                                    expected_md5: node.item.md5.clone(),
+                                    remote_size,
+                                    remote_modified_time: node.item.modified_time,
+                                    local_file_id: loc.local_file_id.clone(),
+                                    local_size: loc.size,
+                                });
+                                report.conflict_count += 1;
+                                report.download_count += 1;
+                                report.download_bytes += remote_size;
+                                report.upload_count += 1;
+                                report.upload_bytes += loc.size;
+                            }
+                        }
+                        (Some(_), false, true) => {
+                            let rev = node
+                                .item
+                                .head_revision_id
+                                .clone()
+                                .unwrap_or_else(|| RevisionId("head".into()));
+                            let size = node.item.size.unwrap_or(0);
+                            transfers.push(PlannedOp::DownloadReplace {
+                                file_id: node.item.id.clone(),
+                                parent_file_id: node.parent_file_id.clone(),
+                                rel_path: effective_rel_path,
+                                drive_name: node.item.name.clone(),
+                                local_name: node.assigned.local_name.clone(),
+                                name_key: node.assigned.name_key.clone(),
+                                was_disambiguated: node.assigned.was_disambiguated,
+                                revision_id: rev,
+                                expected_sha256: node.item.sha256.clone(),
+                                expected_md5: node.item.md5.clone(),
+                                base_sha256: synced.content_sha256.clone(),
+                                base_md5: synced.content_md5.clone(),
+                                size,
+                                modified_time: node.item.modified_time,
+                            });
+                            report.download_count += 1;
+                            report.download_bytes += size;
+                        }
+                        (Some(loc), true, false) => {
+                            if hashes_match(&node.item, loc) {
+                                // Only mtime/inode changed; content matches remote -> adopt with zero transfer.
+                                adoptions.push(PlannedOp::AdoptFile {
+                                    file_id: node.item.id.clone(),
+                                    parent_file_id: node.parent_file_id.clone(),
+                                    local_file_id: loc.local_file_id.clone(),
+                                    rel_path: effective_rel_path,
+                                    drive_name: node.item.name.clone(),
+                                    local_name: loc.disk_name.clone(),
+                                    name_key: name_key(&loc.disk_name, &ctx.volume_rules),
+                                    was_disambiguated: node.assigned.was_disambiguated,
+                                    sha256: node.item.sha256.clone().or(loc.sha256.clone()),
+                                    md5: node.item.md5.clone().or(loc.md5.clone()),
+                                    revision_id: node.item.head_revision_id.clone(),
+                                    size: loc.size,
+                                    mtime_nanos: loc.mtime_nanos,
+                                });
+                                report.adopt_count += 1;
+                            } else {
+                                let loc_path_key =
+                                    normalized_path_key(&loc.rel_path, &ctx.volume_rules);
+                                if !is_under_prefix(&loc_path_key, &detached_prefixes) {
+                                    uploads.push(PlannedOp::UploadUpdate {
+                                        file_id: node.item.id.clone(),
+                                        parent_file_id: node.parent_file_id.clone(),
+                                        rel_path: effective_rel_path,
+                                        local_file_id: loc.local_file_id.clone(),
+                                        drive_name: node.item.name.clone(),
+                                        local_name: loc.disk_name.clone(),
+                                        name_key: name_key(&loc.disk_name, &ctx.volume_rules),
+                                        was_disambiguated: node.assigned.was_disambiguated,
+                                        base_revision_id: synced.revision_id.clone(),
+                                        size: loc.size,
+                                    });
+                                    report.upload_count += 1;
+                                    report.upload_bytes += loc.size;
+                                }
+                            }
+                        }
+                        (Some(loc), false, false) if inode_replaced => {
+                            adoptions.push(PlannedOp::AdoptFile {
+                                file_id: node.item.id.clone(),
+                                parent_file_id: node.parent_file_id.clone(),
+                                local_file_id: loc.local_file_id.clone(),
+                                rel_path: effective_rel_path,
+                                drive_name: node.item.name.clone(),
+                                local_name: loc.disk_name.clone(),
+                                name_key: name_key(&loc.disk_name, &ctx.volume_rules),
+                                was_disambiguated: node.assigned.was_disambiguated,
+                                sha256: node.item.sha256.clone().or(loc.sha256.clone()),
+                                md5: node.item.md5.clone().or(loc.md5.clone()),
+                                revision_id: node.item.head_revision_id.clone(),
+                                size: loc.size,
+                                mtime_nanos: loc.mtime_nanos,
+                            });
+                            report.adopt_count += 1;
+                        }
+                        (Some(_), false, false) => {}
+                    }
+                }
+            }
+            continue;
+        }
+
+        // Not yet in `synced_node`: check if an existing file/dir already lives at this path (non-empty local dir!).
+        if let Some(existing_local) = local_by_key_path.get(&path_key).copied() {
+            matched_local_ids.insert(existing_local.local_file_id.clone());
+            if node.is_dir && is_dir_like(existing_local.kind) {
+                adoptions.push(PlannedOp::AdoptDir {
+                    file_id: node.item.id.clone(),
+                    parent_file_id: node.parent_file_id.clone(),
+                    local_file_id: existing_local.local_file_id.clone(),
+                    rel_path: node.rel_path.clone(),
+                    drive_name: node.item.name.clone(),
+                    local_name: node.assigned.local_name.clone(),
+                    name_key: node.assigned.name_key.clone(),
+                    was_disambiguated: node.assigned.was_disambiguated,
+                });
+                report.adopt_count += 1;
+                continue;
+            }
+
+            if !node.is_dir
+                && node.stub_kind.is_none()
+                && existing_local.kind == EntryKind::File
+                && hashes_match(&node.item, existing_local)
+            {
+                adoptions.push(PlannedOp::AdoptFile {
+                    file_id: node.item.id.clone(),
+                    parent_file_id: node.parent_file_id.clone(),
+                    local_file_id: existing_local.local_file_id.clone(),
+                    rel_path: node.rel_path.clone(),
+                    drive_name: node.item.name.clone(),
+                    local_name: node.assigned.local_name.clone(),
+                    name_key: node.assigned.name_key.clone(),
+                    was_disambiguated: node.assigned.was_disambiguated,
+                    sha256: node.item.sha256.clone().or(existing_local.sha256.clone()),
+                    md5: node.item.md5.clone().or(existing_local.md5.clone()),
+                    revision_id: node.item.head_revision_id.clone(),
+                    size: existing_local.size,
+                    mtime_nanos: existing_local.mtime_nanos,
+                });
+                report.adopt_count += 1;
+                continue;
+            }
+
+            // Different content at the same path on initial merge -> conflict (never overwrite!).
+            if !node.is_dir && node.stub_kind.is_none() {
+                let conflict_path = conflicted_copy_path(
+                    &node.rel_path,
+                    &ctx.device_name,
+                    ctx.now,
+                    ctx.volume_rules.max_name_bytes,
+                );
+                let rev = node
+                    .item
+                    .head_revision_id
+                    .clone()
+                    .unwrap_or_else(|| RevisionId("head".into()));
+                let size = node.item.size.unwrap_or(0);
+                transfers.push(PlannedOp::ResolveInitialConflict {
+                    file_id: node.item.id.clone(),
+                    parent_file_id: node.parent_file_id.clone(),
+                    rel_path: node.rel_path.clone(),
+                    conflicted_copy_path: conflict_path,
+                    drive_name: node.item.name.clone(),
+                    local_name: node.assigned.local_name.clone(),
+                    name_key: node.assigned.name_key.clone(),
+                    was_disambiguated: node.assigned.was_disambiguated,
+                    revision_id: rev,
+                    expected_sha256: node.item.sha256.clone(),
+                    expected_md5: node.item.md5.clone(),
+                    size,
+                    modified_time: node.item.modified_time,
+                });
+                report.conflict_count += 1;
+                report.download_count += 1;
+                report.download_bytes += size;
+                continue;
+            }
+        }
+
+        // Fresh remote item not on local disk.
+        if node.is_dir {
+            dir_creates.push(PlannedOp::CreateLocalDir {
+                file_id: node.item.id.clone(),
+                parent_file_id: node.parent_file_id.clone(),
+                rel_path: node.rel_path.clone(),
+                drive_name: node.item.name.clone(),
+                local_name: node.assigned.local_name.clone(),
+                name_key: node.assigned.name_key.clone(),
+                was_disambiguated: node.assigned.was_disambiguated,
+            });
+            report.download_count += 1;
+        } else if let Some(stub_kind) = node.stub_kind {
+            transfers.push(PlannedOp::WriteLocalStub {
+                file_id: node.item.id.clone(),
+                parent_file_id: node.parent_file_id.clone(),
+                rel_path: node.rel_path.clone(),
+                drive_name: node.item.name.clone(),
+                local_name: node.assigned.local_name.clone(),
+                name_key: node.assigned.name_key.clone(),
+                was_disambiguated: node.assigned.was_disambiguated,
+                stub_kind,
+                resource_key: node.item.resource_key.clone(),
+                shortcut_target_id: node.item.shortcut_target_id.clone(),
+                replacing_existing: false,
+            });
+            report.download_count += 1;
+        } else {
+            let rev = node
+                .item
+                .head_revision_id
+                .clone()
+                .unwrap_or_else(|| RevisionId("head".into()));
+            let size = node.item.size.unwrap_or(0);
+            transfers.push(PlannedOp::DownloadNew {
+                file_id: node.item.id.clone(),
+                parent_file_id: node.parent_file_id.clone(),
+                rel_path: node.rel_path.clone(),
+                drive_name: node.item.name.clone(),
+                local_name: node.assigned.local_name.clone(),
+                name_key: node.assigned.name_key.clone(),
+                was_disambiguated: node.assigned.was_disambiguated,
+                revision_id: rev,
+                expected_sha256: node.item.sha256.clone(),
+                expected_md5: node.item.md5.clone(),
+                size,
+                modified_time: node.item.modified_time,
+            });
+            report.download_count += 1;
+            report.download_bytes += size;
+        }
+    }
+
+    // 3. Plan HoldLocal OR ResolveEditVsDelete for synced items that disappeared / were trashed / excluded remotely.
+    for synced in &state.synced {
+        if !projected_by_id.contains_key(&synced.file_id) {
+            if let Some(local) = local_by_id.get(&synced.local_file_id) {
+                // Mark as matched so Step 4 never treats a remotely-trashed/excluded synced item
+                // (or one waiting on Safety Gate review) as a brand-new local file/folder to re-upload.
+                matched_local_ids.insert(local.local_file_id.clone());
+                let loc_path_key = normalized_path_key(&local.rel_path, &ctx.volume_rules);
+                if is_under_prefix(&loc_path_key, &detached_prefixes) {
+                    continue;
+                }
+                let remotely_trashed_or_gone = remote_by_id
+                    .get(&synced.file_id)
+                    .map(|r| r.trashed)
+                    .unwrap_or(true);
+                let locally_edited = local.kind == EntryKind::File
+                    && !synced.is_stub
+                    && local_content_differs_from_synced(local, synced);
+
+                if remotely_trashed_or_gone && locally_edited {
+                    // Edit vs Delete: edit wins -> preserve local file, upload as new file in ReadWrite mode,
+                    // and record conflict so user knows edit won and can delete again if desired.
+                    let parent_rel = local.rel_path.parent().unwrap_or_else(RelPath::root);
+                    let parent_key = normalized_path_key(&parent_rel, &ctx.volume_rules);
+                    let parent_file_id = dir_id_by_path_key
+                        .get(&parent_key)
+                        .cloned()
+                        .or_else(|| synced.agreed_parent_file_id.clone());
+                    let drive_name =
+                        local_name_to_drive_name(&local.disk_name, None, &ctx.volume_rules);
+                    uploads.push(PlannedOp::ResolveEditVsDelete {
+                        original_file_id: synced.file_id.clone(),
+                        parent_file_id,
+                        parent_rel_path: parent_rel,
+                        rel_path: local.rel_path.clone(),
+                        local_file_id: local.local_file_id.clone(),
+                        drive_name,
+                        local_name: local.disk_name.clone(),
+                        name_key: name_key(&local.disk_name, &ctx.volume_rules),
+                        local_size: local.size,
+                    });
+                    report.conflict_count += 1;
+                    report.upload_count += 1;
+                    report.upload_bytes += local.size;
+                } else {
+                    let shared_revoked = remotely_trashed_or_gone
+                        && remote_by_id
+                            .get(&synced.file_id)
+                            .map(|r| !r.owned_by_me)
+                            .unwrap_or(false);
+                    let reason = if shared_revoked {
+                        "shared_access_revoked"
+                    } else {
+                        "remote_deleted_or_excluded"
+                    };
+                    holds.push(PlannedOp::HoldLocal {
+                        file_id: synced.file_id.clone(),
+                        rel_path: local.rel_path.clone(),
+                        size: local.size,
+                        reason: reason.into(),
+                    });
+                }
+            } else {
+                // Both remote (trashed/excluded) and local inode are gone: prune the stale
+                // `synced_node` row before any uploads so `(parent, name_key)` stays clean.
+                adoptions.push(PlannedOp::PruneOrphanSynced {
+                    file_id: synced.file_id.clone(),
+                });
+            }
+        }
+    }
+    // Sort holds bottom-up (deepest path first).
+    holds.sort_by(|a, b| {
+        let da = op_depth(a);
+        let db = op_depth(b);
+        db.cmp(&da)
+    });
+
+    // 4. Discover local-only files & folders (non-empty local directory / new local files).
+    // Newly created local items directly inside the sync root are always eligible for upload
+    // even when `root_folder_id` carries an `Exclude` rule for selective sync (which prevents
+    // unselected remote top-level folders from downloading). When uploaded under an excluded
+    // parent, the executor persists `SelectionMode::Include` on the newly created Drive item so
+    // subsequent sync cycles keep it synced.
+    let mut pending_new_dir_keys: HashSet<Vec<String>> = HashSet::new();
+    let mut renamed_dir_paths: HashMap<Vec<String>, RelPath> = HashMap::new();
+
+    let mut local_only: Vec<&LocalNodeRow> = state
+        .local
+        .iter()
+        .filter(|l| l.disappeared_at.is_none() && !matched_local_ids.contains(&l.local_file_id))
+        .collect();
+    local_only.sort_by(|a, b| {
+        a.rel_path
+            .segments()
+            .len()
+            .cmp(&b.rel_path.segments().len())
+            .then_with(|| a.rel_path.cmp(&b.rel_path))
+    });
+
+    for loc in local_only {
+        if loc
+            .rel_path
+            .segments()
+            .iter()
+            .any(|seg| classify_ignore(seg) != IgnoreKind::NotIgnored)
+        {
+            report.skipped_count += 1;
+            continue;
+        }
+        let loc_path_key = normalized_path_key(&loc.rel_path, &ctx.volume_rules);
+        if is_under_prefix(&loc_path_key, &detached_prefixes) {
+            report.skipped_count += 1;
+            continue;
+        }
+        if loc.kind == EntryKind::Symlink {
+            skips.push(PlannedOp::SkipSymlink {
+                rel_path: loc.rel_path.clone(),
+            });
+            report.skipped_count += 1;
+            continue;
+        }
+
+        let orig_parent_rel = loc.rel_path.parent().unwrap_or_else(RelPath::root);
+        let orig_parent_key = normalized_path_key(&orig_parent_rel, &ctx.volume_rules);
+        // Upload items whose parent is the sync root, a known synced/projected folder,
+        // or a newly created local directory queued for upload in this same pass.
+        let parent_included = orig_parent_key.is_empty()
+            || dir_id_by_path_key.contains_key(&orig_parent_key)
+            || pending_new_dir_keys.contains(&orig_parent_key);
+        if !parent_included {
+            report.skipped_count += 1;
+            continue;
+        }
+
+        let parent_file_id = dir_id_by_path_key.get(&orig_parent_key).cloned();
+        let parent_rel = renamed_dir_paths
+            .get(&orig_parent_key)
+            .cloned()
+            .unwrap_or(orig_parent_rel);
+        let mut local_name = loc.disk_name.clone();
+        let mut rel_path = if parent_rel.is_root() {
+            RelPath::new(vec![local_name.clone()])
+        } else {
+            parent_rel.join(&local_name)
+        };
+
+        // Selective sync conflict: a new local folder created where an excluded remote folder lives
+        // is renamed `<name> (selective sync conflict)` before upload.
+        if is_dir_like(loc.kind)
+            && let Some(ref pid) = parent_file_id
+            && excluded_folder_keys
+                .contains(&(pid.clone(), name_key(&local_name, &ctx.volume_rules)))
+        {
+            let renamed = truncate_with_suffix(
+                &local_name,
+                " (selective sync conflict)",
+                ctx.volume_rules.max_name_bytes,
+            );
+            let mut segs = parent_rel.segments().to_vec();
+            segs.push(renamed.clone());
+            let new_rel = RelPath::new(segs);
+            renames.push(PlannedOp::RenameLocal {
+                file_id: FileId(format!("local-conflict-{}", hex_id(&loc.local_file_id))),
+                parent_file_id: Some(pid.clone()),
+                from: rel_path.clone(),
+                to: new_rel.clone(),
+                drive_name: renamed.clone(),
+                local_name: renamed.clone(),
+                name_key: name_key(&renamed, &ctx.volume_rules),
+                was_disambiguated: true,
+            });
+            local_name = renamed;
+            rel_path = new_rel;
+        }
+
+        let drive_name = local_name_to_drive_name(&local_name, None, &ctx.volume_rules);
+        let nk = name_key(&local_name, &ctx.volume_rules);
+
+        if is_dir_like(loc.kind) {
+            pending_new_dir_keys.insert(loc_path_key.clone());
+            if rel_path != loc.rel_path {
+                renamed_dir_paths.insert(loc_path_key, rel_path.clone());
+            }
+            remote_dir_creates.push(PlannedOp::CreateRemoteDir {
+                rel_path,
+                local_file_id: loc.local_file_id.clone(),
+                parent_file_id,
+                parent_rel_path: parent_rel,
+                drive_name,
+                local_name,
+                name_key: nk,
+            });
+            report.upload_count += 1;
+        } else {
+            uploads.push(PlannedOp::UploadNew {
+                rel_path,
+                local_file_id: loc.local_file_id.clone(),
+                parent_file_id,
+                parent_rel_path: parent_rel,
+                drive_name,
+                local_name,
+                name_key: nk,
+                size: loc.size,
+                is_dir: false,
+            });
+            report.upload_count += 1;
+            report.upload_bytes += loc.size;
+        }
+    }
+
+    // Dependency order: local parents first (top-down), adoptions, cycle-broken local renames
+    // (including selective-sync conflict renames before remote dir creates), new remote dirs,
+    // remote moves, downloads & conflicts, uploads, holds & remote trashes bottom-up.
+    dir_creates.sort_by_key(op_depth);
+    remote_dir_creates.sort_by_key(op_depth);
+    // Group macOS bundle/package child operations contiguously so a package's changes apply as one group.
+    transfers.sort_by_key(package_group_key);
+    uploads.sort_by_key(package_group_key);
+    remote_trashes.sort_by_key(|a| std::cmp::Reverse(op_depth(a)));
+    let renames = break_local_rename_cycles(renames, &ctx.volume_rules);
+
+    let mut ops = Vec::with_capacity(
+        dir_creates.len()
+            + remote_dir_creates.len()
+            + adoptions.len()
+            + renames.len()
+            + remote_moves.len()
+            + transfers.len()
+            + uploads.len()
+            + holds.len()
+            + remote_trashes.len()
+            + skips.len(),
+    );
+    ops.extend(dir_creates);
+    ops.extend(adoptions);
+    ops.extend(renames);
+    ops.extend(remote_dir_creates);
+    ops.extend(remote_moves);
+    ops.extend(transfers);
+    ops.extend(uploads);
+    ops.extend(holds);
+    ops.extend(remote_trashes);
+    ops.extend(skips);
+
+    let queue_preview = QueueSnapshot {
+        paused: false,
+        queued_downloads: report.download_count,
+        queued_download_bytes: report.download_bytes,
+        queued_uploads: if ctx.sync_mode == ProfileSyncMode::ReadWrite {
+            report.upload_count
+        } else {
+            0
+        },
+        queued_upload_bytes: if ctx.sync_mode == ProfileSyncMode::ReadWrite {
+            report.upload_bytes
+        } else {
+            0
+        },
+        queued_metadata_ops: if ctx.sync_mode == ProfileSyncMode::ReadWrite {
+            ops.iter()
+                .filter(|o| matches!(o, PlannedOp::MoveOrRenameRemote { .. }))
+                .count() as u64
+        } else {
+            0
+        },
+        active_transfers: 0,
+        bytes_per_sec_down: 0,
+        bytes_per_sec_up: 0,
+    };
+
+    SyncPlan {
+        ops,
+        report,
+        queue_preview,
+    }
+}
+
+fn project_remote_tree(
+    ctx: &PlanContext,
+    state: &TreeState,
+    synced_by_file: &HashMap<&FileId, &SyncedNodeRow>,
+) -> Vec<ProjectedRemote> {
+    let mut children_by_parent: HashMap<&FileId, Vec<&RemoteItem>> = HashMap::new();
+    let mut parent_by_id: HashMap<&FileId, &FileId> = HashMap::new();
+    for item in &state.remote {
+        if item.trashed {
+            continue;
+        }
+        if let Some(parent) = &item.parent_id {
+            children_by_parent.entry(parent).or_default().push(item);
+            parent_by_id.insert(&item.id, parent);
+        }
+    }
+
+    // Compute the set of folders that are ancestors of any explicitly included folder,
+    // so an excluded root (or excluded parent) can still traverse down to reach included folders
+    // without projecting excluded siblings or loose root files.
+    let mut ancestors_of_included: HashSet<FileId> = HashSet::new();
+    for (folder_id, mode) in &state.selection_rules {
+        if *mode == SelectionMode::Include {
+            let mut cur = folder_id;
+            let mut guard = 0usize;
+            while let Some(parent) = parent_by_id.get(cur) {
+                if !ancestors_of_included.insert((*parent).clone()) || guard > 256 {
+                    break;
+                }
+                cur = parent;
+                guard += 1;
+            }
+        }
+    }
+
+    let root_mode = state
+        .selection_rules
+        .get(&ctx.root_folder_id)
+        .copied()
+        .unwrap_or(SelectionMode::Include);
+
+    let mut projected = Vec::new();
+    let mut visited_folders: HashSet<FileId> = HashSet::new();
+    let mut queue: std::collections::VecDeque<(FileId, RelPath, SelectionMode)> =
+        std::collections::VecDeque::new();
+    visited_folders.insert(ctx.root_folder_id.clone());
+    queue.push_back((ctx.root_folder_id.clone(), RelPath::root(), root_mode));
+
+    while let Some((folder_id, parent_rel, parent_mode)) = queue.pop_front() {
+        let Some(children) = children_by_parent.get(&folder_id) else {
+            continue;
+        };
+
+        let mut candidates = Vec::new();
+        let mut active_children: Vec<(&RemoteItem, SelectionMode)> = Vec::new();
+        for child in children {
+            let effective_mode = state
+                .selection_rules
+                .get(&child.id)
+                .copied()
+                .unwrap_or(parent_mode);
+
+            let is_dir = is_drive_folder(&child.mime_type);
+            let needed_as_bridge = is_dir
+                && effective_mode == SelectionMode::Exclude
+                && ancestors_of_included.contains(&child.id);
+
+            if effective_mode != SelectionMode::Include && !needed_as_bridge {
+                continue;
+            }
+
+            let stub_kind = StubKind::from_mime_type(&child.mime_type);
+            let existing = synced_by_file.get(&child.id).copied();
+            candidates.push(SiblingCandidate {
+                file_id: child.id.clone(),
+                drive_name: child.name.clone(),
+                stub_kind,
+                created_time: child.created_time,
+                existing_local_name: existing.map(|s| s.agreed_local_name.clone()),
+                existing_drive_name: existing.map(|s| s.agreed_drive_name.clone()),
+            });
+            active_children.push((child, effective_mode));
+        }
+
+        let assigned_map = resolve_sibling_names(&candidates, &ctx.volume_rules);
+        // Sort deterministically by assigned local name for reproducible plan ordering.
+        active_children.sort_by(|(a, _), (b, _)| {
+            assigned_map[&a.id]
+                .local_name
+                .cmp(&assigned_map[&b.id].local_name)
+        });
+
+        for (child, effective_mode) in active_children {
+            let assigned = assigned_map[&child.id].clone();
+            let rel_path = parent_rel.join(&assigned.local_name);
+            let is_dir = is_drive_folder(&child.mime_type);
+            let stub_kind = StubKind::from_mime_type(&child.mime_type);
+
+            if is_dir && visited_folders.insert(child.id.clone()) {
+                queue.push_back((child.id.clone(), rel_path.clone(), effective_mode));
+            }
+
+            projected.push(ProjectedRemote {
+                item: child.clone(),
+                parent_file_id: Some(folder_id.clone()),
+                rel_path,
+                assigned,
+                is_dir,
+                stub_kind,
+            });
+        }
+    }
+
+    projected
+}
+
+fn normalized_path_key(path: &RelPath, rules: &VolumeRules) -> Vec<String> {
+    path.segments()
+        .iter()
+        .map(|seg| name_key(seg, rules))
+        .collect()
+}
+
+fn hashes_match(remote: &RemoteItem, local: &LocalNodeRow) -> bool {
+    if let (Some(r), Some(l)) = (&remote.sha256, &local.sha256) {
+        return r.eq_ignore_ascii_case(l);
+    }
+    if let (Some(r), Some(l)) = (&remote.md5, &local.md5) {
+        return r.eq_ignore_ascii_case(l);
+    }
+    false
+}
+
+fn content_differs_from_synced(remote: &RemoteItem, synced: &SyncedNodeRow) -> bool {
+    if let (Some(r_rev), Some(s_rev)) = (&remote.head_revision_id, &synced.revision_id)
+        && r_rev != s_rev
+    {
+        return true;
+    }
+    if let (Some(r), Some(s)) = (&remote.sha256, &synced.content_sha256) {
+        return !r.eq_ignore_ascii_case(s);
+    }
+    if let (Some(r), Some(s)) = (&remote.md5, &synced.content_md5) {
+        return !r.eq_ignore_ascii_case(s);
+    }
+    false
+}
+
+pub fn conflicted_copy_path(
+    original: &RelPath,
+    device_name: &str,
+    now: DateTime<Utc>,
+    max_name_bytes: usize,
+) -> RelPath {
+    let segs = original.segments();
+    let Some((last, prefix)) = segs.split_last() else {
+        return original.clone();
+    };
+    let date = now.format("%Y-%m-%d");
+    let suffix = format!(" (conflicted copy, {device_name}, {date})");
+    let new_name = truncate_with_suffix(last, &suffix, max_name_bytes);
+    let mut out = prefix.to_vec();
+    out.push(new_name);
+    RelPath::new(out)
+}
+
+fn local_content_differs_from_synced(local: &LocalNodeRow, synced: &SyncedNodeRow) -> bool {
+    if let (Some(l), Some(s)) = (&local.sha256, &synced.content_sha256) {
+        return !l.eq_ignore_ascii_case(s);
+    }
+    if let (Some(l), Some(s)) = (&local.md5, &synced.content_md5) {
+        return !l.eq_ignore_ascii_case(s);
+    }
+    local.size != synced.size || local.mtime_nanos != synced.mtime_nanos
+}
+
+fn is_under_prefix(path_key: &[String], prefixes: &[Vec<String>]) -> bool {
+    prefixes
+        .iter()
+        .any(|p| !p.is_empty() && path_key.len() >= p.len() && path_key[..p.len()] == p[..])
+}
+
+fn is_dir_like(kind: EntryKind) -> bool {
+    matches!(kind, EntryKind::Directory | EntryKind::Package)
+}
+
+/// Checks whether a filename represents a macOS document/application bundle package.
+pub fn is_macos_package_name(name: &str) -> bool {
+    name.rsplit_once('.')
+        .map(|(_, ext)| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "pages" | "key" | "numbers" | "app" | "rtfd" | "bundle"
+            )
+        })
+        .unwrap_or(false)
+}
+
+/// Grouping key that clusters operations inside the same macOS package contiguously.
+fn package_group_key(op: &PlannedOp) -> (String, String) {
+    let rel = match op {
+        PlannedOp::DownloadNew { rel_path, .. }
+        | PlannedOp::DownloadReplace { rel_path, .. }
+        | PlannedOp::WriteLocalStub { rel_path, .. }
+        | PlannedOp::UploadNew { rel_path, .. }
+        | PlannedOp::UploadUpdate { rel_path, .. } => rel_path,
+        _ => return (String::new(), String::new()),
+    };
+    let segs = rel.segments();
+    for (idx, seg) in segs.iter().enumerate() {
+        if is_macos_package_name(seg) {
+            return (segs[..=idx].join("/"), rel.to_string());
+        }
+    }
+    (String::new(), rel.to_string())
+}
+
+fn hex_id(id: &LocalFileId) -> String {
+    let mut s = String::with_capacity(id.0.len() * 2);
+    for b in &id.0 {
+        use std::fmt::Write;
+        let _ = write!(&mut s, "{b:02x}");
+    }
+    s
+}
+
+/// Breaks rename cycles (e.g. `a.txt -> b.txt` and `b.txt -> a.txt`) by routing one edge
+/// through a unique temporary sibling name first.
+fn break_local_rename_cycles(renames: Vec<PlannedOp>, rules: &VolumeRules) -> Vec<PlannedOp> {
+    if renames.len() < 2 {
+        return renames;
+    }
+    let from_keys: HashSet<Vec<String>> = renames
+        .iter()
+        .filter_map(|op| match op {
+            PlannedOp::RenameLocal { from, .. } => Some(normalized_path_key(from, rules)),
+            _ => None,
+        })
+        .collect();
+
+    let mut stage1 = Vec::new();
+    let mut stage2 = Vec::new();
+    let mut stage3 = Vec::new();
+
+    for (idx, op) in renames.into_iter().enumerate() {
+        if let PlannedOp::RenameLocal {
+            file_id,
+            parent_file_id,
+            from,
+            to,
+            drive_name,
+            local_name,
+            name_key: nk,
+            was_disambiguated,
+        } = op
+        {
+            let to_key = normalized_path_key(&to, rules);
+            let from_key = normalized_path_key(&from, rules);
+            if to_key != from_key && from_keys.contains(&to_key) {
+                let tmp_name = format!(".gdrox-cycle-{idx}-{}", file_id.0);
+                let tmp_nk = name_key(&tmp_name, rules);
+                let mut tmp_segs = from
+                    .parent()
+                    .map(|p| p.segments().to_vec())
+                    .unwrap_or_default();
+                tmp_segs.push(tmp_name.clone());
+                let tmp_path = RelPath::new(tmp_segs);
+                stage1.push(PlannedOp::RenameLocal {
+                    file_id: file_id.clone(),
+                    parent_file_id: parent_file_id.clone(),
+                    from,
+                    to: tmp_path.clone(),
+                    drive_name: drive_name.clone(),
+                    local_name: tmp_name,
+                    name_key: tmp_nk,
+                    was_disambiguated,
+                });
+                stage3.push(PlannedOp::RenameLocal {
+                    file_id,
+                    parent_file_id,
+                    from: tmp_path,
+                    to,
+                    drive_name,
+                    local_name,
+                    name_key: nk,
+                    was_disambiguated,
+                });
+            } else {
+                stage2.push(PlannedOp::RenameLocal {
+                    file_id,
+                    parent_file_id,
+                    from,
+                    to,
+                    drive_name,
+                    local_name,
+                    name_key: nk,
+                    was_disambiguated,
+                });
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity(stage1.len() + stage2.len() + stage3.len());
+    out.extend(stage1);
+    out.extend(stage2);
+    out.extend(stage3);
+    out
+}
+
+fn op_depth(op: &PlannedOp) -> usize {
+    match op {
+        PlannedOp::CreateLocalDir { rel_path, .. }
+        | PlannedOp::CreateRemoteDir { rel_path, .. }
+        | PlannedOp::HoldLocal { rel_path, .. }
+        | PlannedOp::TrashRemote { rel_path, .. }
+        | PlannedOp::DownloadNew { rel_path, .. }
+        | PlannedOp::DownloadReplace { rel_path, .. }
+        | PlannedOp::WriteLocalStub { rel_path, .. }
+        | PlannedOp::AdoptDir { rel_path, .. }
+        | PlannedOp::AdoptFile { rel_path, .. }
+        | PlannedOp::ResolveInitialConflict { rel_path, .. }
+        | PlannedOp::ResolveEditConflict { rel_path, .. }
+        | PlannedOp::ResolveEditVsDelete { rel_path, .. }
+        | PlannedOp::UploadNew { rel_path, .. }
+        | PlannedOp::UploadUpdate { rel_path, .. }
+        | PlannedOp::MoveOrRenameRemote { rel_path, .. }
+        | PlannedOp::SkipSymlink { rel_path } => rel_path.segments().len(),
+        PlannedOp::RenameLocal { to, .. } => to.segments().len(),
+        PlannedOp::PruneOrphanSynced { .. } => 0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::{AccountId, VolumeId};
+
+    fn ctx(mode: ProfileSyncMode) -> PlanContext {
+        PlanContext {
+            now: DateTime::from_timestamp(1_796_169_600, 0).unwrap(),
+            device_name: "MacBook".into(),
+            account_email: "user@example.com".into(),
+            volume_rules: VolumeRules::macos_apfs_default(),
+            sync_mode: mode,
+            root_folder_id: FileId("root".into()),
+        }
+    }
+
+    fn remote_file(id: &str, parent: &str, name: &str, sha: &str, size: u64) -> RemoteItem {
+        RemoteItem {
+            id: FileId(id.into()),
+            parent_id: Some(FileId(parent.into())),
+            name: name.into(),
+            mime_type: "text/plain".into(),
+            size: Some(size),
+            sha256: Some(sha.into()),
+            md5: None,
+            head_revision_id: Some(RevisionId("r1".into())),
+            version: Some(1),
+            trashed: false,
+            created_time: Some(DateTime::from_timestamp(100, 0).unwrap()),
+            modified_time: Some(DateTime::from_timestamp(100, 0).unwrap()),
+            can_trash: true,
+            can_edit: true,
+            owned_by_me: true,
+            resource_key: None,
+            shortcut_target_id: None,
+        }
+    }
+
+    fn local_file(id: u8, path: &[&str], sha: &str, size: u64) -> LocalNodeRow {
+        let name = path.last().unwrap().to_string();
+        LocalNodeRow {
+            account_id: AccountId("a1".into()),
+            local_file_id: LocalFileId(vec![id]),
+            volume_id: VolumeId(vec![1]),
+            parent_local_id: None,
+            rel_path: RelPath::new(path.iter().map(|s| (*s).to_string()).collect()),
+            disk_name: name.clone(),
+            name_key: name.to_lowercase(),
+            kind: EntryKind::File,
+            size,
+            mtime_nanos: 1000,
+            sha256: Some(sha.into()),
+            md5: None,
+            item_tag: None,
+            last_scan_gen: 1,
+            disappeared_at: None,
+        }
+    }
+
+    #[test]
+    fn non_empty_local_dir_dry_run_adopts_identical_conflicts_differing_and_reports_uploads() {
+        let state = TreeState {
+            remote: vec![
+                remote_file("f-same", "root", "same.txt", "sha-same", 100),
+                remote_file("f-diff", "root", "notes.txt", "sha-remote", 200),
+                remote_file("f-new", "root", "cloud.txt", "sha-cloud", 300),
+            ],
+            local: vec![
+                local_file(1, &["same.txt"], "sha-same", 100),
+                local_file(2, &["notes.txt"], "sha-local", 250),
+                local_file(3, &["local-only.txt"], "sha-loc", 400),
+                local_file(4, &[".DS_Store"], "ignored", 12),
+            ],
+            synced: vec![],
+            selection_rules: HashMap::new(),
+        };
+
+        let result = plan(&ctx(ProfileSyncMode::DryRunPendingReview), &state);
+        assert_eq!(result.report.adopt_count, 1);
+        assert_eq!(result.report.conflict_count, 1);
+        assert_eq!(result.report.download_count, 2); // notes.txt (conflict remote) + cloud.txt
+        assert_eq!(result.report.download_bytes, 500);
+        assert_eq!(result.report.upload_count, 1); // local-only.txt
+        assert_eq!(result.report.upload_bytes, 400);
+        assert_eq!(result.report.skipped_count, 1); // .DS_Store
+        assert_eq!(result.queue_preview.queued_uploads, 0); // ReadWrite not enabled yet
+    }
+
+    #[test]
+    fn root_excluded_with_included_folder_never_syncs_loose_root_files_or_other_folders() {
+        let mut work_dir = remote_file("dir-work", "root", "Work", "", 0);
+        work_dir.mime_type = crate::stubs::FOLDER_MIME_TYPE.into();
+        let mut other_dir = remote_file("dir-other", "root", "Other", "", 0);
+        other_dir.mime_type = crate::stubs::FOLDER_MIME_TYPE.into();
+
+        let state = TreeState {
+            remote: vec![
+                remote_file("f-root-loose", "root", "loose-at-root.pdf", "sha0", 999),
+                work_dir,
+                remote_file("f-work-1", "dir-work", "spec.txt", "sha1", 123),
+                other_dir,
+                remote_file("f-other-1", "dir-other", "secret.txt", "sha2", 456),
+            ],
+            local: vec![],
+            synced: vec![],
+            selection_rules: HashMap::from([
+                (FileId("root".into()), SelectionMode::Exclude),
+                (FileId("dir-work".into()), SelectionMode::Include),
+            ]),
+        };
+
+        let result = plan(&ctx(ProfileSyncMode::ReadOnly), &state);
+        // Only `Work` dir + `Work/spec.txt` should be planned; loose root file & `Other` MUST be absent!
+        assert_eq!(result.ops.len(), 2);
+        assert_eq!(result.report.download_bytes, 123);
+        let paths: Vec<String> = result
+            .ops
+            .iter()
+            .map(|op| match op {
+                PlannedOp::CreateLocalDir { rel_path, .. }
+                | PlannedOp::DownloadNew { rel_path, .. } => rel_path.to_string(),
+                other => panic!("unexpected op {other:?}"),
+            })
+            .collect();
+        assert_eq!(paths, vec!["Work", "Work/spec.txt"]);
+    }
+}

@@ -1,0 +1,131 @@
+import Dispatch
+import Foundation
+import GdroxIPC
+
+/// Lightweight `SMAppService` LaunchAgent supervisor.
+///
+/// Spawns and monitors one isolated `gdrox-agent --profile <id>` child process per
+/// configured profile, terminates children cleanly on `SIGTERM`/`SIGINT`, stops agents
+/// for removed profiles, and backs off on rapid crash loops.
+@main
+struct GdroxSupervisorMain {
+    static func main() {
+        let agentBinary = resolveAgentBinary()
+        var children: [String: Process] = [:]
+        var nextAllowedRestart: [String: Date] = [:]
+        var consecutiveFastExits: [String: Int] = [:]
+        var lastSpawnedAt: [String: Date] = [:]
+
+        // Use DispatchSource signals so shutdown runs cleanly in the main loop and terminates all children.
+        signal(SIGTERM, SIG_IGN)
+        signal(SIGINT, SIG_IGN)
+
+        let stopFlag = StopFlag()
+        let sigQueue = DispatchQueue(label: "com.gdrox.supervisor.signals")
+        let termSource = DispatchSource.makeSignalSource(signal: SIGTERM, queue: sigQueue)
+        termSource.setEventHandler { stopFlag.requestStop() }
+        termSource.resume()
+
+        let intSource = DispatchSource.makeSignalSource(signal: SIGINT, queue: sigQueue)
+        intSource.setEventHandler { stopFlag.requestStop() }
+        intSource.resume()
+
+        while !stopFlag.shouldStop {
+            let profiles = GdroxIPCClient.discoverProfiles()
+            let activeIDs = Set(profiles.map(\.profile_id))
+
+            // Stop agents for profiles that were removed.
+            for (pid, proc) in children where !activeIDs.contains(pid) {
+                if proc.isRunning {
+                    proc.terminate()
+                }
+                children.removeValue(forKey: pid)
+                nextAllowedRestart.removeValue(forKey: pid)
+                consecutiveFastExits.removeValue(forKey: pid)
+                lastSpawnedAt.removeValue(forKey: pid)
+            }
+
+            let now = Date()
+            for profile in profiles {
+                let pid = profile.profile_id
+                if let existing = children[pid] {
+                    if existing.isRunning {
+                        continue
+                    }
+                    // Child exited: apply exponential crash-loop backoff (up to 60s) if it died within 15s.
+                    if let spawned = lastSpawnedAt[pid], now.timeIntervalSince(spawned) < 15.0 {
+                        let count = (consecutiveFastExits[pid] ?? 0) + 1
+                        consecutiveFastExits[pid] = count
+                        let delay = min(pow(2.0, Double(min(count, 6))), 60.0)
+                        nextAllowedRestart[pid] = now.addingTimeInterval(delay)
+                    } else {
+                        consecutiveFastExits[pid] = 0
+                    }
+                    children.removeValue(forKey: pid)
+                }
+
+                if let earliest = nextAllowedRestart[pid], now < earliest {
+                    continue
+                }
+
+                let proc = Process()
+                proc.executableURL = URL(fileURLWithPath: agentBinary)
+                proc.arguments = ["--profile", pid]
+                do {
+                    try proc.run()
+                    children[pid] = proc
+                    lastSpawnedAt[pid] = now
+                } catch {
+                    fputs("GdroxSupervisor: failed to spawn agent for \(pid): \(error)\n", stderr)
+                }
+            }
+
+            // Sleep in short slices so SIGTERM stops promptly.
+            for _ in 0..<25 {
+                if stopFlag.shouldStop { break }
+                Thread.sleep(forTimeInterval: 0.2)
+            }
+        }
+
+        // Cleanly terminate all child `gdrox-agent` processes before exiting.
+        for (_, proc) in children where proc.isRunning {
+            proc.terminate()
+        }
+        let deadline = Date().addingTimeInterval(3.0)
+        while Date() < deadline && children.values.contains(where: \.isRunning) {
+            Thread.sleep(forTimeInterval: 0.1)
+        }
+        termSource.cancel()
+        intSource.cancel()
+    }
+
+    private static func resolveAgentBinary() -> String {
+        if let envPath = ProcessInfo.processInfo.environment["GDROX_AGENT_BIN"], !envPath.isEmpty {
+            return envPath
+        }
+        // Inside Gdrox.app/Contents/MacOS/GdroxSupervisor -> sibling `gdrox-agent`.
+        let selfURL = URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent()
+        let sibling = selfURL.appendingPathComponent("gdrox-agent").path
+        if FileManager.default.isExecutableFile(atPath: sibling) {
+            return sibling
+        }
+        return "/usr/local/bin/gdrox-agent"
+    }
+}
+
+private final class StopFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stopped = false
+
+    var shouldStop: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return stopped
+    }
+
+    func requestStop() {
+        lock.lock()
+        stopped = true
+        lock.unlock()
+    }
+}

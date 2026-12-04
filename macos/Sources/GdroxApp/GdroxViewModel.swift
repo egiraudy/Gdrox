@@ -1,0 +1,626 @@
+import Foundation
+import GdroxIPC
+import ServiceManagement
+import SwiftUI
+
+@MainActor
+final class GdroxViewModel: ObservableObject {
+    @Published var profiles: [ProfileMetadataFile] = []
+    @Published var selectedProfileID: String = "personal"
+    @Published var status: ProfileStatusDTO?
+    @Published var report: SyncPlanReportDTO?
+    @Published var folderTree: [FolderTreeNodeDTO] = []
+    @Published var activityLog: [ActivityItemDTO] = []
+    @Published var heldItems: [HeldItemDTO] = []
+    @Published var safetyHolds: [SafetyHoldDTO] = []
+    @Published var conflicts: [ConflictDTO] = []
+    @Published var disambiguatedItems: [DisambiguatedItemDTO] = []
+    @Published var sharedDrives: [SharedDriveDTO] = []
+    @Published var settings: ProfileSettingsDTO?
+    @Published var updateStatusMessage: String?
+    @Published var availableUpdate: ReleaseManifestDTO?
+    @Published var journalDays: Int = 45
+    @Published var journalActionFilter: String = ""
+    @Published var journalPathFilter: String = ""
+    @Published var onboardingBusy: Bool = false
+    @Published var onboardingLog: String = ""
+    @Published var lastError: String?
+    @Published var bannerMessage: String?
+    @Published var isLoading: Bool = false
+    @Published var supervisorRegistered: Bool = false
+
+    private let supervisorPlistName = "com.gdrox.supervisor.plist"
+    /// Child `gdrox-agent` processes launched directly by `GdroxApp` (when `SMAppService`
+    /// supervisor is not already running them). Cleaned up on app quit unless supervised.
+    private var managedAgents: [String: Process] = [:]
+
+    init() {
+        refreshProfiles()
+        refreshSupervisorState()
+        ensureAgentsRunningForConfiguredProfiles()
+        startLivePolling()
+    }
+
+    /// Ensures a `gdrox-agent` process is running for every configured profile when the app
+    /// starts, without ever duplicating an agent already started by `SMAppService` or CLI.
+    func ensureAgentsRunningForConfiguredProfiles() {
+        let configured = profiles.filter { $0.account_email != nil && $0.sync_root != nil }
+        guard !configured.isEmpty else { return }
+        for profile in configured {
+            startAgentIfNotRunning(profileID: profile.profile_id, showFeedback: false)
+        }
+    }
+
+    func startAgentForSelectedProfile() {
+        let pid = selectedProfileID
+        bannerMessage = "Starting gdrox-agent for '\(pid)'…"
+        lastError = nil
+        startAgentIfNotRunning(profileID: pid, showFeedback: true)
+    }
+
+    private func startAgentIfNotRunning(profileID pid: String, showFeedback: Bool) {
+        if let existing = managedAgents[pid], existing.isRunning {
+            if showFeedback {
+                bannerMessage = "Agent is already running for '\(pid)'."
+                refreshAll()
+            }
+            return
+        }
+
+        Task.detached { [weak self, pid, showFeedback] in
+            let alreadyListening = GdroxIPCClient(profileID: pid).ping()
+            await MainActor.run {
+                guard let self else { return }
+                if alreadyListening {
+                    if showFeedback {
+                        self.bannerMessage = "Connected to running agent for '\(pid)'."
+                        self.refreshAll()
+                    }
+                    return
+                }
+                do {
+                    guard let proc = try Self.spawnProfileAgent(profileID: pid) else {
+                        if showFeedback {
+                            self.lastError = "Could not locate bundled `gdrox-agent` binary."
+                        }
+                        return
+                    }
+                    self.managedAgents[pid] = proc
+                    if showFeedback {
+                        self.bannerMessage = "Started gdrox-agent for '\(pid)'."
+                    }
+                    // Give the agent a moment to bind its Unix socket, then refresh UI state.
+                    Task { [weak self] in
+                        try? await Task.sleep(nanoseconds: 900_000_000)
+                        await MainActor.run { self?.refreshAll() }
+                    }
+                } catch {
+                    if showFeedback {
+                        self.lastError = "Failed to start gdrox-agent: \(error.localizedDescription)"
+                    }
+                }
+            }
+        }
+    }
+
+    /// Cleanly terminates any `gdrox-agent` children spawned directly by `GdroxApp` on app quit
+    /// (leaving `SMAppService`-supervised or externally started agents untouched).
+    func stopManagedAgentsIfNotSupervised() {
+        refreshSupervisorState()
+        guard !supervisorRegistered else { return }
+        for (_, proc) in managedAgents where proc.isRunning {
+            proc.terminate()
+        }
+        let deadline = Date().addingTimeInterval(2.0)
+        while Date() < deadline && managedAgents.values.contains(where: \.isRunning) {
+            Thread.sleep(forTimeInterval: 0.05)
+        }
+        managedAgents.removeAll()
+    }
+
+    /// Continuously polls `gdrox-agent` status so the Dashboard and Menu Bar reflect live
+    /// queue counts, byte progress, and new journal entries without manual refreshes.
+    private func startLivePolling() {
+        Task { [weak self] in
+            while !Task.isCancelled {
+                guard let self else { return }
+                let isBusy = (self.status?.queue.active_transfers ?? 0) > 0
+                    || (self.status?.queue.queued_downloads ?? 0) > 0
+                    || (self.status?.queue.queued_uploads ?? 0) > 0
+                let delayNs: UInt64 = isBusy ? 1_000_000_000 : 4_000_000_000
+                try? await Task.sleep(nanoseconds: delayNs)
+                if Task.isCancelled { return }
+                await self.pollLiveStatus()
+            }
+        }
+    }
+
+    private func pollLiveStatus() async {
+        let pid = selectedProfileID
+        let prev = status
+        let needsTree = folderTree.isEmpty
+        let jDays = journalDays
+        let jAction = journalActionFilter.isEmpty ? nil : journalActionFilter
+        let jPath = journalPathFilter.isEmpty ? nil : journalPathFilter
+
+        let result: Result<
+            (ProfileStatusDTO, [ActivityItemDTO]?, [HeldItemDTO]?, [SafetyHoldDTO]?, [ConflictDTO]?, [DisambiguatedItemDTO]?, [FolderTreeNodeDTO]?),
+            Error
+        > = await Task.detached { [pid, prev, needsTree, jDays, jAction, jPath] in
+            let client = GdroxIPCClient(profileID: pid)
+            do {
+                let st = try client.status()
+                let changed = prev == nil
+                    || st.queue != prev?.queue
+                    || st.last_sync_pst != prev?.last_sync_pst
+                    || st.held_count != prev?.held_count
+                    || st.pending_safety_holds != prev?.pending_safety_holds
+                    || st.open_conflicts != prev?.open_conflicts
+                    || st.disambiguated_count != prev?.disambiguated_count
+                let logs = changed ? (try? client.activityLog(days: jDays, action: jAction, pathContains: jPath, limit: 150)) : nil
+                let held = changed ? (try? client.holdingList()) : nil
+                let holds = changed ? (try? client.safetyHolds()) : nil
+                let conflicts = changed ? (try? client.conflicts()) : nil
+                let disamb = changed ? (try? client.disambiguatedItems()) : nil
+                let tree = needsTree ? (try? client.folderTree()) : nil
+                return .success((st, logs, held, holds, conflicts, disamb, tree))
+            } catch {
+                return .failure(error)
+            }
+        }.value
+
+        // Ignore stale poll if user switched profiles mid-flight.
+        guard pid == selectedProfileID else { return }
+
+        switch result {
+        case let .success((st, logs, held, holds, conflicts, disamb, tree)):
+            self.status = st
+            if let logs { self.activityLog = logs }
+            if let held { self.heldItems = held }
+            if let holds { self.safetyHolds = holds }
+            if let conflicts { self.conflicts = conflicts }
+            if let disamb { self.disambiguatedItems = disamb }
+            if let tree, self.folderTree.isEmpty { self.folderTree = tree }
+        case .failure:
+            // Only clear status if the agent actually disconnected; preserve any user action error.
+            self.status = nil
+        }
+    }
+
+    func refreshProfiles() {
+        profiles = GdroxIPCClient.discoverProfiles()
+        if let first = profiles.first, !profiles.contains(where: { $0.profile_id == selectedProfileID }) {
+            selectedProfileID = first.profile_id
+        }
+    }
+
+    func refreshSupervisorState() {
+        let svc = SMAppService.agent(plistName: supervisorPlistName)
+        supervisorRegistered = (svc.status == .enabled)
+    }
+
+    func toggleSupervisor(enable: Bool) {
+        let svc = SMAppService.agent(plistName: supervisorPlistName)
+        do {
+            if enable {
+                try svc.register()
+                bannerMessage = "Registered Gdrox background supervisor with macOS Login Items."
+            } else {
+                try svc.unregister()
+                bannerMessage = "Unregistered Gdrox background supervisor."
+            }
+            refreshSupervisorState()
+        } catch {
+            lastError = "SMAppService: \(error.localizedDescription)"
+        }
+    }
+
+    func refreshAll() {
+        refreshProfiles()
+        let pid = selectedProfileID
+        let jDays = journalDays
+        let jAction = journalActionFilter.isEmpty ? nil : journalActionFilter
+        let jPath = journalPathFilter.isEmpty ? nil : journalPathFilter
+        isLoading = true
+        lastError = nil
+
+        Task.detached { [pid, jDays, jAction, jPath] in
+            let client = GdroxIPCClient(profileID: pid)
+            do {
+                let st = try client.status()
+                let tree = (try? client.folderTree()) ?? []
+                let logs = (try? client.activityLog(days: jDays, action: jAction, pathContains: jPath, limit: 150)) ?? []
+                let held = (try? client.holdingList()) ?? []
+                let holds = (try? client.safetyHolds()) ?? []
+                let conflicts = (try? client.conflicts()) ?? []
+                let disamb = (try? client.disambiguatedItems()) ?? []
+                let drives = (try? client.sharedDrives()) ?? []
+                let sets = try? client.getSettings()
+                await MainActor.run {
+                    self.status = st
+                    self.folderTree = tree
+                    self.activityLog = logs
+                    self.heldItems = held
+                    self.safetyHolds = holds
+                    self.conflicts = conflicts
+                    self.disambiguatedItems = disamb
+                    self.sharedDrives = drives
+                    if let sets { self.settings = sets }
+                    self.isLoading = false
+                }
+            } catch {
+                await MainActor.run {
+                    self.status = nil
+                    self.bannerMessage = nil
+                    self.lastError = error.localizedDescription
+                    self.isLoading = false
+                }
+            }
+        }
+    }
+
+    func applyJournalFilters() {
+        let pid = selectedProfileID
+        let jDays = journalDays
+        let jAction = journalActionFilter.isEmpty ? nil : journalActionFilter
+        let jPath = journalPathFilter.isEmpty ? nil : journalPathFilter
+        runAgentAction {
+            let client = GdroxIPCClient(profileID: pid)
+            let logs = try client.activityLog(days: jDays, action: jAction, pathContains: jPath, limit: 200)
+            await MainActor.run {
+                self.activityLog = logs
+            }
+        }
+    }
+
+    func togglePause() {
+        let pid = selectedProfileID
+        let shouldResume = status?.paused == true
+        runAgentAction {
+            let client = GdroxIPCClient(profileID: pid)
+            let updated = shouldResume ? try client.resume() : try client.pause()
+            await MainActor.run {
+                self.status = updated
+                self.bannerMessage = updated.paused ? "Synchronization paused." : "Synchronization resumed."
+            }
+        }
+    }
+
+    func syncNow() {
+        let pid = selectedProfileID
+        runAgentAction {
+            let client = GdroxIPCClient(profileID: pid)
+            let updated = try client.syncNow()
+            await MainActor.run {
+                self.status = updated
+                self.bannerMessage = "Sync cycle triggered."
+            }
+        }
+    }
+
+    func loadDryRunReport() {
+        let pid = selectedProfileID
+        runAgentAction {
+            let client = GdroxIPCClient(profileID: pid)
+            let rep = try client.report()
+            await MainActor.run { self.report = rep }
+        }
+    }
+
+    func approveInitialReport(enableWrite: Bool) {
+        let pid = selectedProfileID
+        runAgentAction {
+            let client = GdroxIPCClient(profileID: pid)
+            let updated = try client.approve(enableWrite: enableWrite)
+            await MainActor.run {
+                self.status = updated
+                self.bannerMessage = "Approved profile mode: \(updated.sync_mode)."
+            }
+        }
+    }
+
+    func selectFolder(folderID: String, mode: String, apply: Bool = true) {
+        let pid = selectedProfileID
+        runAgentAction {
+            let client = GdroxIPCClient(profileID: pid)
+            let msg = try client.selectFolder(folder: folderID, mode: mode, apply: apply)
+            await MainActor.run {
+                self.bannerMessage = msg
+                self.refreshAll()
+            }
+        }
+    }
+
+    func restoreHeldItem(id: Int64) {
+        let pid = selectedProfileID
+        runAgentAction {
+            let client = GdroxIPCClient(profileID: pid)
+            let msg = try client.restoreHolding(id: id)
+            await MainActor.run {
+                self.bannerMessage = msg
+                self.refreshAll()
+            }
+        }
+    }
+
+    func deleteHeldItem(id: Int64) {
+        let pid = selectedProfileID
+        runAgentAction {
+            let client = GdroxIPCClient(profileID: pid)
+            let msg = try client.deleteHolding(id: id)
+            await MainActor.run {
+                self.bannerMessage = msg
+                self.refreshAll()
+            }
+        }
+    }
+
+    func resolveSafetyHold(id: Int64, approve: Bool) {
+        let pid = selectedProfileID
+        runAgentAction {
+            let client = GdroxIPCClient(profileID: pid)
+            let msg = approve ? try client.approveSafetyHold(id: id) : try client.restoreSafetyHold(id: id)
+            await MainActor.run {
+                self.bannerMessage = msg
+                self.refreshAll()
+            }
+        }
+    }
+
+    func resolveConflict(id: Int64, resolution: String) {
+        let pid = selectedProfileID
+        runAgentAction {
+            let client = GdroxIPCClient(profileID: pid)
+            let msg = try client.resolveConflict(id: id, resolution: resolution)
+            await MainActor.run {
+                self.bannerMessage = msg
+                self.refreshAll()
+            }
+        }
+    }
+
+    func renameDisambiguated(fileID: String, newName: String) {
+        let pid = selectedProfileID
+        runAgentAction {
+            let client = GdroxIPCClient(profileID: pid)
+            let msg = try client.renameDisambiguated(fileID: fileID, newName: newName)
+            await MainActor.run {
+                self.bannerMessage = msg
+                self.refreshAll()
+            }
+        }
+    }
+
+    func toggleSharedDrive(driveID: String, enabled: Bool) {
+        let pid = selectedProfileID
+        runAgentAction {
+            let client = GdroxIPCClient(profileID: pid)
+            let msg = try client.enableSharedDrive(driveID: driveID, enabled: enabled)
+            await MainActor.run {
+                self.bannerMessage = msg
+                self.refreshAll()
+            }
+        }
+    }
+
+    func pollSharedDriveNow(driveID: String) {
+        let pid = selectedProfileID
+        runAgentAction {
+            let client = GdroxIPCClient(profileID: pid)
+            let msg = try client.pollSharedDriveNow(driveID: driveID)
+            await MainActor.run {
+                self.bannerMessage = msg
+                self.refreshAll()
+            }
+        }
+    }
+
+    func checkForUpdates(
+        manifestURLString: String = "https://github.com/gdrox/gdrox/releases/latest/download/update-manifest.json"
+    ) {
+        let currentVersion = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.1.0"
+        updateStatusMessage = "Checking signed release manifest…"
+        availableUpdate = nil
+        Task.detached { [manifestURLString, currentVersion] in
+            do {
+                let url = try UpdateManifestValidator.validateDownloadURL(manifestURLString)
+                let (data, response) = try await URLSession.shared.data(from: url)
+                if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+                    throw GdroxIPCError.ioFailed("release server returned HTTP \(http.statusCode)")
+                }
+                let upgrade = try UpdateManifestValidator.evaluate(
+                    currentVersion: currentVersion,
+                    manifestData: data
+                )
+                await MainActor.run {
+                    if let upgrade {
+                        self.availableUpdate = upgrade
+                        self.updateStatusMessage = "Update available: v\(upgrade.version) (current v\(currentVersion))."
+                    } else {
+                        self.updateStatusMessage = "Gdrox v\(currentVersion) is up to date."
+                    }
+                }
+            } catch {
+                await MainActor.run {
+                    self.updateStatusMessage = "Update check failed: \(error.localizedDescription)"
+                }
+            }
+        }
+    }
+
+    func saveSettings(pauseOnMetered: Bool, maxDownloadKBps: UInt64?, maxUploadKBps: UInt64?) {
+        let pid = selectedProfileID
+        let dlBytes = maxDownloadKBps.flatMap { $0 > 0 ? $0 * 1024 : nil }
+        let ulBytes = maxUploadKBps.flatMap { $0 > 0 ? $0 * 1024 : nil }
+        runAgentAction {
+            let client = GdroxIPCClient(profileID: pid)
+            let updated = try client.updateSettings(
+                pauseOnMetered: pauseOnMetered,
+                maxDownloadBytesPerSec: dlBytes,
+                maxUploadBytesPerSec: ulBytes
+            )
+            await MainActor.run {
+                self.settings = updated
+                self.bannerMessage = "Updated network & bandwidth settings."
+                self.refreshAll()
+            }
+        }
+    }
+
+    func runOnboardingSignIn(profileID: String) {
+        let pid = profileID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        onboardingBusy = true
+        onboardingLog = "Opening browser for Google sign-in (profile '\(pid)')…"
+        lastError = nil
+        Task.detached { [pid] in
+            do {
+                let output = try Self.runGdroxCLI(args: ["auth", "login", "--profile", pid])
+                await MainActor.run {
+                    self.onboardingBusy = false
+                    self.onboardingLog = output.isEmpty ? "Signed in as profile '\(pid)'." : output
+                    self.refreshProfiles()
+                    self.selectedProfileID = pid
+                }
+            } catch {
+                await MainActor.run {
+                    self.onboardingBusy = false
+                    self.onboardingLog = "Sign-in failed: \(error.localizedDescription)"
+                }
+            }
+        }
+    }
+
+    func runOnboardingConfigure(profileID: String, syncRoot: String) {
+        let pid = profileID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        onboardingBusy = true
+        onboardingLog = "Scanning local directory & Drive metadata to generate dry-run report…"
+        Task.detached { [pid, syncRoot] in
+            do {
+                let output = try Self.runGdroxCLI(args: ["config", "--profile", pid, "--root", syncRoot])
+                await MainActor.run {
+                    self.onboardingBusy = false
+                    self.onboardingLog = output.isEmpty ? "Configured '\(pid)' in DryRunPendingReview mode." : output
+                    self.selectedProfileID = pid
+                    self.startAgentIfNotRunning(profileID: pid, showFeedback: false)
+                    self.refreshAll()
+                }
+            } catch {
+                await MainActor.run {
+                    self.onboardingBusy = false
+                    self.onboardingLog = "Configuration failed: \(error.localizedDescription)"
+                }
+            }
+        }
+    }
+
+    private nonisolated static func findBinary(_ name: String) -> URL? {
+        let fm = FileManager.default
+        if let bundleBin = Bundle.main.executableURL?.deletingLastPathComponent().appendingPathComponent(name),
+           fm.isExecutableFile(atPath: bundleBin.path) {
+            return bundleBin
+        }
+        let cwd = URL(fileURLWithPath: fm.currentDirectoryPath)
+        for rel in [
+            "target/release/\(name)",
+            "target/debug/\(name)",
+            "../target/release/\(name)",
+            "../target/debug/\(name)",
+        ] {
+            let cand = cwd.appendingPathComponent(rel).standardizedFileURL
+            if fm.isExecutableFile(atPath: cand.path) {
+                return cand
+            }
+        }
+        for dir in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"] {
+            let cand = URL(fileURLWithPath: dir).appendingPathComponent(name)
+            if fm.isExecutableFile(atPath: cand.path) {
+                return cand
+            }
+        }
+        return nil
+    }
+
+    private nonisolated static func runGdroxCLI(args: [String]) throws -> String {
+        guard let bin = findBinary("gdrox") else {
+            throw GdroxIPCError.ioFailed(
+                "Could not locate `gdrox` CLI binary. Build with `cargo build -p gdrox-cli -p gdrox-agent` or run from the bundled Gdrox.app."
+            )
+        }
+        let proc = Process()
+        proc.executableURL = bin
+        proc.arguments = args
+        let pipe = Pipe()
+        proc.standardOutput = pipe
+        proc.standardError = pipe
+        try proc.run()
+        proc.waitUntilExit()
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        let text = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if proc.terminationStatus != 0 {
+            throw GdroxIPCError.agentError(text.isEmpty ? "gdrox exited with status \(proc.terminationStatus)" : text)
+        }
+        return text
+    }
+
+    @discardableResult
+    private static func spawnProfileAgent(profileID: String) throws -> Process? {
+        guard let bin = findBinary("gdrox-agent") else { return nil }
+        let proc = Process()
+        proc.executableURL = bin
+        proc.arguments = ["--profile", profileID]
+
+        // Route agent logs to ~/Library/Logs/Gdrox/agent-<profile>.log for easy troubleshooting.
+        let logsDir = URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Logs/Gdrox")
+        try? FileManager.default.createDirectory(at: logsDir, withIntermediateDirectories: true)
+        let logFile = logsDir.appendingPathComponent("agent-\(profileID).log")
+        if !FileManager.default.fileExists(atPath: logFile.path) {
+            FileManager.default.createFile(atPath: logFile.path, contents: nil)
+        }
+        if let fh = try? FileHandle(forWritingTo: logFile) {
+            _ = try? fh.seekToEnd()
+            proc.standardOutput = fh
+            proc.standardError = fh
+        } else {
+            proc.standardOutput = FileHandle.nullDevice
+            proc.standardError = FileHandle.nullDevice
+        }
+        try proc.run()
+        return proc
+    }
+
+    func setWriteMode(enabled: Bool) {
+        let pid = selectedProfileID
+        runAgentAction {
+            let client = GdroxIPCClient(profileID: pid)
+            let updated = try client.setWriteMode(enabled: enabled)
+            await MainActor.run {
+                self.status = updated
+                self.bannerMessage = enabled
+                    ? "Write Mode enabled (local uploads, edits, moves, and Safety-Gated Drive Trash active)."
+                    : "Switched back to Read-Only mode."
+            }
+        }
+    }
+
+    private func runAgentAction(_ work: @escaping @Sendable () async throws -> Void) {
+        isLoading = true
+        lastError = nil
+        bannerMessage = nil
+        Task.detached {
+            do {
+                try await work()
+                await MainActor.run { self.isLoading = false }
+            } catch {
+                await MainActor.run {
+                    self.bannerMessage = nil
+                    self.lastError = error.localizedDescription
+                    self.isLoading = false
+                }
+            }
+        }
+    }
+}
+
+func formatByteCount(_ bytes: UInt64) -> String {
+    ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file)
+}

@@ -1,0 +1,355 @@
+import Foundation
+
+public enum GdroxProtocol {
+    public static let version: UInt32 = 1
+    public static let maxSunPathBytes: Int = 103
+}
+
+public enum BadgeState: String, Codable, Sendable {
+    case synced
+    case syncing
+    case detached
+    case conflict
+    case excluded
+    case paused
+    case unknown
+}
+
+public struct QueueSnapshotDTO: Codable, Sendable, Equatable {
+    public let paused: Bool
+    public let queued_downloads: UInt64
+    public let queued_download_bytes: UInt64
+    public let queued_uploads: UInt64
+    public let queued_upload_bytes: UInt64
+    public let queued_metadata_ops: UInt64
+    public let active_transfers: UInt64
+    public let bytes_per_sec_down: UInt64
+    public let bytes_per_sec_up: UInt64
+}
+
+public struct ProfileStatusDTO: Codable, Sendable, Equatable {
+    public let profile_id: String
+    public let account_email: String?
+    public let sync_root: String?
+    public let sync_mode: String
+    public let paused: Bool
+    public let last_sync_pst: String?
+    public let queue: QueueSnapshotDTO
+    public let open_conflicts: UInt64
+    public let held_count: UInt64
+    public let pending_safety_holds: UInt64
+    public let disambiguated_count: UInt64
+    public let pause_on_metered: Bool
+    public let network_online: Bool
+    public let network_metered: Bool
+    public let on_battery: Bool
+}
+
+public struct ProfileSettingsDTO: Codable, Sendable, Equatable {
+    public let pause_on_metered: Bool
+    public let max_download_bytes_per_sec: UInt64?
+    public let max_upload_bytes_per_sec: UInt64?
+}
+
+public struct DisambiguatedItemDTO: Codable, Sendable, Identifiable, Equatable {
+    public var id: String { file_id }
+    public let file_id: String
+    public let drive_name: String
+    public let local_name: String
+    public let rel_path: String
+    public let is_stub: Bool
+}
+
+public struct SharedDriveDTO: Codable, Sendable, Identifiable, Equatable {
+    public var id: String { drive_id }
+    public let drive_id: String
+    public let name: String
+    public let enabled: Bool
+    public let last_polled_pst: String?
+    public let last_activity_pst: String?
+}
+
+public struct ReleaseManifestDTO: Codable, Sendable, Equatable {
+    public let version: String
+    public let download_url: String
+    public let sha256: String
+    public let release_notes: String?
+    public let published_at: String?
+    public let min_macos_version: String?
+}
+
+public struct SyncPlanReportDTO: Codable, Sendable, Equatable {
+    public let generated_at: String?
+    public let adopt_count: UInt64
+    public let download_count: UInt64
+    public let download_bytes: UInt64
+    public let upload_count: UInt64
+    public let upload_bytes: UInt64
+    public let conflict_count: UInt64
+    public let disambiguation_count: UInt64
+    public let skipped_count: UInt64
+}
+
+public struct ActivityItemDTO: Codable, Sendable, Identifiable, Equatable {
+    public let id: Int64
+    public let timestamp_pst: String
+    public let action: String
+    public let rel_path: String?
+    public let bytes: UInt64?
+    public let outcome: String
+    public let detail: String?
+}
+
+public struct FolderSizeDTO: Codable, Sendable, Identifiable, Equatable {
+    public var id: String { folder_id }
+    public let folder_id: String
+    public let name: String
+    public let total_files: UInt64
+    public let total_bytes: UInt64
+    public let rule: String
+}
+
+public struct FolderTreeNodeDTO: Codable, Sendable, Identifiable, Equatable {
+    public var id: String { folder_id }
+    public let folder_id: String
+    public let name: String
+    public let total_files: UInt64
+    public let total_bytes: UInt64
+    public let rule: String
+    public let has_explicit_rule: Bool
+    public let children: [FolderTreeNodeDTO]
+
+    public init(
+        folder_id: String,
+        name: String,
+        total_files: UInt64,
+        total_bytes: UInt64,
+        rule: String,
+        has_explicit_rule: Bool,
+        children: [FolderTreeNodeDTO]
+    ) {
+        self.folder_id = folder_id
+        self.name = name
+        self.total_files = total_files
+        self.total_bytes = total_bytes
+        self.rule = rule
+        self.has_explicit_rule = has_explicit_rule
+        self.children = children
+    }
+
+    /// Returns `nil` for leaf folders so SwiftUI `OutlineGroup` hides disclosure triangles on leaves.
+    public var optionalChildren: [FolderTreeNodeDTO]? {
+        children.isEmpty ? nil : children
+    }
+}
+
+public struct HeldItemDTO: Codable, Sendable, Identifiable, Equatable {
+    public let id: Int64
+    public let original_path: String
+    public let reason: String
+    public let size_bytes: UInt64
+    public let held_at_pst: String
+    public let expires_at_pst: String
+}
+
+public struct SafetyHoldDTO: Codable, Sendable, Identifiable, Equatable {
+    public let id: Int64
+    public let status: String
+    public let direction: String
+    public let reason: String
+    public let item_count: UInt64
+    public let total_bytes: UInt64
+    public let created_at_pst: String
+    public let sample_paths: [String]
+}
+
+public struct ConflictDTO: Codable, Sendable, Identifiable, Equatable {
+    public let id: Int64
+    public let kind: String
+    public let file_id: String
+    public let original_path: String?
+    public let conflicted_copy_path: String?
+    public let detected_at_pst: String
+    public let status: String
+}
+
+public struct ProfileMetadataFile: Codable, Sendable, Identifiable {
+    public var id: String { profile_id }
+    public let profile_id: String
+    public let account_email: String?
+    public let sync_root: String?
+    public let sync_mode: String
+    public let paused: Bool
+}
+
+public struct ResponseEnvelopeDTO: Codable, Sendable {
+    public let version: UInt32
+    public let ok: Bool
+    public let payload: ResponsePayloadDTO?
+    public let error: String?
+}
+
+public struct ResponsePayloadDTO: Codable, Sendable {
+    public let kind: String
+    public let profile_id: String?
+    public let state: BadgeState?
+    public let url: String?
+    public let text: String?
+    public let entries: [ActivityItemDTO]?
+    public let folders: [FolderSizeDTO]?
+    public let nodes: [FolderTreeNodeDTO]?
+    public let items: [HeldItemDTO]?
+    public let holds: [SafetyHoldDTO]?
+    public let conflicts: [ConflictDTO]?
+    public let disambiguated_items: [DisambiguatedItemDTO]?
+    public let drives: [SharedDriveDTO]?
+    // Flattened Status/Report/Settings fields
+    public let account_email: String?
+    public let sync_root: String?
+    public let sync_mode: String?
+    public let paused: Bool?
+    public let last_sync_pst: String?
+    public let queue: QueueSnapshotDTO?
+    public let open_conflicts: UInt64?
+    public let held_count: UInt64?
+    public let pending_safety_holds: UInt64?
+    public let disambiguated_count: UInt64?
+    public let pause_on_metered: Bool?
+    public let network_online: Bool?
+    public let network_metered: Bool?
+    public let on_battery: Bool?
+    public let max_download_bytes_per_sec: UInt64?
+    public let max_upload_bytes_per_sec: UInt64?
+    public let adopt_count: UInt64?
+    public let download_count: UInt64?
+    public let download_bytes: UInt64?
+    public let upload_count: UInt64?
+    public let upload_bytes: UInt64?
+    public let conflict_count: UInt64?
+    public let disambiguation_count: UInt64?
+    public let skipped_count: UInt64?
+
+    private enum CodingKeys: String, CodingKey {
+        case kind, profile_id, state, url, text, entries, folders, nodes, items, holds, conflicts, drives
+        case account_email, sync_root, sync_mode, paused, last_sync_pst, queue
+        case open_conflicts, held_count, pending_safety_holds, disambiguated_count
+        case pause_on_metered, network_online, network_metered, on_battery
+        case max_download_bytes_per_sec, max_upload_bytes_per_sec
+        case adopt_count, download_count, download_bytes, upload_count, upload_bytes
+        case conflict_count, disambiguation_count, skipped_count
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        kind = try c.decode(String.self, forKey: .kind)
+        profile_id = try c.decodeIfPresent(String.self, forKey: .profile_id)
+        state = try c.decodeIfPresent(BadgeState.self, forKey: .state)
+        url = try c.decodeIfPresent(String.self, forKey: .url)
+        text = try c.decodeIfPresent(String.self, forKey: .text)
+        entries = try c.decodeIfPresent([ActivityItemDTO].self, forKey: .entries)
+        folders = try c.decodeIfPresent([FolderSizeDTO].self, forKey: .folders)
+        nodes = try c.decodeIfPresent([FolderTreeNodeDTO].self, forKey: .nodes)
+        if kind == "disambiguated" {
+            items = nil
+            disambiguated_items = try c.decodeIfPresent([DisambiguatedItemDTO].self, forKey: .items)
+        } else {
+            items = try c.decodeIfPresent([HeldItemDTO].self, forKey: .items)
+            disambiguated_items = nil
+        }
+        holds = try c.decodeIfPresent([SafetyHoldDTO].self, forKey: .holds)
+        conflicts = try c.decodeIfPresent([ConflictDTO].self, forKey: .conflicts)
+        drives = try c.decodeIfPresent([SharedDriveDTO].self, forKey: .drives)
+        account_email = try c.decodeIfPresent(String.self, forKey: .account_email)
+        sync_root = try c.decodeIfPresent(String.self, forKey: .sync_root)
+        sync_mode = try c.decodeIfPresent(String.self, forKey: .sync_mode)
+        paused = try c.decodeIfPresent(Bool.self, forKey: .paused)
+        last_sync_pst = try c.decodeIfPresent(String.self, forKey: .last_sync_pst)
+        queue = try c.decodeIfPresent(QueueSnapshotDTO.self, forKey: .queue)
+        open_conflicts = try c.decodeIfPresent(UInt64.self, forKey: .open_conflicts)
+        held_count = try c.decodeIfPresent(UInt64.self, forKey: .held_count)
+        pending_safety_holds = try c.decodeIfPresent(UInt64.self, forKey: .pending_safety_holds)
+        disambiguated_count = try c.decodeIfPresent(UInt64.self, forKey: .disambiguated_count)
+        pause_on_metered = try c.decodeIfPresent(Bool.self, forKey: .pause_on_metered)
+        network_online = try c.decodeIfPresent(Bool.self, forKey: .network_online)
+        network_metered = try c.decodeIfPresent(Bool.self, forKey: .network_metered)
+        on_battery = try c.decodeIfPresent(Bool.self, forKey: .on_battery)
+        max_download_bytes_per_sec = try c.decodeIfPresent(UInt64.self, forKey: .max_download_bytes_per_sec)
+        max_upload_bytes_per_sec = try c.decodeIfPresent(UInt64.self, forKey: .max_upload_bytes_per_sec)
+        adopt_count = try c.decodeIfPresent(UInt64.self, forKey: .adopt_count)
+        download_count = try c.decodeIfPresent(UInt64.self, forKey: .download_count)
+        download_bytes = try c.decodeIfPresent(UInt64.self, forKey: .download_bytes)
+        upload_count = try c.decodeIfPresent(UInt64.self, forKey: .upload_count)
+        upload_bytes = try c.decodeIfPresent(UInt64.self, forKey: .upload_bytes)
+        conflict_count = try c.decodeIfPresent(UInt64.self, forKey: .conflict_count)
+        disambiguation_count = try c.decodeIfPresent(UInt64.self, forKey: .disambiguation_count)
+        skipped_count = try c.decodeIfPresent(UInt64.self, forKey: .skipped_count)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(kind, forKey: .kind)
+        try c.encodeIfPresent(profile_id, forKey: .profile_id)
+    }
+
+    public func asStatus() -> ProfileStatusDTO? {
+        guard kind == "status",
+              let profile_id,
+              let sync_mode,
+              let paused,
+              let queue,
+              let open_conflicts,
+              let held_count,
+              let pending_safety_holds
+        else { return nil }
+        return ProfileStatusDTO(
+            profile_id: profile_id,
+            account_email: account_email,
+            sync_root: sync_root,
+            sync_mode: sync_mode,
+            paused: paused,
+            last_sync_pst: last_sync_pst,
+            queue: queue,
+            open_conflicts: open_conflicts,
+            held_count: held_count,
+            pending_safety_holds: pending_safety_holds,
+            disambiguated_count: disambiguated_count ?? 0,
+            pause_on_metered: pause_on_metered ?? false,
+            network_online: network_online ?? true,
+            network_metered: network_metered ?? false,
+            on_battery: on_battery ?? false
+        )
+    }
+
+    public func asSettings() -> ProfileSettingsDTO? {
+        guard kind == "settings", let pause_on_metered else { return nil }
+        return ProfileSettingsDTO(
+            pause_on_metered: pause_on_metered,
+            max_download_bytes_per_sec: max_download_bytes_per_sec,
+            max_upload_bytes_per_sec: max_upload_bytes_per_sec
+        )
+    }
+
+    public func asReport() -> SyncPlanReportDTO? {
+        guard kind == "report",
+              let adopt_count,
+              let download_count,
+              let download_bytes,
+              let upload_count,
+              let upload_bytes,
+              let conflict_count,
+              let disambiguation_count,
+              let skipped_count
+        else { return nil }
+        return SyncPlanReportDTO(
+            generated_at: nil,
+            adopt_count: adopt_count,
+            download_count: download_count,
+            download_bytes: download_bytes,
+            upload_count: upload_count,
+            upload_bytes: upload_bytes,
+            conflict_count: conflict_count,
+            disambiguation_count: disambiguation_count,
+            skipped_count: skipped_count
+        )
+    }
+}

@@ -1,0 +1,15 @@
+[package]
+name = "gdrox-sim"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+chrono.workspace = true
+gdrox-core = { path = "../gdrox-core" }
+
+[dev-dependencies]
+serde_json.workspace = true
+tempfile.workspace = true
+tokio.workspace = true

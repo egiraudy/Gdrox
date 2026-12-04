@@ -1,0 +1,433 @@
+use std::fmt;
+use std::path::PathBuf;
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+
+/// Short, filesystem- and socket-safe identifier for an isolated Gdrox profile.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct ProfileId(String);
+
+impl ProfileId {
+    /// Validates that a profile ID is short (`<= 16` ASCII lowercase alphanumeric / `-` / `_`)
+    /// so Unix socket paths inside macOS App Group containers stay strictly below `sun_path` (104 bytes).
+    pub fn new(raw: impl Into<String>) -> Result<Self, ProfileIdError> {
+        let s = raw.into();
+        if s.is_empty() || s.len() > 16 {
+            return Err(ProfileIdError::InvalidLength(s.len()));
+        }
+        if !s
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+        {
+            return Err(ProfileIdError::InvalidCharacters(s));
+        }
+        Ok(Self(s))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for ProfileId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ProfileIdError {
+    #[error("profile id length must be 1..=16 ASCII characters, got {0}")]
+    InvalidLength(usize),
+    #[error("profile id '{0}' must contain only lowercase ASCII letters, digits, '-' or '_'")]
+    InvalidCharacters(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct AccountId(pub String);
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct FileId(pub String);
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct RevisionId(pub String);
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct PageToken(pub String);
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum FeedId {
+    MyDrive,
+    SharedDrive(String),
+}
+
+impl FeedId {
+    pub fn shared_drive_id(&self) -> Option<&str> {
+        match self {
+            Self::MyDrive => None,
+            Self::SharedDrive(id) => Some(id.as_str()),
+        }
+    }
+}
+
+/// Metadata for a Google Shared Drive discovered via `drives.list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SharedDriveInfo {
+    pub id: FileId,
+    pub name: String,
+    pub created_time: Option<DateTime<Utc>>,
+    pub hidden: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct OpId(pub u64);
+
+/// Opaque platform-supplied local file identity (e.g., inode on POSIX, file index on Windows).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct LocalFileId(pub Vec<u8>);
+
+/// Opaque platform-supplied volume identity (e.g., APFS volume UUID, Windows volume serial).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct VolumeId(pub Vec<u8>);
+
+/// Platform-independent relative path inside a sync root, represented as path segments.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct RelPath {
+    segments: Vec<String>,
+}
+
+impl RelPath {
+    pub fn root() -> Self {
+        Self {
+            segments: Vec::new(),
+        }
+    }
+
+    pub fn new(segments: Vec<String>) -> Self {
+        Self { segments }
+    }
+
+    pub fn join(&self, segment: impl Into<String>) -> Self {
+        let mut next = self.segments.clone();
+        next.push(segment.into());
+        Self { segments: next }
+    }
+
+    pub fn segments(&self) -> &[String] {
+        &self.segments
+    }
+
+    pub fn is_root(&self) -> bool {
+        self.segments.is_empty()
+    }
+
+    pub fn parent(&self) -> Option<Self> {
+        if self.segments.is_empty() {
+            None
+        } else {
+            Some(Self {
+                segments: self.segments[..self.segments.len() - 1].to_vec(),
+            })
+        }
+    }
+}
+
+impl fmt::Display for RelPath {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.segments.join("/"))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ContentHash {
+    Sha256(String),
+    Md5(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Fingerprint {
+    pub local_file_id: LocalFileId,
+    pub size: u64,
+    pub mtime_nanos: i128,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CaseSensitivity {
+    Insensitive,
+    Sensitive,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Normalization {
+    Nfd,
+    Nfc,
+    None,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VolumeRules {
+    pub case_sensitivity: CaseSensitivity,
+    pub normalization: Normalization,
+    pub max_name_bytes: usize,
+    pub disallow_windows_reserved: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RootInfo {
+    pub volume_id: VolumeId,
+    pub root_file_id: LocalFileId,
+    pub volume_rules: VolumeRules,
+    pub supports_atomic_swap: bool,
+    pub supports_exclusive_create: bool,
+    pub supports_cow_clone: bool,
+    pub fs_type: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Depth {
+    One,
+    Infinite,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EntryKind {
+    File,
+    Directory,
+    Symlink,
+    Package,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Entry {
+    pub rel_path: RelPath,
+    pub kind: EntryKind,
+    pub fingerprint: Fingerprint,
+    pub item_tag: Option<ItemTag>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Scan {
+    pub entries: Vec<Entry>,
+    pub complete: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ItemTag {
+    pub key: String,
+    pub value: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Staged {
+    pub op: OpId,
+    pub path: PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Snapshot {
+    pub op: OpId,
+    pub path: PathBuf,
+    pub fingerprint: Fingerprint,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Installed {
+    pub fingerprint: Fingerprint,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Held {
+    pub op: OpId,
+    pub path: PathBuf,
+    pub original_path: RelPath,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DurableItem {
+    Staged(PathBuf),
+    Dir(RelPath),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Replaced {
+    Done { new: Fingerprint, displaced: Held },
+    Stale,
+    Busy,
+    Partial { leftovers: Vec<RelPath> },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WatchEvent {
+    Dirty { path: RelPath, recursive: bool },
+    Lost,
+    RootChanged,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteItem {
+    pub id: FileId,
+    pub parent_id: Option<FileId>,
+    pub name: String,
+    pub mime_type: String,
+    pub size: Option<u64>,
+    pub sha256: Option<String>,
+    pub md5: Option<String>,
+    pub head_revision_id: Option<RevisionId>,
+    pub version: Option<i64>,
+    pub trashed: bool,
+    pub created_time: Option<DateTime<Utc>>,
+    pub modified_time: Option<DateTime<Utc>>,
+    pub can_trash: bool,
+    pub can_edit: bool,
+    pub owned_by_me: bool,
+    pub resource_key: Option<String>,
+    pub shortcut_target_id: Option<FileId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChangeEntry {
+    pub file_id: FileId,
+    pub removed: bool,
+    pub item: Option<RemoteItem>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChangePage {
+    pub changes: Vec<ChangeEntry>,
+    pub next_page_token: Option<PageToken>,
+    pub new_start_page_token: Option<PageToken>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ItemPage {
+    pub items: Vec<RemoteItem>,
+    pub next_page_token: Option<PageToken>,
+    pub incomplete_search: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Revision {
+    pub id: RevisionId,
+    pub modified_time: Option<DateTime<Utc>>,
+    pub size: Option<u64>,
+    pub md5: Option<String>,
+    pub keep_forever: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UploadTarget {
+    Create {
+        reserved_id: FileId,
+        parent_id: FileId,
+        name: String,
+        mime_type: Option<String>,
+    },
+    Update {
+        file_id: FileId,
+        expected_head_rev: Option<RevisionId>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UploadRequest {
+    pub target: UploadTarget,
+    pub snapshot: Snapshot,
+    pub size: u64,
+}
+
+/// In-memory resumable upload session handle.
+///
+/// `session_uri` is a bearer token and MUST only be persisted via the OS secret store
+/// (`Host::set_secret`), never in SQLite or logs.
+#[derive(Clone, PartialEq, Eq)]
+pub struct UploadSession {
+    pub session_uri: String,
+    pub uploaded_bytes: u64,
+}
+
+impl std::fmt::Debug for UploadSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UploadSession")
+            .field("session_uri", &"<redacted>")
+            .field("uploaded_bytes", &self.uploaded_bytes)
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MetadataChange {
+    pub name: Option<String>,
+    pub add_parent: Option<FileId>,
+    pub remove_parent: Option<FileId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CopyTarget {
+    pub parent_id: FileId,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ExportType {
+    Docx,
+    Xlsx,
+    Pptx,
+    Pdf,
+}
+
+/// Summary of a dry-run sync plan shown to the user before approving writes.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncPlanReport {
+    pub generated_at: Option<DateTime<Utc>>,
+    pub adopt_count: u64,
+    pub download_count: u64,
+    pub download_bytes: u64,
+    pub upload_count: u64,
+    pub upload_bytes: u64,
+    pub conflict_count: u64,
+    pub disambiguation_count: u64,
+    pub skipped_count: u64,
+}
+
+/// Real-time telemetry for the synchronization queue.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueueSnapshot {
+    pub paused: bool,
+    pub queued_downloads: u64,
+    pub queued_download_bytes: u64,
+    pub queued_uploads: u64,
+    pub queued_upload_bytes: u64,
+    pub queued_metadata_ops: u64,
+    pub active_transfers: u64,
+    pub bytes_per_sec_down: u64,
+    pub bytes_per_sec_up: u64,
+}
+
+/// User-facing journal record of a synchronization action (retained for 45 days).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActivityLogEntry {
+    pub id: i64,
+    pub timestamp: DateTime<Utc>,
+    pub action: String,
+    pub file_id: Option<FileId>,
+    pub rel_path: Option<RelPath>,
+    pub bytes: Option<u64>,
+    pub outcome: String,
+    pub detail: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn profile_id_validation() {
+        assert!(ProfileId::new("default").is_ok());
+        assert!(ProfileId::new("work-01").is_ok());
+        assert!(ProfileId::new("").is_err());
+        assert!(ProfileId::new("BadUpper").is_err());
+        assert!(ProfileId::new("way-too-long-profile-identifier").is_err());
+        assert!(ProfileId::new("../escape").is_err());
+    }
+}

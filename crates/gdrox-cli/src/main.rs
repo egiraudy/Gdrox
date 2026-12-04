@@ -1,0 +1,1488 @@
+mod sync_ops;
+
+use std::io::{self, Write};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use chrono::Utc;
+use clap::{Parser, Subcommand};
+use gdrox_core::{AccountId, Host, LocalFs, ProfileConfig, ProfileId, ProfileSyncMode};
+use gdrox_drive::oauth::{delete_tokens, load_tokens};
+use gdrox_drive::{DriveClient, OAuthClientConfig, PendingOAuthLogin, run_drive_v3_spike};
+use gdrox_platform_macos::{MacOsHost, MacOsLocalFs, ProfileLock, ProfileStore};
+
+#[derive(Debug, Parser)]
+#[command(name = "gdrox", version, about = "Gdrox — Google Drive sync client")]
+struct Cli {
+    /// Enable debug logging (logs every Google Drive API request and response, redacting tokens)
+    #[arg(long, short = 'd', global = true)]
+    debug: bool,
+    /// Log level override (error, warn, info, debug, trace); overrides --debug if set
+    #[arg(long, global = true, value_name = "LEVEL")]
+    log_level: Option<String>,
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Debug, Subcommand)]
+enum Commands {
+    /// Manage Google Drive OAuth authentication per profile
+    Auth {
+        #[command(subcommand)]
+        action: AuthCommands,
+    },
+    /// Manage isolated Gdrox profiles
+    Profile {
+        #[command(subcommand)]
+        action: ProfileCommands,
+    },
+    /// List Google Drive folders for selective sync configuration
+    Folders {
+        #[arg(long, default_value = "default")]
+        profile: String,
+        /// Show cached recursive file counts, sizes, and selection rules from local DB
+        #[arg(long)]
+        sizes: bool,
+        /// Show full recursive subdirectory tree from cached metadata
+        #[arg(long)]
+        tree: bool,
+        /// Optional maximum subdirectory depth when using --tree
+        #[arg(long)]
+        max_depth: Option<usize>,
+    },
+    /// Manage selective sync rules for a folder (exclude, detach, or preview/apply include)
+    Select {
+        #[command(subcommand)]
+        action: SelectCommands,
+    },
+    /// Inspect or restore files in the 30-day local holding area
+    Holding {
+        #[command(subcommand)]
+        action: HoldingCommands,
+    },
+    /// Review, approve, or reject Safety Gate mass-delete holds
+    Safety {
+        #[command(subcommand)]
+        action: SafetyCommands,
+    },
+    /// Export a Google Workspace document once as an offline copy (PDF, DOCX, XLSX, PPTX)
+    Export {
+        /// Google Drive file ID of the Workspace document
+        file_id: String,
+        #[arg(long, default_value = "pdf")]
+        format: String,
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long, default_value = "default")]
+        profile: String,
+    },
+    /// Talk to a running per-profile `gdrox-agent` background daemon over the short-path IPC socket
+    Daemon {
+        #[command(subcommand)]
+        action: DaemonCommands,
+    },
+    /// Configure local sync directory (may be non-empty) and Drive folder selection; generates a dry-run report without writing
+    Config {
+        #[arg(long, default_value = "default")]
+        profile: String,
+        /// Local directory path on an APFS volume (may already contain files)
+        #[arg(long)]
+        root: PathBuf,
+        /// Drive folder IDs to include (if specified, all other top-level folders are excluded)
+        #[arg(long = "include")]
+        include: Vec<String>,
+        /// Drive folder IDs to exclude
+        #[arg(long = "exclude")]
+        exclude: Vec<String>,
+        /// Pause sync automatically on metered / Low Data Mode networks
+        #[arg(long)]
+        pause_on_metered: Option<bool>,
+        /// Optional persistent download bandwidth cap in KiB/s (0 = unlimited)
+        #[arg(long)]
+        download_limit_kbps: Option<u64>,
+        /// Optional persistent upload bandwidth cap in KiB/s (0 = unlimited)
+        #[arg(long)]
+        upload_limit_kbps: Option<u64>,
+        /// Maximum number of planned actions to print
+        #[arg(long, default_value_t = 40)]
+        limit: usize,
+    },
+    /// Generate and display the dry-run synchronization diff report without making any writes
+    Report {
+        #[arg(long, default_value = "default")]
+        profile: String,
+        #[arg(long, default_value_t = 40)]
+        limit: usize,
+    },
+    /// Approve the initial dry-run report to unlock read-only mirroring (and optionally enable write mode)
+    Approve {
+        #[arg(long, default_value = "default")]
+        profile: String,
+        /// Opt in to bidirectional Write Mode (local -> Drive writes)
+        #[arg(long)]
+        enable_write: bool,
+    },
+    /// Run a synchronization pass (read-only or bidirectional depending on profile mode)
+    Sync {
+        #[arg(long, default_value = "default")]
+        profile: String,
+        /// Optional download bandwidth cap in KiB/s
+        #[arg(long)]
+        download_limit_kbps: Option<u64>,
+        /// Optional upload bandwidth cap in KiB/s
+        #[arg(long)]
+        upload_limit_kbps: Option<u64>,
+    },
+    /// Inspect and resolve sync conflicts (keep-both, keep-remote, keep-local)
+    Conflicts {
+        #[command(subcommand)]
+        action: ConflictCommands,
+    },
+    /// Switch an approved profile between ReadOnly and ReadWrite (bidirectional) sync mode
+    Mode {
+        /// Target mode: `readonly` or `write`
+        target: String,
+        #[arg(long, default_value = "default")]
+        profile: String,
+    },
+    /// Show synchronization queue info (queued items, data volume, pause state, conflicts)
+    Queue {
+        #[arg(long, default_value = "default")]
+        profile: String,
+    },
+    /// View the 45-day synchronization action journal
+    Log {
+        #[arg(long, default_value = "default")]
+        profile: String,
+        /// Lookback window in days (1..=45)
+        #[arg(long, default_value_t = 45)]
+        days: i64,
+        /// Filter by action name (e.g. download_new, adopt_file, hold_local)
+        #[arg(long)]
+        action: Option<String>,
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+    },
+    /// Pause synchronization immediately for a profile
+    Pause {
+        #[arg(long, default_value = "default")]
+        profile: String,
+    },
+    /// Resume synchronization for a paused profile
+    Resume {
+        #[arg(long, default_value = "default")]
+        profile: String,
+    },
+    /// Discover, enable, disable, or poll Google Shared Drives
+    Drives {
+        #[command(subcommand)]
+        action: DriveCommands,
+    },
+    /// Check signed release manifests for Gdrox updates
+    Update {
+        #[command(subcommand)]
+        action: UpdateCommands,
+    },
+    /// Phase 0 live verification spikes against Google Drive API v3
+    Spike {
+        #[command(subcommand)]
+        action: SpikeCommands,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum DriveCommands {
+    /// List available Google Shared Drives for a profile
+    List {
+        #[arg(long, default_value = "default")]
+        profile: String,
+    },
+    /// Enable syncing a Google Shared Drive
+    Enable {
+        drive_id: String,
+        #[arg(long, default_value = "default")]
+        profile: String,
+    },
+    /// Disable syncing a Google Shared Drive
+    Disable {
+        drive_id: String,
+        #[arg(long, default_value = "default")]
+        profile: String,
+    },
+    /// Immediately poll a Shared Drive feed for changes
+    Poll {
+        drive_id: String,
+        #[arg(long, default_value = "default")]
+        profile: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum UpdateCommands {
+    /// Fetch and verify a signed release manifest JSON over HTTPS
+    Check {
+        /// HTTPS URL of the release manifest JSON
+        #[arg(
+            long,
+            default_value = "https://github.com/gdrox/gdrox/releases/latest/download/update-manifest.json"
+        )]
+        manifest_url: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum AuthCommands {
+    /// Sign in directly via browser OAuth 2.0 callout (PKCE + loopback redirect)
+    Login {
+        #[arg(long, default_value = "default")]
+        profile: String,
+        #[arg(long)]
+        client_id: Option<String>,
+        #[arg(long)]
+        client_secret: Option<String>,
+        #[arg(long, default_value_t = 300)]
+        timeout_secs: u64,
+    },
+    /// Verify stored Keychain token and print authenticated account info
+    Status {
+        #[arg(long, default_value = "default")]
+        profile: String,
+        #[arg(long)]
+        refresh: bool,
+    },
+    /// Remove stored OAuth tokens from Keychain for a profile
+    Logout {
+        #[arg(long, default_value = "default")]
+        profile: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ProfileCommands {
+    /// List configured Gdrox profiles
+    List,
+}
+
+#[derive(Debug, Subcommand)]
+enum SelectCommands {
+    /// Exclude a folder and remove its clean local copy (never deletes from Drive)
+    Exclude {
+        folder: String,
+        #[arg(long, default_value = "default")]
+        profile: String,
+    },
+    /// Keep local copies in place and stop syncing the folder in either direction
+    Detach {
+        folder: String,
+        #[arg(long, default_value = "default")]
+        profile: String,
+    },
+    /// Preview (or apply with --apply) re-including an excluded or detached folder via union merge
+    Include {
+        folder: String,
+        #[arg(long, default_value = "default")]
+        profile: String,
+        #[arg(long)]
+        apply: bool,
+    },
+    /// Clear an explicit folder override so this subdirectory inherits its parent's sync rule
+    Inherit {
+        folder: String,
+        #[arg(long, default_value = "default")]
+        profile: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum HoldingCommands {
+    /// List items currently held in the 30-day local holding area
+    List {
+        #[arg(long, default_value = "default")]
+        profile: String,
+    },
+    /// Restore a held item back into the sync root (never clobbers existing files)
+    Restore {
+        id: i64,
+        #[arg(long, default_value = "default")]
+        profile: String,
+    },
+    /// Permanently delete a held item from the 30-day holding area
+    Delete {
+        id: i64,
+        #[arg(long, default_value = "default")]
+        profile: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ConflictCommands {
+    /// List recorded sync conflicts and their local/conflicted copy paths
+    List {
+        #[arg(long, default_value = "default")]
+        profile: String,
+    },
+    /// Resolve an open conflict by ID
+    Resolve {
+        id: i64,
+        /// Resolution strategy: keep-both, keep-remote, or keep-local
+        #[arg(long)]
+        resolution: String,
+        #[arg(long, default_value = "default")]
+        profile: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum SafetyCommands {
+    /// List safety-gate holds and sample affected paths
+    List {
+        #[arg(long, default_value = "default")]
+        profile: String,
+    },
+    /// Approve a pending safety hold for its exact set of items
+    Approve {
+        id: i64,
+        #[arg(long, default_value = "default")]
+        profile: String,
+    },
+    /// Reject a pending safety hold and keep local files
+    Restore {
+        id: i64,
+        #[arg(long, default_value = "default")]
+        profile: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum DaemonCommands {
+    /// Ping the running `gdrox-agent` over IPC
+    Ping {
+        #[arg(long, default_value = "default")]
+        profile: String,
+    },
+    /// Query live status, queue metrics, conflicts, and holds from `gdrox-agent`
+    Status {
+        #[arg(long, default_value = "default")]
+        profile: String,
+    },
+    /// Trigger an immediate sync cycle on the running `gdrox-agent`
+    SyncNow {
+        #[arg(long, default_value = "default")]
+        profile: String,
+    },
+    /// Query Finder Sync badge state for a relative path inside the sync root
+    Badge {
+        rel_path: String,
+        #[arg(long, default_value = "default")]
+        profile: String,
+    },
+    /// Resolve canonical Google Drive URL for a relative path inside the sync root
+    Link {
+        rel_path: String,
+        #[arg(long, default_value = "default")]
+        profile: String,
+    },
+    /// Gracefully shut down the running `gdrox-agent`
+    Stop {
+        #[arg(long, default_value = "default")]
+        profile: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum SpikeCommands {
+    /// Empirically verify Drive v3 change-feed, revision, Range, and generateIds behavior
+    DriveCheck {
+        #[arg(long, default_value = "default")]
+        profile: String,
+        #[arg(long)]
+        keep: bool,
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let cli = Cli::parse();
+
+    let level = if let Some(lvl) = cli.log_level.as_deref() {
+        lvl.to_string()
+    } else if cli.debug {
+        "debug".to_string()
+    } else {
+        "info".to_string()
+    };
+    let default_filter = format!("gdrox={level},gdrox_drive={level},gdrox_core={level}");
+    let env_filter = if cli.log_level.is_some() || cli.debug {
+        tracing_subscriber::EnvFilter::new(default_filter)
+    } else {
+        tracing_subscriber::EnvFilter::try_from_default_env()
+            .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(default_filter))
+    };
+    tracing_subscriber::fmt()
+        .with_env_filter(env_filter)
+        .with_timer(PstTimer)
+        .with_writer(std::io::stderr)
+        .init();
+    let host = Arc::new(MacOsHost::from_env());
+    let profiles = ProfileStore::for_host(host.as_ref())?;
+    let http = reqwest::Client::builder()
+        .user_agent(concat!("gdrox/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .context("building HTTP client")?;
+
+    match cli.command {
+        Commands::Auth { action } => match action {
+            AuthCommands::Login {
+                profile,
+                client_id,
+                client_secret,
+                timeout_secs,
+            } => {
+                let profile_id = ProfileId::new(profile)?;
+                let mut cfg = profiles
+                    .load(&profile_id)?
+                    .unwrap_or_else(|| ProfileConfig::new(profile_id.clone()));
+
+                let dotenv_vars = load_dotenv_local();
+                let embedded_client_id = option_env!("GDROX_OAUTH_CLIENT_ID")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let embedded_client_secret = option_env!("GDROX_OAUTH_CLIENT_SECRET")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+
+                let env_client_id = std::env::var("GDROX_OAUTH_CLIENT_ID")
+                    .ok()
+                    .or_else(|| std::env::var("GDROX_CLIENT_ID").ok())
+                    .or_else(|| dotenv_vars.get("GDROX_OAUTH_CLIENT_ID").cloned());
+                let env_client_secret = std::env::var("GDROX_OAUTH_CLIENT_SECRET")
+                    .ok()
+                    .or_else(|| std::env::var("GDROX_CLIENT_SECRET").ok())
+                    .or_else(|| dotenv_vars.get("GDROX_OAUTH_CLIENT_SECRET").cloned());
+
+                let has_app_default = embedded_client_id.is_some()
+                    || dotenv_vars.contains_key("GDROX_OAUTH_CLIENT_ID");
+                let using_app_default = client_id.is_none() && has_app_default;
+
+                let resolved_client_id = match client_id
+                    .or(embedded_client_id)
+                    .or(env_client_id)
+                    .or_else(|| cfg.oauth_client_id.clone())
+                {
+                    Some(id) if !id.trim().is_empty() => id.trim().to_string(),
+                    _ => {
+                        println!(
+                            "This source build has no embedded Gdrox OAuth client configured.\n\
+                             For one-click browser sign-in without prompts, add GDROX_OAUTH_CLIENT_ID\n\
+                             (and GDROX_OAUTH_CLIENT_SECRET) to a git-ignored `.env.local` or build with\n\
+                             those env vars set. See docs/oauth-setup.md for maintainer setup.\n"
+                        );
+                        prompt_line("Google OAuth Client ID: ")?
+                    }
+                };
+                if resolved_client_id.is_empty() {
+                    bail!("OAuth Client ID cannot be empty");
+                }
+
+                let resolved_client_secret = match client_secret
+                    .or(embedded_client_secret)
+                    .or(env_client_secret)
+                {
+                    Some(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+                    _ if using_app_default => None,
+                    _ => {
+                        let s = prompt_line(
+                            "Google OAuth Client Secret (press Enter if none/optional): ",
+                        )?;
+                        if s.is_empty() { None } else { Some(s) }
+                    }
+                };
+
+                let client_cfg = OAuthClientConfig {
+                    client_id: resolved_client_id.clone(),
+                    client_secret: resolved_client_secret,
+                };
+
+                let pending = PendingOAuthLogin::start(client_cfg)
+                    .await
+                    .context("starting OAuth loopback listener")?;
+
+                println!(
+                    "Opening your default browser for Google sign-in (profile '{}')...",
+                    profile_id
+                );
+                println!(
+                    "If the browser does not open (or to use a specific browser profile), open:\n  {}\n",
+                    pending.auth_url()
+                );
+                if let Err(err) = host.open_google_url(pending.auth_url().as_str()) {
+                    eprintln!(
+                        "Warning: could not auto-open browser ({err}); please open the URL above manually."
+                    );
+                }
+                println!("Waiting for Google OAuth callback on 127.0.0.1...");
+
+                let tokens = pending
+                    .finish(
+                        &http,
+                        host.as_ref(),
+                        &profile_id,
+                        Duration::from_secs(timeout_secs),
+                    )
+                    .await
+                    .context("interactive OAuth login failed")?;
+
+                let drive =
+                    DriveClient::new(http.clone(), host.clone(), profile_id.clone(), tokens);
+                let about = drive
+                    .about_get()
+                    .await
+                    .context("verifying Drive identity via about.get")?;
+
+                cfg.oauth_client_id = Some(resolved_client_id);
+                cfg.account_email = Some(about.user.email_address.clone());
+                cfg.account_id = about.user.permission_id.clone().map(AccountId);
+                cfg.updated_at = Utc::now();
+                profiles.save(&cfg)?;
+
+                println!("Signed in successfully!");
+                println!("  Profile: {}", profile_id);
+                println!("  Account: {}", about.user.email_address);
+                println!(
+                    "  Tokens:  stored in macOS Keychain (service: com.gdrox.profile.{})",
+                    profile_id
+                );
+            }
+            AuthCommands::Status { profile, refresh } => {
+                let profile_id = ProfileId::new(profile)?;
+                let Some(tokens) = load_tokens(host.as_ref(), &profile_id)? else {
+                    println!("Profile '{}' is not signed in.", profile_id);
+                    return Ok(());
+                };
+                let drive =
+                    DriveClient::new(http.clone(), host.clone(), profile_id.clone(), tokens);
+                if refresh {
+                    drive
+                        .force_refresh()
+                        .await
+                        .context("refreshing access token failed")?;
+                }
+                let about = drive.about_get().await.context("calling Drive about.get")?;
+                println!("Profile: {}", profile_id);
+                println!("Status:  authenticated");
+                println!("Account: {}", about.user.email_address);
+                if let Some(cfg) = profiles.load(&profile_id)? {
+                    println!("Mode:    {:?}", cfg.sync_mode);
+                    println!("Paused:  {}", cfg.paused);
+                    if let Some(root) = cfg.sync_root {
+                        println!("Root:    {}", root.display());
+                    }
+                }
+                println!("Socket:  {}", host.socket_path(&profile_id)?.display());
+            }
+            AuthCommands::Logout { profile } => {
+                let profile_id = ProfileId::new(profile)?;
+                delete_tokens(host.as_ref(), &profile_id)?;
+                println!(
+                    "Removed Keychain OAuth tokens for profile '{}'.",
+                    profile_id
+                );
+            }
+        },
+        Commands::Profile { action } => match action {
+            ProfileCommands::List => {
+                let list = profiles.list()?;
+                if list.is_empty() {
+                    println!("No profiles configured yet. Run `gdrox auth login` to start.");
+                } else {
+                    for p in list {
+                        println!(
+                            "{:<16}  {:<30}  {:?}  paused={}",
+                            p.profile_id,
+                            p.account_email.as_deref().unwrap_or("(unauthenticated)"),
+                            p.sync_mode,
+                            p.paused
+                        );
+                    }
+                }
+            }
+        },
+        Commands::Folders {
+            profile,
+            sizes,
+            tree,
+            max_depth,
+        } => {
+            let profile_id = ProfileId::new(profile)?;
+            let provider = sync_ops::build_drive_provider(&http, &host, &profile_id, None)?;
+            if tree {
+                let cfg = profiles
+                    .load(&profile_id)?
+                    .with_context(|| format!("profile '{profile_id}' not found"))?;
+                sync_ops::print_folder_tree(&provider, &profiles, &cfg, max_depth).await?;
+            } else if sizes {
+                let cfg = profiles
+                    .load(&profile_id)?
+                    .with_context(|| format!("profile '{profile_id}' not found"))?;
+                sync_ops::print_folders_with_sizes(&provider, &profiles, &cfg).await?;
+            } else {
+                let folders = provider.list_top_level_folders().await?;
+                println!("Top-level folders in My Drive ({}):", folders.len());
+                for f in folders {
+                    println!("  {}  {}", f.id.0, f.name);
+                }
+            }
+        }
+        Commands::Select { action } => match action {
+            SelectCommands::Exclude { folder, profile } => {
+                let profile_id = ProfileId::new(profile)?;
+                if let Some(res) = try_agent_ipc(
+                    &host,
+                    &profile_id,
+                    gdrox_ipc::Request::SelectFolder {
+                        folder: folder.clone(),
+                        mode: "exclude".into(),
+                        apply: false,
+                    },
+                )
+                .await
+                {
+                    print_agent_response(res?)?;
+                } else {
+                    let _lock = acquire_cli_lock(&profiles, &profile_id)?;
+                    let cfg = profiles
+                        .load(&profile_id)?
+                        .with_context(|| format!("profile '{profile_id}' not found"))?;
+                    let provider = sync_ops::build_drive_provider(&http, &host, &profile_id, None)?;
+                    sync_ops::handle_select_action(
+                        &provider, &profiles, &cfg, "exclude", &folder, false,
+                    )
+                    .await?;
+                }
+            }
+            SelectCommands::Detach { folder, profile } => {
+                let profile_id = ProfileId::new(profile)?;
+                if let Some(res) = try_agent_ipc(
+                    &host,
+                    &profile_id,
+                    gdrox_ipc::Request::SelectFolder {
+                        folder: folder.clone(),
+                        mode: "detach".into(),
+                        apply: false,
+                    },
+                )
+                .await
+                {
+                    print_agent_response(res?)?;
+                } else {
+                    let _lock = acquire_cli_lock(&profiles, &profile_id)?;
+                    let cfg = profiles
+                        .load(&profile_id)?
+                        .with_context(|| format!("profile '{profile_id}' not found"))?;
+                    let provider = sync_ops::build_drive_provider(&http, &host, &profile_id, None)?;
+                    sync_ops::handle_select_action(
+                        &provider, &profiles, &cfg, "detach", &folder, false,
+                    )
+                    .await?;
+                }
+            }
+            SelectCommands::Include {
+                folder,
+                profile,
+                apply,
+            } => {
+                let profile_id = ProfileId::new(profile)?;
+                if let Some(res) = try_agent_ipc(
+                    &host,
+                    &profile_id,
+                    gdrox_ipc::Request::SelectFolder {
+                        folder: folder.clone(),
+                        mode: "include".into(),
+                        apply,
+                    },
+                )
+                .await
+                {
+                    print_agent_response(res?)?;
+                } else {
+                    let _lock = acquire_cli_lock(&profiles, &profile_id)?;
+                    let cfg = profiles
+                        .load(&profile_id)?
+                        .with_context(|| format!("profile '{profile_id}' not found"))?;
+                    let provider = sync_ops::build_drive_provider(&http, &host, &profile_id, None)?;
+                    sync_ops::handle_select_action(
+                        &provider, &profiles, &cfg, "include", &folder, apply,
+                    )
+                    .await?;
+                }
+            }
+            SelectCommands::Inherit { folder, profile } => {
+                let profile_id = ProfileId::new(profile)?;
+                if let Some(res) = try_agent_ipc(
+                    &host,
+                    &profile_id,
+                    gdrox_ipc::Request::SelectFolder {
+                        folder: folder.clone(),
+                        mode: "inherit".into(),
+                        apply: true,
+                    },
+                )
+                .await
+                {
+                    print_agent_response(res?)?;
+                } else {
+                    let _lock = acquire_cli_lock(&profiles, &profile_id)?;
+                    let cfg = profiles
+                        .load(&profile_id)?
+                        .with_context(|| format!("profile '{profile_id}' not found"))?;
+                    let provider = sync_ops::build_drive_provider(&http, &host, &profile_id, None)?;
+                    sync_ops::handle_select_action(
+                        &provider, &profiles, &cfg, "inherit", &folder, true,
+                    )
+                    .await?;
+                }
+            }
+        },
+        Commands::Holding { action } => match action {
+            HoldingCommands::List { profile } => {
+                let profile_id = ProfileId::new(profile)?;
+                let cfg = profiles
+                    .load(&profile_id)?
+                    .with_context(|| format!("profile '{profile_id}' not found"))?;
+                sync_ops::handle_holding_list(&profiles, &cfg)?;
+            }
+            HoldingCommands::Restore { id, profile } => {
+                let profile_id = ProfileId::new(profile)?;
+                if let Some(res) = try_agent_ipc(
+                    &host,
+                    &profile_id,
+                    gdrox_ipc::Request::RestoreHolding { id },
+                )
+                .await
+                {
+                    print_agent_response(res?)?;
+                } else {
+                    let _lock = acquire_cli_lock(&profiles, &profile_id)?;
+                    let cfg = profiles
+                        .load(&profile_id)?
+                        .with_context(|| format!("profile '{profile_id}' not found"))?;
+                    sync_ops::handle_holding_restore(&profiles, &cfg, id)?;
+                }
+            }
+            HoldingCommands::Delete { id, profile } => {
+                let profile_id = ProfileId::new(profile)?;
+                if let Some(res) =
+                    try_agent_ipc(&host, &profile_id, gdrox_ipc::Request::DeleteHolding { id })
+                        .await
+                {
+                    print_agent_response(res?)?;
+                } else {
+                    let _lock = acquire_cli_lock(&profiles, &profile_id)?;
+                    let cfg = profiles
+                        .load(&profile_id)?
+                        .with_context(|| format!("profile '{profile_id}' not found"))?;
+                    sync_ops::handle_holding_delete(&profiles, &cfg, id)?;
+                }
+            }
+        },
+        Commands::Safety { action } => match action {
+            SafetyCommands::List { profile } => {
+                let profile_id = ProfileId::new(profile)?;
+                let cfg = profiles
+                    .load(&profile_id)?
+                    .with_context(|| format!("profile '{profile_id}' not found"))?;
+                sync_ops::handle_safety_list(&profiles, &cfg)?;
+            }
+            SafetyCommands::Approve { id, profile } => {
+                let profile_id = ProfileId::new(profile)?;
+                if let Some(res) = try_agent_ipc(
+                    &host,
+                    &profile_id,
+                    gdrox_ipc::Request::ApproveSafetyHold { id },
+                )
+                .await
+                {
+                    print_agent_response(res?)?;
+                } else {
+                    let _lock = acquire_cli_lock(&profiles, &profile_id)?;
+                    let cfg = profiles
+                        .load(&profile_id)?
+                        .with_context(|| format!("profile '{profile_id}' not found"))?;
+                    sync_ops::handle_safety_decision(&profiles, &cfg, id, true)?;
+                }
+            }
+            SafetyCommands::Restore { id, profile } => {
+                let profile_id = ProfileId::new(profile)?;
+                if let Some(res) = try_agent_ipc(
+                    &host,
+                    &profile_id,
+                    gdrox_ipc::Request::RestoreSafetyHold { id },
+                )
+                .await
+                {
+                    print_agent_response(res?)?;
+                } else {
+                    let _lock = acquire_cli_lock(&profiles, &profile_id)?;
+                    let cfg = profiles
+                        .load(&profile_id)?
+                        .with_context(|| format!("profile '{profile_id}' not found"))?;
+                    sync_ops::handle_safety_decision(&profiles, &cfg, id, false)?;
+                }
+            }
+        },
+        Commands::Export {
+            file_id,
+            format,
+            out,
+            profile,
+        } => {
+            let profile_id = ProfileId::new(profile)?;
+            let cfg = profiles
+                .load(&profile_id)?
+                .with_context(|| format!("profile '{profile_id}' not found"))?;
+            let provider = sync_ops::build_drive_provider(&http, &host, &profile_id, None)?;
+            sync_ops::handle_export_offline_copy(&provider, &cfg, &file_id, &format, &out).await?;
+        }
+        Commands::Daemon { action } => {
+            let (profile, req) = match action {
+                DaemonCommands::Ping { profile } => (profile, gdrox_ipc::Request::Ping),
+                DaemonCommands::Status { profile } => (profile, gdrox_ipc::Request::Status),
+                DaemonCommands::SyncNow { profile } => (profile, gdrox_ipc::Request::SyncNow),
+                DaemonCommands::Badge { rel_path, profile } => {
+                    (profile, gdrox_ipc::Request::BadgeStatus { rel_path })
+                }
+                DaemonCommands::Link { rel_path, profile } => {
+                    (profile, gdrox_ipc::Request::DriveLink { rel_path })
+                }
+                DaemonCommands::Stop { profile } => (profile, gdrox_ipc::Request::Shutdown),
+            };
+            let profile_id = ProfileId::new(profile)?;
+            let sock = host.socket_path(&profile_id)?;
+            let resp = gdrox_ipc::call_unix_socket(&sock, req)
+                .await
+                .with_context(|| {
+                    format!(
+                        "connecting to gdrox-agent at {} (is `gdrox-agent --profile {}` running?)",
+                        sock.display(),
+                        profile_id
+                    )
+                })?;
+            if resp.ok {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&resp.payload).unwrap_or_default()
+                );
+            } else {
+                bail!(
+                    "agent error: {}",
+                    resp.error.unwrap_or_else(|| "unknown error".into())
+                );
+            }
+        }
+        Commands::Config {
+            profile,
+            root,
+            include,
+            exclude,
+            pause_on_metered,
+            download_limit_kbps,
+            upload_limit_kbps,
+            limit,
+        } => {
+            let profile_id = ProfileId::new(profile)?;
+            let _lock = acquire_cli_lock(&profiles, &profile_id)?;
+            let mut cfg = profiles
+                .load(&profile_id)?
+                .with_context(|| format!("profile '{profile_id}' not found; sign in first"))?;
+            if let Some(metered) = pause_on_metered {
+                cfg.pause_on_metered = metered;
+            }
+            if let Some(dl) = download_limit_kbps {
+                cfg.max_download_bytes_per_sec = if dl == 0 {
+                    None
+                } else {
+                    Some(dl.saturating_mul(1024))
+                };
+            }
+            if let Some(ul) = upload_limit_kbps {
+                cfg.max_upload_bytes_per_sec = if ul == 0 {
+                    None
+                } else {
+                    Some(ul.saturating_mul(1024))
+                };
+            }
+            let provider = sync_ops::build_drive_provider(&http, &host, &profile_id, None)?;
+            let plan = sync_ops::configure_profile(
+                &provider, &profiles, &mut cfg, &root, &include, &exclude,
+            )
+            .await?;
+            sync_ops::print_plan_report(&plan, limit);
+            println!(
+                "\nConfiguration saved in DryRunPendingReview mode (zero writes executed).\n\
+                 Review the report above, then run:\n  gdrox approve --profile {}",
+                profile_id
+            );
+        }
+        Commands::Report { profile, limit } => {
+            let profile_id = ProfileId::new(profile)?;
+            let cfg = profiles
+                .load(&profile_id)?
+                .with_context(|| format!("profile '{profile_id}' not found"))?;
+            let root = cfg
+                .sync_root
+                .as_ref()
+                .context("profile has no sync_root configured; run `gdrox config` first")?;
+            let provider = sync_ops::build_drive_provider(&http, &host, &profile_id, None)?;
+            let root_id = provider.resolve_my_drive_root_id().await?;
+            let db = sync_ops::open_profile_db(&profiles, &profile_id)?;
+            let fs = MacOsLocalFs::with_internal_dirs(root.clone())?;
+            let info = fs.probe(root)?;
+            let plan = sync_ops::compute_plan(&cfg, &db, &fs, root_id, &info)?;
+            sync_ops::print_plan_report(&plan, limit);
+        }
+        Commands::Approve {
+            profile,
+            enable_write,
+        } => {
+            let profile_id = ProfileId::new(profile)?;
+            if let Some(res) = try_agent_ipc(
+                &host,
+                &profile_id,
+                gdrox_ipc::Request::Approve { enable_write },
+            )
+            .await
+            {
+                print_agent_response(res?)?;
+            } else {
+                let _lock = acquire_cli_lock(&profiles, &profile_id)?;
+                let mut cfg = profiles
+                    .load(&profile_id)?
+                    .with_context(|| format!("profile '{profile_id}' not found"))?;
+                if cfg.sync_root.is_none() {
+                    bail!("configure a local sync directory first with `gdrox config`");
+                }
+                cfg.sync_mode = if enable_write {
+                    ProfileSyncMode::ReadWrite
+                } else {
+                    ProfileSyncMode::ReadOnly
+                };
+                cfg.updated_at = Utc::now();
+                profiles.save(&cfg)?;
+                if let Some(acct) = &cfg.account_id {
+                    let db = sync_ops::open_profile_db(&profiles, &profile_id)?;
+                    db.record_activity(
+                        acct,
+                        Utc::now(),
+                        "mode_approved",
+                        None,
+                        None,
+                        None,
+                        "ok",
+                        Some(&format!("sync_mode={:?}", cfg.sync_mode)),
+                    )?;
+                }
+                println!(
+                    "Approved profile '{}' -> mode {:?}.",
+                    profile_id, cfg.sync_mode
+                );
+                if enable_write {
+                    println!(
+                        "Bidirectional Write Mode enabled (uploads, edits, moves, and Safety-Gated Drive Trash)."
+                    );
+                }
+            }
+        }
+        Commands::Sync {
+            profile,
+            download_limit_kbps,
+            upload_limit_kbps,
+        } => {
+            let profile_id = ProfileId::new(profile)?;
+            if let Some(res) = try_agent_ipc(&host, &profile_id, gdrox_ipc::Request::SyncNow).await
+            {
+                println!("Forwarded sync trigger to running gdrox-agent for '{profile_id}'.");
+                print_agent_response(res?)?;
+            } else {
+                let _lock = acquire_cli_lock(&profiles, &profile_id)?;
+                let cfg = profiles
+                    .load(&profile_id)?
+                    .with_context(|| format!("profile '{profile_id}' not found"))?;
+                let provider = sync_ops::build_drive_provider_with_limits(
+                    &http,
+                    &host,
+                    &profile_id,
+                    download_limit_kbps,
+                    upload_limit_kbps,
+                )?;
+                sync_ops::run_read_only_sync_once(&provider, &profiles, &cfg).await?;
+            }
+        }
+        Commands::Conflicts { action } => match action {
+            ConflictCommands::List { profile } => {
+                let profile_id = ProfileId::new(profile)?;
+                let cfg = profiles
+                    .load(&profile_id)?
+                    .with_context(|| format!("profile '{profile_id}' not found"))?;
+                sync_ops::handle_conflicts_list(&profiles, &cfg)?;
+            }
+            ConflictCommands::Resolve {
+                id,
+                resolution,
+                profile,
+            } => {
+                let profile_id = ProfileId::new(profile)?;
+                if let Some(res) = try_agent_ipc(
+                    &host,
+                    &profile_id,
+                    gdrox_ipc::Request::ResolveConflict {
+                        id,
+                        resolution: resolution.clone(),
+                    },
+                )
+                .await
+                {
+                    print_agent_response(res?)?;
+                } else {
+                    let _lock = acquire_cli_lock(&profiles, &profile_id)?;
+                    let cfg = profiles
+                        .load(&profile_id)?
+                        .with_context(|| format!("profile '{profile_id}' not found"))?;
+                    let provider = sync_ops::build_drive_provider(&http, &host, &profile_id, None)?;
+                    sync_ops::handle_conflicts_resolve(&provider, &profiles, &cfg, id, &resolution)
+                        .await?;
+                }
+            }
+        },
+        Commands::Mode { target, profile } => {
+            let profile_id = ProfileId::new(profile)?;
+            let new_mode = match target.to_lowercase().as_str() {
+                "write" | "readwrite" | "rw" => ProfileSyncMode::ReadWrite,
+                "readonly" | "ro" => ProfileSyncMode::ReadOnly,
+                other => bail!("unsupported mode '{other}'; use `write` or `readonly`"),
+            };
+            if let Some(res) = try_agent_ipc(
+                &host,
+                &profile_id,
+                gdrox_ipc::Request::SetWriteMode {
+                    enabled: new_mode == ProfileSyncMode::ReadWrite,
+                },
+            )
+            .await
+            {
+                print_agent_response(res?)?;
+            } else {
+                let _lock = acquire_cli_lock(&profiles, &profile_id)?;
+                let mut cfg = profiles
+                    .load(&profile_id)?
+                    .with_context(|| format!("profile '{profile_id}' not found"))?;
+                if matches!(
+                    cfg.sync_mode,
+                    ProfileSyncMode::Unconfigured | ProfileSyncMode::DryRunPendingReview
+                ) {
+                    bail!(
+                        "review and approve the initial dry-run report (`gdrox report` + `gdrox approve`) before changing mode"
+                    );
+                }
+                cfg.sync_mode = new_mode;
+                cfg.updated_at = chrono::Utc::now();
+                profiles.save(&cfg)?;
+                if let Some(acct) = &cfg.account_id {
+                    let db = sync_ops::open_profile_db(&profiles, &profile_id)?;
+                    db.record_activity(
+                        acct,
+                        chrono::Utc::now(),
+                        "mode_changed",
+                        None,
+                        None,
+                        None,
+                        "ok",
+                        Some(&format!("sync_mode={new_mode:?}")),
+                    )?;
+                }
+                println!("Profile '{}' sync mode set to {:?}.", profile_id, new_mode);
+            }
+        }
+        Commands::Queue { profile } => {
+            let profile_id = ProfileId::new(profile)?;
+            let cfg = profiles
+                .load(&profile_id)?
+                .with_context(|| format!("profile '{profile_id}' not found"))?;
+            let root = cfg
+                .sync_root
+                .as_ref()
+                .context("profile has no sync_root configured")?;
+            let acct = cfg
+                .account_id
+                .as_ref()
+                .context("profile missing account_id")?;
+            let provider = sync_ops::build_drive_provider(&http, &host, &profile_id, None)?;
+            let root_id = provider.resolve_my_drive_root_id().await?;
+            let db = sync_ops::open_profile_db(&profiles, &profile_id)?;
+            let fs = MacOsLocalFs::with_internal_dirs(root.clone())?;
+            let info = fs.probe(root)?;
+            let plan = sync_ops::compute_plan(&cfg, &db, &fs, root_id, &info)?;
+            let conflicts = db.count_open_conflicts(acct)?;
+            let held = db.list_held_items(acct)?.len();
+            println!("=== Gdrox Queue Status ({}) ===", profile_id);
+            println!("  Mode:              {:?}", cfg.sync_mode);
+            println!("  Paused:            {}", cfg.paused);
+            println!(
+                "  Queued downloads:  {} items ({})",
+                plan.queue_preview.queued_downloads,
+                sync_ops::format_bytes(plan.queue_preview.queued_download_bytes)
+            );
+            println!(
+                "  Queued uploads:    {} items ({})",
+                plan.queue_preview.queued_uploads,
+                sync_ops::format_bytes(plan.queue_preview.queued_upload_bytes)
+            );
+            println!("  Open conflicts:    {conflicts}");
+            println!("  Held items (30d):  {held}");
+        }
+        Commands::Log {
+            profile,
+            days,
+            action,
+            limit,
+        } => {
+            let profile_id = ProfileId::new(profile)?;
+            let cfg = profiles
+                .load(&profile_id)?
+                .with_context(|| format!("profile '{profile_id}' not found"))?;
+            let acct = cfg
+                .account_id
+                .as_ref()
+                .context("profile missing account_id")?;
+            let db = sync_ops::open_profile_db(&profiles, &profile_id)?;
+            db.prune_expired_activity(Utc::now())?;
+            sync_ops::print_activity_log(&db, acct, days, action.as_deref(), limit)?;
+        }
+        Commands::Pause { profile } => {
+            let profile_id = ProfileId::new(profile)?;
+            if let Some(res) = try_agent_ipc(&host, &profile_id, gdrox_ipc::Request::Pause).await {
+                print_agent_response(res?)?;
+            } else {
+                let _lock = acquire_cli_lock(&profiles, &profile_id)?;
+                let mut cfg = profiles
+                    .load(&profile_id)?
+                    .with_context(|| format!("profile '{profile_id}' not found"))?;
+                cfg.paused = true;
+                cfg.updated_at = Utc::now();
+                profiles.save(&cfg)?;
+                if let Some(acct) = &cfg.account_id {
+                    let db = sync_ops::open_profile_db(&profiles, &profile_id)?;
+                    db.record_activity(acct, Utc::now(), "pause", None, None, None, "ok", None)?;
+                }
+                println!("Paused synchronization for profile '{}'.", profile_id);
+            }
+        }
+        Commands::Resume { profile } => {
+            let profile_id = ProfileId::new(profile)?;
+            if let Some(res) = try_agent_ipc(&host, &profile_id, gdrox_ipc::Request::Resume).await {
+                print_agent_response(res?)?;
+            } else {
+                let _lock = acquire_cli_lock(&profiles, &profile_id)?;
+                let mut cfg = profiles
+                    .load(&profile_id)?
+                    .with_context(|| format!("profile '{profile_id}' not found"))?;
+                cfg.paused = false;
+                cfg.updated_at = Utc::now();
+                profiles.save(&cfg)?;
+                if let Some(acct) = &cfg.account_id {
+                    let db = sync_ops::open_profile_db(&profiles, &profile_id)?;
+                    db.record_activity(acct, Utc::now(), "resume", None, None, None, "ok", None)?;
+                }
+                println!("Resumed synchronization for profile '{}'.", profile_id);
+            }
+        }
+        Commands::Drives { action } => match action {
+            DriveCommands::List { profile } => {
+                let profile_id = ProfileId::new(profile)?;
+                if let Some(res) =
+                    try_agent_ipc(&host, &profile_id, gdrox_ipc::Request::ListSharedDrives).await
+                {
+                    let resp = res?;
+                    if let gdrox_ipc::Response::SharedDrives { drives } = resp {
+                        if drives.is_empty() {
+                            println!("No Google Shared Drives found for profile '{profile_id}'.");
+                        } else {
+                            for d in drives {
+                                println!(
+                                    "{}  {}  [{}]  polled={}",
+                                    d.drive_id,
+                                    d.name,
+                                    if d.enabled { "enabled" } else { "disabled" },
+                                    d.last_polled_pst.as_deref().unwrap_or("never")
+                                );
+                            }
+                        }
+                    } else {
+                        print_agent_response(resp)?;
+                    }
+                } else {
+                    let cfg = profiles
+                        .load(&profile_id)?
+                        .with_context(|| format!("profile '{profile_id}' not found"))?;
+                    let acct = cfg
+                        .account_id
+                        .as_ref()
+                        .context("profile missing account_id")?;
+                    let provider = sync_ops::build_drive_provider(&http, &host, &profile_id, None)?;
+                    let root_id = provider.resolve_my_drive_root_id().await?;
+                    let db = sync_ops::open_profile_db(&profiles, &profile_id)?;
+                    let drives = gdrox_core::sync_shared_drives_discovery(
+                        acct,
+                        &root_id,
+                        Utc::now(),
+                        &db,
+                        &provider,
+                    )
+                    .await?;
+                    if drives.is_empty() {
+                        println!("No Google Shared Drives found for profile '{profile_id}'.");
+                    } else {
+                        for d in drives {
+                            println!(
+                                "{}  {}  [{}]",
+                                d.drive_id.0,
+                                d.name,
+                                if d.enabled { "enabled" } else { "disabled" }
+                            );
+                        }
+                    }
+                }
+            }
+            DriveCommands::Enable { drive_id, profile } => {
+                let profile_id = ProfileId::new(profile)?;
+                if let Some(res) = try_agent_ipc(
+                    &host,
+                    &profile_id,
+                    gdrox_ipc::Request::EnableSharedDrive {
+                        drive_id: drive_id.clone(),
+                        enabled: true,
+                    },
+                )
+                .await
+                {
+                    print_agent_response(res?)?;
+                } else {
+                    let _lock = acquire_cli_lock(&profiles, &profile_id)?;
+                    let cfg = profiles
+                        .load(&profile_id)?
+                        .with_context(|| format!("profile '{profile_id}' not found"))?;
+                    let acct = cfg
+                        .account_id
+                        .as_ref()
+                        .context("profile missing account_id")?;
+                    let db = sync_ops::open_profile_db(&profiles, &profile_id)?;
+                    let did = gdrox_core::FileId(drive_id.clone());
+                    db.set_shared_drive_enabled(acct, &did, true)?;
+                    db.set_selection_rule(acct, &did, gdrox_core::SelectionMode::Include, None)?;
+                    println!("Enabled Shared Drive '{drive_id}' for profile '{profile_id}'.");
+                }
+            }
+            DriveCommands::Disable { drive_id, profile } => {
+                let profile_id = ProfileId::new(profile)?;
+                if let Some(res) = try_agent_ipc(
+                    &host,
+                    &profile_id,
+                    gdrox_ipc::Request::EnableSharedDrive {
+                        drive_id: drive_id.clone(),
+                        enabled: false,
+                    },
+                )
+                .await
+                {
+                    print_agent_response(res?)?;
+                } else {
+                    let _lock = acquire_cli_lock(&profiles, &profile_id)?;
+                    let cfg = profiles
+                        .load(&profile_id)?
+                        .with_context(|| format!("profile '{profile_id}' not found"))?;
+                    let acct = cfg
+                        .account_id
+                        .as_ref()
+                        .context("profile missing account_id")?;
+                    let db = sync_ops::open_profile_db(&profiles, &profile_id)?;
+                    let did = gdrox_core::FileId(drive_id.clone());
+                    db.set_shared_drive_enabled(acct, &did, false)?;
+                    db.set_selection_rule(acct, &did, gdrox_core::SelectionMode::Exclude, None)?;
+                    println!("Disabled Shared Drive '{drive_id}' for profile '{profile_id}'.");
+                }
+            }
+            DriveCommands::Poll { drive_id, profile } => {
+                let profile_id = ProfileId::new(profile)?;
+                if let Some(res) = try_agent_ipc(
+                    &host,
+                    &profile_id,
+                    gdrox_ipc::Request::PollSharedDriveNow { drive_id },
+                )
+                .await
+                {
+                    print_agent_response(res?)?;
+                } else {
+                    bail!(
+                        "gdrox-agent for profile '{profile_id}' is not running; start it or run `gdrox sync --profile {profile_id}`"
+                    );
+                }
+            }
+        },
+        Commands::Update { action } => match action {
+            UpdateCommands::Check { manifest_url } => {
+                gdrox_core::validate_update_url(
+                    &manifest_url,
+                    &[
+                        "github.com",
+                        "objects.githubusercontent.com",
+                        "release-assets.githubusercontent.com",
+                        "releases.gdrox.app",
+                    ],
+                )?;
+                let body = http
+                    .get(&manifest_url)
+                    .send()
+                    .await
+                    .with_context(|| format!("fetching update manifest {manifest_url}"))?
+                    .error_for_status()?
+                    .text()
+                    .await?;
+                let current = env!("CARGO_PKG_VERSION");
+                match gdrox_core::evaluate_release_manifest(current, &body, None)? {
+                    gdrox_core::UpdateCheckOutcome::UpToDate { current } => {
+                        println!("Gdrox {current} is up to date.");
+                    }
+                    gdrox_core::UpdateCheckOutcome::UpdateAvailable { current, manifest } => {
+                        println!("Update available: {current} -> {}", manifest.version);
+                        println!("  Download: {}", manifest.download_url);
+                        println!("  SHA-256:  {}", manifest.sha256);
+                        if !manifest.release_notes.is_empty() {
+                            println!("  Notes:    {}", manifest.release_notes);
+                        }
+                    }
+                }
+            }
+        },
+        Commands::Spike { action } => match action {
+            SpikeCommands::DriveCheck { profile, keep, out } => {
+                let profile_id = ProfileId::new(profile)?;
+                let Some(tokens) = load_tokens(host.as_ref(), &profile_id)? else {
+                    bail!(
+                        "profile '{}' is not signed in; run `gdrox auth login --profile {}` first",
+                        profile_id,
+                        profile_id
+                    );
+                };
+                let drive = DriveClient::new(http.clone(), host.clone(), profile_id, tokens);
+                println!("Running Phase 0 Drive API v3 verification spike...");
+                let report = run_drive_v3_spike(&drive, keep).await?;
+                println!("\n{}", report.markdown);
+                if let Some(out_path) = out {
+                    if let Some(parent) = out_path.parent() {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                    std::fs::write(&out_path, &report.markdown)?;
+                    println!("Saved report to {}", out_path.display());
+                }
+            }
+        },
+    }
+
+    Ok(())
+}
+
+struct PstTimer;
+
+impl tracing_subscriber::fmt::time::FormatTime for PstTimer {
+    fn format_time(&self, w: &mut tracing_subscriber::fmt::format::Writer<'_>) -> std::fmt::Result {
+        let now_pst = Utc::now().with_timezone(&sync_ops::pst_offset());
+        write!(w, "{}", now_pst.format("%Y-%m-%d %H:%M:%S%.3f PST"))
+    }
+}
+
+fn prompt_line(prompt: &str) -> Result<String> {
+    print!("{prompt}");
+    io::stdout().flush()?;
+    let mut line = String::new();
+    io::stdin().read_line(&mut line)?;
+    Ok(line.trim().to_string())
+}
+
+fn load_dotenv_local() -> std::collections::HashMap<String, String> {
+    let mut map = std::collections::HashMap::new();
+    let Ok(contents) = std::fs::read_to_string(".env.local") else {
+        return map;
+    };
+    for line in contents.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some((k, v)) = trimmed.split_once('=') {
+            let key = k.trim().to_string();
+            let val = v.trim().trim_matches('"').trim_matches('\'').to_string();
+            if !val.is_empty() {
+                map.insert(key, val);
+            }
+        }
+    }
+    map
+}
+
+/// Routes a mutating CLI request through a running `gdrox-agent` over Unix socket IPC when
+/// active (preserving single-writer isolation). Returns `None` if no agent is listening.
+async fn try_agent_ipc(
+    host: &MacOsHost,
+    profile_id: &ProfileId,
+    req: gdrox_ipc::Request,
+) -> Option<Result<gdrox_ipc::Response>> {
+    let sock = host.socket_path(profile_id).ok()?;
+    if !sock.exists() {
+        return None;
+    }
+    match gdrox_ipc::call_unix_socket(&sock, req).await {
+        Ok(env) if env.ok => env.payload.map(Ok),
+        Ok(env) => Some(Err(anyhow::anyhow!(
+            "agent error: {}",
+            env.error.unwrap_or_else(|| "unknown error".into())
+        ))),
+        Err(_) => None,
+    }
+}
+
+fn print_agent_response(resp: gdrox_ipc::Response) -> Result<()> {
+    match resp {
+        gdrox_ipc::Response::Message { text } => println!("{text}"),
+        gdrox_ipc::Response::Status(st) => {
+            println!(
+                "Profile '{}' [mode={:?}, paused={}, queued_down={}, queued_up={}]",
+                st.profile_id,
+                st.sync_mode,
+                st.paused,
+                st.queue.queued_downloads,
+                st.queue.queued_uploads
+            );
+        }
+        other => println!(
+            "{}",
+            serde_json::to_string_pretty(&other).unwrap_or_default()
+        ),
+    }
+    Ok(())
+}
+
+/// Acquires the exclusive per-profile writer lock (`agent.lock`) before any offline CLI
+/// mutation so two processes can never write `state.db` or the sync root simultaneously.
+fn acquire_cli_lock(profiles: &ProfileStore, profile_id: &ProfileId) -> Result<ProfileLock> {
+    let lock_path = profiles.profile_dir(profile_id).join("agent.lock");
+    ProfileLock::acquire(&lock_path).with_context(|| {
+        format!(
+            "profile '{profile_id}' is locked by a running gdrox-agent; stop it (`gdrox daemon stop --profile {profile_id}`) before running offline writes"
+        )
+    })
+}
