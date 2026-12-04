@@ -6,10 +6,19 @@ import SwiftUI
 @MainActor
 final class GdroxViewModel: ObservableObject {
     @Published var profiles: [ProfileMetadataFile] = []
-    @Published var selectedProfileID: String = "personal"
+    @Published var selectedProfileID: String = "personal" {
+        didSet {
+            if oldValue != selectedProfileID {
+                stagedFolderSelections = nil
+            }
+        }
+    }
     @Published var status: ProfileStatusDTO?
     @Published var report: SyncPlanReportDTO?
     @Published var folderTree: [FolderTreeNodeDTO] = []
+    /// Unsaved staged folder selection overrides (`folder_id -> effectiveIncluded`), applied only when the user clicks Save.
+    @Published var stagedFolderSelections: [String: Bool]? = nil
+    @Published var isSavingFolderSelections: Bool = false
     @Published var activityLog: [ActivityItemDTO] = []
     @Published var heldItems: [HeldItemDTO] = []
     @Published var safetyHolds: [SafetyHoldDTO] = []
@@ -200,12 +209,18 @@ final class GdroxViewModel: ObservableObject {
                     || st.pending_safety_holds != prev?.pending_safety_holds
                     || st.open_conflicts != prev?.open_conflicts
                     || st.disambiguated_count != prev?.disambiguated_count
+                let isActiveSync = !st.paused && (
+                    st.queue.active_transfers > 0
+                        || st.queue.queued_downloads > 0
+                        || st.queue.queued_uploads > 0
+                        || st.sync_phase != nil
+                )
                 let logs = changed ? (try? client.activityLog(days: jDays, action: jAction, pathContains: jPath, limit: 150)) : nil
                 let held = changed ? (try? client.holdingList()) : nil
                 let holds = changed ? (try? client.safetyHolds()) : nil
                 let conflicts = changed ? (try? client.conflicts()) : nil
                 let disamb = changed ? (try? client.disambiguatedItems()) : nil
-                let tree = needsTree ? (try? client.folderTree()) : nil
+                let tree = (needsTree || changed || isActiveSync) ? (try? client.folderTree()) : nil
                 return .success((st, logs, held, holds, conflicts, disamb, tree))
             } catch {
                 return .failure(error)
@@ -225,7 +240,7 @@ final class GdroxViewModel: ObservableObject {
             if let holds { self.safetyHolds = holds }
             if let conflicts { self.conflicts = conflicts }
             if let disamb { self.disambiguatedItems = disamb }
-            if let tree, self.folderTree.isEmpty { self.folderTree = tree }
+            if let tree, tree != self.folderTree { self.folderTree = tree }
         case .failure:
             // Only clear status if the agent actually disconnected; preserve any user action error.
             self.status = nil
@@ -361,6 +376,92 @@ final class GdroxViewModel: ObservableObject {
             await MainActor.run {
                 self.status = updated
                 self.bannerMessage = "Approved profile mode: \(updated.sync_mode)."
+            }
+        }
+    }
+
+    /// Effective `folder_id -> included` map combining saved rules with any unsaved local checkbox edits.
+    var effectiveFolderSelections: [String: Bool] {
+        var base = FolderTreeNodeDTO.effectiveIncludedMap(folderTree)
+        if let staged = stagedFolderSelections {
+            for (k, v) in staged where base[k] != nil {
+                base[k] = v
+            }
+        }
+        return base
+    }
+
+    /// Set of folder IDs whose staged selection differs from the currently saved server state.
+    var unsavedChangedFolderIDs: Set<String> {
+        guard stagedFolderSelections != nil else { return [] }
+        return FolderTreeNodeDTO.changedFolderIDs(
+            roots: folderTree,
+            desiredIncluded: effectiveFolderSelections
+        )
+    }
+
+    /// Minimal rule diff to send to `gdrox-agent` when the user clicks Save.
+    var pendingFolderSelectionDiff: [FolderSelectionChangeDTO] {
+        guard stagedFolderSelections != nil else { return [] }
+        return FolderTreeNodeDTO.computeSelectionDiff(
+            roots: folderTree,
+            desiredIncluded: effectiveFolderSelections
+        )
+    }
+
+    var hasUnsavedFolderChanges: Bool {
+        !unsavedChangedFolderIDs.isEmpty
+    }
+
+    /// Stages a tri-state checkbox toggle locally without applying to `gdrox-agent` yet.
+    /// Does nothing if the target folder is currently `.partial` (derived from subfolders).
+    func toggleFolderCheckbox(folderID: String) {
+        let current = effectiveFolderSelections
+        let updated = FolderTreeNodeDTO.toggleFolderSelection(
+            folderID: folderID,
+            roots: folderTree,
+            currentEffective: current
+        )
+        guard updated != current else { return }
+        if FolderTreeNodeDTO.changedFolderIDs(roots: folderTree, desiredIncluded: updated).isEmpty {
+            stagedFolderSelections = nil
+        } else {
+            stagedFolderSelections = updated
+        }
+    }
+
+    func cancelFolderSelectionChanges() {
+        stagedFolderSelections = nil
+        bannerMessage = nil
+    }
+
+    func saveFolderSelectionChanges() {
+        let changes = pendingFolderSelectionDiff
+        guard !changes.isEmpty else {
+            stagedFolderSelections = nil
+            return
+        }
+        let pid = selectedProfileID
+        isSavingFolderSelections = true
+        lastError = nil
+        Task.detached { [weak self, pid, changes] in
+            let client = GdroxIPCClient(profileID: pid)
+            do {
+                let msg = try client.applyFolderSelections(changes)
+                await MainActor.run {
+                    guard let self else { return }
+                    self.isSavingFolderSelections = false
+                    self.stagedFolderSelections = nil
+                    self.bannerMessage = msg
+                    self.refreshAll()
+                }
+            } catch {
+                await MainActor.run {
+                    guard let self else { return }
+                    self.isSavingFolderSelections = false
+                    self.lastError = error.localizedDescription
+                    self.refreshAll()
+                }
             }
         }
     }

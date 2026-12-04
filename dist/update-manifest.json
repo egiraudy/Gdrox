@@ -1,8 +1,8 @@
 {
   "version": "0.1.0",
   "download_url": "https://github.com/gdrox/gdrox/releases/download/v0.1.0/Gdrox-0.1.0-arm64.zip",
-  "sha256": "b8852eb61ea0fcfaee83666abcbf0034eaab6d78490b499bc164cbfaa0aa3983",
-  "published_at": "2026-12-04T18:37:24Z",
+  "sha256": "ff4dfb0a52f7f6f024974ec97c94639177dde9512cc27ee134ae899bf8f1ca07",
+  "published_at": "2026-12-04T20:01:00Z",
   "min_macos_version": "14.0",
   "release_notes": "Gdrox 0.1.0 for macOS (arm64)"
 }

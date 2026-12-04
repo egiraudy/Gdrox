@@ -128,6 +128,16 @@ public enum FolderSyncStatus: Equatable, Sendable {
     }
 }
 
+public struct FolderSelectionChangeDTO: Codable, Sendable, Equatable {
+    public let folder_id: String
+    public let mode: String
+
+    public init(folder_id: String, mode: String) {
+        self.folder_id = folder_id
+        self.mode = mode
+    }
+}
+
 public struct FolderTreeNodeDTO: Codable, Sendable, Identifiable, Equatable {
     public var id: String { folder_id }
     public let folder_id: String
@@ -136,7 +146,14 @@ public struct FolderTreeNodeDTO: Codable, Sendable, Identifiable, Equatable {
     public let total_bytes: UInt64
     public let rule: String
     public let has_explicit_rule: Bool
+    public let pending_changes: UInt64
+    public let active_syncing: Bool
     public let children: [FolderTreeNodeDTO]
+
+    private enum CodingKeys: String, CodingKey {
+        case folder_id, name, total_files, total_bytes, rule, has_explicit_rule
+        case pending_changes, active_syncing, children
+    }
 
     public init(
         folder_id: String,
@@ -145,6 +162,8 @@ public struct FolderTreeNodeDTO: Codable, Sendable, Identifiable, Equatable {
         total_bytes: UInt64,
         rule: String,
         has_explicit_rule: Bool,
+        pending_changes: UInt64 = 0,
+        active_syncing: Bool = false,
         children: [FolderTreeNodeDTO]
     ) {
         self.folder_id = folder_id
@@ -153,12 +172,42 @@ public struct FolderTreeNodeDTO: Codable, Sendable, Identifiable, Equatable {
         self.total_bytes = total_bytes
         self.rule = rule
         self.has_explicit_rule = has_explicit_rule
+        self.pending_changes = pending_changes
+        self.active_syncing = active_syncing
         self.children = children
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        folder_id = try c.decode(String.self, forKey: .folder_id)
+        name = try c.decode(String.self, forKey: .name)
+        total_files = try c.decode(UInt64.self, forKey: .total_files)
+        total_bytes = try c.decode(UInt64.self, forKey: .total_bytes)
+        rule = try c.decode(String.self, forKey: .rule)
+        has_explicit_rule = try c.decode(Bool.self, forKey: .has_explicit_rule)
+        pending_changes = try c.decodeIfPresent(UInt64.self, forKey: .pending_changes) ?? 0
+        active_syncing = try c.decodeIfPresent(Bool.self, forKey: .active_syncing) ?? false
+        children = try c.decode([FolderTreeNodeDTO].self, forKey: .children)
     }
 
     /// Returns `nil` for leaf folders so SwiftUI `OutlineGroup` hides disclosure triangles on leaves.
     public var optionalChildren: [FolderTreeNodeDTO]? {
         children.isEmpty ? nil : children
+    }
+
+    /// Builds a `folder_id -> Bool` map of whether each folder is effectively included in the saved tree.
+    public static func effectiveIncludedMap(_ roots: [FolderTreeNodeDTO]) -> [String: Bool] {
+        var out: [String: Bool] = [:]
+        func visit(_ node: FolderTreeNodeDTO) {
+            out[node.folder_id] = (node.rule == "include")
+            for child in node.children {
+                visit(child)
+            }
+        }
+        for root in roots {
+            visit(root)
+        }
+        return out
     }
 
     /// Computes this folder's synchronization state with upward propagation from all descendants.
@@ -180,16 +229,27 @@ public struct FolderTreeNodeDTO: Codable, Sendable, Identifiable, Equatable {
     /// Builds a lookup map of `folder_id -> FolderSyncStatus` across an entire folder forest
     /// (computed once from the unfiltered tree so indicators remain accurate during search).
     public static func computeSyncStatusMap(_ roots: [FolderTreeNodeDTO]) -> [String: FolderSyncStatus] {
+        computeSyncStatusMap(roots, effectiveIncluded: effectiveIncludedMap(roots))
+    }
+
+    /// Builds a lookup map of `folder_id -> FolderSyncStatus` using an arbitrary staged
+    /// `effectiveIncluded` map (supports unsaved tri-state checkbox previews).
+    public static func computeSyncStatusMap(
+        _ roots: [FolderTreeNodeDTO],
+        effectiveIncluded: [String: Bool]
+    ) -> [String: FolderSyncStatus] {
         var map: [String: FolderSyncStatus] = [:]
         func visit(_ node: FolderTreeNodeDTO) -> (includedDescendants: Int, excludedDescendants: Int) {
             var incDesc = 0
             var excDesc = 0
             for child in node.children {
+                let childIncluded = effectiveIncluded[child.folder_id] ?? (child.rule == "include")
                 let childStats = visit(child)
-                incDesc += childStats.includedDescendants + (child.rule == "include" ? 1 : 0)
-                excDesc += childStats.excludedDescendants + (child.rule == "include" ? 0 : 1)
+                incDesc += childStats.includedDescendants + (childIncluded ? 1 : 0)
+                excDesc += childStats.excludedDescendants + (childIncluded ? 0 : 1)
             }
-            if node.rule == "include" {
+            let nodeIncluded = effectiveIncluded[node.folder_id] ?? (node.rule == "include")
+            if nodeIncluded {
                 map[node.folder_id] = excDesc > 0 ? .partial(syncedSubfolders: incDesc) : .synced
             } else {
                 map[node.folder_id] = incDesc > 0 ? .partial(syncedSubfolders: incDesc) : .notSynced
@@ -200,6 +260,146 @@ public struct FolderTreeNodeDTO: Codable, Sendable, Identifiable, Equatable {
             _ = visit(root)
         }
         return map
+    }
+
+    /// Toggles a folder's tri-state checkbox in a staged selection map:
+    /// - `.notSynced` -> selects this folder and its entire subtree.
+    /// - `.synced` -> unselects this folder and its entire subtree.
+    /// - `.partial` -> cannot be changed directly (returns `currentEffective` unchanged).
+    ///
+    /// After updating the target subtree, propagates upward so an ancestor whose subfolders
+    /// are now uniformly all-selected or all-unselected transitions automatically.
+    public static func toggleFolderSelection(
+        folderID: String,
+        roots: [FolderTreeNodeDTO],
+        currentEffective: [String: Bool]
+    ) -> [String: Bool] {
+        let statusMap = computeSyncStatusMap(roots, effectiveIncluded: currentEffective)
+        guard let currentStatus = statusMap[folderID] else {
+            return currentEffective
+        }
+        let targetIncluded: Bool
+        switch currentStatus {
+        case .synced:
+            targetIncluded = false
+        case .notSynced:
+            targetIncluded = true
+        case .partial:
+            // Partially selected state is derived solely from subfolder statuses and cannot be changed directly.
+            return currentEffective
+        }
+
+        var next = currentEffective
+
+        func setSubtree(_ node: FolderTreeNodeDTO, included: Bool) {
+            next[node.folder_id] = included
+            for child in node.children {
+                setSubtree(child, included: included)
+            }
+        }
+
+        func findAndApply(_ nodes: [FolderTreeNodeDTO]) -> [FolderTreeNodeDTO]? {
+            for node in nodes {
+                if node.folder_id == folderID {
+                    setSubtree(node, included: targetIncluded)
+                    return []
+                }
+                if var ancestors = findAndApply(node.children) {
+                    ancestors.append(node)
+                    return ancestors
+                }
+            }
+            return nil
+        }
+
+        guard let ancestors = findAndApply(roots) else {
+            return currentEffective
+        }
+
+        // Bubble up from nearest parent to root: if all children of an ancestor are uniformly
+        // selected or unselected, align the ancestor automatically.
+        for ancestor in ancestors {
+            let updatedMap = computeSyncStatusMap(roots, effectiveIncluded: next)
+            let allChildrenSynced = !ancestor.children.isEmpty && ancestor.children.allSatisfy {
+                updatedMap[$0.folder_id] == .synced
+            }
+            let allChildrenUnselected = !ancestor.children.isEmpty && ancestor.children.allSatisfy {
+                updatedMap[$0.folder_id] == .notSynced
+            }
+            if allChildrenSynced {
+                next[ancestor.folder_id] = true
+            } else if allChildrenUnselected {
+                next[ancestor.folder_id] = false
+            }
+        }
+        return next
+    }
+
+    /// Returns the set of folder IDs whose staged effective inclusion differs from the saved tree.
+    public static func changedFolderIDs(
+        roots: [FolderTreeNodeDTO],
+        desiredIncluded: [String: Bool]
+    ) -> Set<String> {
+        var changed: Set<String> = []
+        func visit(_ node: FolderTreeNodeDTO) {
+            let saved = (node.rule == "include")
+            let want = desiredIncluded[node.folder_id] ?? saved
+            if saved != want {
+                changed.insert(node.folder_id)
+            }
+            for child in node.children {
+                visit(child)
+            }
+        }
+        for root in roots {
+            visit(root)
+        }
+        return changed
+    }
+
+    /// Computes the minimal set of `include`, `exclude`, and `inherit` rule changes required to
+    /// transition the saved tree to `desiredIncluded`.
+    public static func computeSelectionDiff(
+        roots: [FolderTreeNodeDTO],
+        desiredIncluded: [String: Bool]
+    ) -> [FolderSelectionChangeDTO] {
+        var changes: [FolderSelectionChangeDTO] = []
+
+        func visit(_ node: FolderTreeNodeDTO, parentDesiredIncluded: Bool?) {
+            let curIncluded = (node.rule == "include")
+            let want = desiredIncluded[node.folder_id] ?? curIncluded
+
+            if let parentWant = parentDesiredIncluded {
+                if want == parentWant {
+                    if node.has_explicit_rule {
+                        changes.append(FolderSelectionChangeDTO(folder_id: node.folder_id, mode: "inherit"))
+                    }
+                } else if !node.has_explicit_rule || curIncluded != want {
+                    changes.append(
+                        FolderSelectionChangeDTO(
+                            folder_id: node.folder_id,
+                            mode: want ? "include" : "exclude"
+                        )
+                    )
+                }
+            } else if want != curIncluded {
+                changes.append(
+                    FolderSelectionChangeDTO(
+                        folder_id: node.folder_id,
+                        mode: want ? "include" : "exclude"
+                    )
+                )
+            }
+
+            for child in node.children {
+                visit(child, parentDesiredIncluded: want)
+            }
+        }
+
+        for root in roots {
+            visit(root, parentDesiredIncluded: nil)
+        }
+        return changes
     }
 
     private static func subtreeSyncStats(_ node: FolderTreeNodeDTO) -> (includedDescendants: Int, excludedDescendants: Int) {

@@ -359,3 +359,135 @@ import Testing
     #expect(map["top-inc-partial"] == .partial(syncedSubfolders: 0))
     #expect(map["full-inc"] == .synced)
 }
+
+@Test func triStateCheckboxStagedSelectionAndMinimalDiff() throws {
+    let subA = FolderTreeNodeDTO(
+        folder_id: "sub-a",
+        name: "Alpha",
+        total_files: 3,
+        total_bytes: 300,
+        rule: "exclude",
+        has_explicit_rule: false,
+        pending_changes: 2,
+        active_syncing: true,
+        children: []
+    )
+    let subB = FolderTreeNodeDTO(
+        folder_id: "sub-b",
+        name: "Beta",
+        total_files: 4,
+        total_bytes: 400,
+        rule: "exclude",
+        has_explicit_rule: false,
+        pending_changes: 1,
+        active_syncing: false,
+        children: []
+    )
+    let parent = FolderTreeNodeDTO(
+        folder_id: "parent",
+        name: "Work",
+        total_files: 7,
+        total_bytes: 700,
+        rule: "exclude",
+        has_explicit_rule: true,
+        pending_changes: 3,
+        active_syncing: true,
+        children: [subA, subB]
+    )
+    let roots = [parent]
+
+    // 1. Initially all unselected.
+    let initial = FolderTreeNodeDTO.effectiveIncludedMap(roots)
+    #expect(FolderTreeNodeDTO.computeSyncStatusMap(roots, effectiveIncluded: initial)["parent"] == .notSynced)
+
+    // 2. Selecting subA turns parent into .partial.
+    let afterSubA = FolderTreeNodeDTO.toggleFolderSelection(
+        folderID: "sub-a",
+        roots: roots,
+        currentEffective: initial
+    )
+    let mapAfterSubA = FolderTreeNodeDTO.computeSyncStatusMap(roots, effectiveIncluded: afterSubA)
+    #expect(mapAfterSubA["sub-a"] == .synced)
+    #expect(mapAfterSubA["sub-b"] == .notSynced)
+    #expect(mapAfterSubA["parent"] == .partial(syncedSubfolders: 1))
+
+    // 3. Partial parent CANNOT be toggled directly.
+    let afterTryingPartial = FolderTreeNodeDTO.toggleFolderSelection(
+        folderID: "parent",
+        roots: roots,
+        currentEffective: afterSubA
+    )
+    #expect(afterTryingPartial == afterSubA)
+
+    // Diff for only subA selected should emit only sub-a = include.
+    let diffSubA = FolderTreeNodeDTO.computeSelectionDiff(roots: roots, desiredIncluded: afterSubA)
+    #expect(diffSubA == [FolderSelectionChangeDTO(folder_id: "sub-a", mode: "include")])
+
+    // 4. Selecting subB as well automatically bubbles up to promote parent to .synced!
+    let afterBoth = FolderTreeNodeDTO.toggleFolderSelection(
+        folderID: "sub-b",
+        roots: roots,
+        currentEffective: afterSubA
+    )
+    let mapAfterBoth = FolderTreeNodeDTO.computeSyncStatusMap(roots, effectiveIncluded: afterBoth)
+    #expect(mapAfterBoth["parent"] == .synced)
+    #expect(mapAfterBoth["sub-a"] == .synced)
+    #expect(mapAfterBoth["sub-b"] == .synced)
+
+    // Minimal diff promotes only parent = include (subfolders inherit).
+    let diffBoth = FolderTreeNodeDTO.computeSelectionDiff(roots: roots, desiredIncluded: afterBoth)
+    #expect(diffBoth == [FolderSelectionChangeDTO(folder_id: "parent", mode: "include")])
+
+    // 5. Clicking selected parent unselects entire subtree (returning to initial state -> empty diff).
+    let afterUnselectParent = FolderTreeNodeDTO.toggleFolderSelection(
+        folderID: "parent",
+        roots: roots,
+        currentEffective: afterBoth
+    )
+    #expect(FolderTreeNodeDTO.changedFolderIDs(roots: roots, desiredIncluded: afterUnselectParent).isEmpty)
+    #expect(FolderTreeNodeDTO.computeSelectionDiff(roots: roots, desiredIncluded: afterUnselectParent).isEmpty)
+}
+
+@Test func decodesFolderTreePendingChangesAndActiveSyncing() throws {
+    let json = """
+    {
+      "version": 1,
+      "ok": true,
+      "payload": {
+        "kind": "folder_tree",
+        "nodes": [
+          {
+            "folder_id": "f-root",
+            "name": "Projects",
+            "total_files": 12,
+            "total_bytes": 4096,
+            "rule": "include",
+            "has_explicit_rule": true,
+            "pending_changes": 5,
+            "active_syncing": true,
+            "children": [
+              {
+                "folder_id": "f-sub",
+                "name": "Designs",
+                "total_files": 5,
+                "total_bytes": 2048,
+                "rule": "include",
+                "has_explicit_rule": false,
+                "pending_changes": 5,
+                "active_syncing": true,
+                "children": []
+              }
+            ]
+          }
+        ]
+      }
+    }
+    """
+    let env = try JSONDecoder().decode(ResponseEnvelopeDTO.self, from: Data(json.utf8))
+    let nodes = env.payload?.nodes ?? []
+    #expect(nodes.count == 1)
+    #expect(nodes[0].pending_changes == 5)
+    #expect(nodes[0].active_syncing == true)
+    #expect(nodes[0].children[0].pending_changes == 5)
+    #expect(nodes[0].children[0].active_syncing == true)
+}

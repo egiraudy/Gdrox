@@ -8,8 +8,8 @@ pub mod protocol;
 pub mod transport;
 
 pub use protocol::{
-    ActivityItemDto, BadgeState, ConflictDto, DisambiguatedItemDto, FolderSizeDto,
-    FolderTreeNodeDto, HeldItemDto, PROTOCOL_VERSION, ProfileSettingsDto, ProfileStatusDto,
-    Request, Response, ResponseEnvelope, SafetyHoldDto, SharedDriveDto,
+    ActivityItemDto, BadgeState, ConflictDto, DisambiguatedItemDto, FolderSelectionChangeDto,
+    FolderSizeDto, FolderTreeNodeDto, HeldItemDto, PROTOCOL_VERSION, ProfileSettingsDto,
+    ProfileStatusDto, Request, Response, ResponseEnvelope, SafetyHoldDto, SharedDriveDto,
 };
 pub use transport::{IpcError, call_unix_socket, read_frame, verify_peer_same_uid, write_frame};

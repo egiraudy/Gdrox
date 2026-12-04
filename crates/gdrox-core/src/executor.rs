@@ -172,6 +172,15 @@ pub struct ExecOptions<'a> {
     pub host: Option<(&'a dyn Host, &'a ProfileId)>,
 }
 
+/// Live per-folder pending sync counts and currently-active folder ID.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FolderPendingSnapshot {
+    /// Remaining pending operations directly attributed to each Drive folder ID (not yet rolled up).
+    pub pending_by_folder: HashMap<FileId, u64>,
+    /// Drive folder ID currently experiencing an in-flight sync operation, if any.
+    pub active_folder_id: Option<FileId>,
+}
+
 /// Shared runtime controller for instant pause/resume, shutdown, interactive preemption,
 /// and live queue introspection.
 #[derive(Debug, Default)]
@@ -180,6 +189,7 @@ pub struct SyncController {
     shutdown: AtomicBool,
     preempt_count: AtomicUsize,
     queue: Mutex<QueueSnapshot>,
+    pending_folders: Mutex<FolderPendingSnapshot>,
 }
 
 impl SyncController {
@@ -243,6 +253,202 @@ impl SyncController {
             *g = snap;
         }
     }
+
+    pub fn pending_folders_snapshot(&self) -> FolderPendingSnapshot {
+        self.pending_folders
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn set_pending_folders(
+        &self,
+        pending_by_folder: HashMap<FileId, u64>,
+        active_folder_id: Option<FileId>,
+    ) {
+        if let Ok(mut g) = self.pending_folders.lock() {
+            g.pending_by_folder = pending_by_folder;
+            g.active_folder_id = active_folder_id;
+        }
+    }
+
+    pub fn set_active_folder(&self, active_folder_id: Option<FileId>) {
+        if let Ok(mut g) = self.pending_folders.lock() {
+            g.active_folder_id = active_folder_id;
+        }
+    }
+
+    pub fn decrement_pending_folder(&self, folder_id: Option<&FileId>) {
+        if let Ok(mut g) = self.pending_folders.lock() {
+            if let Some(fid) = folder_id
+                && let Some(count) = g.pending_by_folder.get_mut(fid)
+            {
+                if *count <= 1 {
+                    g.pending_by_folder.remove(fid);
+                } else {
+                    *count -= 1;
+                }
+            }
+            g.active_folder_id = None;
+        }
+    }
+
+    pub fn clear_pending_folders(&self) {
+        if let Ok(mut g) = self.pending_folders.lock() {
+            g.pending_by_folder.clear();
+            g.active_folder_id = None;
+        }
+    }
+}
+
+struct ActiveFolderResetGuard<'a>(&'a SyncController);
+impl Drop for ActiveFolderResetGuard<'_> {
+    fn drop(&mut self) {
+        self.0.set_active_folder(None);
+    }
+}
+
+/// Computes direct pending operation counts per Drive folder ID (plus the resolved folder ID
+/// for each operation in `ops` in order).
+pub fn compute_pending_by_folder(
+    ops: &[PlannedOp],
+    remote_nodes: &[crate::types::RemoteItem],
+    synced_nodes: &[SyncedNodeRow],
+    root_folder_id: &FileId,
+) -> (HashMap<FileId, u64>, Vec<Option<FileId>>) {
+    let mut remote_parent: HashMap<FileId, FileId> = HashMap::with_capacity(remote_nodes.len());
+    let mut remote_is_dir: HashMap<FileId, bool> = HashMap::with_capacity(remote_nodes.len());
+    for r in remote_nodes {
+        remote_is_dir.insert(r.id.clone(), crate::stubs::is_drive_folder(&r.mime_type));
+        if let Some(p) = &r.parent_id {
+            remote_parent.insert(r.id.clone(), p.clone());
+        }
+    }
+
+    let synced_by_id: HashMap<&FileId, &SyncedNodeRow> =
+        synced_nodes.iter().map(|s| (&s.file_id, s)).collect();
+    let mut synced_parent: HashMap<FileId, FileId> = HashMap::with_capacity(synced_nodes.len());
+    let mut synced_path_to_id: HashMap<RelPath, FileId> =
+        HashMap::with_capacity(synced_nodes.len());
+    for s in synced_nodes {
+        if let Some(p) = &s.agreed_parent_file_id {
+            synced_parent.insert(s.file_id.clone(), p.clone());
+        }
+        // Build relative path up to root_folder_id.
+        let mut segments = Vec::new();
+        let mut cur = s;
+        let mut guard = 0usize;
+        let mut reached_root = false;
+        while guard < 128 {
+            guard += 1;
+            segments.push(cur.agreed_local_name.clone());
+            match cur.agreed_parent_file_id.as_ref() {
+                Some(pid) if pid == root_folder_id => {
+                    reached_root = true;
+                    break;
+                }
+                Some(pid) => match synced_by_id.get(pid) {
+                    Some(parent_row) => cur = parent_row,
+                    None => break,
+                },
+                None => break,
+            }
+        }
+        if reached_root {
+            segments.reverse();
+            synced_path_to_id.insert(RelPath::new(segments), s.file_id.clone());
+        }
+    }
+
+    let resolve_ancestor = |path: &RelPath| -> Option<FileId> {
+        let segs = path.segments();
+        for len in (1..=segs.len()).rev() {
+            let candidate = RelPath::new(segs[..len].to_vec());
+            if let Some(fid) = synced_path_to_id.get(&candidate) {
+                return Some(fid.clone());
+            }
+        }
+        None
+    };
+
+    let mut counts: HashMap<FileId, u64> = HashMap::new();
+    let mut per_op: Vec<Option<FileId>> = Vec::with_capacity(ops.len());
+    for op in ops {
+        let folder_id = match op {
+            PlannedOp::AdoptDir { file_id, .. } | PlannedOp::CreateLocalDir { file_id, .. } => {
+                Some(file_id.clone())
+            }
+            PlannedOp::AdoptFile { parent_file_id, .. }
+            | PlannedOp::WriteLocalStub { parent_file_id, .. }
+            | PlannedOp::DownloadNew { parent_file_id, .. }
+            | PlannedOp::DownloadReplace { parent_file_id, .. }
+            | PlannedOp::ResolveInitialConflict { parent_file_id, .. }
+            | PlannedOp::RenameLocal { parent_file_id, .. }
+            | PlannedOp::UploadUpdate { parent_file_id, .. }
+            | PlannedOp::ResolveEditConflict { parent_file_id, .. } => parent_file_id.clone(),
+            PlannedOp::CreateRemoteDir {
+                parent_file_id,
+                parent_rel_path,
+                ..
+            }
+            | PlannedOp::UploadNew {
+                parent_file_id,
+                parent_rel_path,
+                ..
+            }
+            | PlannedOp::ResolveEditVsDelete {
+                parent_file_id,
+                parent_rel_path,
+                ..
+            } => parent_file_id
+                .clone()
+                .or_else(|| resolve_ancestor(parent_rel_path)),
+            PlannedOp::MoveOrRenameRemote {
+                new_parent_file_id,
+                old_parent_file_id,
+                new_parent_rel_path,
+                ..
+            } => new_parent_file_id
+                .clone()
+                .or_else(|| old_parent_file_id.clone())
+                .or_else(|| resolve_ancestor(new_parent_rel_path)),
+            PlannedOp::HoldLocal {
+                file_id, rel_path, ..
+            } => {
+                if remote_is_dir.get(file_id).copied().unwrap_or(false) {
+                    Some(file_id.clone())
+                } else {
+                    remote_parent
+                        .get(file_id)
+                        .or_else(|| synced_parent.get(file_id))
+                        .cloned()
+                        .or_else(|| resolve_ancestor(rel_path))
+                }
+            }
+            PlannedOp::TrashRemote {
+                file_id,
+                rel_path,
+                is_dir,
+                ..
+            } => {
+                if *is_dir {
+                    Some(file_id.clone())
+                } else {
+                    remote_parent
+                        .get(file_id)
+                        .or_else(|| synced_parent.get(file_id))
+                        .cloned()
+                        .or_else(|| resolve_ancestor(rel_path))
+                }
+            }
+            PlannedOp::SkipSymlink { .. } | PlannedOp::PruneOrphanSynced { .. } => None,
+        };
+        if let Some(fid) = &folder_id {
+            *counts.entry(fid.clone()).or_insert(0) += 1;
+        }
+        per_op.push(folder_id);
+    }
+    (counts, per_op)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -375,6 +581,26 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
     let mut queue = plan.queue_preview.clone();
     controller.set_snapshot(queue.clone());
 
+    let remote_nodes_for_pending = db.list_remote_nodes(account_id).unwrap_or_default();
+    let synced_nodes_for_pending = db.list_synced_nodes(account_id).unwrap_or_default();
+    let (mut pending_by_folder, allowed_op_folders) = compute_pending_by_folder(
+        &decision.allowed_ops,
+        &remote_nodes_for_pending,
+        &synced_nodes_for_pending,
+        &ctx.root_folder_id,
+    );
+    let (held_by_folder, _) = compute_pending_by_folder(
+        &decision.held_delete_ops,
+        &remote_nodes_for_pending,
+        &synced_nodes_for_pending,
+        &ctx.root_folder_id,
+    );
+    for (fid, count) in held_by_folder {
+        *pending_by_folder.entry(fid).or_insert(0) += count;
+    }
+    controller.set_pending_folders(pending_by_folder, None);
+    let _active_folder_guard = ActiveFolderResetGuard(controller);
+
     let mut summary = ExecutionSummary {
         safety_hold_id: decision.hold_id,
         safety_held_deletes: decision.held_delete_ops.len() as u64,
@@ -382,13 +608,14 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
     };
     let mut created_dirs_by_path: HashMap<RelPath, FileId> = HashMap::new();
 
-    for op in &decision.allowed_ops {
+    for (op, op_folder_id) in decision.allowed_ops.iter().zip(allowed_op_folders.iter()) {
         if controller.should_stop() {
             summary.stopped_because_paused = true;
             queue.active_transfers = 0;
             controller.set_snapshot(queue);
             return Ok(summary);
         }
+        controller.set_active_folder(op_folder_id.clone());
 
         match op {
             PlannedOp::AdoptDir {
@@ -1468,6 +1695,7 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                 summary.completed_ops += 1;
             }
         }
+        controller.decrement_pending_folder(op_folder_id.as_ref());
     }
 
     Ok(summary)
@@ -3411,4 +3639,77 @@ fn matches_expected_base(
         return expected.eq_ignore_ascii_case(actual_md5);
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pending_folders_track_and_decrement_live_ops() {
+        let root = FileId("root".into());
+        let folder_a = FileId("folder-a".into());
+        let folder_b = FileId("folder-b".into());
+        let ops = vec![
+            PlannedOp::DownloadNew {
+                file_id: FileId("f1".into()),
+                parent_file_id: Some(folder_a.clone()),
+                rel_path: RelPath::new(vec!["A".into(), "one.txt".into()]),
+                drive_name: "one.txt".into(),
+                local_name: "one.txt".into(),
+                name_key: "one.txt".into(),
+                was_disambiguated: false,
+                revision_id: RevisionId("r1".into()),
+                expected_sha256: None,
+                expected_md5: None,
+                size: 10,
+                modified_time: None,
+            },
+            PlannedOp::UploadNew {
+                rel_path: RelPath::new(vec!["A".into(), "two.txt".into()]),
+                local_file_id: LocalFileId(vec![1, 2]),
+                parent_file_id: Some(folder_a.clone()),
+                parent_rel_path: RelPath::new(vec!["A".into()]),
+                drive_name: "two.txt".into(),
+                local_name: "two.txt".into(),
+                name_key: "two.txt".into(),
+                size: 20,
+                is_dir: false,
+            },
+            PlannedOp::CreateLocalDir {
+                file_id: folder_b.clone(),
+                parent_file_id: Some(root.clone()),
+                rel_path: RelPath::new(vec!["B".into()]),
+                drive_name: "B".into(),
+                local_name: "B".into(),
+                name_key: "b".into(),
+                was_disambiguated: false,
+            },
+        ];
+
+        let (counts, per_op) = compute_pending_by_folder(&ops, &[], &[], &root);
+        assert_eq!(counts.get(&folder_a), Some(&2));
+        assert_eq!(counts.get(&folder_b), Some(&1));
+        assert_eq!(per_op.len(), 3);
+
+        let controller = SyncController::new();
+        controller.set_pending_folders(counts, Some(folder_a.clone()));
+        assert_eq!(
+            controller.pending_folders_snapshot().active_folder_id,
+            Some(folder_a.clone())
+        );
+
+        controller.decrement_pending_folder(Some(&folder_a));
+        let mid = controller.pending_folders_snapshot();
+        assert_eq!(mid.pending_by_folder.get(&folder_a), Some(&1));
+        assert_eq!(mid.active_folder_id, None);
+
+        controller.decrement_pending_folder(Some(&folder_a));
+        assert!(
+            !controller
+                .pending_folders_snapshot()
+                .pending_by_folder
+                .contains_key(&folder_a)
+        );
+    }
 }

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -11,14 +11,15 @@ use chrono::{DateTime, FixedOffset, Utc};
 use clap::Parser;
 use gdrox_core::{
     AccountId, ConflictResolution, EchoTracker, EntryKind, ExecOptions, ExportType, FeedId, FileId,
-    Host, LocalFileId, LocalFs, MetadataChange, OpId, PlanContext, ProfileConfig, ProfileId,
-    ProfileSyncMode, RelPath, RemoteProvider, SafetyGate, SafetyHoldManifest, SafetyPreconditions,
-    SelectionMode, StateDb, StubKind, SyncController, TreeState, UncheckOutcome,
-    append_google_url_hints, build_folder_tree, compute_top_level_folder_sizes, delete_held_item,
-    detach_folder, execute_plan_with_options, local_name_to_drive_name, name_key, plan,
-    purge_expired_held_items, rebuild_remote_index_no_deletes, recheck_folder_preview,
-    recover_on_launch_with_host, resolve_conflict, resolve_conflict_paths, resolve_folder_rel_path,
-    restore_held_item, should_poll_shared_drive, sync_shared_drives_discovery, uncheck_folder,
+    FolderPendingSnapshot, Host, LocalFileId, LocalFs, MetadataChange, OpId, PlanContext,
+    ProfileConfig, ProfileId, ProfileSyncMode, RelPath, RemoteProvider, SafetyGate,
+    SafetyHoldManifest, SafetyPreconditions, SelectionMode, StateDb, StubKind, SyncController,
+    TreeState, UncheckOutcome, append_google_url_hints, build_folder_tree,
+    compute_pending_by_folder, compute_top_level_folder_sizes, delete_held_item, detach_folder,
+    execute_plan_with_options, local_name_to_drive_name, name_key, plan, purge_expired_held_items,
+    rebuild_remote_index_no_deletes, recheck_folder_preview, recover_on_launch_with_host,
+    resolve_conflict, resolve_conflict_paths, resolve_folder_rel_path, restore_held_item,
+    should_poll_shared_drive, sync_shared_drives_discovery, uncheck_folder,
 };
 use gdrox_drive::oauth::load_credentials;
 use gdrox_drive::{DriveClient, DriveProvider, QuotaConfig, QuotaGovernor};
@@ -602,6 +603,7 @@ fn request_label(req: &Request) -> &'static str {
         Request::ListFoldersWithSizes => "list_folders",
         Request::GetFolderTree => "folder_tree",
         Request::SelectFolder { .. } => "select_folder",
+        Request::ApplyFolderSelections { .. } => "apply_folder_selections",
         Request::ListHolding => "list_holding",
         Request::RestoreHolding { .. } => "restore_holding",
         Request::DeleteHolding { .. } => "delete_holding",
@@ -633,6 +635,7 @@ fn is_mutating_request(req: &Request) -> bool {
             | Request::SyncNow
             | Request::Approve { .. }
             | Request::SelectFolder { .. }
+            | Request::ApplyFolderSelections { .. }
             | Request::RestoreHolding { .. }
             | Request::DeleteHolding { .. }
             | Request::ApproveSafetyHold { .. }
@@ -727,6 +730,12 @@ async fn dispatch_request(
                 let fs = MacOsLocalFs::with_internal_dirs(root.clone())?;
                 let info = fs.probe(root)?;
                 let p = compute_plan_cached(&cfg, acct, &st.db, &fs, &st.root_folder_id, &info)?;
+                let remote = st.db.list_remote_nodes(acct)?;
+                let synced = st.db.list_synced_nodes(acct)?;
+                let (pending_map, _) =
+                    compute_pending_by_folder(&p.ops, &remote, &synced, &st.root_folder_id);
+                let active = st.controller.pending_folders_snapshot().active_folder_id;
+                st.controller.set_pending_folders(pending_map, active);
                 Ok(p.report)
             })
             .await??;
@@ -842,7 +851,11 @@ async fn dispatch_request(
                 let remote = st.db.list_remote_nodes(acct)?;
                 let rules = st.db.list_selection_rules(acct)?;
                 let tree = build_folder_tree(&remote, &st.root_folder_id, &rules);
-                Ok(tree.into_iter().map(folder_node_to_dto).collect())
+                let pending = st.controller.pending_folders_snapshot();
+                Ok(tree
+                    .into_iter()
+                    .map(|n| folder_node_to_dto(n, &pending))
+                    .collect())
             })
             .await??;
             Ok(Response::FolderTree { nodes })
@@ -977,6 +990,187 @@ async fn dispatch_request(
                     }
                     other => bail!("unsupported select mode '{other}'"),
                 };
+                Ok(Response::Message { text: msg })
+            })
+            .await?
+        }
+        Request::ApplyFolderSelections { changes } => {
+            if changes.is_empty() {
+                return Ok(Response::Message {
+                    text: "No folder selection changes to save.".into(),
+                });
+            }
+            let _preempt = PreemptGuard::acquire(state.clone(), true);
+            let _guard = state.sync_lock.lock().await;
+            let st = state.clone();
+            tokio::task::spawn_blocking(move || -> Result<Response> {
+                let cfg = load_cfg(&st)?;
+                let acct = cfg.account_id.as_ref().context("account_id missing")?;
+                let root = cfg.sync_root.as_ref().context("sync_root missing")?;
+                let fs = MacOsLocalFs::with_internal_dirs(root.clone())?;
+                let remote = st.db.list_remote_nodes(acct)?;
+                let synced = st.db.list_synced_nodes(acct)?;
+                let rules = st.db.list_selection_rules(acct)?;
+                let old_tree = build_folder_tree(&remote, &st.root_folder_id, &rules);
+
+                let mut prev_effective: HashMap<FileId, SelectionMode> = HashMap::new();
+                fn collect_effective(
+                    nodes: &[gdrox_core::FolderTreeNode],
+                    out: &mut HashMap<FileId, SelectionMode>,
+                ) {
+                    for n in nodes {
+                        out.insert(n.folder_id.clone(), n.effective_rule);
+                        collect_effective(&n.children, out);
+                    }
+                }
+                collect_effective(&old_tree, &mut prev_effective);
+
+                let remote_by_id: HashMap<&str, &gdrox_core::RemoteItem> =
+                    remote.iter().map(|r| (r.id.0.as_str(), r)).collect();
+
+                let explicit_excludes: HashSet<FileId> = changes
+                    .iter()
+                    .filter(|c| c.mode == "exclude")
+                    .map(|c| FileId(c.folder_id.clone()))
+                    .collect();
+
+                let has_excluded_ancestor = |fid: &FileId| -> bool {
+                    let mut cur = remote_by_id
+                        .get(fid.0.as_str())
+                        .and_then(|r| r.parent_id.clone());
+                    let mut depth = 0usize;
+                    while let Some(pid) = cur {
+                        depth += 1;
+                        if depth > 128 {
+                            break;
+                        }
+                        if explicit_excludes.contains(&pid) {
+                            return true;
+                        }
+                        cur = remote_by_id
+                            .get(pid.0.as_str())
+                            .and_then(|r| r.parent_id.clone());
+                    }
+                    false
+                };
+
+                // Validate modes & folder existence up front.
+                for ch in &changes {
+                    if !matches!(ch.mode.as_str(), "include" | "exclude" | "inherit") {
+                        bail!("unsupported folder selection mode '{}'", ch.mode);
+                    }
+                    if !remote_by_id.contains_key(ch.folder_id.as_str()) {
+                        bail!("folder '{}' not found", ch.folder_id);
+                    }
+                }
+
+                // Simulate post-batch effective rules so we only uncheck folders that truly
+                // transition from Include -> Exclude.
+                let mut simulated_rules = rules.clone();
+                for ch in &changes {
+                    let fid = FileId(ch.folder_id.clone());
+                    match ch.mode.as_str() {
+                        "include" => {
+                            simulated_rules.insert(fid, SelectionMode::Include);
+                        }
+                        "exclude" => {
+                            simulated_rules.insert(fid, SelectionMode::Exclude);
+                        }
+                        "inherit" => {
+                            simulated_rules.remove(&fid);
+                        }
+                        _ => {}
+                    }
+                }
+                let new_tree = build_folder_tree(&remote, &st.root_folder_id, &simulated_rules);
+                let mut new_effective: HashMap<FileId, SelectionMode> = HashMap::new();
+                collect_effective(&new_tree, &mut new_effective);
+
+                let now = Utc::now();
+                let mut purged_total: u64 = 0;
+
+                // 1. Run exclusions first (and any `inherit` that truly transitions Include -> Exclude
+                //    under an already-excluded parent), so dirty local files abort cleanly.
+                for ch in &changes {
+                    let fid = FileId(ch.folder_id.clone());
+                    let needs_uncheck = ch.mode == "exclude"
+                        || (ch.mode == "inherit"
+                            && prev_effective.get(&fid) == Some(&SelectionMode::Include)
+                            && new_effective.get(&fid) == Some(&SelectionMode::Exclude)
+                            && !has_excluded_ancestor(&fid));
+                    if !needs_uncheck {
+                        continue;
+                    }
+                    let item = remote_by_id[ch.folder_id.as_str()];
+                    let rel_path =
+                        resolve_folder_rel_path(&remote, &synced, &st.root_folder_id, &item.id)
+                            .unwrap_or_else(|| RelPath::new(vec![item.name.clone()]));
+                    match uncheck_folder(acct, &item.id, &rel_path, now, &st.db, &fs, None)? {
+                        UncheckOutcome::ExcludedAndPurged { purged_items } => {
+                            purged_total += purged_items;
+                        }
+                        UncheckOutcome::ExcludedAlreadyAbsent => {}
+                        UncheckOutcome::BlockedDirty { dirty_paths } => {
+                            let sample = dirty_paths
+                                .iter()
+                                .take(5)
+                                .map(|p| p.to_string())
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            let more = if dirty_paths.len() > 5 {
+                                format!(" (+{} more)", dirty_paths.len() - 5)
+                            } else {
+                                String::new()
+                            };
+                            bail!(
+                                "dirty/unsynced local files block excluding '{}' ({} item(s)): {}{more}.",
+                                item.name,
+                                dirty_paths.len(),
+                                sample
+                            );
+                        }
+                    }
+                    if ch.mode == "inherit" {
+                        st.db.delete_selection_rule(acct, &item.id)?;
+                    }
+                }
+
+                // 2. Apply remaining `inherit` rules (clearing redundant explicit rules).
+                for ch in &changes {
+                    if ch.mode != "inherit" {
+                        continue;
+                    }
+                    let item = remote_by_id[ch.folder_id.as_str()];
+                    st.db.delete_selection_rule(acct, &item.id)?;
+                }
+
+                // 3. Apply `include` rules.
+                for ch in &changes {
+                    if ch.mode != "include" {
+                        continue;
+                    }
+                    let item = remote_by_id[ch.folder_id.as_str()];
+                    st.db
+                        .set_selection_rule(acct, &item.id, SelectionMode::Include, None)?;
+                    let rel_path =
+                        resolve_folder_rel_path(&remote, &synced, &st.root_folder_id, &item.id)
+                            .unwrap_or_else(|| RelPath::new(vec![item.name.clone()]));
+                    st.db.record_activity(
+                        acct,
+                        now,
+                        "selective_include",
+                        Some(&item.id),
+                        Some(&rel_path),
+                        None,
+                        "ok",
+                        Some("saved folder selection"),
+                    )?;
+                }
+
+                let mut msg = format!("Saved {} folder selection change(s).", changes.len());
+                if purged_total > 0 {
+                    msg.push_str(&format!(" Purged {purged_total} clean local item(s)."));
+                }
                 Ok(Response::Message { text: msg })
             })
             .await?
@@ -1810,7 +2004,9 @@ async fn run_sync_cycle(state: &Arc<AgentState>, watcher: Option<&MacOsWatcher>)
         return Ok(());
     }
 
-    if !sync_plan.ops.is_empty() {
+    if sync_plan.ops.is_empty() {
+        state.controller.clear_pending_folders();
+    } else {
         phase.set("Syncing changes…");
     }
 
@@ -2374,7 +2570,23 @@ fn format_pst(ts: DateTime<Utc>) -> String {
         .to_string()
 }
 
-fn folder_node_to_dto(n: gdrox_core::FolderTreeNode) -> FolderTreeNodeDto {
+fn folder_node_to_dto(
+    n: gdrox_core::FolderTreeNode,
+    pending: &FolderPendingSnapshot,
+) -> FolderTreeNodeDto {
+    let direct_pending = pending
+        .pending_by_folder
+        .get(&n.folder_id)
+        .copied()
+        .unwrap_or(0);
+    let direct_active = pending.active_folder_id.as_ref() == Some(&n.folder_id);
+    let children: Vec<FolderTreeNodeDto> = n
+        .children
+        .into_iter()
+        .map(|c| folder_node_to_dto(c, pending))
+        .collect();
+    let child_pending: u64 = children.iter().map(|c| c.pending_changes).sum();
+    let child_active = children.iter().any(|c| c.active_syncing);
     FolderTreeNodeDto {
         folder_id: n.folder_id.0,
         name: n.name,
@@ -2382,7 +2594,9 @@ fn folder_node_to_dto(n: gdrox_core::FolderTreeNode) -> FolderTreeNodeDto {
         total_bytes: n.total_bytes,
         rule: n.effective_rule.as_str().to_string(),
         has_explicit_rule: n.has_explicit_rule,
-        children: n.children.into_iter().map(folder_node_to_dto).collect(),
+        pending_changes: direct_pending.saturating_add(child_pending),
+        active_syncing: direct_active || child_active,
+        children,
     }
 }
 

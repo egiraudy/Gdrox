@@ -243,6 +243,17 @@ public struct GdroxIPCClient: Sendable {
         return payload.text ?? "Updated folder selection."
     }
 
+    public func applyFolderSelections(_ changes: [FolderSelectionChangeDTO]) throws -> String {
+        let rawChanges: [[String: String]] = changes.map {
+            ["folder_id": $0.folder_id, "mode": $0.mode]
+        }
+        let payload = try sendRaw(requestObject: [
+            "op": "apply_folder_selections",
+            "changes": rawChanges,
+        ])
+        return payload.text ?? "Saved folder selection changes."
+    }
+
     public func holdingList() throws -> [HeldItemDTO] {
         let payload = try sendRaw(requestObject: ["op": "list_holding"])
         return payload.items ?? []

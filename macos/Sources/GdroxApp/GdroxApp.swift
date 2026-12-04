@@ -352,11 +352,11 @@ struct DashboardView: View {
                         ProgressView().controlSize(.mini)
                         Text(phase)
                             .font(.caption)
-                            .foregroundStyle(.blue)
+                            .foregroundStyle(.teal)
                     }
                     .padding(.horizontal, 8)
                     .padding(.vertical, 3)
-                    .background(Color.blue.opacity(0.12))
+                    .background(Color.teal.opacity(0.14))
                     .clipShape(Capsule())
                 }
                 Spacer()
@@ -586,27 +586,84 @@ struct SelectiveSyncTab: View {
                     description: Text("Run `gdrox config` to index Drive folders, then refresh.")
                 )
             } else {
-                let statusMap = FolderTreeNodeDTO.computeSyncStatusMap(vm.folderTree)
-                let isActivelySyncing = vm.status?.paused == false && (
-                    (vm.status?.queue.active_transfers ?? 0) > 0
-                        || (vm.status?.queue.queued_downloads ?? 0) > 0
-                        || (vm.status?.queue.queued_uploads ?? 0) > 0
+                let effectiveMap = vm.effectiveFolderSelections
+                let statusMap = FolderTreeNodeDTO.computeSyncStatusMap(
+                    vm.folderTree,
+                    effectiveIncluded: effectiveMap
                 )
+                let unsavedIDs = vm.unsavedChangedFolderIDs
                 List(visibleRows) { row in
                     let isSearching = !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                     let isExpanded = isSearching || expandedFolderIDs.contains(row.node.folder_id)
                     let syncStatus = statusMap[row.node.folder_id] ?? row.node.syncStatus()
+                    let isUnsavedChanged = unsavedIDs.contains(row.node.folder_id)
+                    let effectiveIncluded = effectiveMap[row.node.folder_id] ?? (row.node.rule == "include")
                     FolderTreeRow(
                         node: row.node,
                         depth: row.depth,
                         isExpanded: isExpanded,
                         syncStatus: syncStatus,
-                        isActivelySyncing: isActivelySyncing,
+                        effectiveIncluded: effectiveIncluded,
+                        isUnsavedChanged: isUnsavedChanged,
+                        isSaving: vm.isSavingFolderSelections,
                         onToggleExpand: { toggleExpanded(row.node.folder_id) },
-                        vm: vm
+                        onCheckboxTap: {
+                            if case .partial = syncStatus {
+                                if !row.node.children.isEmpty && !isExpanded {
+                                    toggleExpanded(row.node.folder_id)
+                                }
+                            } else {
+                                vm.toggleFolderCheckbox(folderID: row.node.folder_id)
+                            }
+                        }
                     )
                 }
                 .listStyle(.inset(alternatesRowBackgrounds: true))
+
+                HStack(spacing: 10) {
+                    if vm.isSavingFolderSelections {
+                        ProgressView().controlSize(.small)
+                        Text("Saving folder selection changes…")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else if vm.hasUnsavedFolderChanges {
+                        let count = vm.unsavedChangedFolderIDs.count
+                        Image(systemName: "pencil.circle.fill")
+                            .foregroundStyle(.blue)
+                        Text(
+                            count == 1
+                                ? "1 folder changed — click Save to apply."
+                                : "\(count) folders changed — click Save to apply."
+                        )
+                        .font(.caption)
+                        .fontWeight(.medium)
+                    } else {
+                        Text("Changes are staged locally until you click Save.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+
+                    Spacer()
+
+                    Button("Cancel") {
+                        vm.cancelFolderSelectionChanges()
+                    }
+                    .disabled(!vm.hasUnsavedFolderChanges || vm.isSavingFolderSelections)
+
+                    Button("Save") {
+                        vm.saveFolderSelectionChanges()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(!vm.hasUnsavedFolderChanges || vm.isSavingFolderSelections)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .background(
+                    vm.hasUnsavedFolderChanges
+                        ? Color.blue.opacity(0.10)
+                        : Color.secondary.opacity(0.06)
+                )
+                .clipShape(RoundedRectangle(cornerRadius: 8))
             }
         }
     }
@@ -655,6 +712,8 @@ struct SelectiveSyncTab: View {
                         total_bytes: n.total_bytes,
                         rule: n.rule,
                         has_explicit_rule: n.has_explicit_rule,
+                        pending_changes: n.pending_changes,
+                        active_syncing: n.active_syncing,
                         children: matchingChildren
                     )
                 )
@@ -669,9 +728,16 @@ struct FolderTreeRow: View {
     let depth: Int
     let isExpanded: Bool
     let syncStatus: FolderSyncStatus
-    let isActivelySyncing: Bool
+    let effectiveIncluded: Bool
+    let isUnsavedChanged: Bool
+    let isSaving: Bool
     let onToggleExpand: () -> Void
-    @ObservedObject var vm: GdroxViewModel
+    let onCheckboxTap: () -> Void
+
+    private var isPartial: Bool {
+        if case .partial = syncStatus { return true }
+        return false
+    }
 
     var body: some View {
         HStack(alignment: .center, spacing: 6) {
@@ -688,14 +754,19 @@ struct FolderTreeRow: View {
                 Color.clear.frame(width: 18, height: 22)
             }
 
-            Image(systemName: syncIndicatorIcon)
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(indicatorColor)
-                .frame(width: 16, alignment: .center)
-                .help(syncHelpText)
+            Button(action: onCheckboxTap) {
+                Image(systemName: checkboxIcon)
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundStyle(checkboxColor)
+                    .frame(width: 20, height: 22, alignment: .center)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(isSaving)
+            .help(checkboxHelpText)
 
             Image(systemName: folderIcon)
-                .foregroundStyle(indicatorColor)
+                .foregroundStyle(.secondary)
 
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
@@ -707,6 +778,15 @@ struct FolderTreeRow: View {
                         .background(indicatorColor.opacity(0.15))
                         .foregroundStyle(indicatorColor)
                         .clipShape(Capsule())
+                    if isUnsavedChanged {
+                        Text("Unsaved")
+                            .font(.caption2)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1)
+                            .background(Color.purple.opacity(0.16))
+                            .foregroundStyle(.purple)
+                            .clipShape(Capsule())
+                    }
                 }
                 Text("\(node.total_files) files • \(formatByteCount(node.total_bytes))")
                     .font(.caption2)
@@ -715,39 +795,76 @@ struct FolderTreeRow: View {
 
             Spacer()
 
-            HStack(spacing: 4) {
-                Button("Include") {
-                    vm.selectFolder(folderID: node.folder_id, mode: "include", apply: true)
+            if node.active_syncing {
+                HStack(spacing: 5) {
+                    ProgressView()
+                        .controlSize(.mini)
+                    Text(
+                        node.pending_changes > 1
+                            ? "Syncing (\(node.pending_changes))"
+                            : "Syncing…"
+                    )
+                    .font(.caption2)
+                    .fontWeight(.medium)
                 }
-                .controlSize(.small)
-                .disabled(node.rule == "include")
-
-                Button("Exclude") {
-                    vm.selectFolder(folderID: node.folder_id, mode: "exclude")
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(Color.teal.opacity(0.16))
+                .foregroundStyle(.teal)
+                .clipShape(Capsule())
+                .help("Actively syncing pending changes in this folder or its subfolders.")
+            } else if node.pending_changes > 0 {
+                HStack(spacing: 4) {
+                    Image(systemName: "clock.arrow.circlepath")
+                        .font(.system(size: 10, weight: .semibold))
+                    Text(
+                        node.pending_changes == 1
+                            ? "1 pending"
+                            : "\(node.pending_changes) pending"
+                    )
+                    .font(.caption2)
+                    .fontWeight(.medium)
                 }
-                .controlSize(.small)
-                .disabled(node.rule == "exclude")
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(Color.orange.opacity(0.16))
+                .foregroundStyle(.orange)
+                .clipShape(Capsule())
+                .help("\(node.pending_changes) pending sync change(s) in this folder or its subfolders.")
             }
         }
         .padding(.leading, CGFloat(depth) * 20)
         .padding(.vertical, 2)
     }
 
-    private var syncIndicatorIcon: String {
+    private var checkboxIcon: String {
         switch syncStatus {
         case .synced:
-            return isActivelySyncing ? "arrow.triangle.2.circlepath.circle.fill" : "checkmark.circle.fill"
+            return "checkmark.square.fill"
         case .partial:
-            return isActivelySyncing ? "arrow.triangle.2.circlepath.circle" : "minus.circle.fill"
+            return "minus.square.fill"
         case .notSynced:
-            return "circle"
+            return "square"
+        }
+    }
+
+    private var checkboxColor: Color {
+        if node.active_syncing {
+            return .teal
+        }
+        if node.pending_changes > 0 {
+            return .orange
+        }
+        switch syncStatus {
+        case .synced: return .green
+        case .partial: return .blue
+        case .notSynced: return .secondary
         }
     }
 
     private var folderIcon: String {
         switch syncStatus {
-        case .synced: return "folder.fill"
-        case .partial: return "folder.fill"
+        case .synced, .partial: return "folder.fill"
         case .notSynced: return "folder"
         }
     }
@@ -763,28 +880,28 @@ struct FolderTreeRow: View {
     private var statusBadgeText: String {
         switch syncStatus {
         case .synced:
-            return isActivelySyncing ? "Syncing" : "Synced"
+            return "Synced"
         case let .partial(count):
-            if node.rule == "include" {
+            if effectiveIncluded {
                 return "Partial"
             }
             return count == 1 ? "1 synced subfolder" : "\(count) synced subfolders"
         case .notSynced:
-            return node.rule == "detached" ? "Detached" : "Excluded"
+            return (!isUnsavedChanged && node.rule == "detached") ? "Detached" : "Excluded"
         }
     }
 
-    private var syncHelpText: String {
+    private var checkboxHelpText: String {
         switch syncStatus {
         case .synced:
-            return "This folder and all of its subfolders are synchronized."
+            return "Selected — click to unselect this folder and its subfolders (staged until Save)."
         case let .partial(count):
-            if node.rule == "include" {
-                return "This folder is synchronized, with one or more excluded subfolders."
+            if effectiveIncluded {
+                return "Partially selected based on subfolders (cannot be toggled directly — expand to change subfolders)."
             }
-            return "This folder is excluded, but \(count) subfolder(s) inside it are synchronized."
+            return "Partially selected (\(count) synced subfolder(s); cannot be toggled directly — expand to change subfolders)."
         case .notSynced:
-            return "Not synchronized."
+            return "Unselected — click to select this folder and its subfolders (staged until Save)."
         }
     }
 }

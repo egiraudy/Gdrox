@@ -47,6 +47,9 @@ pub enum Request {
         mode: String,
         apply: bool,
     },
+    ApplyFolderSelections {
+        changes: Vec<FolderSelectionChangeDto>,
+    },
     ListHolding,
     RestoreHolding {
         id: i64,
@@ -208,6 +211,12 @@ pub struct FolderSizeDto {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FolderSelectionChangeDto {
+    pub folder_id: String,
+    pub mode: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FolderTreeNodeDto {
     pub folder_id: String,
     pub name: String,
@@ -215,6 +224,10 @@ pub struct FolderTreeNodeDto {
     pub total_bytes: u64,
     pub rule: String,
     pub has_explicit_rule: bool,
+    #[serde(default)]
+    pub pending_changes: u64,
+    #[serde(default)]
+    pub active_syncing: bool,
     pub children: Vec<FolderTreeNodeDto>,
 }
 

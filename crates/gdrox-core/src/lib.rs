@@ -27,9 +27,10 @@ pub use db::{
     SharedDriveRow, StateDb,
 };
 pub use executor::{
-    CrashPoint, EchoTracker, ExecError, ExecOptions, ExecutionSummary, SyncController,
-    execute_plan, execute_plan_with_options, rebuild_remote_index_no_deletes, recover_on_launch,
-    recover_on_launch_with_host, should_poll_shared_drive, sync_shared_drives_discovery,
+    CrashPoint, EchoTracker, ExecError, ExecOptions, ExecutionSummary, FolderPendingSnapshot,
+    SyncController, compute_pending_by_folder, execute_plan, execute_plan_with_options,
+    rebuild_remote_index_no_deletes, recover_on_launch, recover_on_launch_with_host,
+    should_poll_shared_drive, sync_shared_drives_discovery,
 };
 pub use hash::{DualHasher, hash_bytes};
 pub use holding::{HoldingError, delete_held_item, purge_expired_held_items, restore_held_item};

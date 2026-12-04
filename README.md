@@ -12,7 +12,7 @@ Portable Google Drive sync client in Rust with a native macOS SwiftUI menu bar a
 
 - **Isolated multi-account profiles** supporting both one-click browser OAuth 2.0 (PKCE) and headless Google Cloud Service Account JSON keys (stored in macOS Keychain)
 - **Dry-run review & opt-in Write Mode** before any local or remote writes occur
-- **Selective sync** down to any subdirectory with propagated sync indicators up the folder tree (`Include` / `Exclude` in the app; `Detach` / `Inherit` also available via CLI)
+- **Selective sync** down to any subdirectory with tri-state folder checkboxes, staged **Save / Cancel** apply, and live upward-propagated pending-change indicators (`Detach` / `Inherit` also available via CLI)
 - **Bidirectional Safety Gate** (mass-delete thresholds, top-level folders, Workspace stubs, ransomware extension-burst guard) & **30-day Holding area** (restore or confirmation-gated permanent delete)
 - **Google Workspace stubs** (`.gdoc`, `.gsheet`, `.gslides`, `.gshortcut`, etc.) with browser opening, account hints, and on-demand offline export (PDF, DOCX, XLSX, PPTX)
 - **Google Shared Drives** with isolated per-drive change feeds and adaptive quiet-drive polling
