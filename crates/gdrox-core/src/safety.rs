@@ -549,6 +549,7 @@ fn summarize_delete_ops(ops: &[PlannedOp]) -> (u64, u64, bool, u64, SafetyHoldMa
                 file_id,
                 rel_path,
                 size,
+                is_dir,
                 ..
             } => {
                 ids.insert(file_id.0.clone());
@@ -556,8 +557,7 @@ fn summarize_delete_ops(ops: &[PlannedOp]) -> (u64, u64, bool, u64, SafetyHoldMa
                 if sample_paths.len() < 10 {
                     sample_paths.push(rel_path.to_string());
                 }
-                // A top-level folder has segment depth == 1 and size == 0.
-                if rel_path.segments().len() == 1 && *size == 0 {
+                if *is_dir && rel_path.segments().len() == 1 {
                     top_level_folder = true;
                 }
             }
@@ -672,9 +672,60 @@ fn find_approved_manifest(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::{FileId, RelPath};
 
     #[test]
     fn purge_permit_can_be_minted_internally() {
         let _permit = PurgePermit::mint();
+    }
+
+    #[test]
+    fn top_level_folder_hold_uses_is_dir_not_zero_size() {
+        let db = StateDb::open_in_memory().unwrap();
+        let acct = AccountId("acct-1".into());
+        let now = Utc::now();
+        let pre = SafetyPreconditions {
+            root_verified: true,
+            scan_complete: true,
+            account_matches: true,
+            rebuild_in_progress: false,
+        };
+        let gate = SafetyGate::default();
+
+        // 1. Real macOS APFS top-level folder has st_size >= 64 (never 0) -> MUST trigger hold!
+        let apfs_top_folder = vec![PlannedOp::HoldLocal {
+            file_id: FileId("dir-1".into()),
+            rel_path: RelPath::new(vec!["Work".into()]),
+            size: 64,
+            is_dir: true,
+            reason: "remote_deleted_or_excluded".into(),
+        }];
+        let dec_folder = gate
+            .evaluate_plan(&db, &acct, now, pre, &apfs_top_folder)
+            .unwrap();
+        assert!(
+            dec_folder.hold_id.is_some(),
+            "APFS top-level folder (size=64, is_dir=true) must trigger Safety Gate hold"
+        );
+        assert_eq!(dec_folder.held_delete_ops.len(), 1);
+        assert!(dec_folder.allowed_ops.is_empty());
+
+        // 2. Empty 0-byte file at sync root (is_dir=false) -> must NOT falsely trip top-level folder hold!
+        let db2 = StateDb::open_in_memory().unwrap();
+        let empty_root_file = vec![PlannedOp::HoldLocal {
+            file_id: FileId("file-empty".into()),
+            rel_path: RelPath::new(vec!["empty.txt".into()]),
+            size: 0,
+            is_dir: false,
+            reason: "remote_deleted_or_excluded".into(),
+        }];
+        let dec_file = gate
+            .evaluate_plan(&db2, &acct, now, pre, &empty_root_file)
+            .unwrap();
+        assert!(
+            dec_file.hold_id.is_none(),
+            "0-byte root file (is_dir=false) must not falsely trigger top-level folder hold"
+        );
+        assert_eq!(dec_file.allowed_ops.len(), 1);
     }
 }

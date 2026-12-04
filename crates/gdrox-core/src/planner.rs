@@ -171,6 +171,8 @@ pub enum PlannedOp {
         file_id: FileId,
         rel_path: RelPath,
         size: u64,
+        #[serde(default)]
+        is_dir: bool,
         reason: String,
     },
     /// Local deletion propagated to Google Drive Trash (`trashed = true`, never permanent delete).
@@ -976,6 +978,7 @@ pub fn plan(ctx: &PlanContext, state: &TreeState) -> SyncPlan {
                         file_id: synced.file_id.clone(),
                         rel_path: local.rel_path.clone(),
                         size: local.size,
+                        is_dir: is_dir_like(local.kind),
                         reason: reason.into(),
                     });
                 }
