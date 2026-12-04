@@ -238,7 +238,8 @@ import Testing
         "kind": "settings",
         "pause_on_metered": true,
         "max_download_bytes_per_sec": 2097152,
-        "max_upload_bytes_per_sec": null
+        "max_upload_bytes_per_sec": null,
+        "timezone": "Europe/Paris"
       }
     }
     """
@@ -248,6 +249,7 @@ import Testing
     #expect(settings?.pause_on_metered == true)
     #expect(settings?.max_download_bytes_per_sec == 2_097_152)
     #expect(settings?.max_upload_bytes_per_sec == nil)
+    #expect(settings?.timezone == "Europe/Paris")
 }
 
 @Test func decodesSharedDrivesAndValidatesReleaseManifest() throws {

@@ -20,10 +20,10 @@
 
 ### Visibility, Logs & Control
 - As a user, I want to access a journal log of synchronization actions.
-  - The journal retains 45 days of logs (queryable by profile, time range, path, and action type), with timestamps displayed in PST.
+  - The journal retains 45 days of logs (queryable by profile, time range, path, and action type), with timestamps displayed in my configured timezone (auto-detected from the current system timezone during initial setup and configurable live in Settings or CLI).
 - As a user, I want to see live info on the synchronization queue and current sync phase (immediate startup status refresh, checking Google Drive changes, comparing local files with Drive, active transfers, breakdown by action type, total data volume, and throttling/pause state) across the menu bar and Dashboard.
-- As a user, I want to be able to pause synchronization at any time (preserving staged files and resumable upload sessions for clean resume), configure download/upload bandwidth caps, and optionally pause automatically on metered / Low Data Mode networks (with reduced polling frequency on battery power).
-- As a user, I want to enable a debug log level where all Google Drive API calls (endpoint, method, query, status, latency, errors) are logged with PST timestamps and tokens/secrets redacted so I can troubleshoot sync behavior.
+- As a user, I want to be able to pause synchronization at any time (preserving staged files and resumable upload sessions for clean resume), configure download/upload bandwidth caps, choose my display timezone, and optionally pause automatically on metered / Low Data Mode networks (with reduced polling frequency on battery power).
+- As a user, I want to enable a debug log level where all Google Drive API calls (endpoint, method, query, status, latency, errors) are logged with configured-timezone timestamps and tokens/secrets redacted so I can troubleshoot sync behavior.
 
 ### Two-Way Sync, Conflicts & Workspace Files
 - As a user, when I create, edit, move, or rename files, folders, and macOS document packages (`.pages`, `.key`, `.numbers`, `.rtfd`, `.bundle`) in my local sync directory (with write mode enabled), I want them automatically synced to Google Drive—including new top-level folders/files I create locally when selective sync is active—while coordinating with open macOS apps via `NSFileCoordinator`.
@@ -44,7 +44,7 @@
 
 ### 30-Day Holding Area
 - As a user, when a synced file is deleted remotely or displaced locally, I want it moved to a local **30-day Holding Area** instead of being permanently unlinked.
-- As a user, I want to browse held items (original path, reason, size, held/expiration times in PST), **Restore** any held item back to my sync folder, or explicitly **Delete** an entry from Holding permanently after confirmation.
+- As a user, I want to browse held items (original path, reason, size, held/expiration times in my configured timezone), **Restore** any held item back to my sync folder, or explicitly **Delete** an entry from Holding permanently after confirmation.
 - As a user, I want automatic 30-day expiration purges suspended whenever sync is paused or a Safety Gate hold is pending review.
 
 

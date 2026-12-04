@@ -53,6 +53,8 @@ pub struct ProfileConfig {
     pub max_download_bytes_per_sec: Option<u64>,
     #[serde(default)]
     pub max_upload_bytes_per_sec: Option<u64>,
+    #[serde(default)]
+    pub timezone: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -71,6 +73,7 @@ impl ProfileConfig {
             pause_on_metered: false,
             max_download_bytes_per_sec: None,
             max_upload_bytes_per_sec: None,
+            timezone: Some(crate::timezone::detect_system_timezone()),
             created_at: now,
             updated_at: now,
         }

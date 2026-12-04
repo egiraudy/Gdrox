@@ -17,24 +17,25 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use chrono::{DateTime, FixedOffset, Utc};
+use chrono::{DateTime, Utc};
 use clap::Parser;
 use gdrox_core::{
-    AccountId, ConflictResolution, EchoTracker, EntryKind, ExecOptions, ExportType, FeedId, FileId,
-    FolderPendingSnapshot, Host, LocalFileId, LocalFs, MetadataChange, OpId, PlanContext,
-    ProfileConfig, ProfileId, ProfileSyncMode, RelPath, RemoteProvider, SafetyGate,
-    SafetyHoldManifest, SafetyPreconditions, SelectionMode, StateDb, StubKind, SyncController,
-    TreeState, UncheckOutcome, append_google_url_hints, build_folder_tree,
+    AccountId, ConflictResolution, DisplayTimeZone, EchoTracker, EntryKind, ExecOptions,
+    ExportType, FeedId, FileId, FolderPendingSnapshot, Host, LocalFileId, LocalFs, MetadataChange,
+    OpId, PlanContext, ProfileConfig, ProfileId, ProfileSyncMode, RelPath, RemoteProvider,
+    SafetyGate, SafetyHoldManifest, SafetyPreconditions, SelectionMode, StateDb, StubKind,
+    SyncController, TreeState, UncheckOutcome, append_google_url_hints, build_folder_tree,
     compute_pending_by_folder, compute_top_level_folder_sizes, delete_held_item, detach_folder,
-    execute_plan_with_options, local_name_to_drive_name, name_key, plan, purge_expired_held_items,
-    rebuild_remote_index_no_deletes, recheck_folder_preview, recover_on_launch_with_host,
-    resolve_conflict, resolve_conflict_paths, resolve_folder_rel_path, restore_held_item,
-    should_poll_shared_drive, sync_shared_drives_discovery, uncheck_folder,
+    detect_system_timezone, execute_plan_with_options, local_name_to_drive_name, name_key, plan,
+    purge_expired_held_items, rebuild_remote_index_no_deletes, recheck_folder_preview,
+    recover_on_launch_with_host, resolve_conflict, resolve_conflict_paths, resolve_folder_rel_path,
+    resolve_timezone, restore_held_item, should_poll_shared_drive, sync_shared_drives_discovery,
+    uncheck_folder, validate_timezone,
 };
 use gdrox_drive::oauth::load_credentials;
 use gdrox_drive::{DriveClient, DriveProvider, QuotaConfig, QuotaGovernor};
@@ -72,7 +73,7 @@ struct Args {
     /// Optional upload bandwidth limit in KiB/s
     #[arg(long)]
     upload_limit_kbps: Option<u64>,
-    /// Enable debug logging (logs all Drive API calls and local scan timings in PST)
+    /// Enable debug logging (logs all Drive API calls and local scan timings in configured timezone)
     #[arg(long, short = 'd')]
     debug: bool,
 }
@@ -293,9 +294,15 @@ async fn main() -> Result<()> {
     let profile_id = ProfileId::new(args.profile)?;
     let host = Arc::new(MacOsHost::from_env());
     let profiles = ProfileStore::for_host(host.as_ref())?;
-    let cfg = profiles.load(&profile_id)?.with_context(|| {
+    let mut cfg = profiles.load(&profile_id)?.with_context(|| {
         format!("profile '{profile_id}' not found; sign in and configure first")
     })?;
+    if cfg.timezone.is_none() {
+        cfg.timezone = Some(detect_system_timezone());
+        cfg.updated_at = Utc::now();
+        let _ = profiles.save(&cfg);
+    }
+    set_current_timezone(resolve_timezone(cfg.timezone.as_deref()));
 
     // Acquire exclusive single-writer profile lock (`agent.lock`).
     let lock_path = profiles.profile_dir(&profile_id).join("agent.lock");
@@ -1604,25 +1611,44 @@ async fn dispatch_request(
         }
         Request::GetSettings => {
             let cfg = load_cfg(&state)?;
+            let tz = cfg
+                .timezone
+                .unwrap_or_else(|| current_timezone().name().to_string());
             Ok(Response::Settings(ProfileSettingsDto {
                 pause_on_metered: cfg.pause_on_metered,
                 max_download_bytes_per_sec: cfg.max_download_bytes_per_sec,
                 max_upload_bytes_per_sec: cfg.max_upload_bytes_per_sec,
+                timezone: Some(tz),
             }))
         }
         Request::UpdateSettings {
             pause_on_metered,
             max_download_bytes_per_sec,
             max_upload_bytes_per_sec,
+            timezone,
         } => {
             let dl = max_download_bytes_per_sec.filter(|&v| v > 0);
             let ul = max_upload_bytes_per_sec.filter(|&v| v > 0);
+            let validated_tz = match timezone.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(raw) => Some(validate_timezone(raw).map_err(|e| anyhow::anyhow!(e))?),
+                None => None,
+            };
             let st = state.clone();
-            tokio::task::spawn_blocking(move || -> Result<()> {
+            let tz_for_save = validated_tz.clone();
+            let effective_tz = tokio::task::spawn_blocking(move || -> Result<String> {
                 let mut cfg = load_cfg(&st)?;
                 cfg.pause_on_metered = pause_on_metered;
                 cfg.max_download_bytes_per_sec = dl;
                 cfg.max_upload_bytes_per_sec = ul;
+                if let Some(tz_name) = tz_for_save {
+                    cfg.timezone = Some(tz_name);
+                } else if cfg.timezone.is_none() {
+                    cfg.timezone = Some(detect_system_timezone());
+                }
+                let saved_tz = cfg
+                    .timezone
+                    .clone()
+                    .unwrap_or_else(|| current_timezone().name().to_string());
                 cfg.updated_at = Utc::now();
                 st.profiles.save(&cfg)?;
                 if let Some(acct) = &cfg.account_id {
@@ -1635,19 +1661,21 @@ async fn dispatch_request(
                         None,
                         "ok",
                         Some(&format!(
-                            "pause_on_metered={pause_on_metered}, dl={dl:?}, ul={ul:?}"
+                            "pause_on_metered={pause_on_metered}, dl={dl:?}, ul={ul:?}, timezone={saved_tz}"
                         )),
                     )?;
                 }
-                Ok(())
+                Ok(saved_tz)
             })
             .await??;
-            // Apply live bandwidth caps to the running QuotaGovernor immediately!
+            // Apply live bandwidth caps and display timezone to the running agent immediately!
             state.provider.governor().set_bandwidth_limits(dl, ul);
+            set_current_timezone(resolve_timezone(Some(&effective_tz)));
             Ok(Response::Settings(ProfileSettingsDto {
                 pause_on_metered,
                 max_download_bytes_per_sec: dl,
                 max_upload_bytes_per_sec: ul,
+                timezone: Some(effective_tz),
             }))
         }
         Request::SetWriteMode { enabled } => {
@@ -2575,14 +2603,27 @@ fn load_cfg(state: &AgentState) -> Result<ProfileConfig> {
         .with_context(|| format!("profile '{}' not found", state.profile_id))
 }
 
-fn pst_offset() -> FixedOffset {
-    FixedOffset::west_opt(8 * 3600).expect("valid PST offset")
+static ACTIVE_TIMEZONE: OnceLock<RwLock<DisplayTimeZone>> = OnceLock::new();
+
+fn active_timezone_lock() -> &'static RwLock<DisplayTimeZone> {
+    ACTIVE_TIMEZONE.get_or_init(|| RwLock::new(resolve_timezone(None)))
+}
+
+fn current_timezone() -> DisplayTimeZone {
+    active_timezone_lock()
+        .read()
+        .map(|g| g.clone())
+        .unwrap_or_else(|_| resolve_timezone(None))
+}
+
+fn set_current_timezone(tz: DisplayTimeZone) {
+    if let Ok(mut g) = active_timezone_lock().write() {
+        *g = tz;
+    }
 }
 
 fn format_pst(ts: DateTime<Utc>) -> String {
-    ts.with_timezone(&pst_offset())
-        .format("%Y-%m-%d %H:%M:%S PST")
-        .to_string()
+    current_timezone().format_timestamp(ts)
 }
 
 fn folder_node_to_dto(
@@ -2619,11 +2660,14 @@ fn host_device_name() -> String {
     std::env::var("HOSTNAME").unwrap_or_else(|_| "Mac".into())
 }
 
-struct PstTimer;
-impl tracing_subscriber::fmt::time::FormatTime for PstTimer {
+struct ConfiguredTzTimer;
+impl tracing_subscriber::fmt::time::FormatTime for ConfiguredTzTimer {
     fn format_time(&self, w: &mut tracing_subscriber::fmt::format::Writer<'_>) -> std::fmt::Result {
-        let now_pst = Utc::now().with_timezone(&pst_offset());
-        write!(w, "{}", now_pst.format("%Y-%m-%d %H:%M:%S%.3f PST"))
+        write!(
+            w,
+            "{}",
+            current_timezone().format_timestamp_millis(Utc::now())
+        )
     }
 }
 
@@ -2638,7 +2682,7 @@ fn init_logging(debug_flag: bool) {
     };
     tracing_subscriber::fmt()
         .with_env_filter(env_filter)
-        .with_timer(PstTimer)
+        .with_timer(ConfiguredTzTimer)
         .with_writer(std::io::stderr)
         .init();
 }

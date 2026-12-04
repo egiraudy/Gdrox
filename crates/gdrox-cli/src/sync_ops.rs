@@ -19,7 +19,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
-use chrono::{DateTime, Duration, FixedOffset, Utc};
+use chrono::{DateTime, Duration, Utc};
 use gdrox_core::{
     AccountId, ConflictResolution, ExportType, FeedId, FileId, LocalFileId, LocalFs, OpId,
     PlanContext, PlannedOp, ProfileConfig, ProfileId, ProfileSyncMode, RelPath, RemoteProvider,
@@ -27,7 +27,7 @@ use gdrox_core::{
     TreeState, UncheckOutcome, build_folder_tree, compute_top_level_folder_sizes, delete_held_item,
     detach_folder, execute_plan, plan, purge_expired_held_items, recheck_folder_preview,
     recover_on_launch, resolve_conflict, resolve_conflict_paths, resolve_folder_rel_path,
-    restore_held_item, uncheck_folder,
+    resolve_timezone, restore_held_item, uncheck_folder,
 };
 use gdrox_drive::oauth::load_credentials;
 use gdrox_drive::{DriveClient, DriveProvider, QuotaConfig, QuotaGovernor};
@@ -115,7 +115,7 @@ pub fn handle_conflicts_list(profiles: &ProfileStore, cfg: &ProfileConfig) -> Re
             c.id,
             c.status,
             c.kind,
-            format_pst(c.detected_at),
+            format_ts(c.detected_at, cfg.timezone.as_deref()),
             orig,
             copy
         );
@@ -791,8 +791,8 @@ pub fn handle_holding_list(profiles: &ProfileStore, cfg: &ProfileConfig) -> Resu
             "  #{:<5} {:>10}  held={}  expires={}  reason={}  path={}",
             h.id,
             format_bytes(h.size_bytes),
-            format_pst(h.held_at),
-            format_pst(h.expires_at),
+            format_ts(h.held_at, cfg.timezone.as_deref()),
+            format_ts(h.expires_at, cfg.timezone.as_deref()),
             h.reason,
             h.original_rel_path
         );
@@ -863,7 +863,7 @@ pub fn handle_safety_list(profiles: &ProfileStore, cfg: &ProfileConfig) -> Resul
             h.direction,
             h.item_count,
             format_bytes(h.total_bytes),
-            format_pst(h.created_at),
+            format_ts(h.created_at, cfg.timezone.as_deref()),
             h.reason
         );
         if let Ok(manifest) = serde_json::from_str::<SafetyHoldManifest>(&h.manifest_json) {
@@ -1051,6 +1051,7 @@ pub fn print_activity_log(
     days: i64,
     action_filter: Option<&str>,
     limit: usize,
+    timezone: Option<&str>,
 ) -> Result<()> {
     let since = Utc::now() - Duration::days(days.clamp(1, 45));
     let entries = db.query_activity(account_id, Some(since), action_filter, limit)?;
@@ -1058,6 +1059,7 @@ pub fn print_activity_log(
         println!("No journal entries found in the last {days} day(s).");
         return Ok(());
     }
+    let tz = resolve_timezone(timezone);
     println!("=== Gdrox Sync Journal (last {days} days, max 45-day retention) ===");
     for e in entries {
         let path = e
@@ -1069,7 +1071,7 @@ pub fn print_activity_log(
         let detail = e.detail.as_deref().unwrap_or("");
         println!(
             "{}  {:<18} {:<10} {:>10}  {}  {}",
-            format_pst(e.timestamp),
+            tz.format_timestamp(e.timestamp),
             e.action,
             e.outcome,
             size,
@@ -1080,14 +1082,8 @@ pub fn print_activity_log(
     Ok(())
 }
 
-pub fn pst_offset() -> FixedOffset {
-    FixedOffset::west_opt(8 * 3600).expect("valid PST offset")
-}
-
-pub fn format_pst(ts: DateTime<Utc>) -> String {
-    ts.with_timezone(&pst_offset())
-        .format("%Y-%m-%d %H:%M:%S PST")
-        .to_string()
+pub fn format_ts(ts: DateTime<Utc>, timezone: Option<&str>) -> String {
+    resolve_timezone(timezone).format_timestamp(ts)
 }
 
 pub fn format_bytes(bytes: u64) -> String {

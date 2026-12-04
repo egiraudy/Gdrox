@@ -360,7 +360,8 @@ public struct GdroxIPCClient: Sendable {
     public func updateSettings(
         pauseOnMetered: Bool,
         maxDownloadBytesPerSec: UInt64?,
-        maxUploadBytesPerSec: UInt64?
+        maxUploadBytesPerSec: UInt64?,
+        timezone: String? = nil
     ) throws -> ProfileSettingsDTO {
         var req: [String: Any] = [
             "op": "update_settings",
@@ -368,6 +369,9 @@ public struct GdroxIPCClient: Sendable {
         ]
         req["max_download_bytes_per_sec"] = maxDownloadBytesPerSec ?? NSNull()
         req["max_upload_bytes_per_sec"] = maxUploadBytesPerSec ?? NSNull()
+        if let timezone, !timezone.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            req["timezone"] = timezone.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
         let payload = try sendRaw(requestObject: req)
         guard let dto = payload.asSettings() else {
             throw GdroxIPCError.invalidResponse("expected settings payload")

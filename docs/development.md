@@ -37,9 +37,9 @@ Opt in to bidirectional sync (uploads, moves/renames, macOS `.pages`/`.key`/`.nu
 ```zsh
 cargo run -p gdrox-cli -- mode write --profile personal
 cargo run -p gdrox-cli -- sync --profile personal
-cargo run -p gdrox-cli -- --debug sync --profile personal   # logs Drive API calls & timings in PST
+cargo run -p gdrox-cli -- --debug sync --profile personal   # logs Drive API calls & timings in configured timezone
 
-# Inspect queue, 45-day PST journal, and pause/resume
+# Inspect queue, 45-day journal, and pause/resume
 cargo run -p gdrox-cli -- queue --profile personal
 cargo run -p gdrox-cli -- log --profile personal --days 45
 cargo run -p gdrox-cli -- pause --profile personal

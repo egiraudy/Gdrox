@@ -432,7 +432,7 @@ struct DashboardView: View {
                         )
                     }
                 JournalTab(vm: vm)
-                    .tabItem { Label("Journal (45d PST)", systemImage: "list.bullet.rectangle") }
+                    .tabItem { Label("Journal (45d)", systemImage: "list.bullet.rectangle") }
                 HoldingTab(vm: vm)
                     .tabItem { Label("Holding (30d)", systemImage: "archivebox") }
                 SafetyGateTab(vm: vm)
@@ -1259,7 +1259,17 @@ struct SettingsTab: View {
     @State private var downloadKBpsText: String = "2048"
     @State private var uploadLimitEnabled: Bool = false
     @State private var uploadKBpsText: String = "1024"
+    @State private var selectedTimezone: String = TimeZone.current.identifier
     @State private var loadedFromAgent: Bool = false
+
+    private var availableTimezones: [String] {
+        var ids = Set(TimeZone.knownTimeZoneIdentifiers)
+        ids.insert("UTC")
+        if !selectedTimezone.isEmpty {
+            ids.insert(selectedTimezone)
+        }
+        return ids.sorted()
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -1285,7 +1295,7 @@ struct SettingsTab: View {
                 }
             }
 
-            GroupBox("Bandwidth & Metered Network Controls") {
+            GroupBox("Bandwidth, Metered Network & Display Timezone") {
                 VStack(alignment: .leading, spacing: 10) {
                     Toggle("Pause sync automatically on metered or Low Data Mode networks", isOn: $pauseOnMetered)
 
@@ -1307,6 +1317,23 @@ struct SettingsTab: View {
                             .disabled(!uploadLimitEnabled)
                     }
 
+                    HStack(spacing: 8) {
+                        Text("Display timezone:")
+                            .frame(width: 240, alignment: .leading)
+                        Picker("", selection: $selectedTimezone) {
+                            ForEach(availableTimezones, id: \.self) { tz in
+                                Text(tz).tag(tz)
+                            }
+                        }
+                        .labelsHidden()
+                        .frame(maxWidth: 230)
+                        Button("Use System") {
+                            selectedTimezone = TimeZone.current.identifier
+                        }
+                        .controlSize(.small)
+                        .help("Set to this Mac's current timezone (\(TimeZone.current.identifier)).")
+                    }
+
                     HStack {
                         Button("Apply Settings") {
                             let dl = downloadLimitEnabled ? UInt64(downloadKBpsText.trimmingCharacters(in: .whitespaces)) : nil
@@ -1314,7 +1341,8 @@ struct SettingsTab: View {
                             vm.saveSettings(
                                 pauseOnMetered: pauseOnMetered,
                                 maxDownloadKBps: dl,
-                                maxUploadKBps: ul
+                                maxUploadKBps: ul,
+                                timezone: selectedTimezone
                             )
                         }
                         .buttonStyle(.borderedProminent)
@@ -1383,6 +1411,11 @@ struct SettingsTab: View {
             uploadKBpsText = "\(max(1, ul / 1024))"
         } else if !loadedFromAgent {
             uploadLimitEnabled = false
+        }
+        if let tz = s.timezone, !tz.isEmpty {
+            selectedTimezone = tz
+        } else if !loadedFromAgent {
+            selectedTimezone = TimeZone.current.identifier
         }
         loadedFromAgent = true
     }

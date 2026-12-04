@@ -23,7 +23,10 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use chrono::Utc;
 use clap::{Parser, Subcommand};
-use gdrox_core::{AccountId, Host, LocalFs, ProfileConfig, ProfileId, ProfileSyncMode};
+use gdrox_core::{
+    AccountId, Host, LocalFs, ProfileConfig, ProfileId, ProfileSyncMode, detect_system_timezone,
+    resolve_timezone, validate_timezone,
+};
 use gdrox_drive::oauth::{delete_credentials, load_credentials};
 use gdrox_drive::{
     DriveClient, DriveCredentials, OAuthClientConfig, PendingOAuthLogin, ServiceAccountCredentials,
@@ -123,6 +126,9 @@ enum Commands {
         /// Optional persistent upload bandwidth cap in KiB/s (0 = unlimited)
         #[arg(long)]
         upload_limit_kbps: Option<u64>,
+        /// Optional display timezone (IANA name like America/Los_Angeles or UTC; auto-detected if omitted)
+        #[arg(long)]
+        timezone: Option<String>,
         /// Maximum number of planned actions to print
         #[arg(long, default_value_t = 40)]
         limit: usize,
@@ -448,7 +454,7 @@ async fn main() -> Result<()> {
     };
     tracing_subscriber::fmt()
         .with_env_filter(env_filter)
-        .with_timer(PstTimer)
+        .with_timer(LocalTzTimer)
         .with_writer(std::io::stderr)
         .init();
     let host = Arc::new(MacOsHost::from_env());
@@ -675,6 +681,9 @@ async fn main() -> Result<()> {
                 if let Some(cfg) = profiles.load(&profile_id)? {
                     println!("Mode:    {:?}", cfg.sync_mode);
                     println!("Paused:  {}", cfg.paused);
+                    if let Some(tz) = cfg.timezone {
+                        println!("TZ:      {}", tz);
+                    }
                     if let Some(root) = cfg.sync_root {
                         println!("Root:    {}", root.display());
                     }
@@ -988,6 +997,7 @@ async fn main() -> Result<()> {
             pause_on_metered,
             download_limit_kbps,
             upload_limit_kbps,
+            timezone,
             limit,
         } => {
             let profile_id = ProfileId::new(profile)?;
@@ -1011,6 +1021,12 @@ async fn main() -> Result<()> {
                 } else {
                     Some(ul.saturating_mul(1024))
                 };
+            }
+            if let Some(tz_raw) = timezone {
+                let canonical = validate_timezone(&tz_raw).map_err(|e| anyhow::anyhow!(e))?;
+                cfg.timezone = Some(canonical);
+            } else if cfg.timezone.is_none() {
+                cfg.timezone = Some(detect_system_timezone());
             }
             let provider = sync_ops::build_drive_provider(&http, &host, &profile_id, None)?;
             let plan = sync_ops::configure_profile(
@@ -1256,7 +1272,14 @@ async fn main() -> Result<()> {
                 .context("profile missing account_id")?;
             let db = sync_ops::open_profile_db(&profiles, &profile_id)?;
             db.prune_expired_activity(Utc::now())?;
-            sync_ops::print_activity_log(&db, acct, days, action.as_deref(), limit)?;
+            sync_ops::print_activity_log(
+                &db,
+                acct,
+                days,
+                action.as_deref(),
+                limit,
+                cfg.timezone.as_deref(),
+            )?;
         }
         Commands::Pause { profile } => {
             let profile_id = ProfileId::new(profile)?;
@@ -1491,12 +1514,15 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-struct PstTimer;
+struct LocalTzTimer;
 
-impl tracing_subscriber::fmt::time::FormatTime for PstTimer {
+impl tracing_subscriber::fmt::time::FormatTime for LocalTzTimer {
     fn format_time(&self, w: &mut tracing_subscriber::fmt::format::Writer<'_>) -> std::fmt::Result {
-        let now_pst = Utc::now().with_timezone(&sync_ops::pst_offset());
-        write!(w, "{}", now_pst.format("%Y-%m-%d %H:%M:%S%.3f PST"))
+        write!(
+            w,
+            "{}",
+            resolve_timezone(None).format_timestamp_millis(Utc::now())
+        )
     }
 }
 

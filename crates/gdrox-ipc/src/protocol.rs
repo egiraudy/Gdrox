@@ -102,6 +102,8 @@ pub enum Request {
         pause_on_metered: bool,
         max_download_bytes_per_sec: Option<u64>,
         max_upload_bytes_per_sec: Option<u64>,
+        #[serde(default)]
+        timezone: Option<String>,
     },
     SetWriteMode {
         enabled: bool,
@@ -185,6 +187,8 @@ pub struct ProfileSettingsDto {
     pub pause_on_metered: bool,
     pub max_download_bytes_per_sec: Option<u64>,
     pub max_upload_bytes_per_sec: Option<u64>,
+    #[serde(default)]
+    pub timezone: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

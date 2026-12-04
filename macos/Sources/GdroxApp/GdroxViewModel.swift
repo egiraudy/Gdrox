@@ -610,20 +610,27 @@ final class GdroxViewModel: ObservableObject {
         }
     }
 
-    func saveSettings(pauseOnMetered: Bool, maxDownloadKBps: UInt64?, maxUploadKBps: UInt64?) {
+    func saveSettings(
+        pauseOnMetered: Bool,
+        maxDownloadKBps: UInt64?,
+        maxUploadKBps: UInt64?,
+        timezone: String?
+    ) {
         let pid = selectedProfileID
         let dlBytes = maxDownloadKBps.flatMap { $0 > 0 ? $0 * 1024 : nil }
         let ulBytes = maxUploadKBps.flatMap { $0 > 0 ? $0 * 1024 : nil }
+        let trimmedTZ = timezone?.trimmingCharacters(in: .whitespacesAndNewlines)
         runAgentAction {
             let client = GdroxIPCClient(profileID: pid)
             let updated = try client.updateSettings(
                 pauseOnMetered: pauseOnMetered,
                 maxDownloadBytesPerSec: dlBytes,
-                maxUploadBytesPerSec: ulBytes
+                maxUploadBytesPerSec: ulBytes,
+                timezone: (trimmedTZ?.isEmpty == false) ? trimmedTZ : nil
             )
             await MainActor.run {
                 self.settings = updated
-                self.bannerMessage = "Updated network & bandwidth settings."
+                self.bannerMessage = "Updated settings."
                 self.refreshAll()
             }
         }

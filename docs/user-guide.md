@@ -155,9 +155,9 @@ Google Docs, Sheets, Slides, Drawings, Forms, and Shortcuts appear on your Mac a
 
 ---
 
-## 10. Activity Journal (`Journal (45d PST)` Tab)
+## 10. Activity Journal (`Journal (45d)` Tab)
 
-Every sync operation—downloads, uploads, folder selection updates, conflicts, Safety Gate holds, and restores—is recorded for **45 days** with PST timestamps.
+Every sync operation—downloads, uploads, folder selection updates, conflicts, Safety Gate holds, and restores—is recorded for **45 days** with timestamps displayed in your configured timezone (auto-detected on initial setup and adjustable anytime in **Settings**).
 
 ![Activity Journal tab](images/journal.png)
 
@@ -171,7 +171,8 @@ Use the **Window** dropdown (`24h`, `7 days`, `45 days`), **Action** filter, and
 
 - **Network & Power Status:** Displays live macOS network connectivity (`Online`, `Metered`, `Offline`) and power source (`AC Power` vs `Battery`). On battery power, Gdrox automatically slows background polling to save energy.
 - **Pause on metered / Low Data Mode networks:** Automatically pauses sync on personal hotspots or Low Data Mode connections and resumes when back on an unmetered network.
-- **Download / Upload Speed Limits:** Cap bandwidth in `KiB/s`. Click **Apply Settings** to apply changes immediately to the running agent without restarting.
+- **Download / Upload Speed Limits:** Cap bandwidth in `KiB/s`.
+- **Display Timezone:** Auto-detected from your Mac's current timezone during initial setup and configurable to any IANA timezone (or reset with **Use System**). Click **Apply Settings** to apply bandwidth, metered-pause, and timezone changes immediately to the running agent without restarting.
 - **macOS Login Item:** Toggle automatic startup of the Gdrox supervisor at macOS login.
 - **Signed Software Updates:** Click **Check for Updates** to verify signed release manifests over HTTPS.
 

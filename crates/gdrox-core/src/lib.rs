@@ -30,6 +30,7 @@ pub mod profile;
 pub mod safety;
 pub mod selective;
 pub mod stubs;
+pub mod timezone;
 pub mod traits;
 pub mod types;
 pub mod updater;
@@ -69,6 +70,7 @@ pub use stubs::{
     FOLDER_MIME_TYPE, SHORTCUT_MIME_TYPE, StubKind, StubPayload, append_google_url_hints,
     is_drive_folder,
 };
+pub use timezone::{DisplayTimeZone, detect_system_timezone, resolve_timezone, validate_timezone};
 pub use traits::{
     FsError, Host, HostConditions, HostError, LocalFs, RemoteError, RemoteProvider, SessionJournal,
     Watcher,
