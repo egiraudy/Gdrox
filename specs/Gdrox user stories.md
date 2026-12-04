@@ -8,7 +8,8 @@
   - *(Advanced / self-build optional)* Power users building from source may still supply their own OAuth Client ID via CLI flags/env vars.
 
 ### Configuration, Initial Dry-Run & Write Mode
-- As a user, I want to configure the local directory and select which directories from my Google Drive will be synced via an expandable folder treeview down to the subdirectory level (with Include, Exclude, Detach, and Inherit overrides at any depth).
+- As a user, I want to configure the local directory and select which directories from my Google Drive will be synced via an expandable folder treeview down to the subdirectory level (exposing **Include** and **Exclude** in the Dashboard UI for simplicity, with **Detach** and **Inherit** available as advanced CLI options).
+  - Folders that are synchronized—or that contain synchronized subfolders—display a clear sync indicator propagated all the way up the folder hierarchy (`Synced` / `Syncing`, `Partial` / `N synced subfolders`, `Excluded`) so I can tell at a glance what is syncing even when parent folders are collapsed.
   - The local directory can be non-empty (existing matching files are adopted; differences are surfaced without deleting anything).
   - Upon configuration save, Gdrox generates a dry-run report of the diffs and planned synchronization actions (downloads, uploads, adoptions, disambiguations, conflicts, item counts, and byte volumes).
   - No write sync events (local or remote) happen before I have reviewed and approved the initial report, and remote writes remain disabled until I explicitly enable write mode.

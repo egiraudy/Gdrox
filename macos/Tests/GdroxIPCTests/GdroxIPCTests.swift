@@ -285,3 +285,75 @@ import Testing
         )
     }
 }
+
+@Test func folderTreeSyncStatusPropagatesUpwardThroughAncestors() {
+    let deepSynced = FolderTreeNodeDTO(
+        folder_id: "deep-synced",
+        name: "Q4",
+        total_files: 3,
+        total_bytes: 300,
+        rule: "include",
+        has_explicit_rule: true,
+        children: []
+    )
+    let midExcluded = FolderTreeNodeDTO(
+        folder_id: "mid-excluded",
+        name: "2026",
+        total_files: 3,
+        total_bytes: 300,
+        rule: "exclude",
+        has_explicit_rule: false,
+        children: [deepSynced]
+    )
+    let topExcluded = FolderTreeNodeDTO(
+        folder_id: "top-excluded",
+        name: "Finance",
+        total_files: 3,
+        total_bytes: 300,
+        rule: "exclude",
+        has_explicit_rule: true,
+        children: [midExcluded]
+    )
+
+    let excludedLeaf = FolderTreeNodeDTO(
+        folder_id: "exc-leaf",
+        name: "Archive",
+        total_files: 1,
+        total_bytes: 100,
+        rule: "exclude",
+        has_explicit_rule: true,
+        children: []
+    )
+    let topIncludedWithExcludedChild = FolderTreeNodeDTO(
+        folder_id: "top-inc-partial",
+        name: "Projects",
+        total_files: 5,
+        total_bytes: 500,
+        rule: "include",
+        has_explicit_rule: true,
+        children: [excludedLeaf]
+    )
+
+    let fullyIncluded = FolderTreeNodeDTO(
+        folder_id: "full-inc",
+        name: "Docs",
+        total_files: 2,
+        total_bytes: 200,
+        rule: "include",
+        has_explicit_rule: true,
+        children: []
+    )
+
+    let map = FolderTreeNodeDTO.computeSyncStatusMap([
+        topExcluded,
+        topIncludedWithExcludedChild,
+        fullyIncluded,
+    ])
+
+    #expect(map["deep-synced"] == .synced)
+    #expect(map["mid-excluded"] == .partial(syncedSubfolders: 1))
+    #expect(map["top-excluded"] == .partial(syncedSubfolders: 1))
+    #expect(map["exc-leaf"] == .notSynced)
+    #expect(map["top-inc-partial"] == .partial(syncedSubfolders: 0))
+    #expect(map["full-inc"] == .synced)
+}

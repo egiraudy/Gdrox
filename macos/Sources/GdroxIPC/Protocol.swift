@@ -109,6 +109,24 @@ public struct FolderSizeDTO: Codable, Sendable, Identifiable, Equatable {
     public let rule: String
 }
 
+/// Effective synchronization state for a folder node, propagated up from descendants.
+public enum FolderSyncStatus: Equatable, Sendable {
+    /// This folder and all of its subfolders are included for synchronization.
+    case synced
+    /// Either this folder is excluded but contains one or more synced subfolders,
+    /// or this folder is included with one or more excluded subfolders.
+    case partial(syncedSubfolders: Int)
+    /// Neither this folder nor any of its descendants is included for synchronization.
+    case notSynced
+
+    public var hasSyncedContent: Bool {
+        switch self {
+        case .synced, .partial: return true
+        case .notSynced: return false
+        }
+    }
+}
+
 public struct FolderTreeNodeDTO: Codable, Sendable, Identifiable, Equatable {
     public var id: String { folder_id }
     public let folder_id: String
@@ -140,6 +158,58 @@ public struct FolderTreeNodeDTO: Codable, Sendable, Identifiable, Equatable {
     /// Returns `nil` for leaf folders so SwiftUI `OutlineGroup` hides disclosure triangles on leaves.
     public var optionalChildren: [FolderTreeNodeDTO]? {
         children.isEmpty ? nil : children
+    }
+
+    /// Computes this folder's synchronization state with upward propagation from all descendants.
+    public func syncStatus() -> FolderSyncStatus {
+        let stats = Self.subtreeSyncStats(self)
+        if rule == "include" {
+            if stats.excludedDescendants > 0 {
+                return .partial(syncedSubfolders: stats.includedDescendants)
+            }
+            return .synced
+        } else {
+            if stats.includedDescendants > 0 {
+                return .partial(syncedSubfolders: stats.includedDescendants)
+            }
+            return .notSynced
+        }
+    }
+
+    /// Builds a lookup map of `folder_id -> FolderSyncStatus` across an entire folder forest
+    /// (computed once from the unfiltered tree so indicators remain accurate during search).
+    public static func computeSyncStatusMap(_ roots: [FolderTreeNodeDTO]) -> [String: FolderSyncStatus] {
+        var map: [String: FolderSyncStatus] = [:]
+        func visit(_ node: FolderTreeNodeDTO) -> (includedDescendants: Int, excludedDescendants: Int) {
+            var incDesc = 0
+            var excDesc = 0
+            for child in node.children {
+                let childStats = visit(child)
+                incDesc += childStats.includedDescendants + (child.rule == "include" ? 1 : 0)
+                excDesc += childStats.excludedDescendants + (child.rule == "include" ? 0 : 1)
+            }
+            if node.rule == "include" {
+                map[node.folder_id] = excDesc > 0 ? .partial(syncedSubfolders: incDesc) : .synced
+            } else {
+                map[node.folder_id] = incDesc > 0 ? .partial(syncedSubfolders: incDesc) : .notSynced
+            }
+            return (incDesc, excDesc)
+        }
+        for root in roots {
+            _ = visit(root)
+        }
+        return map
+    }
+
+    private static func subtreeSyncStats(_ node: FolderTreeNodeDTO) -> (includedDescendants: Int, excludedDescendants: Int) {
+        var inc = 0
+        var exc = 0
+        for child in node.children {
+            let sub = subtreeSyncStats(child)
+            inc += sub.includedDescendants + (child.rule == "include" ? 1 : 0)
+            exc += sub.excludedDescendants + (child.rule == "include" ? 0 : 1)
+        }
+        return (inc, exc)
     }
 }
 

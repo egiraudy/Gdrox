@@ -545,13 +545,22 @@ struct SelectiveSyncTab: View {
                     description: Text("Run `gdrox config` to index Drive folders, then refresh.")
                 )
             } else {
+                let statusMap = FolderTreeNodeDTO.computeSyncStatusMap(vm.folderTree)
+                let isActivelySyncing = vm.status?.paused == false && (
+                    (vm.status?.queue.active_transfers ?? 0) > 0
+                        || (vm.status?.queue.queued_downloads ?? 0) > 0
+                        || (vm.status?.queue.queued_uploads ?? 0) > 0
+                )
                 List(visibleRows) { row in
                     let isSearching = !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                     let isExpanded = isSearching || expandedFolderIDs.contains(row.node.folder_id)
+                    let syncStatus = statusMap[row.node.folder_id] ?? row.node.syncStatus()
                     FolderTreeRow(
                         node: row.node,
                         depth: row.depth,
                         isExpanded: isExpanded,
+                        syncStatus: syncStatus,
+                        isActivelySyncing: isActivelySyncing,
                         onToggleExpand: { toggleExpanded(row.node.folder_id) },
                         vm: vm
                     )
@@ -618,6 +627,8 @@ struct FolderTreeRow: View {
     let node: FolderTreeNodeDTO
     let depth: Int
     let isExpanded: Bool
+    let syncStatus: FolderSyncStatus
+    let isActivelySyncing: Bool
     let onToggleExpand: () -> Void
     @ObservedObject var vm: GdroxViewModel
 
@@ -636,18 +647,24 @@ struct FolderTreeRow: View {
                 Color.clear.frame(width: 18, height: 22)
             }
 
+            Image(systemName: syncIndicatorIcon)
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(indicatorColor)
+                .frame(width: 16, alignment: .center)
+                .help(syncHelpText)
+
             Image(systemName: folderIcon)
-                .foregroundStyle(ruleColor)
+                .foregroundStyle(indicatorColor)
 
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
-                    Text(node.name).fontWeight(node.rule == "include" ? .semibold : .regular)
-                    Text(node.rule)
+                    Text(node.name).fontWeight(syncStatus.hasSyncedContent ? .semibold : .regular)
+                    Text(statusBadgeText)
                         .font(.caption2)
                         .padding(.horizontal, 6)
                         .padding(.vertical, 1)
-                        .background(ruleColor.opacity(0.15))
-                        .foregroundStyle(ruleColor)
+                        .background(indicatorColor.opacity(0.15))
+                        .foregroundStyle(indicatorColor)
                         .clipShape(Capsule())
                 }
                 Text("\(node.total_files) files • \(formatByteCount(node.total_bytes))")
@@ -669,40 +686,64 @@ struct FolderTreeRow: View {
                 }
                 .controlSize(.small)
                 .disabled(node.rule == "exclude")
-
-                Button("Detach") {
-                    vm.selectFolder(folderID: node.folder_id, mode: "detach")
-                }
-                .controlSize(.small)
-                .disabled(node.rule == "detached")
-                .help("Keep local copies on disk and stop syncing this folder in either direction")
-
-                if node.has_explicit_rule {
-                    Button("Inherit") {
-                        vm.selectFolder(folderID: node.folder_id, mode: "inherit")
-                    }
-                    .controlSize(.small)
-                    .help("Clear explicit override and inherit parent folder rule")
-                }
             }
         }
         .padding(.leading, CGFloat(depth) * 20)
         .padding(.vertical, 2)
     }
 
-    private var folderIcon: String {
-        switch node.rule {
-        case "include": return "folder.fill"
-        case "detached": return "folder.badge.questionmark"
-        default: return "folder"
+    private var syncIndicatorIcon: String {
+        switch syncStatus {
+        case .synced:
+            return isActivelySyncing ? "arrow.triangle.2.circlepath.circle.fill" : "checkmark.circle.fill"
+        case .partial:
+            return isActivelySyncing ? "arrow.triangle.2.circlepath.circle" : "minus.circle.fill"
+        case .notSynced:
+            return "circle"
         }
     }
 
-    private var ruleColor: Color {
-        switch node.rule {
-        case "include": return .green
-        case "detached": return .orange
-        default: return .secondary
+    private var folderIcon: String {
+        switch syncStatus {
+        case .synced: return "folder.fill"
+        case .partial: return "folder.fill"
+        case .notSynced: return "folder"
+        }
+    }
+
+    private var indicatorColor: Color {
+        switch syncStatus {
+        case .synced: return .green
+        case .partial: return .blue
+        case .notSynced: return .secondary
+        }
+    }
+
+    private var statusBadgeText: String {
+        switch syncStatus {
+        case .synced:
+            return isActivelySyncing ? "Syncing" : "Synced"
+        case let .partial(count):
+            if node.rule == "include" {
+                return "Partial"
+            }
+            return count == 1 ? "1 synced subfolder" : "\(count) synced subfolders"
+        case .notSynced:
+            return node.rule == "detached" ? "Detached" : "Excluded"
+        }
+    }
+
+    private var syncHelpText: String {
+        switch syncStatus {
+        case .synced:
+            return "This folder and all of its subfolders are synchronized."
+        case let .partial(count):
+            if node.rule == "include" {
+                return "This folder is synchronized, with one or more excluded subfolders."
+            }
+            return "This folder is excluded, but \(count) subfolder(s) inside it are synchronized."
+        case .notSynced:
+            return "Not synchronized."
         }
     }
 }
