@@ -431,7 +431,7 @@ Each scenario is a release blocker for the build step that introduces the behavi
 
 ### Open risks
 
-- [x] Verify live behavior: change events for descendants of moved or trashed folders, idempotent `files.generateIds` `409 Conflict`, revision list & checksums, and HTTP `206` Range downloads on `revisions.get?alt=media` (verified Dec 2, 2026 in [drive-api-verified.md](drive-api-verified.md)).
+- [x] Verify live behavior: change events for descendants of moved or trashed folders, idempotent `files.generateIds` `409 Conflict`, revision list & checksums, and HTTP `206` Range downloads on `revisions.get?alt=media` (verified Dec 2, 2026 against Drive API v3).
 - [x] Confirm the sign-in setup with a real personal account (`egiraudy@gmail.com`); Workspace admin restriction check remains applicable per Workspace tenant.
 - [ ] Portability: Windows replacement is not a single atomic swap, Linux guarantees depend on the filesystem, and interfaces designed against one platform tend to leak its assumptions. Build a small Linux implementation of the filesystem interface early, as a test of the design.
 - [ ] Out of scope for v1: LAN sync, block-level deltas (Drive re-uploads whole files), online-only placeholders, syncing file tags or OS permissions to Drive (local tags and attributes survive replacement).

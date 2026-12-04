@@ -41,4 +41,3 @@ open /Applications/Gdrox.app
 - [OAuth Client Setup](docs/oauth-setup.md) — configuring Desktop OAuth credentials for self-builds & releases
 - [Architecture Specification](specs/Gdrox%20architecture.md)
 - [User Stories](specs/Gdrox%20user%20stories.md)
-- [Phase 0 Drive API Verification](specs/drive-api-verified.md)
