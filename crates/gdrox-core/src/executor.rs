@@ -238,6 +238,8 @@ pub struct SyncController {
     queue: Mutex<QueueSnapshot>,
     pending_folders: Mutex<FolderPendingSnapshot>,
     active_folders: Mutex<HashMap<FileId, usize>>,
+    // shortcut: in-memory, so each symlink is journaled again once per agent start; persist if that's too noisy.
+    reported_symlinks: Mutex<HashSet<RelPath>>,
 }
 
 impl SyncController {
@@ -261,6 +263,14 @@ impl SyncController {
 
     pub fn is_paused(&self) -> bool {
         self.paused.load(Ordering::SeqCst)
+    }
+
+    /// True the first time a skipped symlink is seen, so it's reported once instead of every cycle.
+    fn first_symlink_report(&self, path: &RelPath) -> bool {
+        self.reported_symlinks
+            .lock()
+            .map(|mut set| set.insert(path.clone()))
+            .unwrap_or(true)
     }
 
     pub fn request_shutdown(&self) {
@@ -1157,6 +1167,8 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                 });
                 continue;
             }
+            // Skipping a symlink touches nothing, so it must not split transfer batches.
+            PlannedOp::SkipSymlink { .. } => {}
             _ => {
                 flush_adoptions(
                     &mut pending_adoptions,
@@ -1943,7 +1955,7 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                 controller.set_snapshot(queue.clone());
                 summary.conflicts_recorded += 1;
             }
-            PlannedOp::SkipSymlink { rel_path } => {
+            PlannedOp::SkipSymlink { rel_path } if controller.first_symlink_report(rel_path) => {
                 db.record_activity(
                     account_id,
                     ctx.now,
@@ -1955,6 +1967,7 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                     Some("symlinks are never followed"),
                 )?;
             }
+            PlannedOp::SkipSymlink { .. } => {}
             PlannedOp::PruneOrphanSynced { file_id } => {
                 db.delete_synced_node(account_id, file_id)?;
                 summary.completed_ops += 1;
@@ -4653,6 +4666,15 @@ fn matches_expected_base(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn symlink_is_reported_once_per_controller() {
+        let c = SyncController::new();
+        let link = RelPath::new(vec!["node_modules".into(), ".bin".into(), "esparse".into()]);
+        assert!(c.first_symlink_report(&link));
+        assert!(!c.first_symlink_report(&link));
+        assert!(c.first_symlink_report(&RelPath::new(vec!["other".into()])));
+    }
 
     #[test]
     fn pending_folders_track_and_decrement_live_ops() {

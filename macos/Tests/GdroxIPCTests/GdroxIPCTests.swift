@@ -991,3 +991,19 @@ import Testing
     #expect(legacyQueue.effectiveUploadWorkers == 6)
     #expect(legacyQueue.active_workers.isEmpty)
 }
+
+@Test func queueSnapshotDecodesQuotaStateAndDefaultsWhenMissing() throws {
+    let base = """
+      "paused": false, "queued_downloads": 0, "queued_download_bytes": 0, "queued_uploads": 0,
+      "queued_upload_bytes": 0, "queued_metadata_ops": 0, "active_transfers": 0,
+      "bytes_per_sec_down": 0, "bytes_per_sec_up": 0
+    """
+    let withQuota = try JSONDecoder().decode(
+        QueueSnapshotDTO.self,
+        from: Data("{\(base), \"quota_used_percent\": 12, \"rate_limited_secs\": 30}".utf8))
+    #expect(withQuota.quota_used_percent == 12)
+    #expect(withQuota.rate_limited_secs == 30)
+    let legacy = try JSONDecoder().decode(QueueSnapshotDTO.self, from: Data("{\(base)}".utf8))
+    #expect(legacy.quota_used_percent == 0)
+    #expect(legacy.rate_limited_secs == 0)
+}

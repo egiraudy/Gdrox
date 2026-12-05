@@ -195,6 +195,8 @@ pub struct QuotaGovernor {
     /// `(active_transfers, current_concurrency_limit)`
     concurrency_state: Arc<Mutex<(usize, usize)>>,
     concurrency_notify: Arc<Notify>,
+    /// Set while backing off after a Drive rate-limit response.
+    rate_limited_until: Mutex<Option<Instant>>,
 }
 
 impl QuotaGovernor {
@@ -212,7 +214,31 @@ impl QuotaGovernor {
             last_write_at: Mutex::new(None),
             concurrency_state: Arc::new(Mutex::new((0, initial))),
             concurrency_notify: Arc::new(Notify::new()),
+            rate_limited_until: Mutex::new(None),
         }
+    }
+
+    /// `(budget_used_percent, rate_limited_secs_remaining)` for status display.
+    /// Budget use is how much of the per-minute unit bucket is currently drawn down.
+    pub fn status(&self) -> (u8, u64) {
+        let used = {
+            let b = self.unit_bucket.lock().unwrap();
+            let elapsed = b.last_refill.elapsed().as_secs_f64();
+            let tokens = (b.tokens + elapsed * b.refill_per_sec).min(b.capacity);
+            if b.capacity > 0.0 {
+                ((1.0 - tokens / b.capacity) * 100.0)
+                    .clamp(0.0, 100.0)
+                    .round() as u8
+            } else {
+                0
+            }
+        };
+        let limited = self
+            .rate_limited_until
+            .lock()
+            .unwrap()
+            .map_or(0, |t| t.saturating_duration_since(Instant::now()).as_secs());
+        (used, limited)
     }
 
     /// Dynamically updates live download/upload bandwidth limits without restarting the agent.
@@ -388,13 +414,14 @@ impl QuotaGovernor {
                     message,
                 }) => {
                     self.on_throttled();
+                    let delay = Self::retry_backoff(attempt, retry_after_secs);
+                    *self.rate_limited_until.lock().unwrap() = Some(Instant::now() + delay);
                     if attempt + 1 >= max_attempts {
                         return Err(RemoteError::RateLimited {
                             retry_after_secs,
                             message,
                         });
                     }
-                    let delay = Self::retry_backoff(attempt, retry_after_secs);
                     tokio::time::sleep(delay).await;
                 }
                 Err(RemoteError::Transient { status, message }) => {
@@ -580,6 +607,30 @@ mod tests {
             ..Default::default()
         });
         gov.acquire_units(50, PriorityLane::MetadataWrites).await;
+    }
+
+    #[tokio::test]
+    async fn status_reports_budget_use_and_rate_limit_backoff() {
+        let gov = QuotaGovernor::new(QuotaConfig {
+            units_per_minute: 1_000,
+            ..QuotaConfig::default()
+        });
+        assert_eq!(gov.status(), (0, 0));
+        gov.acquire_units(500, PriorityLane::UserInitiated).await;
+        let (used, limited) = gov.status();
+        assert!((49..=50).contains(&used), "used={used}");
+        assert_eq!(limited, 0);
+        let res: Result<(), RemoteError> = gov
+            .run_with_retry(0, PriorityLane::UserInitiated, 1, || async {
+                Err(RemoteError::RateLimited {
+                    retry_after_secs: Some(30),
+                    message: "slow down".into(),
+                })
+            })
+            .await;
+        assert!(res.is_err());
+        let (_, limited) = gov.status();
+        assert!((29..=30).contains(&limited), "limited={limited}");
     }
 
     #[test]

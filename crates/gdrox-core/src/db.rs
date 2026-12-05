@@ -34,6 +34,10 @@ use crate::types::{
 };
 
 pub const CURRENT_SCHEMA_VERSION: i64 = 2;
+
+/// Idempotent additions applied on every open, so existing databases get them without a migration.
+const ENSURE_EXTRAS: &str = "CREATE TABLE IF NOT EXISTS op_seq (id INTEGER PRIMARY KEY AUTOINCREMENT);
+CREATE INDEX IF NOT EXISTS idx_synced_disambiguated ON synced_node(account_id) WHERE was_disambiguated != 0;";
 pub const ACTIVITY_LOG_RETENTION_DAYS: i64 = 45;
 
 #[derive(Debug, Error)]
@@ -293,18 +297,7 @@ impl StateDb {
         let current_ver: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
 
         if current_ver == CURRENT_SCHEMA_VERSION {
-            let has_op_seq: bool = conn
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'op_seq')",
-                    [],
-                    |row| row.get(0),
-                )
-                .unwrap_or(false);
-            if !has_op_seq {
-                conn.execute_batch(
-                    "CREATE TABLE IF NOT EXISTS op_seq (id INTEGER PRIMARY KEY AUTOINCREMENT);",
-                )?;
-            }
+            conn.execute_batch(ENSURE_EXTRAS)?;
             return Ok(());
         }
 
@@ -325,10 +318,7 @@ impl StateDb {
         }
         tx.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)?;
         tx.commit()?;
-        // Ensure monotonic op_seq table exists for databases created earlier during development.
-        conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS op_seq (id INTEGER PRIMARY KEY AUTOINCREMENT);",
-        )?;
+        conn.execute_batch(ENSURE_EXTRAS)?;
         Ok(())
     }
 

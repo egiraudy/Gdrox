@@ -1997,6 +1997,7 @@ async fn run_sync_cycle(
     }
 
     phase.set("Checking Google Drive changes…");
+    let poll_started = Instant::now();
     if let Err(e) = poll_changes_into_db(state, &remote, &acct, watcher).await {
         if let Some(gdrox_core::RemoteError::AuthRevoked) =
             e.downcast_ref::<gdrox_core::RemoteError>()
@@ -2017,7 +2018,9 @@ async fn run_sync_cycle(
         return Ok(SyncCycleOutcome::IdleOrComplete);
     }
 
+    let poll_ms = poll_started.elapsed().as_millis();
     phase.set("Comparing local files with Google Drive…");
+    let plan_started = Instant::now();
     // Clear `local_dirty` right BEFORE scanning local disk so any edit arriving during or after
     // the scan re-arms `local_dirty` and triggers a prompt slice yield.
     state.local_dirty.store(false, Ordering::SeqCst);
@@ -2045,13 +2048,17 @@ async fn run_sync_cycle(
         return Ok(SyncCycleOutcome::IdleOrComplete);
     }
 
+    let plan_time = plan_started.elapsed();
     if sync_plan.ops.is_empty() {
         state.controller.clear_pending_folders();
     } else {
         phase.set("Syncing changes…");
     }
 
-    const TRANSFER_SLICE_SECS: u64 = 15;
+    // Workers sit idle while we re-scan and re-plan, so keep that under ~20% of each cycle.
+    const MIN_TRANSFER_SLICE: Duration = Duration::from_secs(15);
+    let transfer_slice = MIN_TRANSFER_SLICE.max(plan_time * 5);
+    let exec_started = Instant::now();
     let rebuild_active = state.rebuild_in_progress.load(Ordering::SeqCst);
     let exec_opts = ExecOptions {
         crash_at: None,
@@ -2065,7 +2072,7 @@ async fn run_sync_cycle(
         host: Some((state.host.as_ref(), &state.profile_id)),
         max_concurrent_downloads: gdrox_core::DEFAULT_CONCURRENT_DOWNLOADS,
         max_concurrent_uploads: gdrox_core::DEFAULT_CONCURRENT_UPLOADS,
-        yield_after: Some(Duration::from_secs(TRANSFER_SLICE_SECS)),
+        yield_after: Some(transfer_slice),
         yield_signal: Some(&state.local_dirty),
     };
     let summary = match execute_plan_with_options(
@@ -2108,6 +2115,11 @@ async fn run_sync_cycle(
             conflicts = summary.conflicts_recorded,
             interrupted = summary.stopped_because_paused,
             yielded_for_refresh = summary.yielded_for_refresh,
+            local_dirty = state.local_dirty.load(Ordering::SeqCst),
+            poll_ms,
+            plan_ms = plan_time.as_millis(),
+            exec_ms = exec_started.elapsed().as_millis(),
+            slice_s = transfer_slice.as_secs(),
             "sync cycle update"
         );
     } else if summary.deferred_ops > 0 {
@@ -2272,7 +2284,11 @@ async fn build_status_dto(state: &Arc<AgentState>) -> Result<ProfileStatusDto> {
             sync_mode: cfg.sync_mode,
             paused: st.controller.is_paused(),
             last_sync_pst,
-            queue: st.controller.snapshot(),
+            queue: {
+                let mut q = st.controller.snapshot();
+                (q.quota_used_percent, q.rate_limited_secs) = st.provider.governor().status();
+                q
+            },
             open_conflicts,
             held_count,
             pending_safety_holds,

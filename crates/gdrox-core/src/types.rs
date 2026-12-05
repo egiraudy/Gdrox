@@ -435,6 +435,12 @@ pub struct QueueSnapshot {
     pub max_upload_workers: usize,
     #[serde(default)]
     pub active_workers: Vec<ActiveWorkerInfo>,
+    /// Share of the per-minute Drive API unit budget currently drawn down (0-100).
+    #[serde(default)]
+    pub quota_used_percent: u8,
+    /// Seconds left in a backoff after Drive rate-limited us (0 = not throttled).
+    #[serde(default)]
+    pub rate_limited_secs: u64,
 }
 
 /// User-facing journal record of a synchronization action (retained for 45 days).
