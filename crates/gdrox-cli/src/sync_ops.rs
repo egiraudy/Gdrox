@@ -390,7 +390,7 @@ fn compute_plan_with_local(
 
     let ctx = PlanContext {
         now: Utc::now(),
-        device_name: host_device_name(),
+        device_name: gdrox_platform_macos::device_name(),
         account_email: email,
         volume_rules: root_info.volume_rules.clone(),
         sync_mode: cfg.sync_mode,
@@ -458,7 +458,7 @@ pub async fn run_read_only_sync_once(
     };
     let ctx = PlanContext {
         now: Utc::now(),
-        device_name: host_device_name(),
+        device_name: gdrox_platform_macos::device_name(),
         account_email: email,
         volume_rules: root_info.volume_rules.clone(),
         sync_mode: cfg.sync_mode,
@@ -682,7 +682,7 @@ pub async fn handle_select_action(
             let local_rows = scan_local_with_cache(acct, &db, &fs, &info)?;
             let ctx = PlanContext {
                 now,
-                device_name: host_device_name(),
+                device_name: gdrox_platform_macos::device_name(),
                 account_email: cfg.account_email.clone().unwrap_or_default(),
                 volume_rules: info.volume_rules,
                 sync_mode: ProfileSyncMode::DryRunPendingReview,
@@ -1064,10 +1064,4 @@ pub fn format_bytes(bytes: u64) -> String {
     } else {
         format!("{bytes} B")
     }
-}
-
-fn host_device_name() -> String {
-    std::env::var("HOSTNAME")
-        .or_else(|_| std::env::var("COMPUTERNAME"))
-        .unwrap_or_else(|_| "Mac".into())
 }

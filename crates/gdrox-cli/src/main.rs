@@ -30,7 +30,7 @@ use gdrox_core::{
 use gdrox_drive::oauth::{delete_credentials, load_credentials};
 use gdrox_drive::{
     DriveClient, DriveCredentials, OAuthClientConfig, PendingOAuthLogin, ServiceAccountCredentials,
-    authenticate_service_account, run_drive_v3_spike,
+    authenticate_service_account,
 };
 use gdrox_platform_macos::{MacOsHost, MacOsLocalFs, ProfileLock, ProfileStore};
 
@@ -208,11 +208,6 @@ enum Commands {
     Update {
         #[command(subcommand)]
         action: UpdateCommands,
-    },
-    /// Phase 0 live verification spikes against Google Drive API v3
-    Spike {
-        #[command(subcommand)]
-        action: SpikeCommands,
     },
 }
 
@@ -418,19 +413,6 @@ enum DaemonCommands {
     Stop {
         #[arg(long, default_value = "default")]
         profile: String,
-    },
-}
-
-#[derive(Debug, Subcommand)]
-enum SpikeCommands {
-    /// Empirically verify Drive v3 change-feed, revision, Range, and generateIds behavior
-    DriveCheck {
-        #[arg(long, default_value = "default")]
-        profile: String,
-        #[arg(long)]
-        keep: bool,
-        #[arg(long)]
-        out: Option<PathBuf>,
     },
 }
 
@@ -1585,29 +1567,6 @@ async fn main() -> Result<()> {
                             println!("  Notes:    {}", manifest.release_notes);
                         }
                     }
-                }
-            }
-        },
-        Commands::Spike { action } => match action {
-            SpikeCommands::DriveCheck { profile, keep, out } => {
-                let profile_id = ProfileId::new(profile)?;
-                let Some(credentials) = load_credentials(host.as_ref(), &profile_id)? else {
-                    bail!(
-                        "profile '{}' is not signed in; run `gdrox auth login --profile {}` first",
-                        profile_id,
-                        profile_id
-                    );
-                };
-                let drive = DriveClient::new(http.clone(), host.clone(), profile_id, credentials);
-                println!("Running Phase 0 Drive API v3 verification spike...");
-                let report = run_drive_v3_spike(&drive, keep).await?;
-                println!("\n{}", report.markdown);
-                if let Some(out_path) = out {
-                    if let Some(parent) = out_path.parent() {
-                        std::fs::create_dir_all(parent)?;
-                    }
-                    std::fs::write(&out_path, &report.markdown)?;
-                    println!("Saved report to {}", out_path.display());
                 }
             }
         },

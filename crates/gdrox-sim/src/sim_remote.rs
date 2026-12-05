@@ -42,7 +42,6 @@ struct Inner {
     rev_seq: u64,
     next_error: Option<RemoteErrorKind>,
     next_upload_error: Option<RemoteErrorKind>,
-    incomplete_listing: bool,
     /// Optional partial download limit (bytes per download call before returning a transient error).
     max_chunk_before_disconnect: Option<usize>,
     download_calls: u64,
@@ -65,7 +64,6 @@ impl Default for Inner {
             rev_seq: 100,
             next_error: None,
             next_upload_error: None,
-            incomplete_listing: false,
             max_chunk_before_disconnect: None,
             download_calls: 0,
             write_calls: 0,
@@ -101,10 +99,6 @@ impl SimRemote {
 
     pub fn inject_next_upload_error(&self, err: RemoteErrorKind) {
         self.inner.lock().unwrap().next_upload_error = Some(err);
-    }
-
-    pub fn set_incomplete_listing(&self, incomplete: bool) {
-        self.inner.lock().unwrap().incomplete_listing = incomplete;
     }
 
     pub fn set_disconnect_after_bytes(&self, limit: Option<usize>) {
@@ -473,7 +467,7 @@ impl RemoteProvider for SimRemote {
         Ok(ItemPage {
             items,
             next_page_token: None,
-            incomplete_search: g.incomplete_listing,
+            incomplete_search: false,
         })
     }
 

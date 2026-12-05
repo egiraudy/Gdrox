@@ -1071,7 +1071,7 @@ async fn dispatch_request(
                         let local_rows = scan_local_cached(acct, &st.db, &fs, &info)?;
                         let ctx = PlanContext {
                             now,
-                            device_name: host_device_name(),
+                            device_name: gdrox_platform_macos::device_name(),
                             account_email: cfg.account_email.clone().unwrap_or_default(),
                             volume_rules: info.volume_rules,
                             sync_mode: ProfileSyncMode::DryRunPendingReview,
@@ -1907,7 +1907,7 @@ async fn run_sync_cycle(
     let resolved_root_id = state.ensure_root_folder_id_resolved().await?;
     let ctx = PlanContext {
         now: Utc::now(),
-        device_name: host_device_name(),
+        device_name: gdrox_platform_macos::device_name(),
         account_email: email,
         volume_rules: info.volume_rules.clone(),
         sync_mode: cfg.sync_mode,
@@ -2465,7 +2465,7 @@ fn compute_plan_cached(
     };
     let ctx = PlanContext {
         now: Utc::now(),
-        device_name: host_device_name(),
+        device_name: gdrox_platform_macos::device_name(),
         account_email: cfg.account_email.clone().unwrap_or_default(),
         volume_rules: info.volume_rules.clone(),
         sync_mode: cfg.sync_mode,
@@ -2537,10 +2537,6 @@ fn folder_node_to_dto(
         active_syncing: direct_active || child_active,
         children,
     }
-}
-
-fn host_device_name() -> String {
-    std::env::var("HOSTNAME").unwrap_or_else(|_| "Mac".into())
 }
 
 struct ConfiguredTzTimer;

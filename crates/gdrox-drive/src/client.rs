@@ -428,57 +428,6 @@ impl DriveClient {
         parse_json_response(resp).await
     }
 
-    /// Creates a small binary file using multipart upload (suitable for tests/spikes and small files).
-    pub async fn create_file_multipart(
-        &self,
-        reserved_id: Option<&str>,
-        parent_id: &str,
-        name: &str,
-        mime_type: &str,
-        content: &[u8],
-    ) -> Result<RawFile, RemoteError> {
-        let token = self.bearer_token().await?;
-        let mut meta = json!({
-            "name": name,
-            "parents": [parent_id],
-        });
-        if let Some(id) = reserved_id {
-            meta["id"] = json!(id);
-        }
-        let meta_json =
-            serde_json::to_string(&meta).map_err(|e| RemoteError::Transport(e.to_string()))?;
-
-        let boundary = "gdrox_multipart_boundary_7f9a";
-        let mut payload = Vec::with_capacity(meta_json.len() + content.len() + 256);
-        payload.extend_from_slice(
-            format!(
-                "--{boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n{meta_json}\r\n--{boundary}\r\nContent-Type: {mime_type}\r\n\r\n"
-            )
-            .as_bytes(),
-        );
-        payload.extend_from_slice(content);
-        payload.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
-
-        let req = self
-            .http
-            .post(format!("{DRIVE_UPLOAD_BASE}/files"))
-            .header(AUTHORIZATION, format!("Bearer {token}"))
-            .header(
-                CONTENT_TYPE,
-                format!("multipart/related; boundary={boundary}"),
-            )
-            .query(&[
-                ("uploadType", "multipart"),
-                (
-                    "fields",
-                    "id,name,mimeType,parents,size,md5Checksum,sha256Checksum,headRevisionId,version,trashed",
-                ),
-            ])
-            .body(payload);
-        let resp = self.send_logged("files.create(multipart)", req).await?;
-        parse_json_response(resp).await
-    }
-
     pub async fn update_file_media(
         &self,
         file_id: &str,
