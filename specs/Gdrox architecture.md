@@ -118,7 +118,7 @@ pub enum WatchEvent {
 }
 ```
 
-The signatures compile against stub types (Rust 1.97). `purge` needs a `PurgePermit` that only the safety gate can mint, and no method unlinks user data, so the gate stays unbypassable across platforms. `RelPath` is a sequence of names, not a string, so each platform applies its own separators and length limits. The planner and executor are tested against an in-memory `LocalFs` that can inject `Partial`, `Busy` and `Lost`.
+The signatures compile against stub types (Rust 1.100 or later). `purge` needs a `PurgePermit` that only the safety gate can mint, and no method unlinks user data, so the gate stays unbypassable across platforms. `RelPath` is a sequence of names, not a string, so each platform applies its own separators and length limits. The planner and executor are tested against an in-memory `LocalFs` that can inject `Partial`, `Busy` and `Lost`.
 
 The core is a library with no UI. Three crates sit above it: the agent (core plus the real `LocalFs`, `Watcher` and `Host` for one OS), the command-line shell (the first and reference client) and the per-OS native shells.
 
@@ -224,7 +224,7 @@ Every request passes through one component.
 - Adaptive concurrency: add slowly on success (starting at 8 live transfer slots, up to 12), halve on throttling. Execute independent file downloads and uploads concurrently via bounded workers (default 8 downloads / 6 uploads, interleaved round-robin across parent folders so workers avoid colliding on per-folder write locks), tracking each active 1-based worker slot's direction, relative path, and file size in `QueueSnapshot.active_workers` for the Dashboard's live Sync Workers panel, while keeping structural and destructive operations (`Create*Dir`, `MoveOrRename*`, `HoldLocal`, `TrashRemote`, `SafetyGate`) strictly serial in topological order.
 - Pace writes to a few per second, serialized within a folder (acquiring per-folder write locks before taking transfer slots so waiting same-folder writes never hold slots idle). This is a tunable precaution, not a limit on the current quota page.
 - Retry 429, 5xx and rate-limit 403s with `min(2^n s + jitter, 64 s)`. Read the 403 `reason`: permission, storage-full and similar errors are not retryable. Honor `Retry-After` if present.
-- Independent discovery & adaptive polling: a dedicated FSEvents watcher task runs independently of `sync_lock` and long transfers (catching `RootChanged` immediately and signaling active transfer slices via `local_dirty`). Long transfer backlogs yield cleanly every ~15 s (or immediately when new local edits settle) so Drive `changes.list` polling and incremental local scans discover new files/folders without waiting for the entire queue to drain. Poll immediately on agent startup, then about 10–30 s while active, minutes when idle, on battery or asleep; poll at once on wake or when the app is opened, reporting live cycle phases (`sync_phase`) and active transfer counts (`active_transfers`) over IPC. Add server-driven jitter so clients do not synchronize.
+- Independent discovery & adaptive polling: a dedicated FSEvents watcher task runs independently of `sync_lock` and long transfers (catching `RootChanged` immediately and signaling active transfer slices via `local_dirty`). Long transfer backlogs yield cleanly every ~15 s, stretched to at least 5× the last scan-and-plan time on large trees so idle workers stay under ~20% of a cycle (or immediately when new local edits settle) so Drive `changes.list` polling and incremental local scans discover new files/folders without waiting for the entire queue to drain. Poll immediately on agent startup, then about 10–30 s while active, minutes when idle, on battery or asleep; poll at once on wake or when the app is opened, reporting live cycle phases (`sync_phase`) and active transfer counts (`active_transfers`) over IPC. Add server-driven jitter so clients do not synchronize.
 - Push (`changes.watch`) needs a public HTTPS webhook and channel renewal. Skip it in v1; add a relay that carries only "something changed" pings if polling cost demands it.
 - Instances of one user that share a project cannot see each other's request counts. Give each profile a configurable share of the budget and let backoff absorb the rest.
 
@@ -395,7 +395,8 @@ Profiles support two selectable authentication methods stored per profile in the
 
 - Deterministic simulator with a fake Drive and fake filesystem: random concurrent edits, reordering, throttling, partial listings. Assert the three invariants and eventual convergence.
 - `kill -9` and power-loss injection between every journal state.
-- Real-filesystem suite for names, packages, editor save patterns, disk full, unmounted volumes, run on each supported platform and filesystem. The core builds and passes the simulator on all three platforms in CI from the first commit.
+- Real-filesystem suite for names, packages, editor save patterns, disk full, unmounted volumes, run on each supported platform and filesystem.
+- **Current status:** GitHub CI is disabled. The workspace is built, linted (`cargo clippy`) and tested (`cargo test --workspace`) locally on macOS before each merge. Simulator CI on Linux and Windows is deferred until those ports start (build step 6).
 
 ### Mandatory failure scenarios
 
@@ -435,7 +436,8 @@ Each scenario is a release blocker for the build step that introduces the behavi
 
 - [x] Verify live behavior: change events for descendants of moved or trashed folders, idempotent `files.generateIds` `409 Conflict`, revision list & checksums, and HTTP `206` Range downloads on `revisions.get?alt=media` (verified Dec 2, 2026 against Drive API v3).
 - [x] Confirm the sign-in setup with a real personal account (`egiraudy@gmail.com`); Workspace admin restriction check remains applicable per Workspace tenant.
-- [ ] Portability: Windows replacement is not a single atomic swap, Linux guarantees depend on the filesystem, and interfaces designed against one platform tend to leak its assumptions. Build a small Linux implementation of the filesystem interface early, as a test of the design.
+- [ ] Portability: Windows replacement is not a single atomic swap, Linux guarantees depend on the filesystem, and interfaces designed against one platform tend to leak its assumptions. Build a small Linux implementation of the filesystem interface early, as a test of the design. *(Not started; no Linux build exists yet.)*
+- [ ] Finder Sync extension: the controller and IPC endpoints exist, but the Xcode `.appex` signing target is still pending. `build-macos-app.sh` embeds the extension only when a pre-built `.appex` is passed via `GDROX_FINDERSYNC_APPEX`, so default builds have no Finder badges, Copy Link or Save Offline Copy.
 - [ ] Out of scope for v1: LAN sync, block-level deltas (Drive re-uploads whole files), online-only placeholders, syncing file tags or OS permissions to Drive (local tags and attributes survive replacement).
 
 Facts were originally checked Nov 29, 2026; implementation status and Phase 0 verification were updated Dec 3, 2026. Numbers such as thresholds, polling intervals and concurrency are proposed defaults.

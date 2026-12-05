@@ -101,6 +101,14 @@ const K_FSEVENT_FLAG_ROOT_CHANGED: u32 = 0x0000_0020;
 const K_FSEVENT_FLAG_MOUNT: u32 = 0x0000_0040;
 #[cfg(target_os = "macos")]
 const K_FSEVENT_FLAG_UNMOUNT: u32 = 0x0000_0080;
+/// Item flags that mean the item itself changed (created … xattr modified).
+const K_FSEVENT_ITEM_CHANGE_FLAGS: u32 = 0x0000_FF00;
+const K_FSEVENT_FLAG_ITEM_CLONED: u32 = 0x0040_0000;
+
+/// An APFS clone (our upload snapshots) is reported on the source file, which did not change.
+fn is_clone_only(flags: u32) -> bool {
+    flags & K_FSEVENT_FLAG_ITEM_CLONED != 0 && flags & K_FSEVENT_ITEM_CHANGE_FLAGS == 0
+}
 
 #[cfg(target_os = "macos")]
 type FSEventStreamCallback = unsafe extern "C" fn(
@@ -168,6 +176,10 @@ unsafe extern "C" fn fsevents_trampoline(
             != 0
         {
             let _ = state.tx.send(WatchEvent::Lost);
+            continue;
+        }
+
+        if is_clone_only(flags) {
             continue;
         }
 
@@ -346,6 +358,14 @@ impl Drop for MacOsWatcher {
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clone_only_events_are_ignored_but_real_changes_are_not() {
+        assert!(is_clone_only(0x0041_0000)); // file + cloned (seen live during uploads)
+        assert!(!is_clone_only(0x0041_1000)); // cloned + modified in the same batch
+        assert!(!is_clone_only(0x0041_0100)); // cloned + created
+        assert!(!is_clone_only(0x0001_1000)); // plain modify
+    }
 
     #[test]
     fn history_done_and_sentinel_event_ids_never_overwrite_saved_cursor() {

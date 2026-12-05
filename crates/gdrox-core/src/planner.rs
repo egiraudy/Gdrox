@@ -1192,6 +1192,7 @@ pub fn plan(ctx: &PlanContext, state: &TreeState) -> SyncPlan {
         max_download_workers: crate::executor::DEFAULT_CONCURRENT_DOWNLOADS,
         max_upload_workers: crate::executor::DEFAULT_CONCURRENT_UPLOADS,
         active_workers: Vec::new(),
+        ..QueueSnapshot::default()
     };
 
     SyncPlan {

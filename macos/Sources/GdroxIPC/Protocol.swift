@@ -71,6 +71,10 @@ public struct QueueSnapshotDTO: Codable, Sendable, Equatable {
     public let max_download_workers: Int
     public let max_upload_workers: Int
     public let active_workers: [ActiveWorkerDTO]
+    /// Share of the per-minute Drive API unit budget currently drawn down (0-100).
+    public let quota_used_percent: Int
+    /// Seconds left in a backoff after Drive rate-limited the agent (0 = not throttled).
+    public let rate_limited_secs: UInt64
 
     public init(
         paused: Bool,
@@ -84,7 +88,9 @@ public struct QueueSnapshotDTO: Codable, Sendable, Equatable {
         bytes_per_sec_up: UInt64,
         max_download_workers: Int = 8,
         max_upload_workers: Int = 6,
-        active_workers: [ActiveWorkerDTO] = []
+        active_workers: [ActiveWorkerDTO] = [],
+        quota_used_percent: Int = 0,
+        rate_limited_secs: UInt64 = 0
     ) {
         self.paused = paused
         self.queued_downloads = queued_downloads
@@ -98,6 +104,8 @@ public struct QueueSnapshotDTO: Codable, Sendable, Equatable {
         self.max_download_workers = max_download_workers
         self.max_upload_workers = max_upload_workers
         self.active_workers = active_workers
+        self.quota_used_percent = quota_used_percent
+        self.rate_limited_secs = rate_limited_secs
     }
 
     public init(from decoder: Decoder) throws {
@@ -114,6 +122,8 @@ public struct QueueSnapshotDTO: Codable, Sendable, Equatable {
         max_download_workers = try c.decodeIfPresent(Int.self, forKey: .max_download_workers) ?? 0
         max_upload_workers = try c.decodeIfPresent(Int.self, forKey: .max_upload_workers) ?? 0
         active_workers = try c.decodeIfPresent([ActiveWorkerDTO].self, forKey: .active_workers) ?? []
+        quota_used_percent = try c.decodeIfPresent(Int.self, forKey: .quota_used_percent) ?? 0
+        rate_limited_secs = try c.decodeIfPresent(UInt64.self, forKey: .rate_limited_secs) ?? 0
     }
 
     public var effectiveDownloadWorkers: Int {

@@ -405,7 +405,7 @@ impl MacOsLocalFs {
                 rel_path: rel_path.clone(),
                 kind,
                 fingerprint: fp,
-                item_tag: read_detached_tag(&abs_path),
+                item_tag: dir_detached_tag(kind, &abs_path),
             });
 
             if depth == Depth::Infinite && matches!(kind, EntryKind::Directory | EntryKind::Package)
@@ -465,12 +465,15 @@ impl LocalFs for MacOsLocalFs {
     fn stat(&self, path: &RelPath) -> Result<Option<Entry>, FsError> {
         let abs = self.resolve(path)?;
         match fs::symlink_metadata(&abs) {
-            Ok(meta) => Ok(Some(Entry {
-                rel_path: path.clone(),
-                kind: classify_metadata(&abs, &meta),
-                fingerprint: metadata_to_fingerprint(&meta),
-                item_tag: read_detached_tag(&abs),
-            })),
+            Ok(meta) => {
+                let kind = classify_metadata(&abs, &meta);
+                Ok(Some(Entry {
+                    rel_path: path.clone(),
+                    kind,
+                    fingerprint: metadata_to_fingerprint(&meta),
+                    item_tag: dir_detached_tag(kind, &abs),
+                }))
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(map_io_err(e)),
         }
@@ -1006,6 +1009,14 @@ fn set_xattr(path: &Path, name: &str, value: &[u8]) -> Result<(), FsError> {
     Ok(())
 }
 
+/// The detached tag is only ever written on folders, so skip the xattr syscall for files
+/// (it dominated full-tree scans on large roots).
+fn dir_detached_tag(kind: EntryKind, path: &Path) -> Option<ItemTag> {
+    matches!(kind, EntryKind::Directory | EntryKind::Package)
+        .then(|| read_detached_tag(path))
+        .flatten()
+}
+
 #[cfg(target_os = "macos")]
 fn read_detached_tag(path: &Path) -> Option<ItemTag> {
     let c_path = path_to_cstring(path).ok()?;
@@ -1205,8 +1216,9 @@ mod tests {
         );
         let (disp_len, _, _) = fs.hash_held(&displaced).unwrap();
         assert_eq!(disp_len, 8); // "v1-bytes"
+        // Replace carries xattrs over (read directly: `stat` only reads the tag on folders).
         assert_eq!(
-            fs.stat(&rel).unwrap().unwrap().item_tag.unwrap().value,
+            read_detached_tag(&tmp.path().join("report.txt")).unwrap().value,
             b"tag-v1"
         );
 

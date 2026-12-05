@@ -592,6 +592,20 @@ private struct SyncWorkersPanel: View {
     private var activeDownloads: Int { queue.active_workers.filter(\.isDownload).count }
     private var activeUploads: Int { queue.active_workers.filter(\.isUpload).count }
 
+    /// Google Drive API quota state, so idle workers can be told apart from throttling.
+    private var quotaPill: some View {
+        let limited = queue.rate_limited_secs > 0
+        let text = limited
+            ? "Rate limited · retry in \(queue.rate_limited_secs)s"
+            : "Quota \(queue.quota_used_percent)% used"
+        return Label(text, systemImage: limited ? "hourglass" : "gauge.with.dots.needle.33percent")
+            .font(.caption)
+            .foregroundStyle(limited ? Color.orange : Color.secondary)
+            .help(limited
+                ? "Google Drive asked Gdrox to slow down; transfers resume automatically."
+                : "Share of this profile's per-minute Google Drive API budget in use. Not throttled.")
+    }
+
     var body: some View {
         GroupBox {
             VStack(alignment: .leading, spacing: 10) {
@@ -599,6 +613,7 @@ private struct SyncWorkersPanel: View {
                     Label("Sync Workers", systemImage: "cpu")
                         .font(.headline)
                     Spacer()
+                    quotaPill
                     workerCountPill(
                         icon: "arrow.down.circle.fill",
                         label: "\(activeDownloads)/\(downloadCap) DL",
