@@ -1188,10 +1188,10 @@ async fn dispatch_request(
                             String::new()
                         };
                         bail!(
-                            "dirty/unsynced local files block excluding '{}' ({} item(s)): {}{more}.",
-                            folder_name,
+                            "Nothing was saved: '{folder_name}' has {} local item(s) that are not on \
+                             Google Drive (unsynced edits, editor backups or temp files), so unchecking it \
+                             would lose them: {sample}{more}. Move or delete them, or keep '{folder_name}' selected.",
                             dirty_paths.len(),
-                            sample
                         );
                     }
                 }

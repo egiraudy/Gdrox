@@ -944,6 +944,13 @@ struct SelectiveSyncTab: View {
                         Text("Saving folder selection changes…")
                             .font(.caption)
                             .foregroundStyle(.secondary)
+                    } else if let err = vm.folderSaveError {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.red)
+                        Text(err)
+                            .font(.caption)
+                            .textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
                     } else if vm.hasUnsavedFolderChanges {
                         let count = vm.unsavedChangedFolderIDs.count
                         Image(systemName: "pencil.circle.fill")
