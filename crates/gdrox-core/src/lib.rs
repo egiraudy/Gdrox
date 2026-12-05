@@ -63,7 +63,7 @@ pub use safety::{
     SafetyPreconditions, SafetyThresholds,
 };
 pub use selective::{
-    ApplySelectionBatchOutcome, DetachOutcome, FolderSelectionChange, FolderSelectionChangeMode,
+    ApplySelectionBatchOutcome, BlockedFolder, DetachOutcome, FolderSelectionChange, FolderSelectionChangeMode,
     FolderSizeSummary, FolderTreeNode, SelectiveCrashPoint, SelectiveError, UncheckOutcome,
     apply_folder_selection_batch, build_folder_tree, compute_top_level_folder_sizes, detach_folder,
     recheck_folder_preview, resolve_folder_rel_path, uncheck_folder,

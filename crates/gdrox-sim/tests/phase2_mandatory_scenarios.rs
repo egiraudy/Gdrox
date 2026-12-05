@@ -574,8 +574,8 @@ async fn scenario_apply_folder_selection_batch_preserves_kept_subfolders_and_is_
     assert!(
         matches!(
             blocked,
-            gdrox_core::ApplySelectionBatchOutcome::BlockedDirty { ref folder_name, .. }
-                if folder_name == "DirtyTop"
+            gdrox_core::ApplySelectionBatchOutcome::BlockedDirty { ref blocked }
+                if blocked.len() == 1 && blocked[0].folder_name == "DirtyTop"
         ),
         "expected BlockedDirty on DirtyTop, got {blocked:?}"
     );
@@ -626,6 +626,7 @@ async fn scenario_apply_folder_selection_batch_preserves_kept_subfolders_and_is_
             gdrox_core::ApplySelectionBatchOutcome::Applied {
                 changes_applied: 3,
                 purged_items,
+                held_items: 0,
             } if purged_items >= 3
         ),
         "expected Applied with purged Work/Archive, Work/loose.txt & Work/Active/Old, got {applied:?}"
@@ -670,4 +671,100 @@ async fn scenario_apply_folder_selection_batch_preserves_kept_subfolders_and_is_
         0,
         "selective sync must never touch Google Drive"
     );
+}
+
+#[tokio::test]
+async fn scenario_apply_folder_selection_batch_holds_temp_files_and_reports_every_blocked_folder() {
+    let acct = AccountId("acct-temp".into());
+    let db = StateDb::open_in_memory().unwrap();
+    let fs = SimFs::new(VolumeRules::macos_apfs_default());
+    let remote = SimRemote::new();
+    let ctrl = SyncController::new();
+    let now = ts(1_800_000_000);
+
+    let items = vec![
+        remote.put_folder("dir-dev", "root", "Dev", now),
+        remote.put_file("f-build", "dir-dev", "build.xml", "r1", b"xml".to_vec(), now),
+        remote.put_folder("dir-a", "root", "A", now),
+        remote.put_file("f-a", "dir-a", "a.txt", "r1", b"a-v1".to_vec(), now),
+        remote.put_folder("dir-b", "root", "B", now),
+        remote.put_file("f-b", "dir-b", "b.txt", "r1", b"b-v1".to_vec(), now),
+    ];
+    for item in items {
+        db.upsert_remote_node(&acct, &FeedId::MyDrive, &item, Some(1))
+            .unwrap();
+    }
+    let ctx = base_ctx(now, ProfileSyncMode::ReadWrite);
+    let p0 = plan(
+        &ctx,
+        &TreeState {
+            remote: db.list_remote_nodes(&acct).unwrap(),
+            local: fs.snapshot_local_rows(&acct, 1),
+            synced: db.list_synced_nodes(&acct).unwrap(),
+            selection_rules: db.list_selection_rules(&acct).unwrap(),
+        },
+    );
+    execute_plan(&ctx, &acct, &p0, &db, &fs, &remote, &ctrl, None)
+        .await
+        .unwrap();
+
+    let rel = |segs: &[&str]| RelPath::new(segs.iter().map(|s| s.to_string()).collect());
+    let backup = rel(&["Dev", "build.xml~"]);
+    fs.seed_file(backup.clone(), b"editor-backup".to_vec());
+    fs.edit_file_in_place(&rel(&["A", "a.txt"]), b"a-LOCAL-EDIT".to_vec());
+    fs.seed_file(rel(&["B", "~$report.docx"]), b"lock".to_vec());
+    let exclude = |id: &str| gdrox_core::FolderSelectionChange {
+        folder_id: FileId(id.into()),
+        mode: gdrox_core::FolderSelectionChangeMode::Exclude,
+    };
+
+    // 1. A and B block (unsynced edit, open-document lock); both are reported, nothing changes.
+    let blocked = gdrox_core::apply_folder_selection_batch(
+        &acct,
+        &FileId("root".into()),
+        &[exclude("dir-dev"), exclude("dir-a"), exclude("dir-b")],
+        now,
+        &db,
+        &fs,
+    )
+    .unwrap();
+    let gdrox_core::ApplySelectionBatchOutcome::BlockedDirty { blocked } = blocked else {
+        panic!("expected BlockedDirty, got {blocked:?}");
+    };
+    let mut names: Vec<_> = blocked.iter().map(|b| b.folder_name.as_str()).collect();
+    names.sort();
+    assert_eq!(names, ["A", "B"]);
+    assert!(db.list_selection_rules(&acct).unwrap().is_empty());
+    assert_eq!(fs.read_file(&backup), Some(b"editor-backup".to_vec()));
+
+    // 2. Dev alone: the never-uploaded backup goes to Holding, the synced file is purged.
+    let applied = gdrox_core::apply_folder_selection_batch(
+        &acct,
+        &FileId("root".into()),
+        &[exclude("dir-dev")],
+        now,
+        &db,
+        &fs,
+    )
+    .unwrap();
+    assert!(
+        matches!(
+            applied,
+            gdrox_core::ApplySelectionBatchOutcome::Applied {
+                changes_applied: 1,
+                held_items: 1,
+                purged_items,
+            } if purged_items >= 1
+        ),
+        "got {applied:?}"
+    );
+    assert_eq!(fs.read_file(&backup), None);
+    assert_eq!(fs.read_file(&rel(&["Dev", "build.xml"])), None);
+    let held = db.list_held_items(&acct).unwrap();
+    assert_eq!(held.len(), 1);
+    assert_eq!(held[0].original_rel_path, backup);
+
+    // 3. Restoring from Holding brings the backup's bytes back.
+    let restored = restore_held_item(&acct, held[0].id, now, 255, &db, &fs).unwrap();
+    assert_eq!(fs.read_file(&restored), Some(b"editor-backup".to_vec()));
 }

@@ -24,7 +24,8 @@ use std::collections::{HashMap, HashSet};
 use chrono::{DateTime, Utc};
 use thiserror::Error;
 
-use crate::db::{DbError, LocalNodeRow, SelectionMode, StateDb};
+use crate::db::{DbError, HeldItemRow, LocalNodeRow, SelectionMode, StateDb};
+use crate::executor::HOLDING_RETENTION_DAYS;
 use crate::naming::{IgnoreKind, classify_ignore};
 use crate::planner::{PlanContext, SyncPlan, TreeState, plan};
 use crate::safety::SafetyGate;
@@ -64,11 +65,17 @@ pub enum ApplySelectionBatchOutcome {
     Applied {
         changes_applied: usize,
         purged_items: u64,
+        /// Never-uploaded temp/backup files moved to Holding instead of purged.
+        held_items: u64,
     },
-    BlockedDirty {
-        folder_name: String,
-        dirty_paths: Vec<RelPath>,
-    },
+    /// Nothing was changed; every folder that blocks the batch is listed.
+    BlockedDirty { blocked: Vec<BlockedFolder> },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlockedFolder {
+    pub folder_name: String,
+    pub dirty_paths: Vec<RelPath>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -315,14 +322,18 @@ pub fn uncheck_folder(
         synced_descendant_ids.push(s.file_id.clone());
     }
 
+    let mut temp_paths = Vec::new();
     for entry in &scan.entries {
         check_entry_clean(
             entry,
             &synced_by_local,
             &mut dirty_paths,
+            &mut temp_paths,
             &mut synced_descendant_ids,
         );
     }
+    // Single-folder uncheck stays strict: temp/backup files block it too.
+    dirty_paths.extend(temp_paths);
 
     if !dirty_paths.is_empty() {
         let preview: Vec<String> = dirty_paths.iter().take(5).map(|p| p.to_string()).collect();
@@ -579,6 +590,7 @@ pub fn apply_folder_selection_batch(
         return Ok(ApplySelectionBatchOutcome::Applied {
             changes_applied: 0,
             purged_items: 0,
+            held_items: 0,
         });
     }
 
@@ -676,6 +688,8 @@ pub fn apply_folder_selection_batch(
         path: RelPath,
         synced_ids: Vec<FileId>,
         item_count: u64,
+        /// Never-uploaded temp/backup files inside `path`, moved to Holding before the purge.
+        temp_paths: Vec<RelPath>,
     }
 
     let mut purge_targets: Vec<VerifiedPurgeTarget> = Vec::new();
@@ -683,7 +697,8 @@ pub fn apply_folder_selection_batch(
 
     // Phase 1: Collect every candidate target (splitting around kept subtrees) and verify
     // dirtiness across the ENTIRE batch before mutating any DB row or touching disk.
-    for fid in &top_transitioning {
+    let mut blocked: Vec<BlockedFolder> = Vec::new();
+    'folders: for fid in &top_transitioning {
         let item = remote_by_id[fid];
         let folder_rel = resolve_folder_rel_path(&remote, &synced, root_folder_id, fid)
             .unwrap_or_else(|| RelPath::new(vec![item.name.clone()]));
@@ -702,10 +717,11 @@ pub fn apply_folder_selection_batch(
             while let Some(dir) = stack.pop() {
                 let scan = fs.scan(&dir, Depth::One)?;
                 if !scan.complete {
-                    return Ok(ApplySelectionBatchOutcome::BlockedDirty {
+                    blocked.push(BlockedFolder {
                         folder_name: item.name.clone(),
                         dirty_paths: vec![dir],
                     });
+                    continue 'folders;
                 }
                 for entry in scan.entries {
                     if entry.rel_path.segments().len() != dir.segments().len() + 1 {
@@ -732,11 +748,13 @@ pub fn apply_folder_selection_batch(
             }
         }
 
+        let mut dirty_paths = Vec::new();
         for (target_path, is_dir) in candidate_paths {
             let Some(entry) = fs.stat(&target_path)? else {
                 continue;
             };
-            let mut dirty_paths = Vec::new();
+            let dirty_before = dirty_paths.len();
+            let mut temp_paths = Vec::new();
             let mut synced_ids = Vec::new();
             let item_count: u64;
 
@@ -750,47 +768,64 @@ pub fn apply_folder_selection_batch(
                         synced_ids.push(s.file_id.clone());
                     }
                     for sub in &scan.entries {
-                        check_entry_clean(sub, &synced_by_local, &mut dirty_paths, &mut synced_ids);
+                        check_entry_clean(
+                            sub,
+                            &synced_by_local,
+                            &mut dirty_paths,
+                            &mut temp_paths,
+                            &mut synced_ids,
+                        );
                     }
                     item_count = scan.entries.len() as u64 + 1;
                 }
             } else {
-                check_entry_clean(&entry, &synced_by_local, &mut dirty_paths, &mut synced_ids);
+                check_entry_clean(
+                    &entry,
+                    &synced_by_local,
+                    &mut dirty_paths,
+                    &mut temp_paths,
+                    &mut synced_ids,
+                );
                 item_count = 1;
             }
 
-            if !dirty_paths.is_empty() {
-                let preview: Vec<String> =
-                    dirty_paths.iter().take(5).map(|p| p.to_string()).collect();
-                let detail = format!(
-                    "blocked by {} dirty/unsynced local item(s): {}",
-                    dirty_paths.len(),
-                    preview.join(", ")
-                );
-                let _ = db.record_activity(
-                    account_id,
-                    now,
-                    "selective_exclude",
-                    Some(fid),
-                    Some(&folder_rel),
-                    None,
-                    "blocked",
-                    Some(&detail),
-                );
-                return Ok(ApplySelectionBatchOutcome::BlockedDirty {
-                    folder_name: item.name.clone(),
-                    dirty_paths,
+            if dirty_paths.len() == dirty_before {
+                purge_targets.push(VerifiedPurgeTarget {
+                    owner_folder_id: fid.clone(),
+                    owner_name: item.name.clone(),
+                    path: target_path,
+                    synced_ids,
+                    item_count,
+                    temp_paths,
                 });
             }
+        }
 
-            purge_targets.push(VerifiedPurgeTarget {
-                owner_folder_id: fid.clone(),
-                owner_name: item.name.clone(),
-                path: target_path,
-                synced_ids,
-                item_count,
+        if !dirty_paths.is_empty() {
+            let preview: Vec<String> = dirty_paths.iter().take(5).map(|p| p.to_string()).collect();
+            let detail = format!(
+                "blocked by {} dirty/unsynced local item(s): {}",
+                dirty_paths.len(),
+                preview.join(", ")
+            );
+            let _ = db.record_activity(
+                account_id,
+                now,
+                "selective_exclude",
+                Some(fid),
+                Some(&folder_rel),
+                None,
+                "blocked",
+                Some(&detail),
+            );
+            blocked.push(BlockedFolder {
+                folder_name: item.name.clone(),
+                dirty_paths,
             });
         }
+    }
+    if !blocked.is_empty() {
+        return Ok(ApplySelectionBatchOutcome::BlockedDirty { blocked });
     }
 
     // Phase 2: Commit ALL SQLite selection rules FIRST (invariant: crash afterwards never emits
@@ -826,7 +861,43 @@ pub fn apply_folder_selection_batch(
 
     // Hold and purge each verified-clean excluded target via SafetyGate PurgePermit.
     let mut purged_total = 0u64;
+    let mut held_total = 0u64;
     for target in purge_targets {
+        // Temp/backup files were never uploaded: keep them restorable in Holding, never purge.
+        for temp in &target.temp_paths {
+            let Some(entry) = fs.stat(temp)? else {
+                continue;
+            };
+            let held = fs.hold(temp, OpId(db.next_op_id()? as u64))?;
+            let reason = format!("temp/backup file from unchecked folder '{}'", target.owner_name);
+            db.record_held_item(&HeldItemRow {
+                id: 0,
+                account_id: account_id.clone(),
+                file_id: None,
+                original_rel_path: temp.clone(),
+                held_path: held.path.display().to_string(),
+                reason: reason.clone(),
+                size_bytes: entry.fingerprint.size,
+                held_at: now,
+                expires_at: now + chrono::Duration::days(HOLDING_RETENTION_DAYS),
+            })?;
+            db.record_activity(
+                account_id,
+                now,
+                "selective_exclude_hold",
+                None,
+                Some(temp),
+                Some(entry.fingerprint.size),
+                "held",
+                Some(&reason),
+            )?;
+            held_total += 1;
+        }
+        let item_count = target.item_count - target.temp_paths.len() as u64;
+        // A candidate that was itself a temp file is fully handled above.
+        if fs.stat(&target.path)?.is_none() {
+            continue;
+        }
         let op_id = OpId(db.next_op_id()? as u64);
         let held = fs.hold(&target.path, op_id)?;
         db.delete_synced_nodes_batch(account_id, &target.synced_ids)?;
@@ -834,7 +905,7 @@ pub fn apply_folder_selection_batch(
             SafetyGate::mint_for_verified_uncheck(db, account_id, &target.owner_folder_id, true)?
                 .expect("excluded folder verified clean must mint PurgePermit");
         fs.purge(&held, permit)?;
-        purged_total += target.item_count;
+        purged_total += item_count;
         db.append_audit_log(
             account_id,
             now,
@@ -843,7 +914,7 @@ pub fn apply_folder_selection_batch(
             Some(&target.path),
             &format!(
                 "clean uncheck of '{}' purged {} local item(s); Drive untouched",
-                target.owner_name, target.item_count
+                target.owner_name, item_count
             ),
         )?;
     }
@@ -864,13 +935,17 @@ pub fn apply_folder_selection_batch(
     Ok(ApplySelectionBatchOutcome::Applied {
         changes_applied: changes.len(),
         purged_items: purged_total,
+        held_items: held_total,
     })
 }
 
+/// Sorts one local entry of a folder being unchecked: synced and unchanged (`synced_ids`),
+/// a never-uploaded temp/backup file that can go to Holding (`temp_paths`), or blocking (`dirty_paths`).
 fn check_entry_clean(
     entry: &crate::types::Entry,
     synced_by_local: &HashMap<crate::types::LocalFileId, &crate::db::SyncedNodeRow>,
     dirty_paths: &mut Vec<RelPath>,
+    temp_paths: &mut Vec<RelPath>,
     synced_ids: &mut Vec<FileId>,
 ) {
     let name = entry
@@ -882,7 +957,16 @@ fn check_entry_clean(
     match classify_ignore(name) {
         IgnoreKind::DisposableOsMetadata => return,
         IgnoreKind::TempOrInternal => {
-            dirty_paths.push(entry.rel_path.clone());
+            // Lock files mean an app has a document open; Gdrox internals are never moved.
+            let is_lock_or_internal = name.starts_with("~$")
+                || name.starts_with(".~lock.")
+                || name.starts_with(".#")
+                || name.starts_with(".gdrox-");
+            if is_lock_or_internal || entry.kind != EntryKind::File {
+                dirty_paths.push(entry.rel_path.clone());
+            } else {
+                temp_paths.push(entry.rel_path.clone());
+            }
             return;
         }
         IgnoreKind::NotIgnored => {}
