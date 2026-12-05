@@ -31,7 +31,9 @@ use gdrox_core::{
 };
 use gdrox_drive::oauth::load_credentials;
 use gdrox_drive::{DriveClient, DriveProvider, QuotaConfig, QuotaGovernor};
-use gdrox_platform_macos::{MacOsHost, MacOsLocalFs, ProfileStore, scan_local_cached_into_db};
+use gdrox_platform_macos::{
+    MacOsHost, MacOsLocalFs, ProfileStore, ScanMode, scan_local_cached_into_db,
+};
 use tracing::debug;
 
 pub fn open_profile_db(profiles: &ProfileStore, profile_id: &ProfileId) -> Result<StateDb> {
@@ -341,7 +343,7 @@ fn scan_local_with_cache(
     root_info: &RootInfo,
 ) -> Result<Vec<gdrox_core::db::LocalNodeRow>> {
     let started = Instant::now();
-    let out = scan_local_cached_into_db(account_id, db, fs, root_info, Utc::now())?;
+    let out = scan_local_cached_into_db(account_id, db, fs, root_info, Utc::now(), ScanMode::Full)?;
     debug!(
         entries = out.rows.len(),
         hashed = out.hashed,

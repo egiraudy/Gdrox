@@ -44,7 +44,8 @@ use gdrox_ipc::{
     SafetyHoldDto, SharedDriveDto, read_frame, verify_peer_same_uid, write_frame,
 };
 use gdrox_platform_macos::{
-    MacOsHost, MacOsLocalFs, MacOsWatcher, ProfileLock, ProfileStore, scan_local_cached_into_db,
+    DirtyScan, MacOsHost, MacOsLocalFs, MacOsWatcher, ProfileLock, ProfileStore, ScanMode,
+    scan_local_cached_into_db,
 };
 use tokio::io::BufReader;
 use tokio::net::{UnixListener, UnixStream};
@@ -90,6 +91,9 @@ struct AgentState {
     /// Set by the independent FSEvents watcher task when local disk changes settle, signaling
     /// any active transfer slice to yield cleanly at its next worker boundary for a re-scan.
     local_dirty: AtomicBool,
+    /// Disk rows from the last local scan and when the last full scan ran, so the next cycle
+    /// can rescan only the paths the watcher reported.
+    scan_baseline: std::sync::Mutex<Option<(Vec<gdrox_core::db::LocalNodeRow>, Instant)>>,
     sync_lock: Mutex<()>,
     last_sync: Mutex<Option<DateTime<Utc>>>,
     sync_phase: std::sync::Mutex<Option<String>>,
@@ -457,6 +461,7 @@ async fn main() -> Result<()> {
         echo: Arc::new(EchoTracker::default()),
         rebuild_in_progress: AtomicBool::new(rebuilt_from_corrupt),
         local_dirty: AtomicBool::new(false),
+        scan_baseline: std::sync::Mutex::new(None),
         sync_lock: Mutex::new(()),
         last_sync: Mutex::new(None),
         sync_phase: std::sync::Mutex::new(Some("Refreshing initial status…".to_string())),
@@ -859,7 +864,8 @@ async fn dispatch_request(
                 let fs = MacOsLocalFs::with_internal_dirs(root.clone())?;
                 let info = fs.probe(root)?;
                 let root_id = st.root_folder_id();
-                let p = compute_plan_cached(&cfg, acct, &st.db, &fs, &root_id, &info)?;
+                let (p, _) =
+                    compute_plan_cached(&cfg, acct, &st.db, &fs, &root_id, &info, ScanMode::Full)?;
                 let remote = st.db.list_remote_nodes(acct)?;
                 let synced = st.db.list_synced_nodes(acct)?;
                 let (pending_map, _) =
@@ -1068,7 +1074,7 @@ async fn dispatch_request(
                         }
                     }
                     "include" => {
-                        let local_rows = scan_local_cached(acct, &st.db, &fs, &info)?;
+                        let local_rows = scan_local_cached(acct, &st.db, &fs, &info, ScanMode::Full)?;
                         let ctx = PlanContext {
                             now,
                             device_name: gdrox_platform_macos::device_name(),
@@ -2024,6 +2030,20 @@ async fn run_sync_cycle(
     // Clear `local_dirty` right BEFORE scanning local disk so any edit arriving during or after
     // the scan re-arms `local_dirty` and triggers a prompt slice yield.
     state.local_dirty.store(false, Ordering::SeqCst);
+    // Rescan only what the watcher saw change, unless that might miss something.
+    const FULL_SCAN_EVERY: Duration = Duration::from_secs(10 * 60);
+    let dirty = watcher.map_or(DirtyScan::Full, |w| w.take_dirty());
+    let baseline = state
+        .scan_baseline
+        .lock()
+        .ok()
+        .and_then(|mut g| g.take())
+        .filter(|(_, full_at)| full_at.elapsed() < FULL_SCAN_EVERY);
+    let scan_input = match (dirty, baseline) {
+        (DirtyScan::Paths(paths), Some((rows, full_at))) => Some((rows, paths, full_at)),
+        _ => None,
+    };
+    let scan_paths = scan_input.as_ref().map(|(_, p, _)| p.len());
     // Run local disk scan & planning on Tokio's blocking pool so Ctrl-C and IPC stay responsive.
     let plan_cfg = cfg.clone();
     let plan_acct = acct.clone();
@@ -2033,16 +2053,32 @@ async fn run_sync_cycle(
     let plan_info = info.clone();
     let sync_plan = tokio::task::spawn_blocking(move || -> Result<_> {
         let scan_fs = MacOsLocalFs::with_internal_dirs(plan_root)?;
-        compute_plan_cached(
+        let (mode, full_at) = match &scan_input {
+            Some((rows, paths, full_at)) => (
+                ScanMode::Dirty {
+                    baseline: rows,
+                    paths,
+                },
+                *full_at,
+            ),
+            None => (ScanMode::Full, Instant::now()),
+        };
+        let (plan, rows) = compute_plan_cached(
             &plan_cfg,
             &plan_acct,
             &plan_db,
             &scan_fs,
             &plan_root_id,
             &plan_info,
-        )
+            mode,
+        )?;
+        Ok((plan, (rows, full_at)))
     })
     .await??;
+    let (sync_plan, new_baseline) = sync_plan;
+    if let Ok(mut g) = state.scan_baseline.lock() {
+        *g = Some(new_baseline);
+    }
 
     if state.controller.should_stop() {
         return Ok(SyncCycleOutcome::IdleOrComplete);
@@ -2055,9 +2091,9 @@ async fn run_sync_cycle(
         phase.set("Syncing changes…");
     }
 
-    // Workers sit idle while we re-scan and re-plan, so keep that under ~20% of each cycle.
+    // Workers sit idle while we re-scan and re-plan, so keep that under ~10% of each cycle.
     const MIN_TRANSFER_SLICE: Duration = Duration::from_secs(15);
-    let transfer_slice = MIN_TRANSFER_SLICE.max(plan_time * 5);
+    let transfer_slice = MIN_TRANSFER_SLICE.max(plan_time * 10);
     let exec_started = Instant::now();
     let rebuild_active = state.rebuild_in_progress.load(Ordering::SeqCst);
     let exec_opts = ExecOptions {
@@ -2117,6 +2153,7 @@ async fn run_sync_cycle(
             yielded_for_refresh = summary.yielded_for_refresh,
             local_dirty = state.local_dirty.load(Ordering::SeqCst),
             poll_ms,
+            scan_paths = ?scan_paths,
             plan_ms = plan_time.as_millis(),
             exec_ms = exec_started.elapsed().as_millis(),
             slice_s = transfer_slice.as_secs(),
@@ -2451,9 +2488,10 @@ fn scan_local_cached(
     db: &StateDb,
     fs: &MacOsLocalFs,
     info: &gdrox_core::RootInfo,
+    mode: ScanMode<'_>,
 ) -> Result<Vec<gdrox_core::db::LocalNodeRow>> {
     let started = Instant::now();
-    let out = scan_local_cached_into_db(acct, db, fs, info, Utc::now())?;
+    let out = scan_local_cached_into_db(acct, db, fs, info, Utc::now(), mode)?;
     debug!(
         entries = out.rows.len(),
         hashed = out.hashed,
@@ -2471,8 +2509,10 @@ fn compute_plan_cached(
     fs: &MacOsLocalFs,
     root_folder_id: &FileId,
     info: &gdrox_core::RootInfo,
-) -> Result<gdrox_core::SyncPlan> {
-    let local = scan_local_cached(acct, db, fs, info)?;
+    mode: ScanMode<'_>,
+) -> Result<(gdrox_core::SyncPlan, Vec<gdrox_core::db::LocalNodeRow>)> {
+    let local = scan_local_cached(acct, db, fs, info, mode)?;
+    let baseline = local.clone();
     let state = TreeState {
         remote: db.list_remote_nodes(acct)?,
         local,
@@ -2487,7 +2527,7 @@ fn compute_plan_cached(
         sync_mode: cfg.sync_mode,
         root_folder_id: root_folder_id.clone(),
     };
-    Ok(plan(&ctx, &state))
+    Ok((plan(&ctx, &state), baseline))
 }
 
 fn open_db(profiles: &ProfileStore, profile_id: &ProfileId) -> Result<(StateDb, bool)> {
