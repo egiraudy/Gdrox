@@ -45,6 +45,8 @@ final class GdroxViewModel: ObservableObject {
     /// Unsaved staged folder selection overrides (`folder_id -> effectiveIncluded`), applied only when the user clicks Save.
     @Published var stagedFolderSelections: [String: Bool]? = nil
     @Published var isSavingFolderSelections: Bool = false
+    /// Why the last Save was refused; kept apart from `lastError`, which live polling clears.
+    @Published var folderSaveError: String?
     @Published var activityLog: [ActivityItemDTO] = []
     @Published var heldItems: [HeldItemDTO] = []
     @Published var safetyHolds: [SafetyHoldDTO] = []
@@ -396,6 +398,7 @@ final class GdroxViewModel: ObservableObject {
         folderTree = []
         stagedFolderSelections = nil
         isSavingFolderSelections = false
+        folderSaveError = nil
         activityLog = []
         heldItems = []
         safetyHolds = []
@@ -564,6 +567,7 @@ final class GdroxViewModel: ObservableObject {
             currentEffective: current
         )
         guard updated != current else { return }
+        folderSaveError = nil
         if FolderTreeNodeDTO.changedFolderIDs(roots: folderTree, desiredIncluded: updated).isEmpty {
             stagedFolderSelections = nil
         } else {
@@ -573,6 +577,7 @@ final class GdroxViewModel: ObservableObject {
 
     func cancelFolderSelectionChanges() {
         stagedFolderSelections = nil
+        folderSaveError = nil
         bannerMessage = nil
     }
 
@@ -584,7 +589,7 @@ final class GdroxViewModel: ObservableObject {
         }
         let pid = selectedProfileID
         isSavingFolderSelections = true
-        lastError = nil
+        folderSaveError = nil
         Task.detached { [weak self, pid, changes] in
             let client = GdroxIPCClient(profileID: pid)
             do {
@@ -600,7 +605,12 @@ final class GdroxViewModel: ObservableObject {
                 await MainActor.run {
                     guard let self, self.selectedProfileID == pid else { return }
                     self.isSavingFolderSelections = false
-                    self.lastError = error.localizedDescription
+                    // The agent's refusal already reads as a sentence; drop the "Agent error:" prefix.
+                    if case let GdroxIPCError.agentError(msg) = error {
+                        self.folderSaveError = msg
+                    } else {
+                        self.folderSaveError = error.localizedDescription
+                    }
                     self.refreshAll()
                 }
             }
