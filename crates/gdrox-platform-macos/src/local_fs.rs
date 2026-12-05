@@ -23,7 +23,7 @@ use std::ffi::{CStr, CString, OsStr};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 
@@ -37,6 +37,8 @@ use gdrox_core::{
 const RENAME_SWAP: libc::c_uint = 0x0000_0002;
 #[cfg(target_os = "macos")]
 const RENAME_EXCL: libc::c_uint = 0x0000_0004;
+#[cfg(target_os = "macos")]
+const CLONE_NOFOLLOW: u32 = 0x0001;
 
 #[cfg(target_os = "macos")]
 unsafe extern "C" {
@@ -417,23 +419,38 @@ impl LocalFs for MacOsLocalFs {
             crate::bridge::DEFAULT_COORDINATION_TIMEOUT_MS,
             |coord_src| {
                 let before = fs::symlink_metadata(coord_src).map_err(map_io_err)?;
+                if !before.file_type().is_file() {
+                    return Err(FsError::Unsupported(
+                        "snapshot only supports regular files".into(),
+                    ));
+                }
                 #[cfg(target_os = "macos")]
                 {
                     let c_src = path_to_cstring(coord_src)?;
                     let c_dst = path_to_cstring(&snap_path)?;
-                    let rc = unsafe { clonefile(c_src.as_ptr(), c_dst.as_ptr(), 0) };
-                    if rc != 0 {
-                        // Fallback to regular copy if clonefile is unavailable on this entry.
-                        fs::copy(coord_src, &snap_path).map_err(map_io_err)?;
+                    let rc = unsafe { clonefile(c_src.as_ptr(), c_dst.as_ptr(), CLONE_NOFOLLOW) };
+                    if rc == 0 {
+                        let snap_meta = fs::symlink_metadata(&snap_path).map_err(map_io_err)?;
+                        if !snap_meta.file_type().is_file() {
+                            let _ = fs::remove_file(&snap_path);
+                            return Err(FsError::Unsupported(
+                                "snapshot only supports regular files".into(),
+                            ));
+                        }
+                    } else {
+                        // Fallback to regular copy without following symlinks if clonefile is unavailable.
+                        copy_regular_file_nofollow(coord_src, &snap_path)?;
                     }
                 }
                 #[cfg(not(target_os = "macos"))]
                 {
-                    fs::copy(coord_src, &snap_path).map_err(map_io_err)?;
+                    copy_regular_file_nofollow(coord_src, &snap_path)?;
                 }
 
                 let after = fs::symlink_metadata(coord_src).map_err(map_io_err)?;
-                if metadata_to_fingerprint(&before) != metadata_to_fingerprint(&after) {
+                if !after.file_type().is_file()
+                    || metadata_to_fingerprint(&before) != metadata_to_fingerprint(&after)
+                {
                     let _ = fs::remove_file(&snap_path);
                     return Err(FsError::Io("source file changed during snapshot".into()));
                 }
@@ -1071,4 +1088,78 @@ mod tests {
         assert_eq!(hashed2, 0);
         assert_eq!(cached2, 1);
     }
+
+    #[test]
+    fn snapshot_rejects_symlinks_without_following_external_target() {
+        let sync_tmp = tempfile::tempdir().unwrap();
+        let outside_tmp = tempfile::tempdir().unwrap();
+        let secret_path = outside_tmp.path().join("outside-secret.txt");
+        std::fs::write(&secret_path, b"TOP_SECRET_OUTSIDE_SYNC_ROOT").unwrap();
+
+        let fs = MacOsLocalFs::with_internal_dirs(sync_tmp.path().to_path_buf()).unwrap();
+        let link_path = sync_tmp.path().join("leak-link.txt");
+        std::os::unix::fs::symlink(&secret_path, &link_path).unwrap();
+
+        let rel = RelPath::new(vec!["leak-link.txt".into()]);
+        let err = fs
+            .snapshot(&rel, OpId(99))
+            .expect_err("snapshot must refuse symlinks and never copy their target");
+        assert!(
+            matches!(err, FsError::Unsupported(_)),
+            "expected FsError::Unsupported for symlink snapshot, got {err:?}"
+        );
+        // Ensure no snapshot file containing external bytes was left in staging.
+        assert!(
+            !sync_tmp
+                .path()
+                .join(".gdrox-internal/staging/op-99.snap")
+                .exists(),
+            "staging snapshot file must not exist after rejected symlink"
+        );
+        // Also exercise the O_NOFOLLOW fallback helper directly on a symlink.
+        let fallback_dst = sync_tmp
+            .path()
+            .join(".gdrox-internal/staging/fallback.snap");
+        let fb_err = copy_regular_file_nofollow(&link_path, &fallback_dst)
+            .expect_err("O_NOFOLLOW fallback copy must refuse symlinks");
+        assert!(
+            matches!(fb_err, FsError::Unsupported(_)),
+            "expected FsError::Unsupported from O_NOFOLLOW copy on symlink, got {fb_err:?}"
+        );
+        assert!(!fallback_dst.exists());
+    }
+}
+
+fn copy_regular_file_nofollow(src: &Path, dst: &Path) -> Result<(), FsError> {
+    let mut src_file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(src)
+        .map_err(|e| {
+            if e.raw_os_error() == Some(libc::ELOOP) {
+                FsError::Unsupported("snapshot refuses to follow symlinks".into())
+            } else {
+                map_io_err(e)
+            }
+        })?;
+    if !src_file
+        .metadata()
+        .map_err(map_io_err)?
+        .file_type()
+        .is_file()
+    {
+        return Err(FsError::Unsupported(
+            "snapshot only supports regular files".into(),
+        ));
+    }
+    let mut dst_file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dst)
+        .map_err(map_io_err)?;
+    if let Err(e) = std::io::copy(&mut src_file, &mut dst_file) {
+        let _ = fs::remove_file(dst);
+        return Err(map_io_err(e));
+    }
+    Ok(())
 }

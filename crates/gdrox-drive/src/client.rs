@@ -228,9 +228,7 @@ impl DriveClient {
         api: &'static str,
         builder: reqwest::RequestBuilder,
     ) -> Result<reqwest::Response, RemoteError> {
-        let req = builder
-            .build()
-            .map_err(|e| RemoteError::Transport(e.to_string()))?;
+        let req = builder.build().map_err(redact_reqwest_error)?;
         let method = req.method().as_str().to_string();
         let raw_url = req.url().as_str();
         let url = if raw_url.contains("upload_id=") {
@@ -257,11 +255,7 @@ impl DriveClient {
         );
 
         let started = std::time::Instant::now();
-        let resp = self
-            .http
-            .execute(req)
-            .await
-            .map_err(|e| RemoteError::Transport(e.to_string()))?;
+        let resp = self.http.execute(req).await.map_err(redact_reqwest_error)?;
         let elapsed_ms = started.elapsed().as_millis() as u64;
 
         debug!(
@@ -862,6 +856,36 @@ impl DriveClient {
     }
 }
 
+/// Strips any URL (including resumable `upload_id=` bearer tokens or query secrets)
+/// from a `reqwest::Error` before surfacing it to logs, UI, or SQLite.
+pub(crate) fn sanitize_reqwest_error_msg(err: reqwest::Error) -> String {
+    let msg = err.without_url().to_string();
+    redact_upload_id_in_text(&msg)
+}
+
+pub(crate) fn redact_reqwest_error(err: reqwest::Error) -> RemoteError {
+    RemoteError::Transport(sanitize_reqwest_error_msg(err))
+}
+
+fn redact_upload_id_in_text(text: &str) -> String {
+    if !text.contains("upload_id=") {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(idx) = rest.find("upload_id=") {
+        out.push_str(&rest[..idx]);
+        out.push_str("upload_id=<redacted>");
+        let after = &rest[idx + "upload_id=".len()..];
+        let token_len = after
+            .find(['&', ')', ' ', '"', '\''])
+            .unwrap_or(after.len());
+        rest = &after[token_len..];
+    }
+    out.push_str(rest);
+    out
+}
+
 fn map_oauth_error(err: OAuthError) -> RemoteError {
     match err {
         OAuthError::Revoked => RemoteError::AuthRevoked,
@@ -875,9 +899,7 @@ async fn parse_json_response<T: serde::de::DeserializeOwned>(
     if !resp.status().is_success() {
         return Err(parse_drive_error(resp).await);
     }
-    resp.json::<T>()
-        .await
-        .map_err(|e| RemoteError::Transport(e.to_string()))
+    resp.json::<T>().await.map_err(redact_reqwest_error)
 }
 
 async fn parse_bytes_response(resp: reqwest::Response) -> Result<(u16, Bytes), RemoteError> {
@@ -885,10 +907,7 @@ async fn parse_bytes_response(resp: reqwest::Response) -> Result<(u16, Bytes), R
     if !status.is_success() {
         return Err(parse_drive_error(resp).await);
     }
-    let bytes = resp
-        .bytes()
-        .await
-        .map_err(|e| RemoteError::Transport(e.to_string()))?;
+    let bytes = resp.bytes().await.map_err(redact_reqwest_error)?;
     Ok((status.as_u16(), bytes))
 }
 
@@ -954,5 +973,95 @@ async fn parse_drive_error(resp: reqwest::Response) -> RemoteError {
         },
         500..=599 => RemoteError::Transient { status, message },
         _ => RemoteError::Transport(format!("HTTP {status} ({reason}): {message}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::oauth::OAuthTokens;
+    use gdrox_core::{HostConditions, HostError};
+    use std::path::PathBuf;
+
+    struct DummyHost;
+    impl Host for DummyHost {
+        fn get_secret(&self, _: &ProfileId, _: &str) -> Result<Option<String>, HostError> {
+            Ok(None)
+        }
+        fn set_secret(&self, _: &ProfileId, _: &str, _: &str) -> Result<(), HostError> {
+            Ok(())
+        }
+        fn delete_secret(&self, _: &ProfileId, _: &str) -> Result<(), HostError> {
+            Ok(())
+        }
+        fn data_dir(&self) -> Result<PathBuf, HostError> {
+            Ok(PathBuf::from("/tmp"))
+        }
+        fn socket_path(&self, _: &ProfileId) -> Result<PathBuf, HostError> {
+            Ok(PathBuf::from("/tmp/gdrox.sock"))
+        }
+        fn open_google_url(&self, _: &str) -> Result<(), HostError> {
+            Ok(())
+        }
+        fn conditions(&self) -> HostConditions {
+            HostConditions {
+                network_online: true,
+                network_metered: false,
+                on_battery: false,
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn transport_errors_never_leak_resumable_upload_id() {
+        let http = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_millis(250))
+            .build()
+            .unwrap();
+        let tokens = OAuthTokens {
+            access_token: "ya29.test-access-token".into(),
+            refresh_token: "1//test-refresh-token".into(),
+            expires_at: chrono::Utc::now() + chrono::Duration::hours(1),
+            client_id: "test-client-id".into(),
+            client_secret: None,
+            scope: None,
+        };
+        let client = DriveClient::new(
+            http,
+            Arc::new(DummyHost),
+            ProfileId::new("test").unwrap(),
+            tokens,
+        );
+
+        let secret_token = "SUPER_SECRET_UPLOAD_SESSION_TOKEN_987654";
+        let session_uri = format!(
+            "http://127.0.0.1:1/upload/drive/v3/files?uploadType=resumable&upload_id={secret_token}"
+        );
+
+        let err1 = client
+            .upload_resumable_chunk(&session_uri, 0, 4, b"data".to_vec())
+            .await
+            .expect_err("connect to closed loopback port must fail");
+        let msg1 = err1.to_string();
+        assert!(
+            !msg1.contains(secret_token) && !msg1.contains("upload_id="),
+            "upload_resumable_chunk leaked upload_id in error: {msg1}"
+        );
+
+        let err2 = client
+            .query_resumable_upload_offset(&session_uri, 4)
+            .await
+            .expect_err("connect to closed loopback port must fail");
+        let msg2 = err2.to_string();
+        assert!(
+            !msg2.contains(secret_token) && !msg2.contains("upload_id="),
+            "query_resumable_upload_offset leaked upload_id in error: {msg2}"
+        );
+
+        let redacted = redact_upload_id_in_text(&format!(
+            "failed at https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&upload_id={secret_token}&foo=bar"
+        ));
+        assert!(!redacted.contains(secret_token));
+        assert!(redacted.contains("upload_id=<redacted>&foo=bar"));
     }
 }

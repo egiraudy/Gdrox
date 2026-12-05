@@ -1110,6 +1110,7 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                 file_id,
                 rel_path,
                 size,
+                is_dir: _,
                 reason,
             } => {
                 if fs.stat(rel_path)?.is_some() {

@@ -512,7 +512,7 @@ public enum StubFileOpener {
     }
 }
 
-/// Validates signed release manifests (HTTPS-only trusted hosts, strict SemVer upgrade, 64-hex SHA-256).
+/// Validates release manifests (HTTPS-only trusted hosts, no userinfo spoofing, strict SemVer upgrade, 64-hex SHA-256).
 public enum UpdateManifestValidator {
     public static let allowedHosts: Set<String> = [
         "github.com",
@@ -521,34 +521,67 @@ public enum UpdateManifestValidator {
         "releases.gdrox.app",
     ]
 
+    public static let allowedGitHubRepoPrefixes: [String] = [
+        "/egiraudy/gdrox/",
+        "/gdrox/gdrox/",
+    ]
+
     public struct SemVer: Comparable, Sendable {
         public let major: Int
         public let minor: Int
         public let patch: Int
+        public let preRelease: String?
 
         public init?(_ raw: String) {
             let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             let stripped = trimmed.hasPrefix("v") ? String(trimmed.dropFirst()) : trimmed
-            let core = stripped.split(whereSeparator: { $0 == "-" || $0 == "+" }).first ?? ""
+            let withoutBuild = stripped.split(separator: "+", maxSplits: 1, omittingEmptySubsequences: false).first ?? ""
+            let dashSplit = withoutBuild.split(separator: "-", maxSplits: 1, omittingEmptySubsequences: false)
+            let core = dashSplit[0]
+            let pre: String?
+            if dashSplit.count == 2 {
+                guard !dashSplit[1].isEmpty else { return nil }
+                pre = String(dashSplit[1])
+            } else {
+                pre = nil
+            }
             let parts = core.split(separator: ".").compactMap { Int($0) }
             guard parts.count == 3 else { return nil }
             self.major = parts[0]
             self.minor = parts[1]
             self.patch = parts[2]
+            self.preRelease = pre
         }
 
         public static func < (lhs: SemVer, rhs: SemVer) -> Bool {
-            (lhs.major, lhs.minor, lhs.patch) < (rhs.major, rhs.minor, rhs.patch)
+            if (lhs.major, lhs.minor, lhs.patch) != (rhs.major, rhs.minor, rhs.patch) {
+                return (lhs.major, lhs.minor, lhs.patch) < (rhs.major, rhs.minor, rhs.patch)
+            }
+            switch (lhs.preRelease, rhs.preRelease) {
+            case (nil, nil): return false
+            case (.some, nil): return true
+            case (nil, .some): return false
+            case let (.some(a), .some(b)): return a < b
+            }
         }
     }
 
     public static func validateDownloadURL(_ raw: String) throws -> URL {
         guard let url = URL(string: raw),
               url.scheme?.lowercased() == "https",
+              url.user == nil,
+              url.password == nil,
+              url.port == nil || url.port == 443,
               let host = url.host?.lowercased(),
               allowedHosts.contains(host)
         else {
             throw GdroxIPCError.disallowedURL(raw)
+        }
+        if host == "github.com" {
+            let pathLower = url.path.lowercased()
+            guard allowedGitHubRepoPrefixes.contains(where: { pathLower.hasPrefix($0) }) else {
+                throw GdroxIPCError.disallowedURL(raw)
+            }
         }
         return url
     }
@@ -563,6 +596,9 @@ public enum UpdateManifestValidator {
         let hex = manifest.sha256.trimmingCharacters(in: .whitespacesAndNewlines)
         guard hex.count == 64, hex.allSatisfy({ $0.isHexDigit }) else {
             throw GdroxIPCError.invalidResponse("invalid sha256 checksum in release manifest")
+        }
+        if cur.preRelease == nil && next.preRelease != nil {
+            return nil
         }
         return next > cur ? manifest : nil
     }

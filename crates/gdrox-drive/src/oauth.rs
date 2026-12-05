@@ -708,7 +708,7 @@ async fn exchange_code(
     let body: TokenResponse = resp
         .json()
         .await
-        .map_err(|e| OAuthError::Http(e.to_string()))?;
+        .map_err(|e| OAuthError::Http(crate::client::sanitize_reqwest_error_msg(e)))?;
 
     let refresh_token = body.refresh_token.ok_or_else(|| {
         OAuthError::AuthorizationDenied(
@@ -753,7 +753,7 @@ pub async fn refresh_access_token(
     let body: TokenResponse = resp
         .json()
         .await
-        .map_err(|e| OAuthError::Http(e.to_string()))?;
+        .map_err(|e| OAuthError::Http(crate::client::sanitize_reqwest_error_msg(e)))?;
 
     let updated = OAuthTokens {
         client_id: existing.client_id.clone(),
@@ -792,7 +792,7 @@ pub async fn refresh_service_account_token(
     let body: TokenResponse = resp
         .json()
         .await
-        .map_err(|e| OAuthError::Http(e.to_string()))?;
+        .map_err(|e| OAuthError::Http(crate::client::sanitize_reqwest_error_msg(e)))?;
 
     let mut updated = existing.clone();
     updated.access_token = body.access_token;
@@ -859,7 +859,7 @@ async fn post_token_form_to(
         .form(form)
         .send()
         .await
-        .map_err(|e| OAuthError::Http(e.to_string()))?;
+        .map_err(|e| OAuthError::Http(crate::client::sanitize_reqwest_error_msg(e)))?;
     debug!(
         api = "oauth.token",
         method = "POST",

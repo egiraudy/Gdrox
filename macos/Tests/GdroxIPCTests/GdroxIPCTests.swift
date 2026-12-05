@@ -508,3 +508,27 @@ import Testing
     #expect(nodes[0].children[0].pending_changes == 5)
     #expect(nodes[0].children[0].active_syncing == true)
 }
+
+@Test func updateManifestValidatorRejectsUserinfoSpoofingUntrustedReposAndPrereleases() throws {
+    #expect(throws: GdroxIPCError.self) {
+        _ = try UpdateManifestValidator.validateDownloadURL("https://github.com:443@evil.example.com/Gdrox.zip")
+    }
+    #expect(throws: GdroxIPCError.self) {
+        _ = try UpdateManifestValidator.validateDownloadURL("https://github.com/attacker/fake/releases/download/v1.0.0/Gdrox.zip")
+    }
+    let ok = try UpdateManifestValidator.validateDownloadURL("https://github.com/egiraudy/Gdrox/releases/download/v0.2.0/Gdrox.zip")
+    #expect(ok.host == "github.com")
+
+    let sha = String(repeating: "a", count: 64)
+    let finalData = Data("""
+    {"version":"0.2.0","download_url":"https://github.com/egiraudy/Gdrox/releases/download/v0.2.0/Gdrox.zip","sha256":"\(sha)"}
+    """.utf8)
+    let rcUpgrade = try UpdateManifestValidator.evaluate(currentVersion: "0.2.0-rc.1", manifestData: finalData)
+    #expect(rcUpgrade?.version == "0.2.0")
+
+    let alphaData = Data("""
+    {"version":"0.2.0-alpha.1","download_url":"https://github.com/egiraudy/Gdrox/releases/download/v0.2.0-alpha.1/Gdrox.zip","sha256":"\(sha)"}
+    """.utf8)
+    let stableToAlpha = try UpdateManifestValidator.evaluate(currentVersion: "0.1.0", manifestData: alphaData)
+    #expect(stableToAlpha == nil)
+}

@@ -883,7 +883,8 @@ impl StateDb {
             .map(|p| serde_json::to_string(p.segments()))
             .transpose()
             .map_err(|e| DbError::InvalidData(e.to_string()))?;
-        self.lock_conn().execute(
+        let conn = self.lock_conn();
+        conn.execute(
             "INSERT INTO activity_log (account_id, timestamp_unix, timestamp_iso, action, file_id, rel_path_json, bytes, outcome, detail)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
@@ -898,7 +899,7 @@ impl StateDb {
                 detail,
             ],
         )?;
-        Ok(self.lock_conn().last_insert_rowid())
+        Ok(conn.last_insert_rowid())
     }
 
     /// Queries the user-facing sync journal ordered newest-first.
@@ -972,7 +973,8 @@ impl StateDb {
         cause: &str,
     ) -> Result<i64, DbError> {
         let rel_str = rel_path.map(ToString::to_string);
-        self.lock_conn().execute(
+        let conn = self.lock_conn();
+        conn.execute(
             "INSERT INTO audit_log (account_id, timestamp_iso, operation, file_id, rel_path, cause)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![
@@ -984,7 +986,7 @@ impl StateDb {
                 cause,
             ],
         )?;
-        Ok(self.lock_conn().last_insert_rowid())
+        Ok(conn.last_insert_rowid())
     }
 
     pub fn insert_journal_op(&self, op: &OpJournalRow) -> Result<(), DbError> {
@@ -1060,7 +1062,8 @@ impl StateDb {
     pub fn record_held_item(&self, item: &HeldItemRow) -> Result<i64, DbError> {
         let rel_json = serde_json::to_string(item.original_rel_path.segments())
             .map_err(|e| DbError::InvalidData(e.to_string()))?;
-        self.lock_conn().execute(
+        let conn = self.lock_conn();
+        conn.execute(
             "INSERT INTO held_item (
                 account_id, file_id, original_rel_path_json, held_path, reason,
                 size_bytes, held_at, expires_at
@@ -1076,7 +1079,7 @@ impl StateDb {
                 item.expires_at.to_rfc3339(),
             ],
         )?;
-        Ok(self.lock_conn().last_insert_rowid())
+        Ok(conn.last_insert_rowid())
     }
 
     pub fn list_local_nodes(&self, account_id: &AccountId) -> Result<Vec<LocalNodeRow>, DbError> {
@@ -1382,9 +1385,9 @@ impl StateDb {
     /// Allocates a strictly monotonic, persistent operation ID that is never reused even
     /// after `op_journal` rows are pruned.
     pub fn next_op_id(&self) -> Result<i64, DbError> {
-        self.lock_conn()
-            .execute("INSERT INTO op_seq DEFAULT VALUES", [])?;
-        Ok(self.lock_conn().last_insert_rowid())
+        let conn = self.lock_conn();
+        conn.execute("INSERT INTO op_seq DEFAULT VALUES", [])?;
+        Ok(conn.last_insert_rowid())
     }
 
     pub fn count_synced_items(&self, account_id: &AccountId) -> Result<u64, DbError> {
@@ -1454,7 +1457,8 @@ impl StateDb {
         manifest_json: &str,
         created_at: DateTime<Utc>,
     ) -> Result<i64, DbError> {
-        self.lock_conn().execute(
+        let conn = self.lock_conn();
+        conn.execute(
             "INSERT INTO safety_hold (account_id, direction, reason, item_count, total_bytes, manifest_json, created_at, status)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending')",
             params![
@@ -1467,7 +1471,7 @@ impl StateDb {
                 created_at.to_rfc3339(),
             ],
         )?;
-        Ok(self.lock_conn().last_insert_rowid())
+        Ok(conn.last_insert_rowid())
     }
 
     pub fn list_safety_holds(
@@ -1876,5 +1880,82 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].file_id, Some(FileId("recent".into())));
         assert_eq!(entries[0].bytes, Some(256));
+    }
+
+    #[test]
+    fn concurrent_next_op_id_and_inserts_never_collide() {
+        use std::collections::HashSet;
+        use std::sync::{Arc, Barrier};
+
+        let db = Arc::new(StateDb::open_in_memory().unwrap());
+        let acct = AccountId("acct-race".into());
+        let threads = 8usize;
+        let iters = 250usize;
+        let barrier = Arc::new(Barrier::new(threads));
+
+        let mut handles = Vec::new();
+        for t in 0..threads {
+            let db = Arc::clone(&db);
+            let acct = acct.clone();
+            let barrier = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                let mut op_ids = Vec::with_capacity(iters);
+                let mut hold_ids = Vec::with_capacity(iters);
+                for i in 0..iters {
+                    let op_id = db.next_op_id().unwrap();
+                    op_ids.push(op_id);
+                    if i % 4 == 0 {
+                        let hid = db
+                            .insert_safety_hold(
+                                &acct,
+                                "remote_to_local",
+                                "test",
+                                1,
+                                10,
+                                "{}",
+                                Utc::now(),
+                            )
+                            .unwrap();
+                        hold_ids.push(hid);
+                    }
+                    let _ = db
+                        .record_activity(
+                            &acct,
+                            Utc::now(),
+                            "test_op",
+                            None,
+                            None,
+                            Some((t * iters + i) as u64),
+                            "ok",
+                            None,
+                        )
+                        .unwrap();
+                }
+                (op_ids, hold_ids)
+            }));
+        }
+
+        let mut all_op_ids = HashSet::new();
+        let mut all_hold_ids = HashSet::new();
+        let mut total_ops = 0usize;
+        let mut total_holds = 0usize;
+        for h in handles {
+            let (ops, holds) = h.join().unwrap();
+            total_ops += ops.len();
+            total_holds += holds.len();
+            all_op_ids.extend(ops);
+            all_hold_ids.extend(holds);
+        }
+        assert_eq!(
+            all_op_ids.len(),
+            total_ops,
+            "duplicate OpId returned under concurrent inserts"
+        );
+        assert_eq!(
+            all_hold_ids.len(),
+            total_holds,
+            "duplicate safety_hold rowid returned under concurrent inserts"
+        );
     }
 }
