@@ -1458,7 +1458,12 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                     }
                     Err(e) => return Err(e.into()),
                 };
-                db.upsert_remote_node(account_id, &FeedId::MyDrive, &updated, None)?;
+                let target_feed = db.resolve_remote_feed_id(
+                    account_id,
+                    Some(&resolved_new_parent),
+                    Some(file_id),
+                )?;
+                db.upsert_remote_node(account_id, &target_feed, &updated, None)?;
                 let existing_synced = db
                     .list_synced_nodes(account_id)?
                     .into_iter()
@@ -1822,15 +1827,18 @@ async fn run_journaled_trash_remote<R: RemoteProvider>(
         Err(e) => return Err(e.into()),
     };
 
+    let item_feed =
+        db.resolve_remote_feed_id(account_id, Some(file_id), meta.parent_id.as_ref())?;
+
     if meta.trashed {
-        db.upsert_remote_node(account_id, &FeedId::MyDrive, &meta, None)?;
+        db.upsert_remote_node(account_id, &item_feed, &meta, None)?;
         db.delete_synced_node(account_id, file_id)?;
         let _ = db.delete_selection_rule(account_id, file_id);
         return Ok(true);
     }
 
     if !meta.owned_by_me && !meta.can_trash {
-        db.upsert_remote_node(account_id, &FeedId::MyDrive, &meta, None)?;
+        db.upsert_remote_node(account_id, &item_feed, &meta, None)?;
         db.record_activity(
             account_id,
             ctx.now,
@@ -1862,7 +1870,7 @@ async fn run_journaled_trash_remote<R: RemoteProvider>(
             },
         };
         if rev_changed || hash_changed {
-            db.upsert_remote_node(account_id, &FeedId::MyDrive, &meta, None)?;
+            db.upsert_remote_node(account_id, &item_feed, &meta, None)?;
             db.record_activity(
                 account_id,
                 ctx.now,
@@ -1880,31 +1888,26 @@ async fn run_journaled_trash_remote<R: RemoteProvider>(
     if is_dir {
         // Pull latest Drive changes immediately before trashing a folder so newly added remote
         // files inside it are never swept up.
-        if let Some((mut tok, watcher_tok)) = db.load_cursor(account_id, &FeedId::MyDrive)? {
+        if let Some((mut tok, watcher_tok)) = db.load_cursor(account_id, &item_feed)? {
             loop {
-                match remote.changes(&FeedId::MyDrive, &tok).await {
+                match remote.changes(&item_feed, &tok).await {
                     Ok(page) => {
                         for ch in page.changes {
                             if let Some(mut item) = ch.item {
                                 if ch.removed {
                                     item.trashed = true;
                                 }
-                                db.upsert_remote_node(account_id, &FeedId::MyDrive, &item, None)?;
+                                db.upsert_remote_node(account_id, &item_feed, &item, None)?;
                             }
                         }
                         if let Some(next) = page.next_page_token {
-                            db.save_cursor(
-                                account_id,
-                                &FeedId::MyDrive,
-                                &next,
-                                watcher_tok.as_deref(),
-                            )?;
+                            db.save_cursor(account_id, &item_feed, &next, watcher_tok.as_deref())?;
                             tok = next;
                         } else {
                             if let Some(new_start) = page.new_start_page_token {
                                 db.save_cursor(
                                     account_id,
-                                    &FeedId::MyDrive,
+                                    &item_feed,
                                     &new_start,
                                     watcher_tok.as_deref(),
                                 )?;
@@ -1963,7 +1966,7 @@ async fn run_journaled_trash_remote<R: RemoteProvider>(
     remote.set_trashed(file_id, true).await?;
 
     meta.trashed = true;
-    db.upsert_remote_node(account_id, &FeedId::MyDrive, &meta, None)?;
+    db.upsert_remote_node(account_id, &item_feed, &meta, None)?;
     db.delete_synced_node(account_id, file_id)?;
     let _ = db.delete_selection_rule(account_id, file_id);
     db.append_audit_log(
@@ -2049,7 +2052,8 @@ async fn run_journaled_create_dir<R: RemoteProvider>(
         return Err(ExecError::InjectedCrash(CrashPoint::AfterUploadReplyLost));
     }
 
-    db.upsert_remote_node(account_id, &FeedId::MyDrive, &created, None)?;
+    let feed_id = db.resolve_remote_feed_id(account_id, Some(&created.id), Some(&parent_id))?;
+    db.upsert_remote_node(account_id, &feed_id, &created, None)?;
     db.upsert_synced_node(&SyncedNodeRow {
         account_id: account_id.clone(),
         file_id: created.id.clone(),
@@ -2230,8 +2234,8 @@ async fn run_journaled_upload_new<R: RemoteProvider>(
             existing
         }
         Err(e) => {
-            if matches!(e, RemoteError::Interrupted) && host_journal.is_some() {
-                // Keep snapshot + Keychain resumable upload session URI for clean resume!
+            if is_retryable_remote_err(&e) && host_journal.is_some() {
+                // Keep snapshot + Keychain resumable upload session URI + journal row for clean resume!
                 return Err(e.into());
             }
             if let Some(hj) = &host_journal {
@@ -2256,7 +2260,8 @@ async fn run_journaled_upload_new<R: RemoteProvider>(
 
     // 3. Commit synced_node using the SNAPSHOT's fingerprint & hash so if the local file
     //    was edited mid-upload, the next sync pass automatically detects and uploads v2!
-    db.upsert_remote_node(account_id, &FeedId::MyDrive, &uploaded, None)?;
+    let feed_id = db.resolve_remote_feed_id(account_id, Some(&uploaded.id), Some(&parent_id))?;
+    db.upsert_remote_node(account_id, &feed_id, &uploaded, None)?;
     db.upsert_synced_node(&SyncedNodeRow {
         account_id: account_id.clone(),
         file_id: uploaded.id.clone(),
@@ -2415,7 +2420,12 @@ async fn run_journaled_upload_update<R: RemoteProvider>(
         )
         .await?;
         let uploaded_id = uploaded.as_ref().map(|u| &u.id);
-        db.upsert_remote_node(account_id, &FeedId::MyDrive, &remote_meta, None)?;
+        let feed_id = db.resolve_remote_feed_id(
+            account_id,
+            Some(&remote_meta.id),
+            remote_meta.parent_id.as_ref().or(parent_file_id),
+        )?;
+        db.upsert_remote_node(account_id, &feed_id, &remote_meta, None)?;
         db.record_conflict_full(
             account_id,
             file_id,
@@ -2492,8 +2502,8 @@ async fn run_journaled_upload_update<R: RemoteProvider>(
     let uploaded = match remote.upload(&req, fs, None, session_journal).await {
         Ok(item) => item,
         Err(e) => {
-            if matches!(e, RemoteError::Interrupted) && host_journal.is_some() {
-                // Keep snapshot + Keychain resumable upload session URI for clean resume!
+            if is_retryable_remote_err(&e) && host_journal.is_some() {
+                // Keep snapshot + Keychain resumable upload session URI + journal row for clean resume!
                 return Err(e.into());
             }
             if let Some(hj) = &host_journal {
@@ -2569,7 +2579,12 @@ async fn run_journaled_upload_update<R: RemoteProvider>(
     }
 
     // 5. Commit synced_node with SNAPSHOT fingerprint/hash so mid-upload local edits queue v2 next!
-    db.upsert_remote_node(account_id, &FeedId::MyDrive, &uploaded, None)?;
+    let feed_id = db.resolve_remote_feed_id(
+        account_id,
+        Some(&uploaded.id),
+        parent_file_id.or(uploaded.parent_id.as_ref()),
+    )?;
+    db.upsert_remote_node(account_id, &feed_id, &uploaded, None)?;
     db.upsert_synced_node(&SyncedNodeRow {
         account_id: account_id.clone(),
         file_id: uploaded.id.clone(),
@@ -2704,56 +2719,18 @@ async fn run_journaled_download<R: RemoteProvider>(
                     }
 
                     // 5. Inspect displaced version for concurrent-app-save race!
-                    let (disp_size, disp_sha256, disp_md5) = fs.hash_held(&displaced)?;
-                    let expected_matches = matches_expected_base(
-                        &disp_sha256,
-                        &disp_md5,
-                        pre.base_sha256.as_deref(),
-                        pre.base_md5.as_deref(),
-                    );
-                    if !expected_matches {
-                        let conflict_path = conflicted_copy_path(
-                            &pre.rel_path,
-                            &ctx.device_name,
-                            ctx.now,
-                            ctx.volume_rules.max_name_bytes,
-                        );
-                        fs.restore(&displaced, &conflict_path)?;
-                        let conflict_entry = fs.stat(&conflict_path)?;
-                        db.record_conflict(
-                            account_id,
-                            &pre.file_id,
-                            conflict_entry
-                                .as_ref()
-                                .map(|e| &e.fingerprint.local_file_id),
-                            "swap_race_conflict",
-                            None,
-                            Some(&pre.revision_id),
-                            ctx.now,
-                        )?;
-                        db.record_activity(
-                            account_id,
-                            ctx.now,
-                            "conflict_preserved",
-                            Some(&pre.file_id),
-                            Some(&conflict_path),
-                            Some(disp_size),
-                            "conflict",
-                            Some("app saved during download swap"),
-                        )?;
+                    if handle_displaced_after_swap(
+                        ctx,
+                        account_id,
+                        &pre,
+                        &displaced,
+                        "swap_race_conflict",
+                        "replaced_version",
+                        "app saved during download swap",
+                        db,
+                        fs,
+                    )? {
                         summary.conflicts_recorded += 1;
-                    } else {
-                        db.record_held_item(&HeldItemRow {
-                            id: 0,
-                            account_id: account_id.clone(),
-                            file_id: Some(pre.file_id.clone()),
-                            original_rel_path: pre.rel_path.clone(),
-                            held_path: displaced.path.display().to_string(),
-                            reason: "replaced_version".into(),
-                            size_bytes: disp_size,
-                            held_at: ctx.now,
-                            expires_at: ctx.now + Duration::days(HOLDING_RETENTION_DAYS),
-                        })?;
                     }
                     new
                 }
@@ -2829,6 +2806,86 @@ async fn run_journaled_download<R: RemoteProvider>(
     Ok(summary)
 }
 
+fn is_retryable_remote_err(err: &RemoteError) -> bool {
+    matches!(
+        err,
+        RemoteError::Interrupted
+            | RemoteError::Transport(_)
+            | RemoteError::Transient { .. }
+            | RemoteError::RateLimited { .. }
+    )
+}
+
+/// Inspects a displaced file moved to Holding during an atomic swap: if its hash differs from
+/// `pre.base_sha256` / `pre.base_md5` (an app saved locally during the swap), restores it as a
+/// conflicted copy and returns `Ok(true)`; otherwise records it in the 30-day Holding area and
+/// returns `Ok(false)`.
+#[allow(clippy::too_many_arguments)]
+fn handle_displaced_after_swap(
+    ctx: &PlanContext,
+    account_id: &AccountId,
+    pre: &DownloadPreconditions,
+    displaced: &crate::types::Held,
+    conflict_kind: &str,
+    held_reason: &str,
+    activity_detail: &str,
+    db: &StateDb,
+    fs: &dyn LocalFs,
+) -> Result<bool, ExecError> {
+    let (disp_size, disp_sha256, disp_md5) = fs.hash_held(displaced)?;
+    let expected_matches = matches_expected_base(
+        &disp_sha256,
+        &disp_md5,
+        pre.base_sha256.as_deref(),
+        pre.base_md5.as_deref(),
+    );
+    if !expected_matches {
+        let conflict_path = conflicted_copy_path(
+            &pre.rel_path,
+            &ctx.device_name,
+            ctx.now,
+            ctx.volume_rules.max_name_bytes,
+        );
+        fs.restore(displaced, &conflict_path)?;
+        let conflict_entry = fs.stat(&conflict_path)?;
+        db.record_conflict(
+            account_id,
+            &pre.file_id,
+            conflict_entry
+                .as_ref()
+                .map(|e| &e.fingerprint.local_file_id),
+            conflict_kind,
+            None,
+            Some(&pre.revision_id),
+            ctx.now,
+        )?;
+        db.record_activity(
+            account_id,
+            ctx.now,
+            "conflict_preserved",
+            Some(&pre.file_id),
+            Some(&conflict_path),
+            Some(disp_size),
+            "conflict",
+            Some(activity_detail),
+        )?;
+        Ok(true)
+    } else {
+        db.record_held_item(&HeldItemRow {
+            id: 0,
+            account_id: account_id.clone(),
+            file_id: Some(pre.file_id.clone()),
+            original_rel_path: pre.rel_path.clone(),
+            held_path: displaced.path.display().to_string(),
+            reason: held_reason.into(),
+            size_bytes: disp_size,
+            held_at: ctx.now,
+            expires_at: ctx.now + Duration::days(HOLDING_RETENTION_DAYS),
+        })?;
+        Ok(false)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn commit_download_synced(
     ctx: &PlanContext,
@@ -2851,8 +2908,8 @@ fn commit_download_synced(
         name_key: pre.name_key.clone(),
         is_stub: false,
         was_disambiguated: pre.was_disambiguated,
-        content_sha256: Some(sha256),
-        content_md5: Some(md5),
+        content_sha256: (!sha256.is_empty()).then_some(sha256),
+        content_md5: (!md5.is_empty()).then_some(md5),
         revision_id: Some(pre.revision_id.clone()),
         size,
         mtime_nanos: fp.mtime_nanos,
@@ -2921,7 +2978,12 @@ pub async fn recover_on_launch_with_host<R: RemoteProvider>(
             {
                 match remote.metadata(&pre.file_id).await {
                     Ok(item) if item.trashed => {
-                        db.upsert_remote_node(account_id, &FeedId::MyDrive, &item, None)?;
+                        let feed = db.resolve_remote_feed_id(
+                            account_id,
+                            Some(&item.id),
+                            item.parent_id.as_ref(),
+                        )?;
+                        db.upsert_remote_node(account_id, &feed, &item, None)?;
                         db.delete_synced_node(account_id, &pre.file_id)?;
                         let _ = db.delete_selection_rule(account_id, &pre.file_id);
                     }
@@ -2945,7 +3007,12 @@ pub async fn recover_on_launch_with_host<R: RemoteProvider>(
             {
                 match remote.metadata(&pre.reserved_file_id).await {
                     Ok(item) if !item.trashed => {
-                        db.upsert_remote_node(account_id, &FeedId::MyDrive, &item, None)?;
+                        let feed = db.resolve_remote_feed_id(
+                            account_id,
+                            Some(&item.id),
+                            Some(&pre.parent_file_id),
+                        )?;
+                        db.upsert_remote_node(account_id, &feed, &item, None)?;
                         let slot_occupied = db.list_synced_nodes(account_id)?.iter().any(|s| {
                             s.file_id != item.id
                                 && s.agreed_parent_file_id.as_ref() == Some(&pre.parent_file_id)
@@ -3001,7 +3068,12 @@ pub async fn recover_on_launch_with_host<R: RemoteProvider>(
                             ) =>
                     {
                         // Upload succeeded remotely before reply was lost -> commit with ZERO duplicate!
-                        db.upsert_remote_node(account_id, &FeedId::MyDrive, &item, None)?;
+                        let feed = db.resolve_remote_feed_id(
+                            account_id,
+                            Some(&item.id),
+                            Some(&pre.parent_file_id),
+                        )?;
+                        db.upsert_remote_node(account_id, &feed, &item, None)?;
                         ensure_included_if_parent_excluded(
                             db,
                             account_id,
@@ -3039,6 +3111,10 @@ pub async fn recover_on_launch_with_host<R: RemoteProvider>(
                     Err(RemoteError::Interrupted) => {
                         return Err(ExecError::Remote(RemoteError::Interrupted));
                     }
+                    Err(e) if is_retryable_remote_err(&e) => {
+                        // Offline or transient blip on launch: keep session URI, snapshot, and journal row!
+                        continue;
+                    }
                     _ => {
                         // Not yet committed on Drive: if we have a persisted resumable session URI
                         // in the OS secret store and the snapshot is still present, resume it!
@@ -3071,44 +3147,59 @@ pub async fn recover_on_launch_with_host<R: RemoteProvider>(
                                 session_uri: uri,
                                 uploaded_bytes: 0,
                             };
-                            if let Ok(item) = remote
+                            match remote
                                 .upload(&req, fs, Some(&resume), &NoopSessionJournal)
                                 .await
                             {
-                                db.upsert_remote_node(account_id, &FeedId::MyDrive, &item, None)?;
-                                db.upsert_synced_node(&SyncedNodeRow {
-                                    account_id: account_id.clone(),
-                                    file_id: item.id.clone(),
-                                    local_file_id: pre.local_file_id,
-                                    agreed_parent_file_id: Some(pre.parent_file_id.clone()),
-                                    agreed_drive_name: item.name,
-                                    agreed_local_name: pre.local_name,
-                                    name_key: pre.name_key,
-                                    is_stub: false,
-                                    was_disambiguated: false,
-                                    content_sha256: Some(pre.snapshot_sha256),
-                                    content_md5: Some(pre.snapshot_md5),
-                                    revision_id: item.head_revision_id,
-                                    size: pre.snapshot_size,
-                                    mtime_nanos: pre.snapshot_mtime_nanos,
-                                })?;
-                                ensure_included_if_parent_excluded(
-                                    db,
-                                    account_id,
-                                    &ctx.root_folder_id,
-                                    &pre.parent_file_id,
-                                    &item.id,
-                                )?;
-                                db.record_activity(
-                                    account_id,
-                                    ctx.now,
-                                    "upload_new_resumed",
-                                    Some(&item.id),
-                                    Some(&pre.rel_path),
-                                    Some(pre.snapshot_size),
-                                    "ok",
-                                    Some("resumed upload from persisted session URI"),
-                                )?;
+                                Ok(item) => {
+                                    let feed = db.resolve_remote_feed_id(
+                                        account_id,
+                                        Some(&item.id),
+                                        Some(&pre.parent_file_id),
+                                    )?;
+                                    db.upsert_remote_node(account_id, &feed, &item, None)?;
+                                    db.upsert_synced_node(&SyncedNodeRow {
+                                        account_id: account_id.clone(),
+                                        file_id: item.id.clone(),
+                                        local_file_id: pre.local_file_id,
+                                        agreed_parent_file_id: Some(pre.parent_file_id.clone()),
+                                        agreed_drive_name: item.name,
+                                        agreed_local_name: pre.local_name,
+                                        name_key: pre.name_key,
+                                        is_stub: false,
+                                        was_disambiguated: false,
+                                        content_sha256: Some(pre.snapshot_sha256),
+                                        content_md5: Some(pre.snapshot_md5),
+                                        revision_id: item.head_revision_id,
+                                        size: pre.snapshot_size,
+                                        mtime_nanos: pre.snapshot_mtime_nanos,
+                                    })?;
+                                    ensure_included_if_parent_excluded(
+                                        db,
+                                        account_id,
+                                        &ctx.root_folder_id,
+                                        &pre.parent_file_id,
+                                        &item.id,
+                                    )?;
+                                    db.record_activity(
+                                        account_id,
+                                        ctx.now,
+                                        "upload_new_resumed",
+                                        Some(&item.id),
+                                        Some(&pre.rel_path),
+                                        Some(pre.snapshot_size),
+                                        "ok",
+                                        Some("resumed upload from persisted session URI"),
+                                    )?;
+                                }
+                                Err(RemoteError::Interrupted) => {
+                                    return Err(ExecError::Remote(RemoteError::Interrupted));
+                                }
+                                Err(e) if is_retryable_remote_err(&e) => {
+                                    // Still offline / transient error: preserve session URI, snapshot, and journal row!
+                                    continue;
+                                }
+                                Err(_) => {}
                             }
                         }
                     }
@@ -3146,7 +3237,12 @@ pub async fn recover_on_launch_with_host<R: RemoteProvider>(
                                 &pre.snapshot_md5,
                             ) =>
                     {
-                        db.upsert_remote_node(account_id, &FeedId::MyDrive, &item, None)?;
+                        let feed = db.resolve_remote_feed_id(
+                            account_id,
+                            Some(&item.id),
+                            pre.parent_file_id.as_ref().or(item.parent_id.as_ref()),
+                        )?;
+                        db.upsert_remote_node(account_id, &feed, &item, None)?;
                         db.upsert_synced_node(&SyncedNodeRow {
                             account_id: account_id.clone(),
                             file_id: item.id.clone(),
@@ -3166,6 +3262,10 @@ pub async fn recover_on_launch_with_host<R: RemoteProvider>(
                     }
                     Err(RemoteError::Interrupted) => {
                         return Err(ExecError::Remote(RemoteError::Interrupted));
+                    }
+                    Err(e) if is_retryable_remote_err(&e) => {
+                        // Offline or transient blip on launch: keep session URI, snapshot, and journal row!
+                        continue;
                     }
                     _ => {
                         // Not yet committed on Drive: if we have a persisted resumable session URI
@@ -3197,37 +3297,52 @@ pub async fn recover_on_launch_with_host<R: RemoteProvider>(
                                 session_uri: uri,
                                 uploaded_bytes: 0,
                             };
-                            if let Ok(item) = remote
+                            match remote
                                 .upload(&req, fs, Some(&resume), &NoopSessionJournal)
                                 .await
                             {
-                                db.upsert_remote_node(account_id, &FeedId::MyDrive, &item, None)?;
-                                db.upsert_synced_node(&SyncedNodeRow {
-                                    account_id: account_id.clone(),
-                                    file_id: item.id.clone(),
-                                    local_file_id: pre.local_file_id,
-                                    agreed_parent_file_id: pre.parent_file_id,
-                                    agreed_drive_name: item.name,
-                                    agreed_local_name: pre.local_name,
-                                    name_key: pre.name_key,
-                                    is_stub: false,
-                                    was_disambiguated: pre.was_disambiguated,
-                                    content_sha256: Some(pre.snapshot_sha256),
-                                    content_md5: Some(pre.snapshot_md5),
-                                    revision_id: item.head_revision_id,
-                                    size: pre.snapshot_size,
-                                    mtime_nanos: pre.snapshot_mtime_nanos,
-                                })?;
-                                db.record_activity(
-                                    account_id,
-                                    ctx.now,
-                                    "upload_update_resumed",
-                                    Some(&item.id),
-                                    Some(&pre.rel_path),
-                                    Some(pre.snapshot_size),
-                                    "ok",
-                                    Some("resumed upload update from persisted session URI"),
-                                )?;
+                                Ok(item) => {
+                                    let feed = db.resolve_remote_feed_id(
+                                        account_id,
+                                        Some(&item.id),
+                                        pre.parent_file_id.as_ref().or(item.parent_id.as_ref()),
+                                    )?;
+                                    db.upsert_remote_node(account_id, &feed, &item, None)?;
+                                    db.upsert_synced_node(&SyncedNodeRow {
+                                        account_id: account_id.clone(),
+                                        file_id: item.id.clone(),
+                                        local_file_id: pre.local_file_id,
+                                        agreed_parent_file_id: pre.parent_file_id,
+                                        agreed_drive_name: item.name,
+                                        agreed_local_name: pre.local_name,
+                                        name_key: pre.name_key,
+                                        is_stub: false,
+                                        was_disambiguated: pre.was_disambiguated,
+                                        content_sha256: Some(pre.snapshot_sha256),
+                                        content_md5: Some(pre.snapshot_md5),
+                                        revision_id: item.head_revision_id,
+                                        size: pre.snapshot_size,
+                                        mtime_nanos: pre.snapshot_mtime_nanos,
+                                    })?;
+                                    db.record_activity(
+                                        account_id,
+                                        ctx.now,
+                                        "upload_update_resumed",
+                                        Some(&item.id),
+                                        Some(&pre.rel_path),
+                                        Some(pre.snapshot_size),
+                                        "ok",
+                                        Some("resumed upload update from persisted session URI"),
+                                    )?;
+                                }
+                                Err(RemoteError::Interrupted) => {
+                                    return Err(ExecError::Remote(RemoteError::Interrupted));
+                                }
+                                Err(e) if is_retryable_remote_err(&e) => {
+                                    // Still offline / transient error: preserve session URI, snapshot, and journal row!
+                                    continue;
+                                }
+                                Err(_) => {}
                             }
                         }
                     }
@@ -3266,14 +3381,15 @@ pub async fn recover_on_launch_with_host<R: RemoteProvider>(
             "staging" => {
                 let staged = Staged {
                     op: OpId(row.op_id as u64),
-                    path: PathBuf::from(row.staging_path.unwrap_or_default()),
+                    path: PathBuf::from(row.staging_path.clone().unwrap_or_default()),
                 };
-                // Check if remote revision still matches; if not, discard partial staging.
+                // Check if remote revision still matches; keep partial staging if offline/transient.
                 let rev_still_matches = match remote.metadata(&pre.file_id).await {
                     Ok(meta) => meta.head_revision_id.as_ref() == Some(&pre.revision_id),
                     Err(RemoteError::Interrupted) => {
                         return Err(ExecError::Remote(RemoteError::Interrupted));
                     }
+                    Err(e) if is_retryable_remote_err(&e) => continue,
                     Err(_) => false,
                 };
                 if !rev_still_matches {
@@ -3300,16 +3416,36 @@ pub async fn recover_on_launch_with_host<R: RemoteProvider>(
                         continue;
                     };
                     fs.make_durable(&[DurableItem::Staged(staged.path.clone())])?;
-                    let installed = if let Some(cur) = fs.stat(&pre.rel_path)? {
-                        match fs.replace(&staged, &pre.rel_path, &cur.fingerprint)? {
-                            Replaced::Done { new, .. } => new,
+                    let mut pre_mut = pre;
+                    let installed = if let Some(cur) = fs.stat(&pre_mut.rel_path)? {
+                        match fs.replace(&staged, &pre_mut.rel_path, &cur.fingerprint)? {
+                            Replaced::Done { new, displaced } => {
+                                pre_mut.displaced_path = Some(displaced.path.clone());
+                                let mut swapped_row = row.clone();
+                                swapped_row.state = "swapped".into();
+                                swapped_row.preconditions_json =
+                                    serde_json::to_string(&pre_mut).unwrap_or_default();
+                                db.insert_journal_op(&swapped_row)?;
+                                handle_displaced_after_swap(
+                                    ctx,
+                                    account_id,
+                                    &pre_mut,
+                                    &displaced,
+                                    "swap_race_conflict_recovered",
+                                    "replaced_version_recovered",
+                                    "local edit preserved during staging recovery swap",
+                                    db,
+                                    fs,
+                                )?;
+                                new
+                            }
                             _ => continue,
                         }
                     } else {
-                        fs.create(&staged, &pre.rel_path)?.fingerprint
+                        fs.create(&staged, &pre_mut.rel_path)?.fingerprint
                     };
                     commit_download_synced(
-                        ctx, account_id, &pre, installed, size, sha256, md5, row.op_id, db,
+                        ctx, account_id, &pre_mut, installed, size, sha256, md5, row.op_id, db,
                     )?;
                 }
                 recovered += 1;
@@ -3317,19 +3453,39 @@ pub async fn recover_on_launch_with_host<R: RemoteProvider>(
             "verified" => {
                 let staged = Staged {
                     op: OpId(row.op_id as u64),
-                    path: PathBuf::from(row.staging_path.unwrap_or_default()),
+                    path: PathBuf::from(row.staging_path.clone().unwrap_or_default()),
                 };
                 if let Ok((size, sha256, md5)) = verify_staged(&pre, fs, &staged) {
-                    let installed = if let Some(cur) = fs.stat(&pre.rel_path)? {
-                        match fs.replace(&staged, &pre.rel_path, &cur.fingerprint)? {
-                            Replaced::Done { new, .. } => new,
+                    let mut pre_mut = pre;
+                    let installed = if let Some(cur) = fs.stat(&pre_mut.rel_path)? {
+                        match fs.replace(&staged, &pre_mut.rel_path, &cur.fingerprint)? {
+                            Replaced::Done { new, displaced } => {
+                                pre_mut.displaced_path = Some(displaced.path.clone());
+                                let mut swapped_row = row.clone();
+                                swapped_row.state = "swapped".into();
+                                swapped_row.preconditions_json =
+                                    serde_json::to_string(&pre_mut).unwrap_or_default();
+                                db.insert_journal_op(&swapped_row)?;
+                                handle_displaced_after_swap(
+                                    ctx,
+                                    account_id,
+                                    &pre_mut,
+                                    &displaced,
+                                    "swap_race_conflict_recovered",
+                                    "replaced_version_recovered",
+                                    "local edit preserved during verified recovery swap",
+                                    db,
+                                    fs,
+                                )?;
+                                new
+                            }
                             _ => continue,
                         }
                     } else {
-                        fs.create(&staged, &pre.rel_path)?.fingerprint
+                        fs.create(&staged, &pre_mut.rel_path)?.fingerprint
                     };
                     commit_download_synced(
-                        ctx, account_id, &pre, installed, size, sha256, md5, row.op_id, db,
+                        ctx, account_id, &pre_mut, installed, size, sha256, md5, row.op_id, db,
                     )?;
                 } else {
                     let _ = fs.discard_staged(&staged);
@@ -3346,52 +3502,46 @@ pub async fn recover_on_launch_with_host<R: RemoteProvider>(
                             path: disp_path.clone(),
                             original_path: pre.rel_path.clone(),
                         };
-                        if let Ok((disp_size, disp_sha, disp_md5)) = fs.hash_held(&held) {
-                            if !matches_expected_base(
-                                &disp_sha,
-                                &disp_md5,
-                                pre.base_sha256.as_deref(),
-                                pre.base_md5.as_deref(),
-                            ) {
-                                let conflict_path = conflicted_copy_path(
-                                    &pre.rel_path,
-                                    &ctx.device_name,
-                                    ctx.now,
-                                    ctx.volume_rules.max_name_bytes,
-                                );
-                                let _ = fs.restore(&held, &conflict_path);
-                                let _ = db.record_conflict(
-                                    account_id,
-                                    &pre.file_id,
-                                    None,
-                                    "swap_race_conflict_recovered",
-                                    None,
-                                    Some(&pre.revision_id),
-                                    ctx.now,
-                                );
-                            } else {
-                                let _ = db.record_held_item(&HeldItemRow {
-                                    id: 0,
-                                    account_id: account_id.clone(),
-                                    file_id: Some(pre.file_id.clone()),
-                                    original_rel_path: pre.rel_path.clone(),
-                                    held_path: disp_path.display().to_string(),
-                                    reason: "replaced_version_recovered".into(),
-                                    size_bytes: disp_size,
-                                    held_at: ctx.now,
-                                    expires_at: ctx.now + Duration::days(HOLDING_RETENTION_DAYS),
-                                });
-                            }
-                        }
+                        let _ = handle_displaced_after_swap(
+                            ctx,
+                            account_id,
+                            &pre,
+                            &held,
+                            "swap_race_conflict_recovered",
+                            "replaced_version_recovered",
+                            "local edit preserved during swapped recovery",
+                            db,
+                            fs,
+                        );
                     }
-                    let sha = pre.expected_sha256.clone().unwrap_or_default();
-                    let md5 = pre.expected_md5.clone().unwrap_or_default();
+                    // Hash the installed file on disk so MD5-only Drive files get their real SHA-256
+                    // (never an empty string that causes endless re-sync loops).
+                    let (actual_size, sha, md5) =
+                        match fs.snapshot(&pre.rel_path, OpId(row.op_id as u64)) {
+                            Ok(snap) => {
+                                let hashed = fs.hash_snapshot(&snap);
+                                let _ = fs.discard_snapshot(&snap);
+                                match hashed {
+                                    Ok((sz, s, m)) => (sz, s, m),
+                                    Err(_) => (
+                                        entry.fingerprint.size,
+                                        pre.expected_sha256.clone().unwrap_or_default(),
+                                        pre.expected_md5.clone().unwrap_or_default(),
+                                    ),
+                                }
+                            }
+                            Err(_) => (
+                                entry.fingerprint.size,
+                                pre.expected_sha256.clone().unwrap_or_default(),
+                                pre.expected_md5.clone().unwrap_or_default(),
+                            ),
+                        };
                     commit_download_synced(
                         ctx,
                         account_id,
                         &pre,
                         entry.fingerprint,
-                        pre.size,
+                        actual_size,
                         sha,
                         md5,
                         row.op_id,

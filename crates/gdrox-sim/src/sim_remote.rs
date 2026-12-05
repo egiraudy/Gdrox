@@ -18,9 +18,9 @@ use std::sync::Mutex;
 
 use chrono::{DateTime, Utc};
 use gdrox_core::{
-    ChangePage, CopyTarget, ExportType, FOLDER_MIME_TYPE, FeedId, FileId, ItemPage, LocalFs,
-    MetadataChange, OpId, PageToken, RemoteError, RemoteItem, RemoteProvider, Revision, RevisionId,
-    SessionJournal, SharedDriveInfo, Staged, UploadRequest, UploadTarget, hash_bytes,
+    ChangeEntry, ChangePage, CopyTarget, ExportType, FOLDER_MIME_TYPE, FeedId, FileId, ItemPage,
+    LocalFs, MetadataChange, OpId, PageToken, RemoteError, RemoteItem, RemoteProvider, Revision,
+    RevisionId, SessionJournal, SharedDriveInfo, Staged, UploadRequest, UploadTarget, hash_bytes,
 };
 
 use crate::sim_fs::sha256_hex;
@@ -41,6 +41,7 @@ struct Inner {
     token_seq: u64,
     rev_seq: u64,
     next_error: Option<RemoteErrorKind>,
+    next_upload_error: Option<RemoteErrorKind>,
     incomplete_listing: bool,
     /// Optional partial download limit (bytes per download call before returning a transient error).
     max_chunk_before_disconnect: Option<usize>,
@@ -51,6 +52,8 @@ struct Inner {
     next_upload_hook: Option<UploadHook>,
     /// Optional concurrent remote revision injected right BEFORE the next `UploadTarget::Update` commits.
     next_upload_race_rev: Option<(FileId, RevisionId, Vec<u8>)>,
+    /// Queued changes per feed (`"mydrive"` or `"sd-<id>"`) served by `changes()`.
+    queued_changes: HashMap<String, Vec<ChangeEntry>>,
 }
 
 impl Default for Inner {
@@ -61,12 +64,14 @@ impl Default for Inner {
             token_seq: 0,
             rev_seq: 100,
             next_error: None,
+            next_upload_error: None,
             incomplete_listing: false,
             max_chunk_before_disconnect: None,
             download_calls: 0,
             write_calls: 0,
             next_upload_hook: None,
             next_upload_race_rev: None,
+            queued_changes: HashMap::new(),
         }
     }
 }
@@ -76,6 +81,7 @@ pub enum RemoteErrorKind {
     AuthRevoked,
     RateLimited(Option<u64>),
     InvalidChangeToken,
+    Transport(String),
 }
 
 pub struct SimRemote {
@@ -91,6 +97,10 @@ impl SimRemote {
 
     pub fn inject_next_error(&self, err: RemoteErrorKind) {
         self.inner.lock().unwrap().next_error = Some(err);
+    }
+
+    pub fn inject_next_upload_error(&self, err: RemoteErrorKind) {
+        self.inner.lock().unwrap().next_upload_error = Some(err);
     }
 
     pub fn set_incomplete_listing(&self, incomplete: bool) {
@@ -166,6 +176,25 @@ impl SimRemote {
             },
         );
         item
+    }
+
+    /// Queues a change event on `feed` to be returned by the next `changes(feed, ...)` call.
+    pub fn push_change(&self, feed: &FeedId, item: RemoteItem) {
+        let key = match feed {
+            FeedId::MyDrive => "mydrive".to_string(),
+            FeedId::SharedDrive(id) => format!("sd-{id}"),
+        };
+        self.inner
+            .lock()
+            .unwrap()
+            .queued_changes
+            .entry(key)
+            .or_default()
+            .push(ChangeEntry {
+                file_id: item.id.clone(),
+                removed: item.trashed,
+                item: Some(item),
+            });
     }
 
     pub fn put_file(
@@ -355,6 +384,7 @@ impl SimRemote {
                     message: "injected rate limit".into(),
                 },
                 RemoteErrorKind::InvalidChangeToken => RemoteError::InvalidChangeToken,
+                RemoteErrorKind::Transport(msg) => RemoteError::Transport(msg),
             });
         }
         Ok(())
@@ -387,11 +417,16 @@ impl RemoteProvider for SimRemote {
         Ok(PageToken(format!("{prefix}-tok-{}", g.token_seq)))
     }
 
-    async fn changes(&self, _feed: &FeedId, after: &PageToken) -> Result<ChangePage, RemoteError> {
+    async fn changes(&self, feed: &FeedId, after: &PageToken) -> Result<ChangePage, RemoteError> {
         let mut g = self.inner.lock().unwrap();
         Self::take_injected_error(&mut g)?;
+        let key = match feed {
+            FeedId::MyDrive => "mydrive".to_string(),
+            FeedId::SharedDrive(id) => format!("sd-{id}"),
+        };
+        let changes = g.queued_changes.remove(&key).unwrap_or_default();
         Ok(ChangePage {
-            changes: Vec::new(),
+            changes,
             next_page_token: None,
             new_start_page_token: Some(after.clone()),
         })
@@ -566,9 +601,26 @@ impl RemoteProvider for SimRemote {
         &self,
         req: &UploadRequest,
         fs: &dyn LocalFs,
-        _resume: Option<&gdrox_core::UploadSession>,
-        _journal: &dyn SessionJournal,
+        resume: Option<&gdrox_core::UploadSession>,
+        journal: &dyn SessionJournal,
     ) -> Result<RemoteItem, RemoteError> {
+        if resume.is_none() {
+            let _ = journal.save_session(&gdrox_core::UploadSession {
+                session_uri: "https://sim.upload.example/resumable?upload_id=sim-session".into(),
+                uploaded_bytes: 0,
+            });
+        }
+        if let Some(kind) = self.inner.lock().unwrap().next_upload_error.take() {
+            return Err(match kind {
+                RemoteErrorKind::AuthRevoked => RemoteError::AuthRevoked,
+                RemoteErrorKind::RateLimited(retry_after_secs) => RemoteError::RateLimited {
+                    retry_after_secs,
+                    message: "injected upload rate limit".into(),
+                },
+                RemoteErrorKind::InvalidChangeToken => RemoteError::InvalidChangeToken,
+                RemoteErrorKind::Transport(msg) => RemoteError::Transport(msg),
+            });
+        }
         // Read snapshot bytes via LocalFs (mirrors chunked streaming on real DriveProvider).
         let mut bytes = Vec::with_capacity(req.size as usize);
         let mut offset = 0u64;

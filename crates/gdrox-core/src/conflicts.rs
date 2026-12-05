@@ -29,7 +29,7 @@ use crate::profile::ProfileSyncMode;
 use crate::safety::{SafetyGate, SafetyPreconditions};
 use crate::traits::{FsError, LocalFs, RemoteError, RemoteProvider, SessionJournal};
 use crate::types::{
-    AccountId, DurableItem, FeedId, FileId, OpId, RelPath, Replaced, UploadRequest, UploadSession,
+    AccountId, DurableItem, FileId, OpId, RelPath, Replaced, UploadRequest, UploadSession,
     UploadTarget,
 };
 
@@ -499,7 +499,12 @@ async fn resolve_conflict_inner<R: RemoteProvider>(
                     size: snap_size,
                 };
                 let uploaded = remote.upload(&req, fs, None, &NoopSessionJournal).await?;
-                db.upsert_remote_node(account_id, &FeedId::MyDrive, &uploaded, None)?;
+                let feed = db.resolve_remote_feed_id(
+                    account_id,
+                    Some(&uploaded.id),
+                    uploaded.parent_id.as_ref(),
+                )?;
+                db.upsert_remote_node(account_id, &feed, &uploaded, None)?;
                 if let Some(mut synced) = db
                     .list_synced_nodes(account_id)?
                     .into_iter()

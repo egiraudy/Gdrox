@@ -479,7 +479,33 @@ impl SafetyGate {
             return Ok(None);
         }
         let rules = db.list_selection_rules(account_id)?;
-        if rules.get(folder_id) != Some(&crate::db::SelectionMode::Exclude) {
+        let effective = if let Some(explicit) = rules.get(folder_id).copied() {
+            Some(explicit)
+        } else {
+            // Walk up `remote_node.parent_id` to resolve an inherited Exclude rule
+            // (e.g., when a child's explicit Include rule was cleared to Inherit under an excluded parent).
+            let remote = db.list_remote_nodes(account_id)?;
+            let parent_map: std::collections::HashMap<&FileId, Option<&FileId>> = remote
+                .iter()
+                .map(|r| (&r.id, r.parent_id.as_ref()))
+                .collect();
+            let mut cur = parent_map.get(folder_id).copied().flatten();
+            let mut depth = 0usize;
+            let mut found = None;
+            while let Some(pid) = cur {
+                depth += 1;
+                if depth > 128 {
+                    break;
+                }
+                if let Some(mode) = rules.get(pid).copied() {
+                    found = Some(mode);
+                    break;
+                }
+                cur = parent_map.get(pid).copied().flatten();
+            }
+            found
+        };
+        if effective != Some(crate::db::SelectionMode::Exclude) {
             return Ok(None);
         }
         Ok(Some(PurgePermit::mint()))

@@ -532,3 +532,48 @@ import Testing
     let stableToAlpha = try UpdateManifestValidator.evaluate(currentVersion: "0.1.0", manifestData: alphaData)
     #expect(stableToAlpha == nil)
 }
+
+@Test func computeSelectionDiffPreservesDetachedFoldersWhenSavingUnrelatedChanges() throws {
+    let detachedChild = FolderTreeNodeDTO(
+        folder_id: "detached-child",
+        name: "OfflineArchive",
+        total_files: 5,
+        total_bytes: 5000,
+        rule: "detached",
+        has_explicit_rule: true,
+        children: []
+    )
+    let excludedParent = FolderTreeNodeDTO(
+        folder_id: "excluded-parent",
+        name: "Projects",
+        total_files: 5,
+        total_bytes: 5000,
+        rule: "exclude",
+        has_explicit_rule: true,
+        children: [detachedChild]
+    )
+    let unrelated = FolderTreeNodeDTO(
+        folder_id: "unrelated",
+        name: "Notes",
+        total_files: 1,
+        total_bytes: 100,
+        rule: "exclude",
+        has_explicit_rule: true,
+        children: []
+    )
+
+    let roots = [excludedParent, unrelated]
+    var desired = FolderTreeNodeDTO.effectiveIncludedMap(roots)
+    desired["unrelated"] = true
+
+    let diff = FolderTreeNodeDTO.computeSelectionDiff(roots: roots, desiredIncluded: desired)
+    #expect(
+        diff == [FolderSelectionChangeDTO(folder_id: "unrelated", mode: "include")],
+        "Saving unrelated folder must never emit inherit/exclude for a detached child"
+    )
+
+    // Explicitly checking the detached folder must still emit include.
+    desired["detached-child"] = true
+    let diffWithReInclude = FolderTreeNodeDTO.computeSelectionDiff(roots: roots, desiredIncluded: desired)
+    #expect(diffWithReInclude.contains(FolderSelectionChangeDTO(folder_id: "detached-child", mode: "include")))
+}

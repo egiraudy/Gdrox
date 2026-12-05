@@ -220,15 +220,46 @@ impl DriveClient {
         Ok(())
     }
 
+    /// Refreshes the access token only if the stored token still matches `stale_token`,
+    /// preventing concurrent 401 responses (e.g. after Mac sleep) from issuing redundant refreshes.
+    async fn refresh_if_stale(&self, stale_token: &str) -> Result<String, RemoteError> {
+        let mut guard = self.credentials.lock().await;
+        if guard.access_token() != stale_token {
+            return Ok(guard.access_token().to_string());
+        }
+        let refreshed = refresh_credentials(&self.http, self.host.as_ref(), &self.profile, &guard)
+            .await
+            .map_err(map_oauth_error)?;
+        *guard = refreshed;
+        Ok(guard.access_token().to_string())
+    }
+
     /// Executes a prepared Drive HTTP request while logging every call at `DEBUG` level
     /// (method, URL, optional `Range`, HTTP status, elapsed ms, content-length) without ever
     /// logging `Authorization` headers or bearer tokens.
+    ///
+    /// If an authenticated request receives HTTP `401 Unauthorized`, attempts a single token
+    /// refresh and replays the request once before surfacing `AuthRevoked`.
     async fn send_logged(
         &self,
         api: &'static str,
         builder: reqwest::RequestBuilder,
     ) -> Result<reqwest::Response, RemoteError> {
         let req = builder.build().map_err(redact_reqwest_error)?;
+        execute_with_single_401_refresh(
+            req,
+            |r| self.execute_logged_once(api, r),
+            |stale| async move { self.refresh_if_stale(&stale).await },
+            |resp| resp.status() == reqwest::StatusCode::UNAUTHORIZED,
+        )
+        .await
+    }
+
+    async fn execute_logged_once(
+        &self,
+        api: &'static str,
+        req: reqwest::Request,
+    ) -> Result<reqwest::Response, RemoteError> {
         let method = req.method().as_str().to_string();
         let raw_url = req.url().as_str();
         let url = if raw_url.contains("upload_id=") {
@@ -341,21 +372,7 @@ impl DriveClient {
         drive_id: Option<&str>,
     ) -> Result<RawChangeList, RemoteError> {
         let token = self.bearer_token().await?;
-        let mut query: Vec<(&str, &str)> = vec![
-            ("pageToken", page_token),
-            ("pageSize", "1000"),
-            ("includeRemoved", "true"),
-            ("supportsAllDrives", "true"),
-            ("includeItemsFromAllDrives", "true"),
-            (
-                "fields",
-                "nextPageToken,newStartPageToken,changes(fileId,removed,changeType,file(id,name,mimeType,parents,trashed,headRevisionId,version,sha256Checksum,md5Checksum,size,ownedByMe,resourceKey,capabilities(canTrash,canEdit),shortcutDetails(targetId)))",
-            ),
-        ];
-        if let Some(did) = drive_id {
-            query.push(("driveId", did));
-            query.push(("includeCorpusRemovals", "true"));
-        }
+        let query = build_changes_list_query(page_token, drive_id);
         let req = self
             .http
             .get(format!("{DRIVE_API_BASE}/changes"))
@@ -856,6 +873,69 @@ impl DriveClient {
     }
 }
 
+async fn execute_with_single_401_refresh<T, S, SFut, R, RFut>(
+    req: reqwest::Request,
+    mut send: S,
+    mut refresh: R,
+    is_unauthorized: impl Fn(&T) -> bool,
+) -> Result<T, RemoteError>
+where
+    S: FnMut(reqwest::Request) -> SFut,
+    SFut: std::future::Future<Output = Result<T, RemoteError>>,
+    R: FnMut(String) -> RFut,
+    RFut: std::future::Future<Output = Result<String, RemoteError>>,
+{
+    let stale_bearer = req
+        .headers()
+        .get(AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(str::to_string);
+    let retry_req = if stale_bearer.is_some() {
+        req.try_clone()
+    } else {
+        None
+    };
+
+    let resp = send(req).await?;
+    if !is_unauthorized(&resp) {
+        return Ok(resp);
+    }
+
+    let (Some(stale_token), Some(mut retry)) = (stale_bearer, retry_req) else {
+        return Ok(resp);
+    };
+    let fresh_token = refresh(stale_token).await?;
+    let header_val = reqwest::header::HeaderValue::from_str(&format!("Bearer {fresh_token}"))
+        .map_err(|e| RemoteError::Transport(format!("invalid bearer token header: {e}")))?;
+    retry.headers_mut().insert(AUTHORIZATION, header_val);
+    send(retry).await
+}
+
+fn build_changes_list_query<'a>(
+    page_token: &'a str,
+    drive_id: Option<&'a str>,
+) -> Vec<(&'static str, &'a str)> {
+    let mut query: Vec<(&'static str, &'a str)> = vec![
+        ("pageToken", page_token),
+        ("pageSize", "1000"),
+        ("includeRemoved", "true"),
+        (
+            "fields",
+            "nextPageToken,newStartPageToken,changes(fileId,removed,changeType,file(id,name,mimeType,parents,trashed,headRevisionId,version,sha256Checksum,md5Checksum,size,createdTime,modifiedTime,ownedByMe,resourceKey,capabilities(canTrash,canEdit),shortcutDetails(targetId)))",
+        ),
+    ];
+    if let Some(did) = drive_id {
+        query.push(("supportsAllDrives", "true"));
+        query.push(("includeItemsFromAllDrives", "true"));
+        query.push(("driveId", did));
+        query.push(("includeCorpusRemovals", "true"));
+    } else {
+        query.push(("restrictToMyDrive", "true"));
+    }
+    query
+}
+
 /// Strips any URL (including resumable `upload_id=` bearer tokens or query secrets)
 /// from a `reqwest::Error` before surfacing it to logs, UI, or SQLite.
 pub(crate) fn sanitize_reqwest_error_msg(err: reqwest::Error) -> String {
@@ -1063,5 +1143,188 @@ mod tests {
         ));
         assert!(!redacted.contains(secret_token));
         assert!(redacted.contains("upload_id=<redacted>&foo=bar"));
+    }
+
+    #[test]
+    fn changes_list_query_includes_timestamps_and_isolates_my_drive_from_shared_drives() {
+        let my_drive_q = build_changes_list_query("tok-1", None);
+        let my_fields = my_drive_q
+            .iter()
+            .find(|(k, _)| *k == "fields")
+            .map(|(_, v)| *v)
+            .expect("fields param");
+        assert!(
+            my_fields.contains("createdTime") && my_fields.contains("modifiedTime"),
+            "changes.list fields must include createdTime and modifiedTime: {my_fields}"
+        );
+        assert!(
+            !my_drive_q
+                .iter()
+                .any(|(k, v)| *k == "includeItemsFromAllDrives" && *v == "true"),
+            "MyDrive changes.list must not pass includeItemsFromAllDrives=true: {my_drive_q:?}"
+        );
+        assert!(
+            my_drive_q
+                .iter()
+                .any(|(k, v)| *k == "restrictToMyDrive" && *v == "true"),
+            "MyDrive changes.list must restrict to My Drive: {my_drive_q:?}"
+        );
+
+        let shared_q = build_changes_list_query("tok-2", Some("drive-abc"));
+        assert!(
+            shared_q
+                .iter()
+                .any(|(k, v)| *k == "includeItemsFromAllDrives" && *v == "true")
+        );
+        assert!(
+            shared_q
+                .iter()
+                .any(|(k, v)| *k == "supportsAllDrives" && *v == "true")
+        );
+        assert!(
+            shared_q
+                .iter()
+                .any(|(k, v)| *k == "driveId" && *v == "drive-abc")
+        );
+        assert!(
+            shared_q
+                .iter()
+                .any(|(k, v)| *k == "includeCorpusRemovals" && *v == "true")
+        );
+        assert!(
+            !shared_q.iter().any(|(k, _)| *k == "restrictToMyDrive"),
+            "Shared Drive changes.list must not set restrictToMyDrive"
+        );
+    }
+
+    #[tokio::test]
+    async fn http_401_refreshes_once_and_retries_authenticated_requests() {
+        let http = reqwest::Client::new();
+
+        // 1. Expired token receives 401 -> refreshes once -> retry succeeds with new token.
+        let req1 = http
+            .get("https://www.googleapis.com/drive/v3/about")
+            .bearer_auth("stale-tok")
+            .build()
+            .unwrap();
+        let mut seen_auth = Vec::new();
+        let mut refresh_calls = 0usize;
+        let status = execute_with_single_401_refresh(
+            req1,
+            |r| {
+                let auth = r
+                    .headers()
+                    .get(AUTHORIZATION)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_string();
+                seen_auth.push(auth.clone());
+                async move {
+                    if auth == "Bearer stale-tok" {
+                        Ok(401u16)
+                    } else {
+                        Ok(200u16)
+                    }
+                }
+            },
+            |stale| {
+                assert_eq!(stale, "stale-tok");
+                refresh_calls += 1;
+                async { Ok("fresh-tok".to_string()) }
+            },
+            |code| *code == 401,
+        )
+        .await
+        .unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(refresh_calls, 1);
+        assert_eq!(seen_auth, vec!["Bearer stale-tok", "Bearer fresh-tok"]);
+
+        // 2. Persistent 401 after single refresh stops retrying (caller maps to AuthRevoked).
+        let req2 = http
+            .get("https://www.googleapis.com/drive/v3/about")
+            .bearer_auth("stale-tok")
+            .build()
+            .unwrap();
+        let mut attempts = 0usize;
+        let mut refreshes = 0usize;
+        let status2 = execute_with_single_401_refresh(
+            req2,
+            |_| {
+                attempts += 1;
+                async { Ok(401u16) }
+            },
+            |_| {
+                refreshes += 1;
+                async { Ok("still-bad".to_string()) }
+            },
+            |code| *code == 401,
+        )
+        .await
+        .unwrap();
+        assert_eq!(status2, 401);
+        assert_eq!(attempts, 2);
+        assert_eq!(refreshes, 1);
+
+        // 3. Revoked refresh token surfaces AuthRevoked immediately without a second send.
+        let req3 = http
+            .get("https://www.googleapis.com/drive/v3/about")
+            .bearer_auth("stale-tok")
+            .build()
+            .unwrap();
+        let mut attempts3 = 0usize;
+        let err3 = execute_with_single_401_refresh(
+            req3,
+            |_| {
+                attempts3 += 1;
+                async { Ok(401u16) }
+            },
+            |_| async { Err(RemoteError::AuthRevoked) },
+            |code| *code == 401,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err3, RemoteError::AuthRevoked));
+        assert_eq!(attempts3, 1);
+
+        // 4. Unauthenticated resumable chunk request does not trigger OAuth refresh.
+        let req4 = http
+            .put(
+                "https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&upload_id=x",
+            )
+            .build()
+            .unwrap();
+        let mut refreshes4 = 0usize;
+        let status4 = execute_with_single_401_refresh(
+            req4,
+            |_| async { Ok(401u16) },
+            |_| {
+                refreshes4 += 1;
+                async { Ok("unused".to_string()) }
+            },
+            |code| *code == 401,
+        )
+        .await
+        .unwrap();
+        assert_eq!(status4, 401);
+        assert_eq!(refreshes4, 0);
+
+        // 5. Concurrent refresh_if_stale reuses an already-refreshed token without network calls.
+        let tokens = OAuthTokens {
+            access_token: "already-refreshed-tok".into(),
+            refresh_token: "1//test-refresh-token".into(),
+            expires_at: chrono::Utc::now() + chrono::Duration::hours(1),
+            client_id: "test-client-id".into(),
+            client_secret: None,
+            scope: None,
+        };
+        let client = DriveClient::new(
+            http,
+            Arc::new(DummyHost),
+            ProfileId::new("test").unwrap(),
+            tokens,
+        );
+        let reused = client.refresh_if_stale("older-stale-tok").await.unwrap();
+        assert_eq!(reused, "already-refreshed-tok");
     }
 }

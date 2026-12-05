@@ -296,3 +296,148 @@ fn quiet_shared_drives_poll_less_often_and_force_poll_runs_immediately() {
         false
     ));
 }
+
+#[tokio::test]
+async fn shared_drive_uploads_and_edits_preserve_shared_feed_for_revocation_and_folder_trash() {
+    let db = StateDb::open_in_memory().unwrap();
+    let acct = AccountId("acct-sd-feed".into());
+    let fs = SimFs::new(VolumeRules::macos_apfs_default());
+    let remote = SimRemote::new();
+    let ctrl = SyncController::new();
+    let ctx = make_ctx(ProfileSyncMode::ReadWrite, base_time());
+
+    remote.put_shared_drive("0ATeam", "TeamDrive", base_time());
+    remote.put_folder("d-sub", "0ATeam", "Sub", base_time());
+    remote.put_file(
+        "f-team-1",
+        "0ATeam",
+        "handbook.pdf",
+        "r1",
+        b"team-handbook-v1".to_vec(),
+        base_time(),
+    );
+
+    sync_shared_drives_discovery(&acct, &ctx.root_folder_id, base_time(), &db, &remote)
+        .await
+        .unwrap();
+    let sd_id = FileId("0ATeam".into());
+    let sd_feed = FeedId::SharedDrive("0ATeam".into());
+    db.set_shared_drive_enabled(&acct, &sd_id, true).unwrap();
+    db.set_selection_rule(&acct, &sd_id, SelectionMode::Include, None)
+        .unwrap();
+    rebuild_remote_index_no_deletes(&acct, &sd_feed, None, base_time(), &db, &remote)
+        .await
+        .unwrap();
+
+    // Initial download of TeamDrive/handbook.pdf and TeamDrive/Sub/.
+    let p0 = plan(&ctx, &build_state(&db, &acct, &fs));
+    execute_plan(&ctx, &acct, &p0, &db, &fs, &remote, &ctrl, None)
+        .await
+        .unwrap();
+
+    // 1. Upload a new local file AND edit an existing file inside TeamDrive/.
+    let uploaded_rel = RelPath::new(vec!["TeamDrive".into(), "notes.md".into()]);
+    let handbook_rel = RelPath::new(vec!["TeamDrive".into(), "handbook.pdf".into()]);
+    fs.seed_file(uploaded_rel.clone(), b"local-upload".to_vec());
+    fs.edit_file_in_place(&handbook_rel, b"team-handbook-v2".to_vec());
+
+    let p1 = plan(&ctx, &build_state(&db, &acct, &fs));
+    execute_plan(&ctx, &acct, &p1, &db, &fs, &remote, &ctrl, None)
+        .await
+        .unwrap();
+
+    // Verify both uploaded and edited files kept `FeedId::SharedDrive("0ATeam")`.
+    let notes_item = remote
+        .all_items()
+        .into_iter()
+        .find(|i| i.name == "notes.md")
+        .expect("notes.md uploaded");
+    assert_eq!(
+        db.get_remote_feed_id(&acct, &notes_item.id).unwrap(),
+        Some(sd_feed.clone())
+    );
+    assert_eq!(
+        db.get_remote_feed_id(&acct, &FileId("f-team-1".into()))
+            .unwrap(),
+        Some(sd_feed.clone())
+    );
+
+    // 2. Delete TeamDrive/Sub locally, plan TrashRemote, then a brand-new remote child arrives
+    //    in 0ATeam/Sub before execution -> pre-trash poll must read shared:0ATeam and abort trashing d-sub!
+    fs.user_delete(&RelPath::new(vec!["TeamDrive".into(), "Sub".into()]));
+    let p_trash = plan(&ctx, &build_state(&db, &acct, &fs));
+    assert!(
+        p_trash.ops.iter().any(|op| matches!(
+            op,
+            gdrox_core::PlannedOp::TrashRemote { file_id, is_dir: true, .. } if file_id.0 == "d-sub"
+        )),
+        "expected TrashRemote for d-sub in plan"
+    );
+
+    let new_child = remote.put_file(
+        "f-new-child",
+        "d-sub",
+        "brand-new.txt",
+        "r1",
+        b"fresh-remote-child".to_vec(),
+        base_time() + Duration::seconds(5),
+    );
+    remote.push_change(&sd_feed, new_child);
+
+    execute_plan(&ctx, &acct, &p_trash, &db, &fs, &remote, &ctrl, None)
+        .await
+        .unwrap();
+    for h in db.list_safety_holds(&acct, Some("pending")).unwrap() {
+        SafetyGate::approve_hold(&db, &acct, h.id, base_time() + Duration::seconds(6)).unwrap();
+    }
+    execute_plan(&ctx, &acct, &p_trash, &db, &fs, &remote, &ctrl, None)
+        .await
+        .unwrap();
+    let d_sub = remote
+        .all_items()
+        .into_iter()
+        .find(|i| i.id == FileId("d-sub".into()))
+        .expect("d-sub still present");
+    assert!(
+        !d_sub.trashed,
+        "Shared Drive folder must NOT be trashed when a new remote child appeared in its Shared Drive feed"
+    );
+
+    // 3. Revoking access to 0ATeam must quarantine BOTH the edited handbook and the newly uploaded notes.md!
+    remote.revoke_shared_drive("0ATeam");
+    sync_shared_drives_discovery(
+        &acct,
+        &ctx.root_folder_id,
+        base_time() + Duration::minutes(15),
+        &db,
+        &remote,
+    )
+    .await
+    .unwrap();
+
+    let ctx_rev = make_ctx(
+        ProfileSyncMode::ReadWrite,
+        base_time() + Duration::minutes(16),
+    );
+    let p_rev = plan(&ctx_rev, &build_state(&db, &acct, &fs));
+    execute_plan(&ctx_rev, &acct, &p_rev, &db, &fs, &remote, &ctrl, None)
+        .await
+        .unwrap();
+    for h in db.list_safety_holds(&acct, Some("pending")).unwrap() {
+        SafetyGate::approve_hold(&db, &acct, h.id, base_time() + Duration::minutes(16)).unwrap();
+    }
+    execute_plan(&ctx_rev, &acct, &p_rev, &db, &fs, &remote, &ctrl, None)
+        .await
+        .unwrap();
+    let held = db.list_held_items(&acct).unwrap();
+    assert!(
+        held.iter()
+            .any(|h| h.original_rel_path == uploaded_rel && h.reason == "shared_access_revoked"),
+        "locally uploaded file in revoked Shared Drive must be quarantined: {held:?}"
+    );
+    assert!(
+        held.iter()
+            .any(|h| h.original_rel_path == handbook_rel && h.reason == "shared_access_revoked"),
+        "locally edited file in revoked Shared Drive must be quarantined: {held:?}"
+    );
+}

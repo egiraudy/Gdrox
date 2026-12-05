@@ -406,6 +406,13 @@ impl QuotaGovernor {
                     let delay = Self::retry_backoff(attempt, None);
                     tokio::time::sleep(delay).await;
                 }
+                Err(RemoteError::Transport(message)) => {
+                    if attempt + 1 >= max_attempts {
+                        return Err(RemoteError::Transport(message));
+                    }
+                    let delay = Self::retry_backoff(attempt, None);
+                    tokio::time::sleep(delay).await;
+                }
                 Err(non_retryable) => return Err(non_retryable),
             }
         }
@@ -492,5 +499,26 @@ mod tests {
         let t2 = Instant::now();
         gov.throttle_download_bytes(1_000_000).await;
         assert!(t2.elapsed() < Duration::from_millis(20));
+    }
+
+    #[tokio::test]
+    async fn run_with_retry_retries_transport_errors_before_succeeding() {
+        let gov = QuotaGovernor::new(QuotaConfig::default());
+        let mut attempts = 0u32;
+        let out = gov
+            .run_with_retry(1, PriorityLane::BulkTransfers, 3, || {
+                attempts += 1;
+                async move {
+                    if attempts < 2 {
+                        Err(RemoteError::Transport("connection reset by peer".into()))
+                    } else {
+                        Ok("ok")
+                    }
+                }
+            })
+            .await
+            .expect("Transport errors must be retried instead of failing immediately");
+        assert_eq!(out, "ok");
+        assert_eq!(attempts, 2);
     }
 }

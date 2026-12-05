@@ -13,7 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -1030,170 +1030,63 @@ async fn dispatch_request(
                 let acct = cfg.account_id.as_ref().context("account_id missing")?;
                 let root = cfg.sync_root.as_ref().context("sync_root missing")?;
                 let fs = MacOsLocalFs::with_internal_dirs(root.clone())?;
-                let remote = st.db.list_remote_nodes(acct)?;
-                let synced = st.db.list_synced_nodes(acct)?;
-                let rules = st.db.list_selection_rules(acct)?;
-                let old_tree = build_folder_tree(&remote, &st.root_folder_id, &rules);
 
-                let mut prev_effective: HashMap<FileId, SelectionMode> = HashMap::new();
-                fn collect_effective(
-                    nodes: &[gdrox_core::FolderTreeNode],
-                    out: &mut HashMap<FileId, SelectionMode>,
-                ) {
-                    for n in nodes {
-                        out.insert(n.folder_id.clone(), n.effective_rule);
-                        collect_effective(&n.children, out);
-                    }
-                }
-                collect_effective(&old_tree, &mut prev_effective);
-
-                let remote_by_id: HashMap<&str, &gdrox_core::RemoteItem> =
-                    remote.iter().map(|r| (r.id.0.as_str(), r)).collect();
-
-                let explicit_excludes: HashSet<FileId> = changes
-                    .iter()
-                    .filter(|c| c.mode == "exclude")
-                    .map(|c| FileId(c.folder_id.clone()))
-                    .collect();
-
-                let has_excluded_ancestor = |fid: &FileId| -> bool {
-                    let mut cur = remote_by_id
-                        .get(fid.0.as_str())
-                        .and_then(|r| r.parent_id.clone());
-                    let mut depth = 0usize;
-                    while let Some(pid) = cur {
-                        depth += 1;
-                        if depth > 128 {
-                            break;
-                        }
-                        if explicit_excludes.contains(&pid) {
-                            return true;
-                        }
-                        cur = remote_by_id
-                            .get(pid.0.as_str())
-                            .and_then(|r| r.parent_id.clone());
-                    }
-                    false
-                };
-
-                // Validate modes & folder existence up front.
+                let mut parsed = Vec::with_capacity(changes.len());
                 for ch in &changes {
-                    if !matches!(ch.mode.as_str(), "include" | "exclude" | "inherit") {
-                        bail!("unsupported folder selection mode '{}'", ch.mode);
-                    }
-                    if !remote_by_id.contains_key(ch.folder_id.as_str()) {
-                        bail!("folder '{}' not found", ch.folder_id);
-                    }
+                    let mode = match ch.mode.as_str() {
+                        "include" => gdrox_core::FolderSelectionChangeMode::Include,
+                        "exclude" => gdrox_core::FolderSelectionChangeMode::Exclude,
+                        "inherit" => gdrox_core::FolderSelectionChangeMode::Inherit,
+                        other => bail!("unsupported folder selection mode '{other}'"),
+                    };
+                    parsed.push(gdrox_core::FolderSelectionChange {
+                        folder_id: FileId(ch.folder_id.clone()),
+                        mode,
+                    });
                 }
 
-                // Simulate post-batch effective rules so we only uncheck folders that truly
-                // transition from Include -> Exclude.
-                let mut simulated_rules = rules.clone();
-                for ch in &changes {
-                    let fid = FileId(ch.folder_id.clone());
-                    match ch.mode.as_str() {
-                        "include" => {
-                            simulated_rules.insert(fid, SelectionMode::Include);
+                match gdrox_core::apply_folder_selection_batch(
+                    acct,
+                    &st.root_folder_id,
+                    &parsed,
+                    Utc::now(),
+                    &st.db,
+                    &fs,
+                )? {
+                    gdrox_core::ApplySelectionBatchOutcome::Applied {
+                        changes_applied,
+                        purged_items,
+                    } => {
+                        let mut msg =
+                            format!("Saved {changes_applied} folder selection change(s).");
+                        if purged_items > 0 {
+                            msg.push_str(&format!(" Purged {purged_items} clean local item(s)."));
                         }
-                        "exclude" => {
-                            simulated_rules.insert(fid, SelectionMode::Exclude);
-                        }
-                        "inherit" => {
-                            simulated_rules.remove(&fid);
-                        }
-                        _ => {}
+                        Ok(Response::Message { text: msg })
+                    }
+                    gdrox_core::ApplySelectionBatchOutcome::BlockedDirty {
+                        folder_name,
+                        dirty_paths,
+                    } => {
+                        let sample = dirty_paths
+                            .iter()
+                            .take(5)
+                            .map(|p| p.to_string())
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        let more = if dirty_paths.len() > 5 {
+                            format!(" (+{} more)", dirty_paths.len() - 5)
+                        } else {
+                            String::new()
+                        };
+                        bail!(
+                            "dirty/unsynced local files block excluding '{}' ({} item(s)): {}{more}.",
+                            folder_name,
+                            dirty_paths.len(),
+                            sample
+                        );
                     }
                 }
-                let new_tree = build_folder_tree(&remote, &st.root_folder_id, &simulated_rules);
-                let mut new_effective: HashMap<FileId, SelectionMode> = HashMap::new();
-                collect_effective(&new_tree, &mut new_effective);
-
-                let now = Utc::now();
-                let mut purged_total: u64 = 0;
-
-                // 1. Run exclusions first (and any `inherit` that truly transitions Include -> Exclude
-                //    under an already-excluded parent), so dirty local files abort cleanly.
-                for ch in &changes {
-                    let fid = FileId(ch.folder_id.clone());
-                    let needs_uncheck = ch.mode == "exclude"
-                        || (ch.mode == "inherit"
-                            && prev_effective.get(&fid) == Some(&SelectionMode::Include)
-                            && new_effective.get(&fid) == Some(&SelectionMode::Exclude)
-                            && !has_excluded_ancestor(&fid));
-                    if !needs_uncheck {
-                        continue;
-                    }
-                    let item = remote_by_id[ch.folder_id.as_str()];
-                    let rel_path =
-                        resolve_folder_rel_path(&remote, &synced, &st.root_folder_id, &item.id)
-                            .unwrap_or_else(|| RelPath::new(vec![item.name.clone()]));
-                    match uncheck_folder(acct, &item.id, &rel_path, now, &st.db, &fs, None)? {
-                        UncheckOutcome::ExcludedAndPurged { purged_items } => {
-                            purged_total += purged_items;
-                        }
-                        UncheckOutcome::ExcludedAlreadyAbsent => {}
-                        UncheckOutcome::BlockedDirty { dirty_paths } => {
-                            let sample = dirty_paths
-                                .iter()
-                                .take(5)
-                                .map(|p| p.to_string())
-                                .collect::<Vec<_>>()
-                                .join(", ");
-                            let more = if dirty_paths.len() > 5 {
-                                format!(" (+{} more)", dirty_paths.len() - 5)
-                            } else {
-                                String::new()
-                            };
-                            bail!(
-                                "dirty/unsynced local files block excluding '{}' ({} item(s)): {}{more}.",
-                                item.name,
-                                dirty_paths.len(),
-                                sample
-                            );
-                        }
-                    }
-                    if ch.mode == "inherit" {
-                        st.db.delete_selection_rule(acct, &item.id)?;
-                    }
-                }
-
-                // 2. Apply remaining `inherit` rules (clearing redundant explicit rules).
-                for ch in &changes {
-                    if ch.mode != "inherit" {
-                        continue;
-                    }
-                    let item = remote_by_id[ch.folder_id.as_str()];
-                    st.db.delete_selection_rule(acct, &item.id)?;
-                }
-
-                // 3. Apply `include` rules.
-                for ch in &changes {
-                    if ch.mode != "include" {
-                        continue;
-                    }
-                    let item = remote_by_id[ch.folder_id.as_str()];
-                    st.db
-                        .set_selection_rule(acct, &item.id, SelectionMode::Include, None)?;
-                    let rel_path =
-                        resolve_folder_rel_path(&remote, &synced, &st.root_folder_id, &item.id)
-                            .unwrap_or_else(|| RelPath::new(vec![item.name.clone()]));
-                    st.db.record_activity(
-                        acct,
-                        now,
-                        "selective_include",
-                        Some(&item.id),
-                        Some(&rel_path),
-                        None,
-                        "ok",
-                        Some("saved folder selection"),
-                    )?;
-                }
-
-                let mut msg = format!("Saved {} folder selection change(s).", changes.len());
-                if purged_total > 0 {
-                    msg.push_str(&format!(" Purged {purged_total} clean local item(s)."));
-                }
-                Ok(Response::Message { text: msg })
             })
             .await?
         }
@@ -1495,9 +1388,14 @@ async fn dispatch_request(
                     return Err(e.into());
                 }
             };
+            let feed = state.db.resolve_remote_feed_id(
+                &acct,
+                Some(&updated_remote.id),
+                updated_remote.parent_id.as_ref(),
+            )?;
             state
                 .db
-                .upsert_remote_node(&acct, &FeedId::MyDrive, &updated_remote, None)?;
+                .upsert_remote_node(&acct, &feed, &updated_remote, None)?;
             synced.agreed_drive_name = updated_remote.name.clone();
             synced.agreed_local_name = trimmed.clone();
             synced.name_key = new_nk;

@@ -38,10 +38,37 @@ use crate::types::{
 pub enum SelectiveError {
     #[error("simulated selective-sync crash at {0:?}")]
     InjectedCrash(SelectiveCrashPoint),
+    #[error("folder '{}' not found", .0.0)]
+    FolderNotFound(FileId),
     #[error("database error: {0}")]
     Db(#[from] DbError),
     #[error("filesystem error: {0}")]
     Fs(#[from] FsError),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FolderSelectionChangeMode {
+    Include,
+    Exclude,
+    Inherit,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FolderSelectionChange {
+    pub folder_id: FileId,
+    pub mode: FolderSelectionChangeMode,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ApplySelectionBatchOutcome {
+    Applied {
+        changes_applied: usize,
+        purged_items: u64,
+    },
+    BlockedDirty {
+        folder_name: String,
+        dirty_paths: Vec<RelPath>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -339,40 +366,12 @@ pub fn uncheck_folder(
     }
 
     for entry in &scan.entries {
-        let name = entry
-            .rel_path
-            .segments()
-            .last()
-            .map(String::as_str)
-            .unwrap_or("");
-        match classify_ignore(name) {
-            IgnoreKind::DisposableOsMetadata => continue,
-            IgnoreKind::TempOrInternal => {
-                dirty_paths.push(entry.rel_path.clone());
-                continue;
-            }
-            IgnoreKind::NotIgnored => {}
-        }
-
-        if entry.kind == EntryKind::Symlink {
-            dirty_paths.push(entry.rel_path.clone());
-            continue;
-        }
-
-        let Some(synced) = synced_by_local.get(&entry.fingerprint.local_file_id) else {
-            dirty_paths.push(entry.rel_path.clone());
-            continue;
-        };
-
-        if entry.kind == EntryKind::File
-            && (entry.fingerprint.size != synced.size
-                || entry.fingerprint.mtime_nanos != synced.mtime_nanos)
-        {
-            dirty_paths.push(entry.rel_path.clone());
-            continue;
-        }
-
-        synced_descendant_ids.push(synced.file_id.clone());
+        check_entry_clean(
+            entry,
+            &synced_by_local,
+            &mut dirty_paths,
+            &mut synced_descendant_ids,
+        );
     }
 
     if !dirty_paths.is_empty() {
@@ -584,6 +583,440 @@ fn remove_subtree_synced_rows(
 
     // Drop any incomplete staged/planned downloads targeting this excluded/detached subtree
     // so crash recovery never resurrects files into it.
+    if let Ok(pending) = db.list_pending_journal_ops(account_id) {
+        for op in pending {
+            if matches!(op.state.as_str(), "planned" | "staging" | "verified")
+                && op
+                    .file_id
+                    .as_ref()
+                    .is_some_and(|fid| to_remove.contains(fid))
+            {
+                if let Some(sp) = op.staging_path {
+                    let _ = fs.discard_staged(&crate::types::Staged {
+                        op: OpId(op.op_id as u64),
+                        path: std::path::PathBuf::from(sp),
+                    });
+                }
+                let _ = db.remove_journal_op(op.op_id);
+            }
+        }
+    }
+
+    let synced = db.list_synced_nodes(account_id)?;
+    let mut removed = 0u64;
+    for s in synced {
+        if to_remove.contains(&s.file_id) {
+            db.delete_synced_node(account_id, &s.file_id)?;
+            removed += 1;
+        }
+    }
+    Ok(removed)
+}
+
+/// Atomically validates and applies a batch of folder selection edits (`Include`, `Exclude`, `Inherit`):
+/// 1. Simulates the final effective rules across the entire tree so kept subtrees (`Include` or
+///    `Detached` descendants under a newly excluded parent) are NEVER dirty-checked or purged.
+/// 2. Pre-checks every folder/entry transitioning `Include -> Exclude` for dirty, unsynced, or
+///    temp/symlink files BEFORE mutating any SQLite row or holding/purging any local file.
+/// 3. Commits all SQLite selection rules first (crash-safety invariant), then holds and purges
+///    only the verified-clean excluded items via `SafetyGate::mint_for_verified_uncheck`.
+pub fn apply_folder_selection_batch(
+    account_id: &AccountId,
+    root_folder_id: &FileId,
+    changes: &[FolderSelectionChange],
+    now: DateTime<Utc>,
+    db: &StateDb,
+    fs: &dyn LocalFs,
+) -> Result<ApplySelectionBatchOutcome, SelectiveError> {
+    if changes.is_empty() {
+        return Ok(ApplySelectionBatchOutcome::Applied {
+            changes_applied: 0,
+            purged_items: 0,
+        });
+    }
+
+    let remote = db.list_remote_nodes(account_id)?;
+    let synced = db.list_synced_nodes(account_id)?;
+    let rules = db.list_selection_rules(account_id)?;
+    let remote_by_id: HashMap<&FileId, &RemoteItem> = remote.iter().map(|r| (&r.id, r)).collect();
+
+    for ch in changes {
+        if !remote_by_id.contains_key(&ch.folder_id) {
+            return Err(SelectiveError::FolderNotFound(ch.folder_id.clone()));
+        }
+    }
+
+    fn collect_effective(nodes: &[FolderTreeNode], out: &mut HashMap<FileId, SelectionMode>) {
+        for n in nodes {
+            out.insert(n.folder_id.clone(), n.effective_rule);
+            collect_effective(&n.children, out);
+        }
+    }
+
+    let old_tree = build_folder_tree(&remote, root_folder_id, &rules);
+    let mut prev_effective: HashMap<FileId, SelectionMode> = HashMap::new();
+    collect_effective(&old_tree, &mut prev_effective);
+
+    let mut simulated_rules = rules.clone();
+    for ch in changes {
+        match ch.mode {
+            FolderSelectionChangeMode::Include => {
+                simulated_rules.insert(ch.folder_id.clone(), SelectionMode::Include);
+            }
+            FolderSelectionChangeMode::Exclude => {
+                simulated_rules.insert(ch.folder_id.clone(), SelectionMode::Exclude);
+            }
+            FolderSelectionChangeMode::Inherit => {
+                simulated_rules.remove(&ch.folder_id);
+            }
+        }
+    }
+    let new_tree = build_folder_tree(&remote, root_folder_id, &simulated_rules);
+    let mut new_effective: HashMap<FileId, SelectionMode> = HashMap::new();
+    collect_effective(&new_tree, &mut new_effective);
+
+    // Subtrees whose final effective rule is Include or Detached must never be touched on disk.
+    let kept_folder_ids: HashSet<FileId> = new_effective
+        .iter()
+        .filter(|(_, mode)| matches!(mode, SelectionMode::Include | SelectionMode::Detached))
+        .map(|(fid, _)| fid.clone())
+        .collect();
+    let kept_paths: HashSet<RelPath> = kept_folder_ids
+        .iter()
+        .filter_map(|fid| resolve_folder_rel_path(&remote, &synced, root_folder_id, fid))
+        .collect();
+
+    let is_kept_path = |p: &RelPath| -> bool { kept_paths.contains(p) };
+    let has_kept_descendant = |p: &RelPath| -> bool {
+        let segs = p.segments();
+        kept_paths
+            .iter()
+            .any(|kp| kp.segments().len() > segs.len() && kp.segments()[..segs.len()] == *segs)
+    };
+
+    // Folders transitioning Include -> Exclude. Keep every transitioning folder whose direct
+    // parent is NOT itself transitioning (handles alternating Include/Exclude nesting cleanly).
+    let transitioning: HashSet<FileId> = prev_effective
+        .iter()
+        .filter(|(fid, prev)| {
+            **prev == SelectionMode::Include
+                && new_effective.get(*fid) == Some(&SelectionMode::Exclude)
+        })
+        .map(|(fid, _)| fid.clone())
+        .collect();
+
+    let mut top_transitioning: Vec<FileId> = transitioning
+        .iter()
+        .filter(|fid| {
+            let parent_transitioning = remote_by_id
+                .get(*fid)
+                .and_then(|r| r.parent_id.as_ref())
+                .is_some_and(|pid| transitioning.contains(pid));
+            !parent_transitioning
+        })
+        .cloned()
+        .collect();
+    top_transitioning.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let synced_by_local: HashMap<_, _> = synced
+        .iter()
+        .map(|s| (s.local_file_id.clone(), s))
+        .collect();
+
+    struct VerifiedPurgeTarget {
+        owner_folder_id: FileId,
+        owner_name: String,
+        path: RelPath,
+        synced_ids: Vec<FileId>,
+        item_count: u64,
+    }
+
+    let mut purge_targets: Vec<VerifiedPurgeTarget> = Vec::new();
+    let mut folders_to_clean_synced: Vec<(FileId, bool)> = Vec::new();
+
+    // Phase 1: Collect every candidate target (splitting around kept subtrees) and verify
+    // dirtiness across the ENTIRE batch before mutating any DB row or touching disk.
+    for fid in &top_transitioning {
+        let item = remote_by_id[fid];
+        let folder_rel = resolve_folder_rel_path(&remote, &synced, root_folder_id, fid)
+            .unwrap_or_else(|| RelPath::new(vec![item.name.clone()]));
+        let keep_folder_itself = has_kept_descendant(&folder_rel);
+        folders_to_clean_synced.push((fid.clone(), keep_folder_itself));
+
+        let Some(root_entry) = fs.stat(&folder_rel)? else {
+            continue;
+        };
+
+        let mut candidate_paths: Vec<(RelPath, bool)> = Vec::new();
+        if !keep_folder_itself {
+            candidate_paths.push((folder_rel.clone(), root_entry.kind == EntryKind::Directory));
+        } else {
+            let mut stack = vec![folder_rel.clone()];
+            while let Some(dir) = stack.pop() {
+                let scan = fs.scan(&dir, Depth::One)?;
+                if !scan.complete {
+                    return Ok(ApplySelectionBatchOutcome::BlockedDirty {
+                        folder_name: item.name.clone(),
+                        dirty_paths: vec![dir],
+                    });
+                }
+                for entry in scan.entries {
+                    if entry.rel_path.segments().len() != dir.segments().len() + 1 {
+                        continue;
+                    }
+                    if is_kept_path(&entry.rel_path) {
+                        continue;
+                    }
+                    if entry.kind == EntryKind::Directory && has_kept_descendant(&entry.rel_path) {
+                        stack.push(entry.rel_path);
+                        continue;
+                    }
+                    let name = entry
+                        .rel_path
+                        .segments()
+                        .last()
+                        .map(String::as_str)
+                        .unwrap_or("");
+                    if classify_ignore(name) == IgnoreKind::DisposableOsMetadata {
+                        continue;
+                    }
+                    candidate_paths.push((entry.rel_path, entry.kind == EntryKind::Directory));
+                }
+            }
+        }
+
+        for (target_path, is_dir) in candidate_paths {
+            let Some(entry) = fs.stat(&target_path)? else {
+                continue;
+            };
+            let mut dirty_paths = Vec::new();
+            let mut synced_ids = Vec::new();
+            let item_count: u64;
+
+            if is_dir {
+                let scan = fs.scan(&target_path, Depth::Infinite)?;
+                if !scan.complete {
+                    dirty_paths.push(target_path.clone());
+                    item_count = 0;
+                } else {
+                    if let Some(s) = synced_by_local.get(&entry.fingerprint.local_file_id) {
+                        synced_ids.push(s.file_id.clone());
+                    }
+                    for sub in &scan.entries {
+                        check_entry_clean(sub, &synced_by_local, &mut dirty_paths, &mut synced_ids);
+                    }
+                    item_count = scan.entries.len() as u64 + 1;
+                }
+            } else {
+                check_entry_clean(&entry, &synced_by_local, &mut dirty_paths, &mut synced_ids);
+                item_count = 1;
+            }
+
+            if !dirty_paths.is_empty() {
+                let preview: Vec<String> =
+                    dirty_paths.iter().take(5).map(|p| p.to_string()).collect();
+                let detail = format!(
+                    "blocked by {} dirty/unsynced local item(s): {}",
+                    dirty_paths.len(),
+                    preview.join(", ")
+                );
+                let _ = db.record_activity(
+                    account_id,
+                    now,
+                    "selective_exclude",
+                    Some(fid),
+                    Some(&folder_rel),
+                    None,
+                    "blocked",
+                    Some(&detail),
+                );
+                return Ok(ApplySelectionBatchOutcome::BlockedDirty {
+                    folder_name: item.name.clone(),
+                    dirty_paths,
+                });
+            }
+
+            purge_targets.push(VerifiedPurgeTarget {
+                owner_folder_id: fid.clone(),
+                owner_name: item.name.clone(),
+                path: target_path,
+                synced_ids,
+                item_count,
+            });
+        }
+    }
+
+    // Phase 2: Commit ALL SQLite selection rules FIRST (invariant: crash afterwards never emits
+    // remote deletes).
+    for ch in changes {
+        match ch.mode {
+            FolderSelectionChangeMode::Include => {
+                db.set_selection_rule(account_id, &ch.folder_id, SelectionMode::Include, None)?;
+                let rel_path =
+                    resolve_folder_rel_path(&remote, &synced, root_folder_id, &ch.folder_id)
+                        .unwrap_or_else(|| {
+                            RelPath::new(vec![remote_by_id[&ch.folder_id].name.clone()])
+                        });
+                db.record_activity(
+                    account_id,
+                    now,
+                    "selective_include",
+                    Some(&ch.folder_id),
+                    Some(&rel_path),
+                    None,
+                    "ok",
+                    Some("saved folder selection"),
+                )?;
+            }
+            FolderSelectionChangeMode::Exclude => {
+                db.set_selection_rule(account_id, &ch.folder_id, SelectionMode::Exclude, None)?;
+            }
+            FolderSelectionChangeMode::Inherit => {
+                db.delete_selection_rule(account_id, &ch.folder_id)?;
+            }
+        }
+    }
+
+    // Hold and purge each verified-clean excluded target via SafetyGate PurgePermit.
+    let mut purged_total = 0u64;
+    for target in purge_targets {
+        let op_id = OpId(db.next_op_id()? as u64);
+        let held = fs.hold(&target.path, op_id)?;
+        for sfid in &target.synced_ids {
+            db.delete_synced_node(account_id, sfid)?;
+        }
+        let permit =
+            SafetyGate::mint_for_verified_uncheck(db, account_id, &target.owner_folder_id, true)?
+                .expect("excluded folder verified clean must mint PurgePermit");
+        fs.purge(&held, permit)?;
+        purged_total += target.item_count;
+        db.append_audit_log(
+            account_id,
+            now,
+            "selective_uncheck_purge",
+            Some(&target.owner_folder_id),
+            Some(&target.path),
+            &format!(
+                "clean uncheck of '{}' purged {} local item(s); Drive untouched",
+                target.owner_name, target.item_count
+            ),
+        )?;
+    }
+
+    // Clean any remaining synced_node / staged journal rows for excluded subtrees, skipping
+    // kept subtrees and bridge folder rows that remain on disk for kept descendants.
+    for (fid, keep_folder_itself) in folders_to_clean_synced {
+        remove_subtree_synced_rows_preserving(
+            account_id,
+            &fid,
+            keep_folder_itself,
+            &kept_folder_ids,
+            db,
+            fs,
+        )?;
+    }
+
+    Ok(ApplySelectionBatchOutcome::Applied {
+        changes_applied: changes.len(),
+        purged_items: purged_total,
+    })
+}
+
+fn check_entry_clean(
+    entry: &crate::types::Entry,
+    synced_by_local: &HashMap<crate::types::LocalFileId, &crate::db::SyncedNodeRow>,
+    dirty_paths: &mut Vec<RelPath>,
+    synced_ids: &mut Vec<FileId>,
+) {
+    let name = entry
+        .rel_path
+        .segments()
+        .last()
+        .map(String::as_str)
+        .unwrap_or("");
+    match classify_ignore(name) {
+        IgnoreKind::DisposableOsMetadata => return,
+        IgnoreKind::TempOrInternal => {
+            dirty_paths.push(entry.rel_path.clone());
+            return;
+        }
+        IgnoreKind::NotIgnored => {}
+    }
+    if entry.kind == EntryKind::Symlink {
+        dirty_paths.push(entry.rel_path.clone());
+        return;
+    }
+    let Some(synced) = synced_by_local.get(&entry.fingerprint.local_file_id) else {
+        dirty_paths.push(entry.rel_path.clone());
+        return;
+    };
+    if entry.kind == EntryKind::File
+        && (entry.fingerprint.size != synced.size
+            || entry.fingerprint.mtime_nanos != synced.mtime_nanos)
+    {
+        dirty_paths.push(entry.rel_path.clone());
+        return;
+    }
+    synced_ids.push(synced.file_id.clone());
+}
+
+fn remove_subtree_synced_rows_preserving(
+    account_id: &AccountId,
+    folder_id: &FileId,
+    keep_folder_itself: bool,
+    kept_folder_ids: &HashSet<FileId>,
+    db: &StateDb,
+    fs: &dyn LocalFs,
+) -> Result<u64, SelectiveError> {
+    let remote = db.list_remote_nodes(account_id)?;
+    let mut children_by_parent: HashMap<&FileId, Vec<&RemoteItem>> = HashMap::new();
+    for r in &remote {
+        if let Some(p) = &r.parent_id {
+            children_by_parent.entry(p).or_default().push(r);
+        }
+    }
+
+    // Any ancestor of a kept folder must remain a bridge directory in synced_node.
+    let mut bridge_ancestors: HashSet<FileId> = HashSet::new();
+    let parent_by_id: HashMap<&FileId, Option<&FileId>> = remote
+        .iter()
+        .map(|r| (&r.id, r.parent_id.as_ref()))
+        .collect();
+    for kept in kept_folder_ids {
+        let mut cur = parent_by_id.get(kept).copied().flatten();
+        let mut depth = 0usize;
+        while let Some(pid) = cur {
+            depth += 1;
+            if depth > 128 {
+                break;
+            }
+            bridge_ancestors.insert(pid.clone());
+            cur = parent_by_id.get(pid).copied().flatten();
+        }
+    }
+
+    let mut to_remove: HashSet<FileId> = HashSet::new();
+    if !keep_folder_itself && !kept_folder_ids.contains(folder_id) {
+        to_remove.insert(folder_id.clone());
+    }
+    let mut stack = vec![folder_id];
+    while let Some(cur) = stack.pop() {
+        if let Some(kids) = children_by_parent.get(cur) {
+            for k in kids {
+                if kept_folder_ids.contains(&k.id) {
+                    continue;
+                }
+                if is_drive_folder(&k.mime_type) && bridge_ancestors.contains(&k.id) {
+                    stack.push(&k.id);
+                    continue;
+                }
+                if to_remove.insert(k.id.clone()) {
+                    stack.push(&k.id);
+                }
+            }
+        }
+    }
+
     if let Ok(pending) = db.list_pending_journal_ops(account_id) {
         for op in pending {
             if matches!(op.state.as_str(), "planned" | "staging" | "verified")

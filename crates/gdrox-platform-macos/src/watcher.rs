@@ -21,9 +21,8 @@
 
 use std::ffi::{CStr, CString, c_void};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
-use std::thread::JoinHandle;
 
 use gdrox_core::{HostError, RelPath, WatchEvent, Watcher};
 
@@ -42,11 +41,7 @@ unsafe extern "C" {
         callbacks: *const c_void,
     ) -> *const c_void;
     fn CFRelease(cf: *const c_void);
-    fn CFRunLoopGetCurrent() -> *mut c_void;
-    fn CFRunLoopRun();
-    fn CFRunLoopStop(rl: *mut c_void);
 
-    static kCFRunLoopDefaultMode: *const c_void;
     static kCFTypeArrayCallBacks: c_void;
 }
 
@@ -62,17 +57,23 @@ unsafe extern "C" {
         latency: f64,
         flags: u32,
     ) -> *mut c_void;
-    fn FSEventStreamScheduleWithRunLoop(
-        stream: *mut c_void,
-        run_loop: *mut c_void,
-        run_loop_mode: *const c_void,
-    );
+    fn FSEventStreamSetDispatchQueue(stream: *mut c_void, q: *mut c_void);
     fn FSEventStreamStart(stream: *mut c_void) -> bool;
     fn FSEventStreamStop(stream: *mut c_void);
     fn FSEventStreamInvalidate(stream: *mut c_void);
     fn FSEventStreamRelease(stream: *mut c_void);
     fn FSEventsGetCurrentEventId() -> u64;
 }
+
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    fn dispatch_queue_create(label: *const libc::c_char, attr: *const c_void) -> *mut c_void;
+    fn dispatch_release(object: *mut c_void);
+    fn dispatch_sync_f(queue: *mut c_void, context: *mut c_void, work: extern "C" fn(*mut c_void));
+}
+
+#[cfg(target_os = "macos")]
+extern "C" fn noop_drain(_ctx: *mut c_void) {}
 
 #[cfg(target_os = "macos")]
 const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
@@ -146,10 +147,12 @@ unsafe extern "C" fn fsevents_trampoline(
     for i in 0..num_events {
         let flags = unsafe { *event_flags.add(i) };
         let event_id = unsafe { *event_ids.add(i) };
-        state.last_event_id.store(event_id, Ordering::SeqCst);
 
         if (flags & K_FSEVENT_FLAG_HISTORY_DONE) != 0 {
             continue;
+        }
+        if event_id != 0 && event_id != K_FSEVENT_STREAM_EVENT_ID_SINCE_NOW {
+            state.last_event_id.store(event_id, Ordering::SeqCst);
         }
         if (flags & (K_FSEVENT_FLAG_ROOT_CHANGED | K_FSEVENT_FLAG_MOUNT | K_FSEVENT_FLAG_UNMOUNT))
             != 0
@@ -194,12 +197,21 @@ unsafe extern "C" fn fsevents_trampoline(
     }
 }
 
+#[cfg(target_os = "macos")]
+struct StreamHandle {
+    stream: *mut c_void,
+    queue: *mut c_void,
+    state_ptr: *mut CallbackState,
+}
+
+#[cfg(target_os = "macos")]
+unsafe impl Send for StreamHandle {}
+
 pub struct MacOsWatcher {
     rx: Mutex<mpsc::Receiver<WatchEvent>>,
     last_event_id: Arc<AtomicU64>,
-    run_loop_ptr: Arc<AtomicU64>,
-    stop_requested: Arc<AtomicBool>,
-    thread: Option<JoinHandle<()>>,
+    #[cfg(target_os = "macos")]
+    handle: Mutex<Option<StreamHandle>>,
 }
 
 impl MacOsWatcher {
@@ -212,87 +224,86 @@ impl MacOsWatcher {
             .map_err(|_| HostError::Other("root path contains interior NUL".into()))?;
 
         let (tx, rx) = mpsc::channel();
-        let initial_id = since_event_id.unwrap_or_else(|| unsafe { FSEventsGetCurrentEventId() });
+        let initial_id = since_event_id
+            .filter(|id| *id != 0 && *id != K_FSEVENT_STREAM_EVENT_ID_SINCE_NOW)
+            .unwrap_or_else(|| unsafe { FSEventsGetCurrentEventId() });
         let last_event_id = Arc::new(AtomicU64::new(initial_id));
-        let last_clone = last_event_id.clone();
-        let run_loop_ptr = Arc::new(AtomicU64::new(0));
-        let rl_clone = run_loop_ptr.clone();
-        let stop_requested = Arc::new(AtomicBool::new(false));
-        let stop_clone = stop_requested.clone();
+        let since_when = since_event_id
+            .filter(|id| *id != 0 && *id != K_FSEVENT_STREAM_EVENT_ID_SINCE_NOW)
+            .unwrap_or(K_FSEVENT_STREAM_EVENT_ID_SINCE_NOW);
 
-        let since_when = since_event_id.unwrap_or(K_FSEVENT_STREAM_EVENT_ID_SINCE_NOW);
+        let state_ptr = Box::into_raw(Box::new(CallbackState {
+            root_canon,
+            tx,
+            last_event_id: last_event_id.clone(),
+        }));
 
-        let thread = std::thread::Builder::new()
-            .name("gdrox-fsevents".into())
-            .spawn(move || {
-                let state = Box::new(CallbackState {
-                    root_canon,
-                    tx,
-                    last_event_id: last_clone,
-                });
-                let state_ptr = Box::into_raw(state);
+        let (stream, queue) = unsafe {
+            let cf_path = CFStringCreateWithCString(
+                std::ptr::null(),
+                c_root.as_ptr(),
+                K_CF_STRING_ENCODING_UTF8,
+            );
+            let arr_vals = [cf_path];
+            let cf_paths = CFArrayCreate(
+                std::ptr::null(),
+                arr_vals.as_ptr(),
+                1,
+                &kCFTypeArrayCallBacks as *const c_void,
+            );
+            let ctx = FSEventStreamContext {
+                version: 0,
+                info: state_ptr.cast(),
+                retain: None,
+                release: None,
+                copy_description: None,
+            };
+            let stream = FSEventStreamCreate(
+                std::ptr::null(),
+                fsevents_trampoline,
+                &ctx,
+                cf_paths,
+                since_when,
+                0.5,
+                K_FSEVENT_STREAM_CREATE_FLAG_FILE_EVENTS | K_FSEVENT_STREAM_CREATE_FLAG_NO_DEFER,
+            );
+            CFRelease(cf_paths);
+            CFRelease(cf_path);
 
-                unsafe {
-                    let cf_path = CFStringCreateWithCString(
-                        std::ptr::null(),
-                        c_root.as_ptr(),
-                        K_CF_STRING_ENCODING_UTF8,
-                    );
-                    let arr_vals = [cf_path];
-                    let cf_paths = CFArrayCreate(
-                        std::ptr::null(),
-                        arr_vals.as_ptr(),
-                        1,
-                        &kCFTypeArrayCallBacks as *const c_void,
-                    );
-                    let ctx = FSEventStreamContext {
-                        version: 0,
-                        info: state_ptr.cast(),
-                        retain: None,
-                        release: None,
-                        copy_description: None,
-                    };
-                    let stream = FSEventStreamCreate(
-                        std::ptr::null(),
-                        fsevents_trampoline,
-                        &ctx,
-                        cf_paths,
-                        since_when,
-                        0.5,
-                        K_FSEVENT_STREAM_CREATE_FLAG_FILE_EVENTS
-                            | K_FSEVENT_STREAM_CREATE_FLAG_NO_DEFER,
-                    );
-                    CFRelease(cf_paths);
-                    CFRelease(cf_path);
+            if stream.is_null() {
+                drop(Box::from_raw(state_ptr));
+                return Err(HostError::Other("FSEventStreamCreate returned null".into()));
+            }
 
-                    if !stream.is_null() {
-                        let rl = CFRunLoopGetCurrent();
-                        rl_clone.store(rl as usize as u64, Ordering::SeqCst);
-                        // Guard against drop() firing before run_loop_ptr was published.
-                        if !stop_clone.load(Ordering::SeqCst) {
-                            FSEventStreamScheduleWithRunLoop(stream, rl, kCFRunLoopDefaultMode);
-                            if FSEventStreamStart(stream) {
-                                if !stop_clone.load(Ordering::SeqCst) {
-                                    CFRunLoopRun();
-                                }
-                                FSEventStreamStop(stream);
-                            }
-                            FSEventStreamInvalidate(stream);
-                        }
-                        FSEventStreamRelease(stream);
-                    }
+            let queue = dispatch_queue_create(c"com.gdrox.fsevents".as_ptr(), std::ptr::null());
+            if queue.is_null() {
+                FSEventStreamRelease(stream);
+                drop(Box::from_raw(state_ptr));
+                return Err(HostError::Other(
+                    "dispatch_queue_create returned null".into(),
+                ));
+            }
 
-                    drop(Box::from_raw(state_ptr));
-                }
-            })
-            .map_err(|e| HostError::Other(format!("spawning FSEvents thread: {e}")))?;
+            FSEventStreamSetDispatchQueue(stream, queue);
+            if !FSEventStreamStart(stream) {
+                FSEventStreamInvalidate(stream);
+                FSEventStreamRelease(stream);
+                dispatch_sync_f(queue, std::ptr::null_mut(), noop_drain);
+                dispatch_release(queue);
+                drop(Box::from_raw(state_ptr));
+                return Err(HostError::Other("FSEventStreamStart failed".into()));
+            }
+            (stream, queue)
+        };
 
         Ok(Self {
             rx: Mutex::new(rx),
             last_event_id,
-            run_loop_ptr,
-            stop_requested,
-            thread: Some(thread),
+            handle: Mutex::new(Some(StreamHandle {
+                stream,
+                queue,
+                state_ptr,
+            })),
         })
     }
 
@@ -314,16 +325,74 @@ impl Watcher for MacOsWatcher {
 
 impl Drop for MacOsWatcher {
     fn drop(&mut self) {
-        self.stop_requested.store(true, Ordering::SeqCst);
         #[cfg(target_os = "macos")]
         {
-            let ptr = self.run_loop_ptr.load(Ordering::SeqCst) as usize as *mut c_void;
-            if !ptr.is_null() {
-                unsafe { CFRunLoopStop(ptr) };
+            if let Some(h) = self.handle.lock().ok().and_then(|mut g| g.take()) {
+                unsafe {
+                    FSEventStreamStop(h.stream);
+                    FSEventStreamInvalidate(h.stream);
+                    FSEventStreamRelease(h.stream);
+                    // Wait for any already-dispatched callback on the serial queue to exit
+                    // before freeing CallbackState and releasing the queue.
+                    dispatch_sync_f(h.queue, std::ptr::null_mut(), noop_drain);
+                    dispatch_release(h.queue);
+                    drop(Box::from_raw(h.state_ptr));
+                }
             }
         }
-        if let Some(handle) = self.thread.take() {
-            let _ = handle.join();
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn history_done_and_sentinel_event_ids_never_overwrite_saved_cursor() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root_canon = std::fs::canonicalize(tmp.path()).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let last_event_id = Arc::new(AtomicU64::new(100));
+        let state = CallbackState {
+            root_canon: root_canon.clone(),
+            tx,
+            last_event_id: last_event_id.clone(),
+        };
+
+        let file_path =
+            CString::new(root_canon.join("doc.txt").to_string_lossy().as_bytes()).unwrap();
+        let root_c = CString::new(root_canon.to_string_lossy().as_bytes()).unwrap();
+        let mut paths = [file_path.as_ptr(), root_c.as_ptr(), root_c.as_ptr()];
+        let flags = [0u32, K_FSEVENT_FLAG_HISTORY_DONE, 0u32];
+        let ids = [42_000u64, 0u64, K_FSEVENT_STREAM_EVENT_ID_SINCE_NOW];
+
+        unsafe {
+            fsevents_trampoline(
+                std::ptr::null(),
+                (&state as *const CallbackState as *mut CallbackState).cast(),
+                3,
+                paths.as_mut_ptr().cast(),
+                flags.as_ptr(),
+                ids.as_ptr(),
+            );
+        }
+
+        assert_eq!(
+            last_event_id.load(Ordering::SeqCst),
+            42_000,
+            "HistoryDone (id=0) and SinceNow sentinels must never overwrite the saved cursor"
+        );
+        // Only the real file event should be emitted (plus root_c if not filtered, wait: event 2 had flags=0 on root_c).
+        let first = rx.try_recv().expect("expected dirty event for doc.txt");
+        assert!(matches!(first, WatchEvent::Dirty { .. }));
+    }
+
+    #[test]
+    fn rapid_start_and_drop_never_deadlocks_or_crashes() {
+        let tmp = tempfile::tempdir().unwrap();
+        for _ in 0..25 {
+            let watcher = MacOsWatcher::start(tmp.path(), None).expect("watcher start");
+            drop(watcher);
         }
     }
 }

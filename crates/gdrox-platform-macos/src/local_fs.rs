@@ -553,9 +553,16 @@ impl LocalFs for MacOsLocalFs {
                 rename_swap(&staged.path, coord_dst)?;
 
                 fs::create_dir_all(&self.holding_dir).map_err(map_io_err)?;
-                let held_path = self
+                let mut held_path = self
                     .holding_dir
                     .join(format!("displaced-op-{}", staged.op.0));
+                let mut suffix = 1u32;
+                while held_path.exists() {
+                    held_path = self
+                        .holding_dir
+                        .join(format!("displaced-op-{}-{suffix}", staged.op.0));
+                    suffix += 1;
+                }
                 rename_excl(&staged.path, &held_path)?;
 
                 let new_meta = fs::symlink_metadata(coord_dst).map_err(map_io_err)?;
@@ -1127,6 +1134,43 @@ mod tests {
             "expected FsError::Unsupported from O_NOFOLLOW copy on symlink, got {fb_err:?}"
         );
         assert!(!fallback_dst.exists());
+    }
+
+    #[test]
+    fn staging_reset_truncates_stale_bytes_and_replace_avoids_displaced_collision() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fs = MacOsLocalFs::with_internal_dirs(tmp.path().to_path_buf()).unwrap();
+
+        // 1. Discard + reopen staging clears stale trailing bytes (200 OK fallback after Range).
+        let st = fs.open_staging(OpId(50)).unwrap();
+        fs.write_staged(&st, 0, &[b'A'; 128]).unwrap();
+        assert_eq!(fs.staged_len(&st).unwrap(), 128);
+        fs.discard_staged(&st).unwrap();
+        let st_fresh = fs.open_staging(OpId(50)).unwrap();
+        fs.write_staged(&st_fresh, 0, b"short").unwrap();
+        assert_eq!(fs.staged_len(&st_fresh).unwrap(), 5);
+        assert_eq!(std::fs::read(&st_fresh.path).unwrap(), b"short");
+
+        // 2. Replacing twice with the same OpId never fails with AlreadyExists on displaced holding path.
+        let rel = RelPath::new(vec!["doc.txt".into()]);
+        let fp1 = fs.create(&st_fresh, &rel).unwrap().fingerprint;
+        let st_r1 = fs.open_staging(OpId(51)).unwrap();
+        fs.write_staged(&st_r1, 0, b"v2").unwrap();
+        let Replaced::Done {
+            new: fp2,
+            displaced: d1,
+        } = fs.replace(&st_r1, &rel, &fp1).unwrap()
+        else {
+            panic!("expected Replaced::Done on first replace");
+        };
+        let st_r2 = fs.open_staging(OpId(51)).unwrap();
+        fs.write_staged(&st_r2, 0, b"v3").unwrap();
+        let Replaced::Done { displaced: d2, .. } = fs.replace(&st_r2, &rel, &fp2).unwrap() else {
+            panic!("expected Replaced::Done on second replace with reused OpId");
+        };
+        assert_ne!(d1.path, d2.path);
+        assert_eq!(std::fs::read(&d1.path).unwrap(), b"short");
+        assert_eq!(std::fs::read(&d2.path).unwrap(), b"v2");
     }
 }
 
