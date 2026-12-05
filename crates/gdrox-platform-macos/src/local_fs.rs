@@ -19,13 +19,15 @@
 //! APFS `clonefile` snapshots, `F_FULLFSYNC` durability, `lstat`-only symlink safety,
 //! xattr/Finder-tag preservation, and inode-preserving case-only renames.
 
+use std::collections::HashMap;
 use std::ffi::{CStr, CString, OsStr};
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use gdrox_core::{
     Depth, DualHasher, DurableItem, Entry, EntryKind, Fingerprint, FsError, Held, Installed,
@@ -65,6 +67,9 @@ pub struct MacOsLocalFs {
     root: PathBuf,
     staging_dir: PathBuf,
     holding_dir: PathBuf,
+    /// Open staged file handles keyed by `OpId` so chunked `write_staged` uses positional
+    /// `pwrite` (`FileExt::write_all_at`) without reopening/closing on every HTTP chunk.
+    staged_files: Mutex<HashMap<OpId, Arc<File>>>,
 }
 
 impl MacOsLocalFs {
@@ -94,6 +99,7 @@ impl MacOsLocalFs {
             root,
             staging_dir,
             holding_dir,
+            staged_files: Mutex::new(HashMap::new()),
         })
     }
 
@@ -349,22 +355,35 @@ impl LocalFs for MacOsLocalFs {
     fn open_staging(&self, op: OpId) -> Result<Staged, FsError> {
         fs::create_dir_all(&self.staging_dir).map_err(map_io_err)?;
         let path = self.staging_dir.join(format!("op-{}.stage", op.0));
-        OpenOptions::new()
+        let file = OpenOptions::new()
             .create(true)
             .write(true)
             .truncate(false)
             .open(&path)
             .map_err(map_io_err)?;
+        if let Ok(mut map) = self.staged_files.lock() {
+            map.insert(op, Arc::new(file));
+        }
         Ok(Staged { op, path })
     }
 
     fn write_staged(&self, staged: &Staged, offset: u64, data: &[u8]) -> Result<(), FsError> {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .open(&staged.path)
-            .map_err(map_io_err)?;
-        file.seek(SeekFrom::Start(offset)).map_err(map_io_err)?;
-        file.write_all(data).map_err(map_io_err)?;
+        let file = {
+            let mut map = self.staged_files.lock().unwrap();
+            if let Some(existing) = map.get(&staged.op) {
+                existing.clone()
+            } else {
+                let opened = Arc::new(
+                    OpenOptions::new()
+                        .write(true)
+                        .open(&staged.path)
+                        .map_err(map_io_err)?,
+                );
+                map.insert(staged.op, opened.clone());
+                opened
+            }
+        };
+        file.write_all_at(data, offset).map_err(map_io_err)?;
         Ok(())
     }
 
@@ -400,6 +419,9 @@ impl LocalFs for MacOsLocalFs {
     }
 
     fn discard_staged(&self, staged: &Staged) -> Result<(), FsError> {
+        if let Ok(mut map) = self.staged_files.lock() {
+            map.remove(&staged.op);
+        }
         match fs::remove_file(&staged.path) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -500,6 +522,9 @@ impl LocalFs for MacOsLocalFs {
     }
 
     fn create(&self, staged: &Staged, to: &RelPath) -> Result<Installed, FsError> {
+        if let Ok(mut map) = self.staged_files.lock() {
+            map.remove(&staged.op);
+        }
         let dst = self.resolve(to)?;
         if let Some(parent) = dst.parent() {
             fs::create_dir_all(parent).map_err(map_io_err)?;
@@ -531,6 +556,9 @@ impl LocalFs for MacOsLocalFs {
         to: &RelPath,
         expected: &Fingerprint,
     ) -> Result<Replaced, FsError> {
+        if let Ok(mut map) = self.staged_files.lock() {
+            map.remove(&staged.op);
+        }
         let dst = self.resolve(to)?;
         // Perform replacement inside an NSFileCoordinator coordinated write with cancellation timeout.
         match crate::bridge::coordinate_write_for_replacing(
