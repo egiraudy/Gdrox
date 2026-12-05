@@ -385,6 +385,14 @@ public struct FolderTreeNodeDTO: Codable, Sendable, Identifiable, Equatable {
             let curIncluded = (node.rule == "include")
             let want = desiredIncluded[node.folder_id] ?? curIncluded
 
+            // Preserve CLI-detached folders unless the user explicitly checks them back in.
+            if node.rule == "detached" && !want {
+                for child in node.children {
+                    visit(child, parentDesiredIncluded: false)
+                }
+                return
+            }
+
             if let parentWant = parentDesiredIncluded {
                 if want == parentWant {
                     if node.has_explicit_rule {

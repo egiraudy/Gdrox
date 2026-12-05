@@ -285,14 +285,18 @@ impl LocalFs for SimFs {
         })
     }
 
-    fn scan(&self, dir: &RelPath, _depth: Depth) -> Result<Scan, FsError> {
+    fn scan(&self, dir: &RelPath, depth: Depth) -> Result<Scan, FsError> {
         let g = self.inner.lock().unwrap();
         g.ensure_mounted()?;
         let prefix = norm_key(dir, &g.rules);
         let mut entries = Vec::new();
         for e in g.entries.values() {
             let key = norm_key(&e.rel_path, &g.rules);
-            if key.starts_with(&prefix) && key.len() > prefix.len() {
+            let matches_depth = match depth {
+                Depth::One => key.len() == prefix.len() + 1,
+                Depth::Infinite => key.len() > prefix.len(),
+            };
+            if key.starts_with(&prefix) && matches_depth {
                 entries.push(Entry {
                     rel_path: e.rel_path.clone(),
                     kind: e.kind,

@@ -457,3 +457,171 @@ async fn scenario_holding_expiration_purge_is_suspended_while_paused_or_safety_h
     );
     assert_eq!(fs.held_count(), 0);
 }
+
+#[tokio::test]
+async fn scenario_apply_folder_selection_batch_preserves_kept_subfolders_and_is_atomic_on_dirty() {
+    let acct = AccountId("acct-batch".into());
+    let db = StateDb::open_in_memory().unwrap();
+    let fs = SimFs::new(VolumeRules::macos_apfs_default());
+    let remote = SimRemote::new();
+    let ctrl = SyncController::new();
+    let now = ts(1_800_000_000);
+
+    let items = vec![
+        remote.put_folder("dir-work", "root", "Work", now),
+        remote.put_folder("dir-active", "dir-work", "Active", now),
+        remote.put_folder("dir-archive", "dir-work", "Archive", now),
+        remote.put_file(
+            "f-keep",
+            "dir-active",
+            "keep.bin",
+            "r1",
+            b"40GB-active-v1".to_vec(),
+            now,
+        ),
+        remote.put_file(
+            "f-drop",
+            "dir-archive",
+            "drop.bin",
+            "r1",
+            b"old-archive".to_vec(),
+            now,
+        ),
+        remote.put_file(
+            "f-loose",
+            "dir-work",
+            "loose.txt",
+            "r1",
+            b"loose-work".to_vec(),
+            now,
+        ),
+        remote.put_folder("dir-clean", "root", "CleanTop", now),
+        remote.put_file(
+            "f-clean",
+            "dir-clean",
+            "clean.txt",
+            "r1",
+            b"clean-bytes".to_vec(),
+            now,
+        ),
+        remote.put_folder("dir-dirty", "root", "DirtyTop", now),
+        remote.put_file(
+            "f-dirty",
+            "dir-dirty",
+            "dirty.txt",
+            "r1",
+            b"dirty-v1".to_vec(),
+            now,
+        ),
+    ];
+    for item in items {
+        db.upsert_remote_node(&acct, &FeedId::MyDrive, &item, Some(1))
+            .unwrap();
+    }
+
+    let ctx = base_ctx(now, ProfileSyncMode::ReadWrite);
+    let p0 = plan(
+        &ctx,
+        &TreeState {
+            remote: db.list_remote_nodes(&acct).unwrap(),
+            local: fs.snapshot_local_rows(&acct, 1),
+            synced: db.list_synced_nodes(&acct).unwrap(),
+            selection_rules: db.list_selection_rules(&acct).unwrap(),
+        },
+    );
+    execute_plan(&ctx, &acct, &p0, &db, &fs, &remote, &ctrl, None)
+        .await
+        .unwrap();
+
+    // Introduce local unsynced edits in Work/Active/keep.bin AND DirtyTop/dirty.txt.
+    let keep_rel = RelPath::new(vec!["Work".into(), "Active".into(), "keep.bin".into()]);
+    let drop_rel = RelPath::new(vec!["Work".into(), "Archive".into(), "drop.bin".into()]);
+    let loose_rel = RelPath::new(vec!["Work".into(), "loose.txt".into()]);
+    let clean_rel = RelPath::new(vec!["CleanTop".into(), "clean.txt".into()]);
+    let dirty_rel = RelPath::new(vec!["DirtyTop".into(), "dirty.txt".into()]);
+    fs.edit_file_in_place(&keep_rel, b"40GB-active-LOCAL-EDIT".to_vec());
+    fs.edit_file_in_place(&dirty_rel, b"dirty-LOCAL-EDIT".to_vec());
+
+    // 1. Atomic pre-check: excluding CleanTop + DirtyTop in one batch MUST abort before
+    //    purging CleanTop or mutating any DB selection rule!
+    let blocked = gdrox_core::apply_folder_selection_batch(
+        &acct,
+        &FileId("root".into()),
+        &[
+            gdrox_core::FolderSelectionChange {
+                folder_id: FileId("dir-clean".into()),
+                mode: gdrox_core::FolderSelectionChangeMode::Exclude,
+            },
+            gdrox_core::FolderSelectionChange {
+                folder_id: FileId("dir-dirty".into()),
+                mode: gdrox_core::FolderSelectionChangeMode::Exclude,
+            },
+        ],
+        now,
+        &db,
+        &fs,
+    )
+    .unwrap();
+    assert!(
+        matches!(
+            blocked,
+            gdrox_core::ApplySelectionBatchOutcome::BlockedDirty { ref folder_name, .. }
+                if folder_name == "DirtyTop"
+        ),
+        "expected BlockedDirty on DirtyTop, got {blocked:?}"
+    );
+    assert_eq!(
+        fs.read_file(&clean_rel),
+        Some(b"clean-bytes".to_vec()),
+        "CleanTop must NOT be purged when another folder in the same batch is dirty"
+    );
+    assert!(
+        db.list_selection_rules(&acct).unwrap().is_empty(),
+        "No selection rules may be mutated when a batch is blocked by dirty files"
+    );
+
+    // 2. Excluding Work while keeping Work/Active in one Save MUST succeed even though
+    //    Work/Active/keep.bin has unsynced local edits, preserving Work/Active untouched while
+    //    purging Work/Archive and Work/loose.txt cleanly!
+    let applied = gdrox_core::apply_folder_selection_batch(
+        &acct,
+        &FileId("root".into()),
+        &[
+            gdrox_core::FolderSelectionChange {
+                folder_id: FileId("dir-work".into()),
+                mode: gdrox_core::FolderSelectionChangeMode::Exclude,
+            },
+            gdrox_core::FolderSelectionChange {
+                folder_id: FileId("dir-active".into()),
+                mode: gdrox_core::FolderSelectionChangeMode::Include,
+            },
+        ],
+        now,
+        &db,
+        &fs,
+    )
+    .unwrap();
+    assert!(
+        matches!(
+            applied,
+            gdrox_core::ApplySelectionBatchOutcome::Applied {
+                changes_applied: 2,
+                purged_items,
+            } if purged_items >= 2
+        ),
+        "expected Applied with purged Work/Archive & Work/loose.txt, got {applied:?}"
+    );
+
+    assert_eq!(
+        fs.read_file(&keep_rel),
+        Some(b"40GB-active-LOCAL-EDIT".to_vec()),
+        "Work/Active/keep.bin must remain untouched on disk with its local edits"
+    );
+    assert_eq!(fs.read_file(&drop_rel), None, "Work/Archive/drop.bin must be purged");
+    assert_eq!(fs.read_file(&loose_rel), None, "Work/loose.txt must be purged");
+
+    let rules = db.list_selection_rules(&acct).unwrap();
+    assert_eq!(rules.get(&FileId("dir-work".into())), Some(&SelectionMode::Exclude));
+    assert_eq!(rules.get(&FileId("dir-active".into())), Some(&SelectionMode::Include));
+    assert_eq!(remote.write_calls(), 0, "selective sync must never touch Google Drive");
+}
