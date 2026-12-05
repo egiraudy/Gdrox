@@ -566,7 +566,7 @@ async fn main() -> Result<()> {
                 _ = bg_state.sync_trigger.notified() => {
                     last_activity_at = Instant::now();
                     let outcome = if !bg_state.controller.should_stop() {
-                        match run_sync_cycle(&bg_state, bg_watcher.as_deref()).await {
+                        match run_sync_cycle_checked(&bg_state, bg_watcher.as_deref()).await {
                             Ok(o) => o,
                             Err(e) => {
                                 warn!(error = %e, "sync cycle error");
@@ -587,7 +587,7 @@ async fn main() -> Result<()> {
                 }
                 _ = tokio::time::sleep_until(sleep_until) => {
                     let outcome = if !bg_state.controller.should_stop() {
-                        match run_sync_cycle(&bg_state, bg_watcher.as_deref()).await {
+                        match run_sync_cycle_checked(&bg_state, bg_watcher.as_deref()).await {
                             Ok(o) => o,
                             Err(e) => {
                                 warn!(error = %e, "scheduled sync cycle error");
@@ -1850,6 +1850,42 @@ impl Drop for SyncPhaseGuard<'_> {
     }
 }
 
+/// Runs one cycle; a full disk hit by any layer (file writes, SQLite, Keychain) pauses the
+/// profile with `disk_full_paused` instead of failing every cycle until space is freed.
+async fn run_sync_cycle_checked(
+    state: &Arc<AgentState>,
+    watcher: Option<&MacOsWatcher>,
+) -> Result<SyncCycleOutcome> {
+    let err = match run_sync_cycle(state, watcher).await {
+        Ok(outcome) => return Ok(outcome),
+        Err(e) if !is_disk_full(&e) => return Err(e),
+        Err(e) => e,
+    };
+    warn!(error = %err, "disk full; pausing profile");
+    let acct = load_cfg(state)?
+        .account_id
+        .context("account_id missing")?;
+    pause_profile_due_to_error(
+        state,
+        &acct,
+        "disk_full_paused",
+        &format!("Disk is full; free up space, then resume ({err})"),
+    )?;
+    Ok(SyncCycleOutcome::IdleOrComplete)
+}
+
+fn is_disk_full(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        matches!(cause.downcast_ref::<gdrox_core::FsError>(), Some(gdrox_core::FsError::DiskFull))
+            // shortcut: Keychain/host and SQLite errors reach us as text; match ENOSPC's and
+            // SQLITE_FULL's fixed messages. Upgrade if a layer starts translating these messages.
+            || {
+                let text = cause.to_string();
+                text.contains("No space left on device") || text.contains("database or disk is full")
+            }
+    })
+}
+
 async fn run_sync_cycle(
     state: &Arc<AgentState>,
     watcher: Option<&MacOsWatcher>,
@@ -2140,16 +2176,6 @@ async fn run_sync_cycle(
                 &acct,
                 "auth_revoked_paused",
                 "OAuth token revoked (invalid_grant); sign in again to resume",
-            )?;
-            return Ok(SyncCycleOutcome::IdleOrComplete);
-        }
-        Err(gdrox_core::ExecError::Fs(gdrox_core::FsError::DiskFull)) => {
-            warn!("local disk full during sync execution; pausing profile");
-            pause_profile_due_to_error(
-                state,
-                &acct,
-                "disk_full_paused",
-                "Local disk is full; free up space, then resume",
             )?;
             return Ok(SyncCycleOutcome::IdleOrComplete);
         }
@@ -2650,6 +2676,20 @@ mod tests {
         FolderTreeNode, HostConditions, LocalFileId, RemoteItem, RevisionId, VolumeRules,
     };
     use std::collections::HashMap;
+
+    #[test]
+    fn is_disk_full_recognises_every_layer_and_nothing_else() {
+        let fs_err = anyhow::Error::from(gdrox_core::ExecError::Fs(gdrox_core::FsError::DiskFull));
+        assert!(is_disk_full(&fs_err));
+        let keychain = anyhow::Error::from(gdrox_core::RemoteError::Transport(
+            "saving upload session secret: host error: keychain write error: UNIX[No space left on device]".into(),
+        ));
+        assert!(is_disk_full(&keychain));
+        let sqlite = anyhow::anyhow!("database or disk is full").context("recording activity");
+        assert!(is_disk_full(&sqlite));
+        let other = anyhow::Error::from(gdrox_core::FsError::NotFound).context("probe");
+        assert!(!is_disk_full(&other));
+    }
 
     #[test]
     fn resolve_synced_rel_path_indexed_uses_local_pk_parent_walk_and_cycle_guard() {
