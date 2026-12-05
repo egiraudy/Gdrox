@@ -146,6 +146,12 @@ public struct GdroxIPCClient: Sendable {
             throw GdroxIPCError.connectFailed(String(cString: strerror(errno)))
         }
 
+        return try Self.exchangeConnectedSocket(fd: fd, requestData: reqData)
+    }
+
+    /// Performs peer-UID verification, framed JSON write/read, and envelope decoding on an already
+    /// connected `AF_UNIX` stream descriptor.
+    static func exchangeConnectedSocket(fd: Int32, requestData reqData: Data) throws -> ResponsePayloadDTO {
         // Verify peer belongs to our own OS user (defense-in-depth on client side too).
         var peerUID: uid_t = 0
         var peerGID: gid_t = 0

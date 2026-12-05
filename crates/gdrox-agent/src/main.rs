@@ -2569,3 +2569,261 @@ fn init_logging(debug_flag: bool) {
         .with_writer(std::io::stderr)
         .init();
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gdrox_core::{
+        FolderTreeNode, HostConditions, LocalFileId, RemoteItem, RevisionId, VolumeRules,
+    };
+    use std::collections::HashMap;
+
+    #[test]
+    fn resolve_synced_rel_path_indexed_uses_local_pk_parent_walk_and_cycle_guard() {
+        let db = StateDb::open_in_memory().unwrap();
+        let acct = AccountId("acct-agent-test".into());
+        let root_id = FileId("root".into());
+        let rules = VolumeRules::macos_apfs_default();
+
+        // Seed parent folder in synced_node and a grandparent in remote_node.
+        db.upsert_remote_node(
+            &acct,
+            &FeedId::MyDrive,
+            &RemoteItem {
+                id: FileId("grandparent".into()),
+                parent_id: Some(root_id.clone()),
+                name: "Projects".into(),
+                mime_type: gdrox_core::FOLDER_MIME_TYPE.into(),
+                size: None,
+                sha256: None,
+                md5: None,
+                head_revision_id: None,
+                version: None,
+                trashed: false,
+                created_time: None,
+                modified_time: None,
+                can_trash: true,
+                can_edit: true,
+                owned_by_me: true,
+                resource_key: None,
+                shortcut_target_id: None,
+            },
+            None,
+        )
+        .unwrap();
+
+        let parent_synced = gdrox_core::db::SyncedNodeRow {
+            account_id: acct.clone(),
+            file_id: FileId("parent".into()),
+            local_file_id: LocalFileId(vec![1]),
+            agreed_parent_file_id: Some(FileId("grandparent".into())),
+            agreed_drive_name: "2026".into(),
+            agreed_local_name: "2026".into(),
+            name_key: name_key("2026", &rules),
+            is_stub: false,
+            was_disambiguated: false,
+            content_sha256: None,
+            content_md5: None,
+            revision_id: None,
+            size: 0,
+            mtime_nanos: 0,
+        };
+        db.upsert_synced_node(&parent_synced).unwrap();
+
+        let child_synced = gdrox_core::db::SyncedNodeRow {
+            account_id: acct.clone(),
+            file_id: FileId("leaf".into()),
+            local_file_id: LocalFileId(vec![2]),
+            agreed_parent_file_id: Some(FileId("parent".into())),
+            agreed_drive_name: "spec.md".into(),
+            agreed_local_name: "spec.md".into(),
+            name_key: name_key("spec.md", &rules),
+            is_stub: false,
+            was_disambiguated: false,
+            content_sha256: None,
+            content_md5: None,
+            revision_id: Some(RevisionId("r1".into())),
+            size: 42,
+            mtime_nanos: 1,
+        };
+        db.upsert_synced_node(&child_synced).unwrap();
+
+        // 1. Without a local_node entry, walks synced_node -> remote_node up to root.
+        let walked = resolve_synced_rel_path_indexed(&db, &acct, &root_id, &child_synced)
+            .unwrap()
+            .unwrap();
+        assert_eq!(walked.to_string(), "Projects/2026/spec.md");
+
+        // 2. Once local_node exists, resolves directly via indexed PK lookup.
+        db.upsert_local_nodes_batch(&[gdrox_core::db::LocalNodeRow {
+            account_id: acct.clone(),
+            local_file_id: LocalFileId(vec![2]),
+            volume_id: gdrox_core::VolumeId("vol-1".into()),
+            parent_local_id: None,
+            rel_path: RelPath::new(vec!["CustomPath".into(), "spec.md".into()]),
+            disk_name: "spec.md".into(),
+            name_key: name_key("spec.md", &rules),
+            kind: gdrox_core::EntryKind::File,
+            size: 42,
+            mtime_nanos: 1,
+            sha256: None,
+            md5: None,
+            item_tag: None,
+            last_scan_gen: 1,
+            disappeared_at: None,
+        }])
+        .unwrap();
+        let direct = resolve_synced_rel_path_indexed(&db, &acct, &root_id, &child_synced)
+            .unwrap()
+            .unwrap();
+        assert_eq!(direct.to_string(), "CustomPath/spec.md");
+
+        // 3. Self-referential parent chain terminates safely via visited cycle guard.
+        let cyclic = gdrox_core::db::SyncedNodeRow {
+            account_id: acct.clone(),
+            file_id: FileId("cyc-a".into()),
+            local_file_id: LocalFileId(vec![99]),
+            agreed_parent_file_id: Some(FileId("cyc-a".into())),
+            agreed_drive_name: "loop.txt".into(),
+            agreed_local_name: "loop.txt".into(),
+            name_key: name_key("loop.txt", &rules),
+            is_stub: false,
+            was_disambiguated: false,
+            content_sha256: None,
+            content_md5: None,
+            revision_id: None,
+            size: 0,
+            mtime_nanos: 0,
+        };
+        let cyc_path = resolve_synced_rel_path_indexed(&db, &acct, &root_id, &cyclic)
+            .unwrap()
+            .unwrap();
+        assert_eq!(cyc_path.to_string(), "loop.txt");
+    }
+
+    #[test]
+    fn folder_node_to_dto_rolls_up_pending_counts_and_active_flag() {
+        let tree = FolderTreeNode {
+            folder_id: FileId("root-work".into()),
+            name: "Work".into(),
+            total_files: 12,
+            total_bytes: 1200,
+            effective_rule: SelectionMode::Include,
+            has_explicit_rule: true,
+            children: vec![
+                FolderTreeNode {
+                    folder_id: FileId("sub-a".into()),
+                    name: "Specs".into(),
+                    total_files: 5,
+                    total_bytes: 500,
+                    effective_rule: SelectionMode::Include,
+                    has_explicit_rule: false,
+                    children: vec![],
+                },
+                FolderTreeNode {
+                    folder_id: FileId("sub-b".into()),
+                    name: "Media".into(),
+                    total_files: 7,
+                    total_bytes: 700,
+                    effective_rule: SelectionMode::Include,
+                    has_explicit_rule: false,
+                    children: vec![],
+                },
+            ],
+        };
+        let mut pending_by_folder = HashMap::new();
+        pending_by_folder.insert(FileId("root-work".into()), 1);
+        pending_by_folder.insert(FileId("sub-a".into()), 4);
+        pending_by_folder.insert(FileId("sub-b".into()), 2);
+        let snap = FolderPendingSnapshot {
+            pending_by_folder,
+            active_folder_id: Some(FileId("sub-b".into())),
+        };
+
+        let dto = folder_node_to_dto(tree, &snap);
+        assert_eq!(dto.pending_changes, 7);
+        assert!(dto.active_syncing);
+        assert_eq!(dto.children[0].pending_changes, 4);
+        assert!(!dto.children[0].active_syncing);
+        assert_eq!(dto.children[1].pending_changes, 2);
+        assert!(dto.children[1].active_syncing);
+    }
+
+    #[test]
+    fn adaptive_poll_delay_scales_on_battery_and_idle_with_bounded_jitter() {
+        let recent = Instant::now();
+        let ac_online = HostConditions {
+            network_online: true,
+            network_metered: false,
+            on_battery: false,
+        };
+        let battery = HostConditions {
+            network_online: true,
+            network_metered: false,
+            on_battery: true,
+        };
+
+        let d_active = adaptive_poll_delay(30, &ac_online, recent, 1);
+        assert!(
+            d_active >= Duration::from_secs(30) && d_active <= Duration::from_secs(36),
+            "active AC delay must be in [30s, 36s], got {d_active:?}"
+        );
+
+        let d_battery = adaptive_poll_delay(30, &battery, recent, 1);
+        assert!(
+            d_battery >= Duration::from_secs(120) && d_battery <= Duration::from_secs(144),
+            "battery delay must be in [120s, 144s], got {d_battery:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn unix_ipc_framing_verifies_same_uid_and_roundtrips_ok_and_error() {
+        for (req, expect_ok) in [(Request::Ping, true), (Request::Status, false)] {
+            let (mut client_stream, mut server_stream) = UnixStream::pair().unwrap();
+
+            let server = tokio::spawn(async move {
+                verify_peer_same_uid(&server_stream).unwrap();
+                let (r, mut w) = server_stream.split();
+                let mut reader = BufReader::new(r);
+                let frame: gdrox_ipc::protocol::RequestEnvelope = read_frame(&mut reader)
+                    .await
+                    .unwrap()
+                    .expect("expected request frame");
+                let resp = match frame.request {
+                    Request::Ping => ResponseEnvelope::ok(Response::Pong {
+                        profile_id: "test".into(),
+                    }),
+                    _ => ResponseEnvelope::err("unsupported in unit test"),
+                };
+                write_frame(&mut w, &resp).await.unwrap();
+            });
+
+            let (cr, mut cw) = client_stream.split();
+            let mut client_reader = BufReader::new(cr);
+            write_frame(
+                &mut cw,
+                &gdrox_ipc::protocol::RequestEnvelope {
+                    version: PROTOCOL_VERSION,
+                    request: req,
+                },
+            )
+            .await
+            .unwrap();
+            let env: ResponseEnvelope = read_frame(&mut client_reader)
+                .await
+                .unwrap()
+                .expect("expected response frame");
+            server.await.unwrap();
+
+            assert_eq!(env.ok, expect_ok);
+            if expect_ok {
+                assert!(matches!(
+                    env.payload,
+                    Some(Response::Pong { ref profile_id }) if profile_id == "test"
+                ));
+            } else {
+                assert_eq!(env.error.as_deref(), Some("unsupported in unit test"));
+            }
+        }
+    }
+}

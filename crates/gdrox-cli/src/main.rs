@@ -1725,4 +1725,24 @@ mod tests {
         let rendered = cached_local_timezone().format_timestamp_millis(Utc::now());
         assert!(!rendered.is_empty());
     }
+
+    #[test]
+    fn acquire_cli_lock_blocks_concurrent_writer_and_releases_on_drop() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = ProfileStore::in_dir(tmp.path().to_path_buf());
+        let pid = ProfileId::new("work").unwrap();
+
+        let lock1 = acquire_cli_lock(&store, &pid).expect("first lock acquisition must succeed");
+        let err = acquire_cli_lock(&store, &pid)
+            .err()
+            .expect("second concurrent lock acquisition must fail");
+        assert!(
+            err.to_string().contains("locked by a running gdrox-agent"),
+            "unexpected error message: {err}"
+        );
+
+        drop(lock1);
+        let _lock2 = acquire_cli_lock(&store, &pid)
+            .expect("lock acquisition must succeed after previous lock is dropped");
+    }
 }

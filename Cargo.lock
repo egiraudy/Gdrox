@@ -425,6 +425,7 @@ dependencies = [
  "gdrox-platform-macos",
  "reqwest",
  "serde_json",
+ "tempfile",
  "tokio",
  "tracing",
  "tracing-subscriber",

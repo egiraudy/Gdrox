@@ -1329,6 +1329,90 @@ mod tests {
         assert_eq!(std::fs::read(&d1.path).unwrap(), b"short");
         assert_eq!(std::fs::read(&d2.path).unwrap(), b"v2");
     }
+
+    #[test]
+    fn scan_local_cached_into_db_tracks_disappeared_at_and_clears_on_reappear() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fs = MacOsLocalFs::with_internal_dirs(tmp.path().to_path_buf()).unwrap();
+        let info = fs.probe(tmp.path()).unwrap();
+        let db = gdrox_core::StateDb::open_in_memory().unwrap();
+        let acct = gdrox_core::AccountId("acct-scan".into());
+
+        let file_path = tmp.path().join("notes.txt");
+        std::fs::write(&file_path, b"hello world").unwrap();
+        let entry = fs
+            .stat(&RelPath::new(vec!["notes.txt".into()]))
+            .unwrap()
+            .unwrap();
+
+        let t0 = chrono::Utc::now();
+        let out0 = scan_local_cached_into_db(&acct, &db, &fs, &info, t0).unwrap();
+        assert_eq!(out0.hashed, 1);
+        assert_eq!(out0.cached, 0);
+
+        // Register the file as synced so local disappearance triggers persisted disappeared_at.
+        db.upsert_synced_node(&gdrox_core::db::SyncedNodeRow {
+            account_id: acct.clone(),
+            file_id: gdrox_core::FileId("f-notes".into()),
+            local_file_id: entry.fingerprint.local_file_id.clone(),
+            agreed_parent_file_id: Some(gdrox_core::FileId("root".into())),
+            agreed_drive_name: "notes.txt".into(),
+            agreed_local_name: "notes.txt".into(),
+            name_key: gdrox_core::name_key("notes.txt", &info.volume_rules),
+            is_stub: false,
+            was_disambiguated: false,
+            content_sha256: out0.rows[0].sha256.clone(),
+            content_md5: out0.rows[0].md5.clone(),
+            revision_id: Some(gdrox_core::RevisionId("rev-1".into())),
+            size: entry.fingerprint.size,
+            mtime_nanos: entry.fingerprint.mtime_nanos,
+        })
+        .unwrap();
+
+        // Unchanged second scan hits the hash cache.
+        let out1 = scan_local_cached_into_db(&acct, &db, &fs, &info, t0).unwrap();
+        assert_eq!(out1.hashed, 0);
+        assert_eq!(out1.cached, 1);
+
+        // Move the file outside the sync root (simulating Trash/unmount) -> stamps disappeared_at=t1.
+        let backup = tempfile::tempdir().unwrap();
+        let moved_out = backup.path().join("notes.txt");
+        std::fs::rename(&file_path, &moved_out).unwrap();
+        let t1 = t0 + chrono::Duration::seconds(5);
+        let out2 = scan_local_cached_into_db(&acct, &db, &fs, &info, t1).unwrap();
+        let missing = out2
+            .rows
+            .iter()
+            .find(|r| r.local_file_id == entry.fingerprint.local_file_id)
+            .expect("disappeared synced row must be returned for planner");
+        assert_eq!(missing.disappeared_at, Some(t1));
+
+        // A subsequent scan at t2 MUST preserve t1 so the 30s hold window advances instead of resetting.
+        let t2 = t1 + chrono::Duration::seconds(15);
+        let out3 = scan_local_cached_into_db(&acct, &db, &fs, &info, t2).unwrap();
+        let still_missing = out3
+            .rows
+            .iter()
+            .find(|r| r.local_file_id == entry.fingerprint.local_file_id)
+            .expect("still-disappeared row must remain tracked");
+        assert_eq!(still_missing.disappeared_at, Some(t1));
+
+        // Moving the same file back clears disappeared_at back to None in SQLite.
+        std::fs::rename(&moved_out, &file_path).unwrap();
+        let t3 = t2 + chrono::Duration::seconds(5);
+        let out4 = scan_local_cached_into_db(&acct, &db, &fs, &info, t3).unwrap();
+        let restored = out4
+            .rows
+            .iter()
+            .find(|r| r.local_file_id == entry.fingerprint.local_file_id)
+            .expect("restored file must be present");
+        assert_eq!(restored.disappeared_at, None);
+        let stored = db
+            .get_local_node_by_id(&acct, &entry.fingerprint.local_file_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.disappeared_at, None);
+    }
 }
 
 fn copy_regular_file_nofollow(src: &Path, dst: &Path) -> Result<(), FsError> {

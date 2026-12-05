@@ -30,6 +30,10 @@ impl ProfileStore {
         Ok(Self { root_dir })
     }
 
+    pub fn in_dir(root_dir: PathBuf) -> Self {
+        Self { root_dir }
+    }
+
     pub fn profile_dir(&self, id: &ProfileId) -> PathBuf {
         self.root_dir.join(id.as_str())
     }
