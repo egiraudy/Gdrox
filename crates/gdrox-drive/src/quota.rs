@@ -229,18 +229,6 @@ impl QuotaGovernor {
         }
     }
 
-    pub fn set_download_limit(&self, bytes_per_sec: Option<u64>) {
-        if let Ok(mut g) = self.download_bw.lock() {
-            *g = BandwidthBucket::new(bytes_per_sec);
-        }
-    }
-
-    pub fn set_upload_limit(&self, bytes_per_sec: Option<u64>) {
-        if let Ok(mut g) = self.upload_bw.lock() {
-            *g = BandwidthBucket::new(bytes_per_sec);
-        }
-    }
-
     /// Acquires `units` from the per-user quota bucket, preserving a 15% priority headroom
     /// for high-priority lanes (`ChangePolling`, `UserInitiated`, `MetadataWrites`) so bulk
     /// transfers can never starve change polling or interactive commands.

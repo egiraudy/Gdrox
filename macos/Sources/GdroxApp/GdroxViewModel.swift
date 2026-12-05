@@ -541,19 +541,6 @@ final class GdroxViewModel: ObservableObject {
         }
     }
 
-    func selectFolder(folderID: String, mode: String, apply: Bool = true) {
-        let pid = selectedProfileID
-        runAgentAction(forProfile: pid) {
-            let client = GdroxIPCClient(profileID: pid)
-            let msg = try client.selectFolder(folder: folderID, mode: mode, apply: apply)
-            await MainActor.run {
-                guard self.selectedProfileID == pid else { return }
-                self.bannerMessage = msg
-                self.refreshAll()
-            }
-        }
-    }
-
     func restoreHeldItem(id: Int64) {
         let pid = selectedProfileID
         runAgentAction(forProfile: pid) {

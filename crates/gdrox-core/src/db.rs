@@ -1335,32 +1335,14 @@ impl StateDb {
              FROM conflict WHERE account_id = ?1 ORDER BY id DESC"
         };
         let mut stmt = conn.prepare(sql)?;
-        let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<ConflictRow> {
-            let det_str: String = row.get(9)?;
-            Ok(ConflictRow {
-                id: row.get(0)?,
-                account_id: AccountId(row.get(1)?),
-                file_id: FileId(row.get(2)?),
-                conflicted_copy_file_id: row.get::<_, Option<String>>(3)?.map(FileId),
-                conflicted_copy_local_id: row.get::<_, Option<Vec<u8>>>(4)?.map(LocalFileId),
-                kind: row.get(5)?,
-                base_revision: row.get::<_, Option<String>>(6)?.map(RevisionId),
-                local_revision: row.get::<_, Option<String>>(7)?.map(RevisionId),
-                remote_revision: row.get::<_, Option<String>>(8)?.map(RevisionId),
-                detected_at: DateTime::parse_from_rfc3339(&det_str)
-                    .map(|d| d.with_timezone(&Utc))
-                    .unwrap_or_else(|_| Utc::now()),
-                status: row.get(10)?,
-            })
-        };
         let mut out = Vec::new();
         if let Some(st) = status_filter {
-            let rows = stmt.query_map(params![account_id.0, st], map_row)?;
+            let rows = stmt.query_map(params![account_id.0, st], row_to_conflict)?;
             for r in rows {
                 out.push(r?);
             }
         } else {
-            let rows = stmt.query_map(params![account_id.0], map_row)?;
+            let rows = stmt.query_map(params![account_id.0], row_to_conflict)?;
             for r in rows {
                 out.push(r?);
             }
@@ -1375,24 +1357,7 @@ impl StateDb {
                     kind, base_revision, local_revision, remote_revision, detected_at, status
              FROM conflict WHERE id = ?1",
             params![id],
-            |row| {
-                let det_str: String = row.get(9)?;
-                Ok(ConflictRow {
-                    id: row.get(0)?,
-                    account_id: AccountId(row.get(1)?),
-                    file_id: FileId(row.get(2)?),
-                    conflicted_copy_file_id: row.get::<_, Option<String>>(3)?.map(FileId),
-                    conflicted_copy_local_id: row.get::<_, Option<Vec<u8>>>(4)?.map(LocalFileId),
-                    kind: row.get(5)?,
-                    base_revision: row.get::<_, Option<String>>(6)?.map(RevisionId),
-                    local_revision: row.get::<_, Option<String>>(7)?.map(RevisionId),
-                    remote_revision: row.get::<_, Option<String>>(8)?.map(RevisionId),
-                    detected_at: DateTime::parse_from_rfc3339(&det_str)
-                        .map(|d| d.with_timezone(&Utc))
-                        .unwrap_or_else(|_| Utc::now()),
-                    status: row.get(10)?,
-                })
-            },
+            row_to_conflict,
         )
         .optional()
         .map_err(DbError::from)
@@ -1441,30 +1406,10 @@ impl StateDb {
     pub fn list_held_items(&self, account_id: &AccountId) -> Result<Vec<HeldItemRow>, DbError> {
         let conn = self.lock_conn();
         let mut stmt = conn.prepare(
-            "SELECT id, file_id, original_rel_path_json, held_path, reason, size_bytes, held_at, expires_at
+            "SELECT id, account_id, file_id, original_rel_path_json, held_path, reason, size_bytes, held_at, expires_at
              FROM held_item WHERE account_id = ?1 ORDER BY id DESC",
         )?;
-        let rows = stmt.query_map(params![account_id.0], |row| {
-            let rel_json: String = row.get(2)?;
-            let segments: Vec<String> = serde_json::from_str(&rel_json).unwrap_or_default();
-            let held_str: String = row.get(6)?;
-            let exp_str: String = row.get(7)?;
-            Ok(HeldItemRow {
-                id: row.get(0)?,
-                account_id: account_id.clone(),
-                file_id: row.get::<_, Option<String>>(1)?.map(FileId),
-                original_rel_path: RelPath::new(segments),
-                held_path: row.get(3)?,
-                reason: row.get(4)?,
-                size_bytes: row.get::<_, i64>(5)? as u64,
-                held_at: DateTime::parse_from_rfc3339(&held_str)
-                    .map(|d| d.with_timezone(&Utc))
-                    .unwrap_or_else(|_| Utc::now()),
-                expires_at: DateTime::parse_from_rfc3339(&exp_str)
-                    .map(|d| d.with_timezone(&Utc))
-                    .unwrap_or_else(|_| Utc::now()),
-            })
-        })?;
+        let rows = stmt.query_map(params![account_id.0], row_to_held_item)?;
         let mut out = Vec::new();
         for r in rows {
             out.push(r?);
@@ -1495,27 +1440,7 @@ impl StateDb {
                 "SELECT id, account_id, file_id, original_rel_path_json, held_path, reason, size_bytes, held_at, expires_at
                  FROM held_item WHERE id = ?1",
                 params![id],
-                |row| {
-                    let rel_json: String = row.get(3)?;
-                    let segments: Vec<String> = serde_json::from_str(&rel_json).unwrap_or_default();
-                    let held_str: String = row.get(7)?;
-                    let exp_str: String = row.get(8)?;
-                    Ok(HeldItemRow {
-                        id: row.get(0)?,
-                        account_id: AccountId(row.get(1)?),
-                        file_id: row.get::<_, Option<String>>(2)?.map(FileId),
-                        original_rel_path: RelPath::new(segments),
-                        held_path: row.get(4)?,
-                        reason: row.get(5)?,
-                        size_bytes: row.get::<_, i64>(6)? as u64,
-                        held_at: DateTime::parse_from_rfc3339(&held_str)
-                            .map(|d| d.with_timezone(&Utc))
-                            .unwrap_or_else(|_| Utc::now()),
-                        expires_at: DateTime::parse_from_rfc3339(&exp_str)
-                            .map(|d| d.with_timezone(&Utc))
-                            .unwrap_or_else(|_| Utc::now()),
-                    })
-                },
+                row_to_held_item,
             )
             .optional()
             .map_err(DbError::from)
@@ -1576,22 +1501,7 @@ impl StateDb {
              WHERE account_id = ?1 AND (?2 IS NULL OR status = ?2)
              ORDER BY id DESC",
         )?;
-        let rows = stmt.query_map(params![account_id.0, status_filter], |row| {
-            let ts: String = row.get(7)?;
-            Ok(SafetyHoldRow {
-                id: row.get(0)?,
-                account_id: AccountId(row.get(1)?),
-                direction: row.get(2)?,
-                reason: row.get(3)?,
-                item_count: row.get::<_, i64>(4)? as u64,
-                total_bytes: row.get::<_, i64>(5)? as u64,
-                manifest_json: row.get(6)?,
-                created_at: DateTime::parse_from_rfc3339(&ts)
-                    .map(|d| d.with_timezone(&Utc))
-                    .unwrap_or_else(|_| Utc::now()),
-                status: row.get(8)?,
-            })
-        })?;
+        let rows = stmt.query_map(params![account_id.0, status_filter], row_to_safety_hold)?;
         let mut out = Vec::new();
         for r in rows {
             out.push(r?);
@@ -1605,22 +1515,7 @@ impl StateDb {
                 "SELECT id, account_id, direction, reason, item_count, total_bytes, manifest_json, created_at, status
                  FROM safety_hold WHERE id = ?1",
                 params![id],
-                |row| {
-                    let ts: String = row.get(7)?;
-                    Ok(SafetyHoldRow {
-                        id: row.get(0)?,
-                        account_id: AccountId(row.get(1)?),
-                        direction: row.get(2)?,
-                        reason: row.get(3)?,
-                        item_count: row.get::<_, i64>(4)? as u64,
-                        total_bytes: row.get::<_, i64>(5)? as u64,
-                        manifest_json: row.get(6)?,
-                        created_at: DateTime::parse_from_rfc3339(&ts)
-                            .map(|d| d.with_timezone(&Utc))
-                            .unwrap_or_else(|_| Utc::now()),
-                        status: row.get(8)?,
-                    })
-                },
+                row_to_safety_hold,
             )
             .optional()
             .map_err(DbError::from)
@@ -1951,6 +1846,64 @@ fn row_to_synced_node(
         revision_id: row.get::<_, Option<String>>(10)?.map(RevisionId),
         size: row.get::<_, i64>(11)? as u64,
         mtime_nanos: mtime_str.parse::<i128>().unwrap_or(0),
+    })
+}
+
+fn row_to_conflict(row: &rusqlite::Row<'_>) -> rusqlite::Result<ConflictRow> {
+    let det_str: String = row.get(9)?;
+    Ok(ConflictRow {
+        id: row.get(0)?,
+        account_id: AccountId(row.get(1)?),
+        file_id: FileId(row.get(2)?),
+        conflicted_copy_file_id: row.get::<_, Option<String>>(3)?.map(FileId),
+        conflicted_copy_local_id: row.get::<_, Option<Vec<u8>>>(4)?.map(LocalFileId),
+        kind: row.get(5)?,
+        base_revision: row.get::<_, Option<String>>(6)?.map(RevisionId),
+        local_revision: row.get::<_, Option<String>>(7)?.map(RevisionId),
+        remote_revision: row.get::<_, Option<String>>(8)?.map(RevisionId),
+        detected_at: DateTime::parse_from_rfc3339(&det_str)
+            .map(|d| d.with_timezone(&Utc))
+            .unwrap_or_else(|_| Utc::now()),
+        status: row.get(10)?,
+    })
+}
+
+fn row_to_held_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<HeldItemRow> {
+    let rel_json: String = row.get(3)?;
+    let segments: Vec<String> = serde_json::from_str(&rel_json).unwrap_or_default();
+    let held_str: String = row.get(7)?;
+    let exp_str: String = row.get(8)?;
+    Ok(HeldItemRow {
+        id: row.get(0)?,
+        account_id: AccountId(row.get(1)?),
+        file_id: row.get::<_, Option<String>>(2)?.map(FileId),
+        original_rel_path: RelPath::new(segments),
+        held_path: row.get(4)?,
+        reason: row.get(5)?,
+        size_bytes: row.get::<_, i64>(6)? as u64,
+        held_at: DateTime::parse_from_rfc3339(&held_str)
+            .map(|d| d.with_timezone(&Utc))
+            .unwrap_or_else(|_| Utc::now()),
+        expires_at: DateTime::parse_from_rfc3339(&exp_str)
+            .map(|d| d.with_timezone(&Utc))
+            .unwrap_or_else(|_| Utc::now()),
+    })
+}
+
+fn row_to_safety_hold(row: &rusqlite::Row<'_>) -> rusqlite::Result<SafetyHoldRow> {
+    let ts: String = row.get(7)?;
+    Ok(SafetyHoldRow {
+        id: row.get(0)?,
+        account_id: AccountId(row.get(1)?),
+        direction: row.get(2)?,
+        reason: row.get(3)?,
+        item_count: row.get::<_, i64>(4)? as u64,
+        total_bytes: row.get::<_, i64>(5)? as u64,
+        manifest_json: row.get(6)?,
+        created_at: DateTime::parse_from_rfc3339(&ts)
+            .map(|d| d.with_timezone(&Utc))
+            .unwrap_or_else(|_| Utc::now()),
+        status: row.get(8)?,
     })
 }
 

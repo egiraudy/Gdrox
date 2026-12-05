@@ -534,23 +534,6 @@ impl PendingOAuthLogin {
     }
 }
 
-/// Convenience helper running the full interactive Desktop OAuth 2.0 flow in one call.
-pub async fn interactive_login(
-    http: &reqwest::Client,
-    host: &dyn Host,
-    profile: &ProfileId,
-    client_cfg: &OAuthClientConfig,
-    timeout: Duration,
-) -> Result<(OAuthTokens, Url), OAuthError> {
-    let pending = PendingOAuthLogin::start(client_cfg.clone()).await?;
-    let auth_url = pending.auth_url().clone();
-    if let Err(err) = host.open_google_url(auth_url.as_str()) {
-        return Err(OAuthError::BrowserOpen(err.to_string()));
-    }
-    let tokens = pending.finish(http, host, profile, timeout).await?;
-    Ok((tokens, auth_url))
-}
-
 #[derive(Debug)]
 enum CallbackOutcome {
     Ignored,
@@ -948,17 +931,6 @@ pub fn load_service_account(
     Ok(Some(creds))
 }
 
-pub fn save_credentials(
-    host: &dyn Host,
-    profile: &ProfileId,
-    creds: &DriveCredentials,
-) -> Result<(), OAuthError> {
-    match creds {
-        DriveCredentials::OAuth(tokens) => save_tokens(host, profile, tokens),
-        DriveCredentials::ServiceAccount(sa) => save_service_account(host, profile, sa),
-    }
-}
-
 pub fn load_credentials(
     host: &dyn Host,
     profile: &ProfileId,
@@ -970,11 +942,6 @@ pub fn load_credentials(
         return Ok(Some(DriveCredentials::OAuth(tokens)));
     }
     Ok(None)
-}
-
-pub fn delete_tokens(host: &dyn Host, profile: &ProfileId) -> Result<(), OAuthError> {
-    host.delete_secret(profile, SECRET_KEY_OAUTH_TOKENS)
-        .map_err(|e| OAuthError::SecretStore(e.to_string()))
 }
 
 pub fn delete_credentials(host: &dyn Host, profile: &ProfileId) -> Result<(), OAuthError> {

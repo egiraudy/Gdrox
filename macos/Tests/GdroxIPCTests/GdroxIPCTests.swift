@@ -116,9 +116,9 @@ import Testing
     let nodes = env.payload?.nodes ?? []
     #expect(nodes.count == 1)
     #expect(nodes[0].name == "Work")
-    #expect(nodes[0].optionalChildren?.count == 1)
+    #expect(nodes[0].children.count == 1)
     #expect(nodes[0].children[0].name == "Archive")
-    #expect(nodes[0].children[0].optionalChildren == nil)
+    #expect(nodes[0].children[0].children.isEmpty)
 }
 
 @Test func decodesConflictsResponseEnvelope() throws {

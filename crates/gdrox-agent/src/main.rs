@@ -30,20 +30,19 @@ use gdrox_core::{
     OpId, PlanContext, ProfileConfig, ProfileId, ProfileSyncMode, RelPath, RemoteProvider,
     SafetyGate, SafetyHoldManifest, SafetyPreconditions, SelectionMode, StateDb, StubKind,
     SyncController, TreeState, UncheckOutcome, append_google_url_hints, build_folder_tree,
-    compute_pending_by_folder, compute_top_level_folder_sizes, delete_held_item, detach_folder,
-    detect_system_timezone, execute_plan_with_options, local_name_to_drive_name, name_key, plan,
-    purge_expired_held_items, rebuild_remote_index_no_deletes, recheck_folder_preview,
-    recover_on_launch_with_host, resolve_conflict, resolve_conflict_paths, resolve_folder_rel_path,
-    resolve_timezone, restore_held_item, should_poll_shared_drive, sync_shared_drives_discovery,
-    uncheck_folder, validate_timezone,
+    compute_pending_by_folder, delete_held_item, detach_folder, detect_system_timezone,
+    execute_plan_with_options, local_name_to_drive_name, name_key, plan, purge_expired_held_items,
+    rebuild_remote_index_no_deletes, recheck_folder_preview, recover_on_launch_with_host,
+    resolve_conflict, resolve_conflict_paths, resolve_folder_rel_path, resolve_timezone,
+    restore_held_item, should_poll_shared_drive, sync_shared_drives_discovery, uncheck_folder,
+    validate_timezone,
 };
 use gdrox_drive::oauth::load_credentials;
 use gdrox_drive::{DriveClient, DriveProvider, QuotaConfig, QuotaGovernor};
 use gdrox_ipc::{
-    ActivityItemDto, BadgeState, ConflictDto, DisambiguatedItemDto, FolderSizeDto,
-    FolderTreeNodeDto, HeldItemDto, PROTOCOL_VERSION, ProfileSettingsDto, ProfileStatusDto,
-    Request, Response, ResponseEnvelope, SafetyHoldDto, SharedDriveDto, read_frame,
-    verify_peer_same_uid, write_frame,
+    ActivityItemDto, BadgeState, ConflictDto, DisambiguatedItemDto, FolderTreeNodeDto, HeldItemDto,
+    PROTOCOL_VERSION, ProfileSettingsDto, ProfileStatusDto, Request, Response, ResponseEnvelope,
+    SafetyHoldDto, SharedDriveDto, read_frame, verify_peer_same_uid, write_frame,
 };
 use gdrox_platform_macos::{
     CachedFileHash, MacOsHost, MacOsLocalFs, MacOsWatcher, ProfileLock, ProfileStore,
@@ -731,7 +730,6 @@ fn request_label(req: &Request) -> &'static str {
         Request::Report => "report",
         Request::Approve { .. } => "approve",
         Request::QueryActivityLog { .. } => "activity_log",
-        Request::ListFoldersWithSizes => "list_folders",
         Request::GetFolderTree => "folder_tree",
         Request::GetFolderPending => "folder_pending",
         Request::SelectFolder { .. } => "select_folder",
@@ -953,29 +951,6 @@ async fn dispatch_request(
             })
             .await??;
             Ok(Response::ActivityLog { entries })
-        }
-        Request::ListFoldersWithSizes => {
-            let st = state.clone();
-            let folders = tokio::task::spawn_blocking(move || -> Result<_> {
-                let cfg = load_cfg(&st)?;
-                let acct = cfg.account_id.as_ref().context("account_id missing")?;
-                let remote = st.db.list_remote_nodes(acct)?;
-                let rules = st.db.list_selection_rules(acct)?;
-                let root_id = st.root_folder_id();
-                let summaries = compute_top_level_folder_sizes(&remote, &root_id, &rules);
-                Ok(summaries
-                    .into_iter()
-                    .map(|s| FolderSizeDto {
-                        folder_id: s.folder_id.0,
-                        name: s.name,
-                        total_files: s.total_files,
-                        total_bytes: s.total_bytes,
-                        rule: s.effective_rule.as_str().to_string(),
-                    })
-                    .collect())
-            })
-            .await??;
-            Ok(Response::Folders { folders })
         }
         Request::GetFolderTree => {
             let st = state.clone();

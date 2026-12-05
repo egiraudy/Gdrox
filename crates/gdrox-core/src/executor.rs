@@ -53,8 +53,6 @@ pub const DEFAULT_CONCURRENT_UPLOADS: usize = 4;
 
 #[derive(Debug, Error)]
 pub enum ExecError {
-    #[error("profile is paused")]
-    Paused,
     #[error("writes are disabled in sync mode {0:?}")]
     WritesBlocked(ProfileSyncMode),
     #[error("checksum mismatch for {file_id:?}: expected {expected}, got {actual}")]

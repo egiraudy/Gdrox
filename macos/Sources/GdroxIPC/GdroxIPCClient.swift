@@ -264,11 +264,6 @@ public struct GdroxIPCClient: Sendable {
         return payload.entries ?? []
     }
 
-    public func foldersWithSizes() throws -> [FolderSizeDTO] {
-        let payload = try sendRaw(requestObject: ["op": "list_folders_with_sizes"])
-        return payload.folders ?? []
-    }
-
     public func folderTree() throws -> [FolderTreeNodeDTO] {
         let payload = try sendRaw(requestObject: ["op": "get_folder_tree"])
         return payload.nodes ?? []
