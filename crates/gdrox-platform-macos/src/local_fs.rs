@@ -63,6 +63,130 @@ pub struct CachedFileHash {
     pub md5: Option<String>,
 }
 
+/// Output of [`scan_local_cached_into_db`]: scanned rows (including any disappeared synced rows
+/// tracked with `disappeared_at`), plus hash-cache stats for logging.
+#[derive(Debug, Clone)]
+pub struct LocalScanOutput {
+    pub rows: Vec<gdrox_core::db::LocalNodeRow>,
+    pub hashed: usize,
+    pub cached: usize,
+}
+
+/// Scans the local sync root reusing cached hashes from `synced_node` and `local_node`, persists
+/// only new/changed rows in a single batched SQLite transaction, and stamps `disappeared_at` on
+/// any synced node missing from disk so the planner's 30 s deletion hold window is enforced
+/// consistently by both `gdrox-agent` and `gdrox` CLI.
+pub fn scan_local_cached_into_db(
+    acct: &gdrox_core::AccountId,
+    db: &gdrox_core::StateDb,
+    fs: &MacOsLocalFs,
+    info: &RootInfo,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<LocalScanOutput, gdrox_core::ExecError> {
+    let synced_nodes = db.list_synced_nodes(acct)?;
+    let prev_local_rows = db.list_local_nodes(acct)?;
+
+    let mut cache: HashMap<LocalFileId, CachedFileHash> = HashMap::new();
+    for s in &synced_nodes {
+        cache.insert(
+            s.local_file_id.clone(),
+            CachedFileHash {
+                size: s.size,
+                mtime_nanos: s.mtime_nanos,
+                sha256: s.content_sha256.clone(),
+                md5: s.content_md5.clone(),
+            },
+        );
+    }
+    let mut prev_local_by_id: HashMap<LocalFileId, gdrox_core::db::LocalNodeRow> = HashMap::new();
+    for l in prev_local_rows {
+        if l.sha256.is_some() || l.md5.is_some() {
+            cache.insert(
+                l.local_file_id.clone(),
+                CachedFileHash {
+                    size: l.size,
+                    mtime_nanos: l.mtime_nanos,
+                    sha256: l.sha256.clone(),
+                    md5: l.md5.clone(),
+                },
+            );
+        }
+        prev_local_by_id.insert(l.local_file_id.clone(), l);
+    }
+
+    let (mut rows, complete, hashed, cached) = fs.scan_local_rows_cached(
+        acct,
+        &info.volume_id,
+        &info.volume_rules,
+        now.timestamp(),
+        &cache,
+    )?;
+    if !complete {
+        return Err(FsError::Io(
+            "local directory scan was incomplete due to permission/I/O errors; pausing safely"
+                .into(),
+        )
+        .into());
+    }
+
+    let present_ids: std::collections::HashSet<LocalFileId> =
+        rows.iter().map(|r| r.local_file_id.clone()).collect();
+
+    let mut to_upsert: Vec<gdrox_core::db::LocalNodeRow> = Vec::new();
+    for r in &rows {
+        if gdrox_core::db::local_node_needs_upsert(prev_local_by_id.get(&r.local_file_id), r) {
+            to_upsert.push(r.clone());
+        }
+    }
+
+    // Track local disappearances with a persisted `disappeared_at` timestamp so the planner
+    // enforces the 30s hold window before propagating a local deletion to Drive Trash.
+    let mut seen_missing: std::collections::HashSet<LocalFileId> = std::collections::HashSet::new();
+    for s in &synced_nodes {
+        if present_ids.contains(&s.local_file_id) || !seen_missing.insert(s.local_file_id.clone()) {
+            continue;
+        }
+        let missing_row = if let Some(mut prev) = prev_local_by_id.remove(&s.local_file_id) {
+            if prev.disappeared_at.is_none() {
+                prev.disappeared_at = Some(now);
+                to_upsert.push(prev.clone());
+            }
+            prev
+        } else {
+            let synthetic = gdrox_core::db::LocalNodeRow {
+                account_id: acct.clone(),
+                local_file_id: s.local_file_id.clone(),
+                volume_id: info.volume_id.clone(),
+                parent_local_id: None,
+                rel_path: RelPath::new(vec![s.agreed_local_name.clone()]),
+                disk_name: s.agreed_local_name.clone(),
+                name_key: s.name_key.clone(),
+                kind: EntryKind::File,
+                size: s.size,
+                mtime_nanos: s.mtime_nanos,
+                sha256: s.content_sha256.clone(),
+                md5: s.content_md5.clone(),
+                item_tag: None,
+                last_scan_gen: now.timestamp(),
+                disappeared_at: Some(now),
+            };
+            to_upsert.push(synthetic.clone());
+            synthetic
+        };
+        rows.push(missing_row);
+    }
+
+    if !to_upsert.is_empty() {
+        db.upsert_local_nodes_batch(&to_upsert)?;
+    }
+
+    Ok(LocalScanOutput {
+        rows,
+        hashed,
+        cached,
+    })
+}
+
 pub struct MacOsLocalFs {
     root: PathBuf,
     staging_dir: PathBuf,

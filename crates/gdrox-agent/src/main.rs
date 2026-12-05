@@ -13,7 +13,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::HashMap;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -25,13 +24,13 @@ use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
 use clap::Parser;
 use gdrox_core::{
-    AccountId, ConflictResolution, DisplayTimeZone, EchoTracker, EntryKind, ExecOptions,
-    ExportType, FeedId, FileId, FolderPendingSnapshot, Host, LocalFileId, LocalFs, MetadataChange,
-    OpId, PlanContext, ProfileConfig, ProfileId, ProfileSyncMode, RelPath, RemoteProvider,
-    SafetyGate, SafetyHoldManifest, SafetyPreconditions, SelectionMode, StateDb, StubKind,
-    SyncController, TreeState, UncheckOutcome, append_google_url_hints, build_folder_tree,
-    compute_pending_by_folder, delete_held_item, detach_folder, detect_system_timezone,
-    execute_plan_with_options, local_name_to_drive_name, name_key, plan, purge_expired_held_items,
+    AccountId, ConflictResolution, DisplayTimeZone, EchoTracker, ExecOptions, ExportType, FeedId,
+    FileId, FolderPendingSnapshot, Host, LocalFs, MetadataChange, OpId, PlanContext, ProfileConfig,
+    ProfileId, ProfileSyncMode, RelPath, RemoteProvider, SafetyGate, SafetyHoldManifest,
+    SafetyPreconditions, SelectionMode, StateDb, StubKind, SyncController, TreeState,
+    UncheckOutcome, append_google_url_hints, build_folder_tree, compute_pending_by_folder,
+    delete_held_item, detach_folder, detect_system_timezone, execute_plan_with_options,
+    local_name_to_drive_name, name_key, plan, poll_feed_changes, purge_expired_held_items,
     rebuild_remote_index_no_deletes, recheck_folder_preview, recover_on_launch_with_host,
     resolve_conflict, resolve_conflict_paths, resolve_folder_rel_path, resolve_timezone,
     restore_held_item, should_poll_shared_drive, sync_shared_drives_discovery, uncheck_folder,
@@ -45,7 +44,7 @@ use gdrox_ipc::{
     SafetyHoldDto, SharedDriveDto, read_frame, verify_peer_same_uid, write_frame,
 };
 use gdrox_platform_macos::{
-    CachedFileHash, MacOsHost, MacOsLocalFs, MacOsWatcher, ProfileLock, ProfileStore,
+    MacOsHost, MacOsLocalFs, MacOsWatcher, ProfileLock, ProfileStore, scan_local_cached_into_db,
 };
 use tokio::io::BufReader;
 use tokio::net::{UnixListener, UnixStream};
@@ -2231,77 +2230,17 @@ async fn poll_feed_changes_into_db<R: RemoteProvider>(
     watcher: Option<&MacOsWatcher>,
 ) -> Result<bool> {
     let watcher_tok = watcher.map(|w| w.latest_event_id().to_string());
-    let Some((mut token, _)) = state.db.load_cursor(acct, feed)? else {
-        // Missing cursor (e.g. after DB rebuild or newly enabled Shared Drive): initialize via
-        // full index rebuild with zero inferred deletes.
-        let count = rebuild_remote_index_no_deletes(
-            acct,
-            feed,
-            watcher_tok.as_deref(),
-            Utc::now(),
-            &state.db,
-            provider,
-        )
-        .await?;
-        return Ok(count > 0);
-    };
-    let mut had_changes = false;
-    loop {
-        let page = match provider.changes(feed, &token).await {
-            Ok(p) => p,
-            Err(gdrox_core::RemoteError::InvalidChangeToken) => {
-                warn!(
-                    feed = ?feed,
-                    "Drive change token rejected; rebuilding remote index with zero inferred deletes"
-                );
-                rebuild_remote_index_no_deletes(
-                    acct,
-                    feed,
-                    watcher_tok.as_deref(),
-                    Utc::now(),
-                    &state.db,
-                    provider,
-                )
-                .await?;
-                return Ok(true);
-            }
-            Err(gdrox_core::RemoteError::Interrupted) => return Ok(had_changes),
-            Err(e) => return Err(e.into()),
-        };
-
-        if !page.changes.is_empty() {
-            had_changes = true;
-        }
-        for ch in &page.changes {
-            if let Some(ref item) = ch.item
-                && let Some(ref rev) = item.head_revision_id
-                && state.echo.consume_remote_echo(&item.id, rev)
-            {
-                debug!(file_id = %item.id.0, "matched agent-initiated upload in Drive changes feed");
-            }
-        }
-
-        let next_tok = page
-            .next_page_token
-            .as_ref()
-            .or(page.new_start_page_token.as_ref());
-        // Apply the entire change page (including `removed=true` with `file=null`) AND save
-        // its next cursor token in ONE atomic SQLite transaction.
-        state.db.apply_change_page_tx(
-            acct,
-            feed,
-            &page.changes,
-            next_tok,
-            watcher_tok.as_deref(),
-        )?;
-
-        if let Some(next) = page.next_page_token {
-            token = next;
-        } else {
-            break;
-        }
-    }
-    Ok(had_changes)
+    let applied = poll_feed_changes(
+        acct,
+        feed,
+        watcher_tok.as_deref(),
+        Some(&state.echo),
+        Utc::now(),
+        &state.db,
+        provider,
+    )
+    .await?;
+    Ok(applied > 0)
 }
 
 async fn build_status_dto(state: &Arc<AgentState>) -> Result<ProfileStatusDto> {
@@ -2498,106 +2437,15 @@ fn scan_local_cached(
     info: &gdrox_core::RootInfo,
 ) -> Result<Vec<gdrox_core::db::LocalNodeRow>> {
     let started = Instant::now();
-    let now = Utc::now();
-    let synced_nodes = db.list_synced_nodes(acct)?;
-    let prev_local_rows = db.list_local_nodes(acct)?;
-
-    let mut cache: HashMap<LocalFileId, CachedFileHash> = HashMap::new();
-    for s in &synced_nodes {
-        cache.insert(
-            s.local_file_id.clone(),
-            CachedFileHash {
-                size: s.size,
-                mtime_nanos: s.mtime_nanos,
-                sha256: s.content_sha256.clone(),
-                md5: s.content_md5.clone(),
-            },
-        );
-    }
-    let mut prev_local_by_id: HashMap<LocalFileId, gdrox_core::db::LocalNodeRow> = HashMap::new();
-    for l in prev_local_rows {
-        if l.sha256.is_some() || l.md5.is_some() {
-            cache.insert(
-                l.local_file_id.clone(),
-                CachedFileHash {
-                    size: l.size,
-                    mtime_nanos: l.mtime_nanos,
-                    sha256: l.sha256.clone(),
-                    md5: l.md5.clone(),
-                },
-            );
-        }
-        prev_local_by_id.insert(l.local_file_id.clone(), l);
-    }
-    let (mut rows, complete, hashed, cached) = fs.scan_local_rows_cached(
-        acct,
-        &info.volume_id,
-        &info.volume_rules,
-        now.timestamp(),
-        &cache,
-    )?;
-    if !complete {
-        bail!("local scan incomplete");
-    }
-    let present_ids: std::collections::HashSet<LocalFileId> =
-        rows.iter().map(|r| r.local_file_id.clone()).collect();
-
-    let mut to_upsert: Vec<gdrox_core::db::LocalNodeRow> = Vec::new();
-    for r in &rows {
-        if gdrox_core::db::local_node_needs_upsert(prev_local_by_id.get(&r.local_file_id), r) {
-            to_upsert.push(r.clone());
-        }
-    }
-
-    // Track local disappearances with a persisted `disappeared_at` timestamp so the planner
-    // enforces the 30s hold window before propagating a local deletion to Drive Trash.
-    let mut seen_missing: std::collections::HashSet<LocalFileId> = std::collections::HashSet::new();
-    for s in &synced_nodes {
-        if present_ids.contains(&s.local_file_id) || !seen_missing.insert(s.local_file_id.clone()) {
-            continue;
-        }
-        let missing_row = if let Some(mut prev) = prev_local_by_id.remove(&s.local_file_id) {
-            if prev.disappeared_at.is_none() {
-                prev.disappeared_at = Some(now);
-                to_upsert.push(prev.clone());
-            }
-            prev
-        } else {
-            let synthetic = gdrox_core::db::LocalNodeRow {
-                account_id: acct.clone(),
-                local_file_id: s.local_file_id.clone(),
-                volume_id: info.volume_id.clone(),
-                parent_local_id: None,
-                rel_path: RelPath::new(vec![s.agreed_local_name.clone()]),
-                disk_name: s.agreed_local_name.clone(),
-                name_key: s.name_key.clone(),
-                kind: EntryKind::File,
-                size: s.size,
-                mtime_nanos: s.mtime_nanos,
-                sha256: s.content_sha256.clone(),
-                md5: s.content_md5.clone(),
-                item_tag: None,
-                last_scan_gen: now.timestamp(),
-                disappeared_at: Some(now),
-            };
-            to_upsert.push(synthetic.clone());
-            synthetic
-        };
-        rows.push(missing_row);
-    }
-
-    if !to_upsert.is_empty() {
-        db.upsert_local_nodes_batch(&to_upsert)?;
-    }
-
+    let out = scan_local_cached_into_db(acct, db, fs, info, Utc::now())?;
     debug!(
-        entries = rows.len(),
-        hashed,
-        cached,
+        entries = out.rows.len(),
+        hashed = out.hashed,
+        cached = out.cached,
         elapsed_ms = started.elapsed().as_millis() as u64,
         "agent local scan complete"
     );
-    Ok(rows)
+    Ok(out.rows)
 }
 
 fn compute_plan_cached(

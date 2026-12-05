@@ -1052,3 +1052,42 @@ async fn scenario_concurrent_downloads_and_uploads_overlap_and_report_active_tra
         "file created mid-backlog must be discovered and uploaded after slice yield"
     );
 }
+
+#[tokio::test]
+async fn scenario_deferred_ops_still_decrement_pending_folder_counts() {
+    use gdrox_core::VolumeRules;
+
+    let db = StateDb::open_in_memory().unwrap();
+    let acct = AccountId("acct-defer".into());
+    let fs = SimFs::new(VolumeRules::macos_apfs_default());
+    let remote = SimRemote::new();
+    let ctrl = SyncController::new();
+
+    // Sync an existing folder "Work" first so it has a Drive FileId.
+    remote.put_folder("folder-work", "root", "Work", base_time());
+    sync_remote_into_db(&db, &acct, &remote);
+    let rw_ctx = make_ctx(ProfileSyncMode::ReadWrite);
+    let p0 = plan(&rw_ctx, &build_state(&db, &acct, &fs));
+    execute_plan(&rw_ctx, &acct, &p0, &db, &fs, &remote, &ctrl, None)
+        .await
+        .unwrap();
+
+    // Create a local subfolder inside "Work" while in ReadOnly mode -> CreateRemoteDir is deferred!
+    fs.seed_dir(RelPath::new(vec!["Work".into(), "LocalOnly".into()]));
+    let ro_ctx = make_ctx(ProfileSyncMode::ReadOnly);
+    let p1 = plan(&ro_ctx, &build_state(&db, &acct, &fs));
+    assert!(
+        !p1.ops.is_empty(),
+        "expected CreateRemoteDir op in ReadOnly plan"
+    );
+
+    let summary = execute_plan(&ro_ctx, &acct, &p1, &db, &fs, &remote, &ctrl, None)
+        .await
+        .unwrap();
+    assert!(summary.deferred_ops >= 1);
+    assert!(
+        ctrl.pending_folders_snapshot().pending_by_folder.is_empty(),
+        "deferred op via continue must still decrement pending_by_folder (got {:?})",
+        ctrl.pending_folders_snapshot().pending_by_folder
+    );
+}

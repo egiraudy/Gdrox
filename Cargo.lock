@@ -481,6 +481,7 @@ dependencies = [
 name = "gdrox-platform-macos"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "gdrox-core",
  "libc",
  "security-framework",
