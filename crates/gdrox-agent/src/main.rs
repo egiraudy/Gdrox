@@ -1164,34 +1164,42 @@ async fn dispatch_request(
                     gdrox_core::ApplySelectionBatchOutcome::Applied {
                         changes_applied,
                         purged_items,
+                        held_items,
                     } => {
                         let mut msg =
                             format!("Saved {changes_applied} folder selection change(s).");
                         if purged_items > 0 {
                             msg.push_str(&format!(" Purged {purged_items} clean local item(s)."));
                         }
+                        if held_items > 0 {
+                            msg.push_str(&format!(
+                                " Moved {held_items} never-uploaded temp/backup file(s) to Holding (30 days)."
+                            ));
+                        }
                         Ok(Response::Message { text: msg })
                     }
-                    gdrox_core::ApplySelectionBatchOutcome::BlockedDirty {
-                        folder_name,
-                        dirty_paths,
-                    } => {
-                        let sample = dirty_paths
+                    gdrox_core::ApplySelectionBatchOutcome::BlockedDirty { blocked } => {
+                        let folders = blocked
                             .iter()
-                            .take(5)
-                            .map(|p| p.to_string())
+                            .map(|b| {
+                                let sample = b
+                                    .dirty_paths
+                                    .iter()
+                                    .take(3)
+                                    .map(|p| p.to_string())
+                                    .collect::<Vec<_>>()
+                                    .join(", ");
+                                let more = b.dirty_paths.len().saturating_sub(3);
+                                let more = if more > 0 { format!(" (+{more} more)") } else { String::new() };
+                                format!("'{}': {}{more}", b.folder_name, sample)
+                            })
                             .collect::<Vec<_>>()
-                            .join(", ");
-                        let more = if dirty_paths.len() > 5 {
-                            format!(" (+{} more)", dirty_paths.len() - 5)
-                        } else {
-                            String::new()
-                        };
+                            .join("; ");
                         bail!(
-                            "Nothing was saved: '{folder_name}' has {} local item(s) that are not on \
-                             Google Drive (unsynced edits, editor backups or temp files), so unchecking it \
-                             would lose them: {sample}{more}. Move or delete them, or keep '{folder_name}' selected.",
-                            dirty_paths.len(),
+                            "Nothing was saved: {} folder(s) hold local items that are not on Google Drive \
+                             (unsynced edits, open documents or links), so unchecking them would lose them. \
+                             {folders}. Wait for them to upload, close the apps, or keep those folders selected.",
+                            blocked.len(),
                         );
                     }
                 }
