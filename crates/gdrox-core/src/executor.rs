@@ -1901,12 +1901,7 @@ async fn run_journaled_trash_remote<R: RemoteProvider>(
                             }
                         }
                         if let Some(next) = page.next_page_token {
-                            db.save_cursor(
-                                account_id,
-                                &item_feed,
-                                &next,
-                                watcher_tok.as_deref(),
-                            )?;
+                            db.save_cursor(account_id, &item_feed, &next, watcher_tok.as_deref())?;
                             tok = next;
                         } else {
                             if let Some(new_start) = page.new_start_page_token {
@@ -3113,6 +3108,9 @@ pub async fn recover_on_launch_with_host<R: RemoteProvider>(
                             Some("verified idempotent upload after lost reply"),
                         )?;
                     }
+                    Err(RemoteError::Interrupted) => {
+                        return Err(ExecError::Remote(RemoteError::Interrupted));
+                    }
                     Err(e) if is_retryable_remote_err(&e) => {
                         // Offline or transient blip on launch: keep session URI, snapshot, and journal row!
                         continue;
@@ -3194,6 +3192,9 @@ pub async fn recover_on_launch_with_host<R: RemoteProvider>(
                                         Some("resumed upload from persisted session URI"),
                                     )?;
                                 }
+                                Err(RemoteError::Interrupted) => {
+                                    return Err(ExecError::Remote(RemoteError::Interrupted));
+                                }
                                 Err(e) if is_retryable_remote_err(&e) => {
                                     // Still offline / transient error: preserve session URI, snapshot, and journal row!
                                     continue;
@@ -3258,6 +3259,9 @@ pub async fn recover_on_launch_with_host<R: RemoteProvider>(
                             size: pre.snapshot_size,
                             mtime_nanos: pre.snapshot_mtime_nanos,
                         })?;
+                    }
+                    Err(RemoteError::Interrupted) => {
+                        return Err(ExecError::Remote(RemoteError::Interrupted));
                     }
                     Err(e) if is_retryable_remote_err(&e) => {
                         // Offline or transient blip on launch: keep session URI, snapshot, and journal row!
@@ -3330,6 +3334,9 @@ pub async fn recover_on_launch_with_host<R: RemoteProvider>(
                                         "ok",
                                         Some("resumed upload update from persisted session URI"),
                                     )?;
+                                }
+                                Err(RemoteError::Interrupted) => {
+                                    return Err(ExecError::Remote(RemoteError::Interrupted));
                                 }
                                 Err(e) if is_retryable_remote_err(&e) => {
                                     // Still offline / transient error: preserve session URI, snapshot, and journal row!

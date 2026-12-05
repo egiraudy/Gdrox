@@ -626,67 +626,28 @@ impl RemoteProvider for DriveProvider {
                         tokio::time::sleep(QuotaGovernor::retry_backoff(attempt, None)).await;
                         attempt += 1;
                     }
-                    Err(RemoteError::RateLimited {
-                        retry_after_secs,
-                        message,
-                    }) => {
-                        self.governor.on_throttled();
+                    Err(err)
+                        if matches!(
+                            err,
+                            RemoteError::RateLimited { .. }
+                                | RemoteError::Transient { .. }
+                                | RemoteError::Transport(_)
+                        ) =>
+                    {
+                        let retry_after = match &err {
+                            RemoteError::RateLimited {
+                                retry_after_secs, ..
+                            } => {
+                                self.governor.on_throttled();
+                                *retry_after_secs
+                            }
+                            _ => None,
+                        };
                         if attempt >= 4 {
-                            return Err(RemoteError::RateLimited {
-                                retry_after_secs,
-                                message,
-                            });
+                            return Err(err);
                         }
-                        tokio::time::sleep(QuotaGovernor::retry_backoff(attempt, retry_after_secs))
+                        tokio::time::sleep(QuotaGovernor::retry_backoff(attempt, retry_after))
                             .await;
-                        attempt += 1;
-                        if let Ok(q) = self
-                            .client
-                            .query_resumable_upload_offset(&session_uri, req.size)
-                            .await
-                        {
-                            match q {
-                                ResumableChunkOutcome::Complete(raw) => {
-                                    break ResumableChunkOutcome::Complete(raw);
-                                }
-                                ResumableChunkOutcome::Incomplete { next_offset }
-                                    if next_offset > offset =>
-                                {
-                                    break ResumableChunkOutcome::Incomplete { next_offset };
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                    Err(RemoteError::Transient { status, message }) => {
-                        if attempt >= 4 {
-                            return Err(RemoteError::Transient { status, message });
-                        }
-                        tokio::time::sleep(QuotaGovernor::retry_backoff(attempt, None)).await;
-                        attempt += 1;
-                        if let Ok(q) = self
-                            .client
-                            .query_resumable_upload_offset(&session_uri, req.size)
-                            .await
-                        {
-                            match q {
-                                ResumableChunkOutcome::Complete(raw) => {
-                                    break ResumableChunkOutcome::Complete(raw);
-                                }
-                                ResumableChunkOutcome::Incomplete { next_offset }
-                                    if next_offset > offset =>
-                                {
-                                    break ResumableChunkOutcome::Incomplete { next_offset };
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                    Err(RemoteError::Transport(message)) => {
-                        if attempt >= 4 {
-                            return Err(RemoteError::Transport(message));
-                        }
-                        tokio::time::sleep(QuotaGovernor::retry_backoff(attempt, None)).await;
                         attempt += 1;
                         if let Ok(q) = self
                             .client

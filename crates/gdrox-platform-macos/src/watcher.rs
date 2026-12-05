@@ -69,11 +69,7 @@ unsafe extern "C" {
 unsafe extern "C" {
     fn dispatch_queue_create(label: *const libc::c_char, attr: *const c_void) -> *mut c_void;
     fn dispatch_release(object: *mut c_void);
-    fn dispatch_sync_f(
-        queue: *mut c_void,
-        context: *mut c_void,
-        work: extern "C" fn(*mut c_void),
-    );
+    fn dispatch_sync_f(queue: *mut c_void, context: *mut c_void, work: extern "C" fn(*mut c_void));
 }
 
 #[cfg(target_os = "macos")]
@@ -363,7 +359,8 @@ mod tests {
             last_event_id: last_event_id.clone(),
         };
 
-        let file_path = CString::new(root_canon.join("doc.txt").to_string_lossy().as_bytes()).unwrap();
+        let file_path =
+            CString::new(root_canon.join("doc.txt").to_string_lossy().as_bytes()).unwrap();
         let root_c = CString::new(root_canon.to_string_lossy().as_bytes()).unwrap();
         let mut paths = [file_path.as_ptr(), root_c.as_ptr(), root_c.as_ptr()];
         let flags = [0u32, K_FSEVENT_FLAG_HISTORY_DONE, 0u32];

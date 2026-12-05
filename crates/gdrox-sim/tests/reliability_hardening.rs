@@ -501,7 +501,14 @@ async fn scenario_crash_recovery_preserves_displaced_local_edit_and_hashes_md5_o
     let ctx = make_ctx(ProfileSyncMode::ReadWrite);
 
     // Part A: Crash after "verified" while an app saved local edits onto the file before recovery.
-    remote.put_file("f-disp", "root", "notes.txt", "r1", b"v1-base".to_vec(), base_time());
+    remote.put_file(
+        "f-disp",
+        "root",
+        "notes.txt",
+        "r1",
+        b"v1-base".to_vec(),
+        base_time(),
+    );
     sync_remote_into_db(&db, &acct, &remote);
     let p0 = plan(&ctx, &build_state(&db, &acct, &fs));
     execute_plan(&ctx, &acct, &p0, &db, &fs, &remote, &ctrl, None)
@@ -509,7 +516,14 @@ async fn scenario_crash_recovery_preserves_displaced_local_edit_and_hashes_md5_o
         .unwrap();
 
     // Remote updates to r2; download crashes right after state == "verified".
-    remote.put_file("f-disp", "root", "notes.txt", "r2", b"v2-remote".to_vec(), base_time());
+    remote.put_file(
+        "f-disp",
+        "root",
+        "notes.txt",
+        "r2",
+        b"v2-remote".to_vec(),
+        base_time(),
+    );
     sync_remote_into_db(&db, &acct, &remote);
     let p1 = plan(&ctx, &build_state(&db, &acct, &fs));
     let crash_res = execute_plan(
@@ -676,7 +690,10 @@ async fn scenario_upload_transport_error_and_offline_recovery_keep_resumable_ses
     let ctrl = SyncController::new();
     let ctx = make_ctx(ProfileSyncMode::ReadWrite);
 
-    fs.seed_file(RelPath::new(vec!["big.bin".into()]), b"big-upload-bytes".to_vec());
+    fs.seed_file(
+        RelPath::new(vec!["big.bin".into()]),
+        b"big-upload-bytes".to_vec(),
+    );
     let p0 = plan(&ctx, &build_state(&db, &acct, &fs));
 
     // Inject a Transport drop during upload: Keychain session URI, snapshot, and journal op MUST survive!
@@ -735,16 +752,9 @@ async fn scenario_upload_transport_error_and_offline_recovery_keep_resumable_ses
     );
 
     // Once back online, recovery resumes and commits the upload cleanly!
-    gdrox_core::recover_on_launch_with_host(
-        &ctx,
-        &acct,
-        &db,
-        &fs,
-        &remote,
-        Some((&host, &pid)),
-    )
-    .await
-    .unwrap();
+    gdrox_core::recover_on_launch_with_host(&ctx, &acct, &db, &fs, &remote, Some((&host, &pid)))
+        .await
+        .unwrap();
     assert!(db.list_pending_journal_ops(&acct).unwrap().is_empty());
     assert!(
         gdrox_core::Host::get_secret(&host, &pid, &secret_key)

@@ -470,6 +470,7 @@ async fn scenario_apply_folder_selection_batch_preserves_kept_subfolders_and_is_
     let items = vec![
         remote.put_folder("dir-work", "root", "Work", now),
         remote.put_folder("dir-active", "dir-work", "Active", now),
+        remote.put_folder("dir-active-old", "dir-active", "Old", now),
         remote.put_folder("dir-archive", "dir-work", "Archive", now),
         remote.put_file(
             "f-keep",
@@ -477,6 +478,14 @@ async fn scenario_apply_folder_selection_batch_preserves_kept_subfolders_and_is_
             "keep.bin",
             "r1",
             b"40GB-active-v1".to_vec(),
+            now,
+        ),
+        remote.put_file(
+            "f-nested-stale",
+            "dir-active-old",
+            "stale.txt",
+            "r1",
+            b"nested-stale".to_vec(),
             now,
         ),
         remote.put_file(
@@ -580,9 +589,15 @@ async fn scenario_apply_folder_selection_batch_preserves_kept_subfolders_and_is_
         "No selection rules may be mutated when a batch is blocked by dirty files"
     );
 
-    // 2. Excluding Work while keeping Work/Active in one Save MUST succeed even though
-    //    Work/Active/keep.bin has unsynced local edits, preserving Work/Active untouched while
-    //    purging Work/Archive and Work/loose.txt cleanly!
+    // 2. Excluding Work while keeping Work/Active and excluding Work/Active/Old in one Save MUST
+    //    succeed even though Work/Active/keep.bin has unsynced local edits, preserving Work/Active
+    //    untouched while purging Work/Archive, Work/loose.txt, AND Work/Active/Old cleanly!
+    let nested_stale_rel = RelPath::new(vec![
+        "Work".into(),
+        "Active".into(),
+        "Old".into(),
+        "stale.txt".into(),
+    ]);
     let applied = gdrox_core::apply_folder_selection_batch(
         &acct,
         &FileId("root".into()),
@@ -595,6 +610,10 @@ async fn scenario_apply_folder_selection_batch_preserves_kept_subfolders_and_is_
                 folder_id: FileId("dir-active".into()),
                 mode: gdrox_core::FolderSelectionChangeMode::Include,
             },
+            gdrox_core::FolderSelectionChange {
+                folder_id: FileId("dir-active-old".into()),
+                mode: gdrox_core::FolderSelectionChangeMode::Exclude,
+            },
         ],
         now,
         &db,
@@ -605,11 +624,11 @@ async fn scenario_apply_folder_selection_batch_preserves_kept_subfolders_and_is_
         matches!(
             applied,
             gdrox_core::ApplySelectionBatchOutcome::Applied {
-                changes_applied: 2,
+                changes_applied: 3,
                 purged_items,
-            } if purged_items >= 2
+            } if purged_items >= 3
         ),
-        "expected Applied with purged Work/Archive & Work/loose.txt, got {applied:?}"
+        "expected Applied with purged Work/Archive, Work/loose.txt & Work/Active/Old, got {applied:?}"
     );
 
     assert_eq!(
@@ -617,11 +636,38 @@ async fn scenario_apply_folder_selection_batch_preserves_kept_subfolders_and_is_
         Some(b"40GB-active-LOCAL-EDIT".to_vec()),
         "Work/Active/keep.bin must remain untouched on disk with its local edits"
     );
-    assert_eq!(fs.read_file(&drop_rel), None, "Work/Archive/drop.bin must be purged");
-    assert_eq!(fs.read_file(&loose_rel), None, "Work/loose.txt must be purged");
+    assert_eq!(
+        fs.read_file(&nested_stale_rel),
+        None,
+        "Work/Active/Old/stale.txt must be purged even under a kept parent"
+    );
+    assert_eq!(
+        fs.read_file(&drop_rel),
+        None,
+        "Work/Archive/drop.bin must be purged"
+    );
+    assert_eq!(
+        fs.read_file(&loose_rel),
+        None,
+        "Work/loose.txt must be purged"
+    );
 
     let rules = db.list_selection_rules(&acct).unwrap();
-    assert_eq!(rules.get(&FileId("dir-work".into())), Some(&SelectionMode::Exclude));
-    assert_eq!(rules.get(&FileId("dir-active".into())), Some(&SelectionMode::Include));
-    assert_eq!(remote.write_calls(), 0, "selective sync must never touch Google Drive");
+    assert_eq!(
+        rules.get(&FileId("dir-work".into())),
+        Some(&SelectionMode::Exclude)
+    );
+    assert_eq!(
+        rules.get(&FileId("dir-active".into())),
+        Some(&SelectionMode::Include)
+    );
+    assert_eq!(
+        rules.get(&FileId("dir-active-old".into())),
+        Some(&SelectionMode::Exclude)
+    );
+    assert_eq!(
+        remote.write_calls(),
+        0,
+        "selective sync must never touch Google Drive"
+    );
 }

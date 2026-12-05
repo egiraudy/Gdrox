@@ -1181,7 +1181,11 @@ mod tests {
                 .iter()
                 .any(|(k, v)| *k == "supportsAllDrives" && *v == "true")
         );
-        assert!(shared_q.iter().any(|(k, v)| *k == "driveId" && *v == "drive-abc"));
+        assert!(
+            shared_q
+                .iter()
+                .any(|(k, v)| *k == "driveId" && *v == "drive-abc")
+        );
         assert!(
             shared_q
                 .iter()
@@ -1285,7 +1289,9 @@ mod tests {
 
         // 4. Unauthenticated resumable chunk request does not trigger OAuth refresh.
         let req4 = http
-            .put("https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&upload_id=x")
+            .put(
+                "https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&upload_id=x",
+            )
             .build()
             .unwrap();
         let mut refreshes4 = 0usize;

@@ -366,40 +366,12 @@ pub fn uncheck_folder(
     }
 
     for entry in &scan.entries {
-        let name = entry
-            .rel_path
-            .segments()
-            .last()
-            .map(String::as_str)
-            .unwrap_or("");
-        match classify_ignore(name) {
-            IgnoreKind::DisposableOsMetadata => continue,
-            IgnoreKind::TempOrInternal => {
-                dirty_paths.push(entry.rel_path.clone());
-                continue;
-            }
-            IgnoreKind::NotIgnored => {}
-        }
-
-        if entry.kind == EntryKind::Symlink {
-            dirty_paths.push(entry.rel_path.clone());
-            continue;
-        }
-
-        let Some(synced) = synced_by_local.get(&entry.fingerprint.local_file_id) else {
-            dirty_paths.push(entry.rel_path.clone());
-            continue;
-        };
-
-        if entry.kind == EntryKind::File
-            && (entry.fingerprint.size != synced.size
-                || entry.fingerprint.mtime_nanos != synced.mtime_nanos)
-        {
-            dirty_paths.push(entry.rel_path.clone());
-            continue;
-        }
-
-        synced_descendant_ids.push(synced.file_id.clone());
+        check_entry_clean(
+            entry,
+            &synced_by_local,
+            &mut dirty_paths,
+            &mut synced_descendant_ids,
+        );
     }
 
     if !dirty_paths.is_empty() {
@@ -714,23 +686,16 @@ pub fn apply_folder_selection_batch(
         .filter_map(|fid| resolve_folder_rel_path(&remote, &synced, root_folder_id, fid))
         .collect();
 
-    let is_kept_path = |p: &RelPath| -> bool {
-        let segs = p.segments();
-        for len in 1..=segs.len() {
-            if kept_paths.contains(&RelPath::new(segs[..len].to_vec())) {
-                return true;
-            }
-        }
-        false
-    };
+    let is_kept_path = |p: &RelPath| -> bool { kept_paths.contains(p) };
     let has_kept_descendant = |p: &RelPath| -> bool {
         let segs = p.segments();
-        kept_paths.iter().any(|kp| {
-            kp.segments().len() > segs.len() && kp.segments()[..segs.len()] == *segs
-        })
+        kept_paths
+            .iter()
+            .any(|kp| kp.segments().len() > segs.len() && kp.segments()[..segs.len()] == *segs)
     };
 
-    // Folders transitioning Include -> Exclude (keep only top-most transitioning ancestors).
+    // Folders transitioning Include -> Exclude. Keep every transitioning folder whose direct
+    // parent is NOT itself transitioning (handles alternating Include/Exclude nesting cleanly).
     let transitioning: HashSet<FileId> = prev_effective
         .iter()
         .filter(|(fid, prev)| {
@@ -743,21 +708,11 @@ pub fn apply_folder_selection_batch(
     let mut top_transitioning: Vec<FileId> = transitioning
         .iter()
         .filter(|fid| {
-            let mut cur = remote_by_id
+            let parent_transitioning = remote_by_id
                 .get(*fid)
-                .and_then(|r| r.parent_id.as_ref());
-            let mut depth = 0usize;
-            while let Some(pid) = cur {
-                depth += 1;
-                if depth > 128 {
-                    break;
-                }
-                if transitioning.contains(pid) {
-                    return false;
-                }
-                cur = remote_by_id.get(pid).and_then(|r| r.parent_id.as_ref());
-            }
-            true
+                .and_then(|r| r.parent_id.as_ref())
+                .is_some_and(|pid| transitioning.contains(pid));
+            !parent_transitioning
         })
         .cloned()
         .collect();
@@ -772,7 +727,6 @@ pub fn apply_folder_selection_batch(
         owner_folder_id: FileId,
         owner_name: String,
         path: RelPath,
-        is_dir: bool,
         synced_ids: Vec<FileId>,
         item_count: u64,
     }
@@ -859,7 +813,8 @@ pub fn apply_folder_selection_batch(
             }
 
             if !dirty_paths.is_empty() {
-                let preview: Vec<String> = dirty_paths.iter().take(5).map(|p| p.to_string()).collect();
+                let preview: Vec<String> =
+                    dirty_paths.iter().take(5).map(|p| p.to_string()).collect();
                 let detail = format!(
                     "blocked by {} dirty/unsynced local item(s): {}",
                     dirty_paths.len(),
@@ -885,7 +840,6 @@ pub fn apply_folder_selection_batch(
                 owner_folder_id: fid.clone(),
                 owner_name: item.name.clone(),
                 path: target_path,
-                is_dir,
                 synced_ids,
                 item_count,
             });
@@ -947,7 +901,6 @@ pub fn apply_folder_selection_batch(
                 target.owner_name, target.item_count
             ),
         )?;
-        let _ = target.is_dir;
     }
 
     // Clean any remaining synced_node / staged journal rows for excluded subtrees, skipping
