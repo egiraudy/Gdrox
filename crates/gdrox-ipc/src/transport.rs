@@ -19,12 +19,12 @@ use std::path::Path;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use thiserror::Error;
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 
 use crate::protocol::{PROTOCOL_VERSION, Request, RequestEnvelope, ResponseEnvelope};
 
-const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024; // 8 MiB safety cap per RPC line
+const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024; // 32 MiB safety cap per RPC line
 
 #[derive(Debug, Error)]
 pub enum IpcError {
@@ -113,7 +113,10 @@ where
     T: DeserializeOwned,
 {
     let mut line = String::new();
-    let n = reader.read_line(&mut line).await?;
+    let n = reader
+        .take((MAX_FRAME_BYTES + 1) as u64)
+        .read_line(&mut line)
+        .await?;
     if n == 0 {
         return Ok(None);
     }
@@ -183,6 +186,80 @@ mod tests {
                 state: BadgeState::Synced
             })
         ));
+        srv.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn large_frame_above_8mib_succeeds_within_32mib_cap() {
+        let (mut client, server) = tokio::io::duplex(256 * 1024);
+        let (s_read, mut s_write) = tokio::io::split(server);
+
+        let large_text = "x".repeat(9 * 1024 * 1024);
+        let expected_len = large_text.len();
+
+        let srv = tokio::spawn(async move {
+            let mut reader = BufReader::new(s_read);
+            let req: RequestEnvelope = read_frame(&mut reader).await.unwrap().unwrap();
+            assert!(matches!(req.request, Request::Ping));
+            let resp = ResponseEnvelope::ok(Response::Message { text: large_text });
+            write_frame(&mut s_write, &resp).await.unwrap();
+        });
+
+        let req = RequestEnvelope {
+            version: PROTOCOL_VERSION,
+            request: Request::Ping,
+        };
+        write_frame(&mut client, &req).await.unwrap();
+        let mut c_reader = BufReader::new(client);
+        let resp: ResponseEnvelope = read_frame(&mut c_reader).await.unwrap().unwrap();
+        assert!(resp.ok);
+        match resp.payload {
+            Some(Response::Message { text }) => assert_eq!(text.len(), expected_len),
+            other => panic!("unexpected payload: {other:?}"),
+        }
+        srv.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn folder_pending_rpc_roundtrips_with_minimal_payload() {
+        let (mut client, server) = tokio::io::duplex(4096);
+        let (s_read, mut s_write) = tokio::io::split(server);
+
+        let srv = tokio::spawn(async move {
+            let mut reader = BufReader::new(s_read);
+            let req: RequestEnvelope = read_frame(&mut reader).await.unwrap().unwrap();
+            assert!(matches!(req.request, Request::GetFolderPending));
+            let mut map = std::collections::HashMap::new();
+            map.insert("folder-a".to_string(), 42);
+            let resp = ResponseEnvelope::ok(Response::FolderPending {
+                pending_by_folder: map,
+                active_folder_id: Some("folder-a".into()),
+            });
+            write_frame(&mut s_write, &resp).await.unwrap();
+        });
+
+        write_frame(
+            &mut client,
+            &RequestEnvelope {
+                version: PROTOCOL_VERSION,
+                request: Request::GetFolderPending,
+            },
+        )
+        .await
+        .unwrap();
+        let mut c_reader = BufReader::new(client);
+        let resp: ResponseEnvelope = read_frame(&mut c_reader).await.unwrap().unwrap();
+        assert!(resp.ok);
+        match resp.payload {
+            Some(Response::FolderPending {
+                pending_by_folder,
+                active_folder_id,
+            }) => {
+                assert_eq!(pending_by_folder.get("folder-a"), Some(&42));
+                assert_eq!(active_folder_id.as_deref(), Some("folder-a"));
+            }
+            other => panic!("unexpected payload: {other:?}"),
+        }
         srv.await.unwrap();
     }
 }

@@ -29,8 +29,8 @@ use crate::profile::ProfileSyncMode;
 use crate::safety::{SafetyGate, SafetyPreconditions};
 use crate::traits::{FsError, LocalFs, RemoteError, RemoteProvider, SessionJournal};
 use crate::types::{
-    AccountId, DurableItem, FileId, OpId, RelPath, Replaced, UploadRequest, UploadSession,
-    UploadTarget,
+    AccountId, DurableItem, FileId, LocalFileId, OpId, RelPath, Replaced, UploadRequest,
+    UploadSession, UploadTarget,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -102,35 +102,69 @@ impl SessionJournal for NoopSessionJournal {
     }
 }
 
+fn resolve_local_path_fast(
+    account_id: &AccountId,
+    local_id: &LocalFileId,
+    db: &StateDb,
+    fs: &dyn LocalFs,
+) -> Result<Option<RelPath>, ConflictError> {
+    let Some(row) = db.get_local_node_by_id(account_id, local_id)? else {
+        return Ok(None);
+    };
+    if let Some(entry) = fs.stat(&row.rel_path)?
+        && entry.fingerprint.local_file_id == *local_id
+    {
+        return Ok(Some(row.rel_path));
+    }
+    Ok(None)
+}
+
 /// Resolves the current local relative paths for both sides of a conflict (used for
-/// **Open both** and UI display).
+/// **Open both** and UI display). Uses indexed DB point lookups + `fs.stat` first, falling
+/// back to a single `fs.scan` only if a file moved since the last scan or wasn't indexed yet.
 pub fn resolve_conflict_paths(
     account_id: &AccountId,
     conflict: &ConflictRow,
     db: &StateDb,
     fs: &dyn LocalFs,
 ) -> Result<ConflictPaths, ConflictError> {
-    let scan = fs.scan(&RelPath::root(), crate::types::Depth::Infinite)?;
-    let synced = db.list_synced_nodes(account_id)?;
+    let orig_local_id = db
+        .get_synced_node(account_id, &conflict.file_id)?
+        .map(|s| s.local_file_id);
 
-    let orig_local_id = synced
-        .iter()
-        .find(|s| s.file_id == conflict.file_id)
-        .map(|s| &s.local_file_id);
+    let mut original_path = match orig_local_id.as_ref() {
+        Some(lid) => resolve_local_path_fast(account_id, lid, db, fs)?,
+        None => None,
+    };
+    let mut conflicted_copy_path = match conflict.conflicted_copy_local_id.as_ref() {
+        Some(lid) => resolve_local_path_fast(account_id, lid, db, fs)?,
+        None => None,
+    };
 
-    let original_path = orig_local_id.and_then(|lid| {
-        scan.entries
-            .iter()
-            .find(|e| &e.fingerprint.local_file_id == lid)
-            .map(|e| e.rel_path.clone())
-    });
+    let needs_scan = (orig_local_id.is_some() && original_path.is_none())
+        || (conflict.conflicted_copy_local_id.is_some() && conflicted_copy_path.is_none());
 
-    let conflicted_copy_path = conflict.conflicted_copy_local_id.as_ref().and_then(|lid| {
-        scan.entries
-            .iter()
-            .find(|e| &e.fingerprint.local_file_id == lid)
-            .map(|e| e.rel_path.clone())
-    });
+    if needs_scan {
+        let scan = fs.scan(&RelPath::root(), crate::types::Depth::Infinite)?;
+        if original_path.is_none()
+            && let Some(ref lid) = orig_local_id
+        {
+            original_path = scan
+                .entries
+                .iter()
+                .find(|e| &e.fingerprint.local_file_id == lid)
+                .map(|e| e.rel_path.clone());
+        }
+        if conflicted_copy_path.is_none()
+            && let Some(ref lid) = conflict.conflicted_copy_local_id
+        {
+            conflicted_copy_path = scan
+                .entries
+                .iter()
+                .find(|e| &e.fingerprint.local_file_id == lid)
+                .map(|e| e.rel_path.clone());
+        }
+    }
 
     Ok(ConflictPaths {
         original_path,
@@ -505,11 +539,7 @@ async fn resolve_conflict_inner<R: RemoteProvider>(
                     uploaded.parent_id.as_ref(),
                 )?;
                 db.upsert_remote_node(account_id, &feed, &uploaded, None)?;
-                if let Some(mut synced) = db
-                    .list_synced_nodes(account_id)?
-                    .into_iter()
-                    .find(|s| s.file_id == conflict.file_id)
-                {
+                if let Some(mut synced) = db.get_synced_node(account_id, &conflict.file_id)? {
                     synced.local_file_id = installed_fp.local_file_id;
                     synced.content_sha256 = Some(snap_sha256);
                     synced.content_md5 = Some(snap_md5);
@@ -572,5 +602,250 @@ async fn resolve_conflict_inner<R: RemoteProvider>(
                 "Resolved conflict #{conflict_id} (promoted local version to {orig_path})."
             ))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::{LocalNodeRow, SyncedNodeRow};
+    use crate::safety::PurgePermit;
+    use crate::traits::{FsError, LocalFs};
+    use crate::types::{
+        Depth, DurableItem, Entry, EntryKind, Fingerprint, Held, Installed, ItemTag, LocalFileId,
+        OpId, Replaced, RevisionId, RootInfo, Scan, Snapshot, Staged, VolumeId,
+    };
+    use std::collections::HashMap;
+    use std::path::Path;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct SpyLocalFs {
+        entries: HashMap<RelPath, Entry>,
+        scan_calls: AtomicUsize,
+        stat_calls: AtomicUsize,
+    }
+
+    impl SpyLocalFs {
+        fn new(entries: Vec<Entry>) -> Self {
+            let map = entries
+                .into_iter()
+                .map(|e| (e.rel_path.clone(), e))
+                .collect();
+            Self {
+                entries: map,
+                scan_calls: AtomicUsize::new(0),
+                stat_calls: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl LocalFs for SpyLocalFs {
+        fn probe(&self, _root: &Path) -> Result<RootInfo, FsError> {
+            unimplemented!()
+        }
+        fn scan(&self, _dir: &RelPath, _depth: Depth) -> Result<Scan, FsError> {
+            self.scan_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(Scan {
+                entries: self.entries.values().cloned().collect(),
+                complete: true,
+            })
+        }
+        fn stat(&self, path: &RelPath) -> Result<Option<Entry>, FsError> {
+            self.stat_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(self.entries.get(path).cloned())
+        }
+        fn open_staging(&self, _op: OpId) -> Result<Staged, FsError> {
+            unimplemented!()
+        }
+        fn write_staged(
+            &self,
+            _staged: &Staged,
+            _offset: u64,
+            _data: &[u8],
+        ) -> Result<(), FsError> {
+            unimplemented!()
+        }
+        fn staged_len(&self, _staged: &Staged) -> Result<u64, FsError> {
+            unimplemented!()
+        }
+        fn hash_staged(&self, _staged: &Staged) -> Result<(u64, String, String), FsError> {
+            unimplemented!()
+        }
+        fn hash_held(&self, _held: &Held) -> Result<(u64, String, String), FsError> {
+            unimplemented!()
+        }
+        fn prepare_staged_metadata(
+            &self,
+            _staged: &Staged,
+            _copy_from: Option<&RelPath>,
+            _mtime_nanos: Option<i128>,
+        ) -> Result<(), FsError> {
+            unimplemented!()
+        }
+        fn discard_staged(&self, _staged: &Staged) -> Result<(), FsError> {
+            unimplemented!()
+        }
+        fn snapshot(&self, _path: &RelPath, _op: OpId) -> Result<Snapshot, FsError> {
+            unimplemented!()
+        }
+        fn hash_snapshot(&self, _snapshot: &Snapshot) -> Result<(u64, String, String), FsError> {
+            unimplemented!()
+        }
+        fn read_snapshot_range(
+            &self,
+            _snapshot: &Snapshot,
+            _offset: u64,
+            _max_len: usize,
+        ) -> Result<Vec<u8>, FsError> {
+            unimplemented!()
+        }
+        fn discard_snapshot(&self, _snapshot: &Snapshot) -> Result<(), FsError> {
+            unimplemented!()
+        }
+        fn create(&self, _staged: &Staged, _to: &RelPath) -> Result<Installed, FsError> {
+            unimplemented!()
+        }
+        fn create_dir(&self, _path: &RelPath) -> Result<Installed, FsError> {
+            unimplemented!()
+        }
+        fn remove_empty_dir(&self, _path: &RelPath) -> Result<(), FsError> {
+            unimplemented!()
+        }
+        fn replace(
+            &self,
+            _staged: &Staged,
+            _to: &RelPath,
+            _expected: &Fingerprint,
+        ) -> Result<Replaced, FsError> {
+            unimplemented!()
+        }
+        fn rename(
+            &self,
+            _from: &RelPath,
+            _to: &RelPath,
+            _expected: &Fingerprint,
+        ) -> Result<(), FsError> {
+            unimplemented!()
+        }
+        fn hold(&self, _path: &RelPath, _op: OpId) -> Result<Held, FsError> {
+            unimplemented!()
+        }
+        fn restore(&self, _held: &Held, _to: &RelPath) -> Result<(), FsError> {
+            unimplemented!()
+        }
+        fn purge(&self, _held: &Held, _permit: PurgePermit) -> Result<(), FsError> {
+            unimplemented!()
+        }
+        fn set_tag(&self, _path: &RelPath, _tag: &ItemTag) -> Result<(), FsError> {
+            Ok(())
+        }
+        fn make_durable(&self, _items: &[DurableItem]) -> Result<(), FsError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn resolve_conflict_paths_uses_indexed_db_and_stat_without_full_scan() {
+        let db = StateDb::open_in_memory().unwrap();
+        let acct = AccountId("acct1".into());
+        let vol = VolumeId(vec![1]);
+        let orig_lid = LocalFileId(vec![10]);
+        let copy_lid = LocalFileId(vec![20]);
+        let orig_path = RelPath::new(vec!["docs".into(), "report.txt".into()]);
+        let copy_path = RelPath::new(vec![
+            "docs".into(),
+            "report (conflicted copy 2026-01-01).txt".into(),
+        ]);
+
+        db.upsert_synced_node(&SyncedNodeRow {
+            account_id: acct.clone(),
+            file_id: FileId("f1".into()),
+            local_file_id: orig_lid.clone(),
+            agreed_parent_file_id: Some(FileId("docs-id".into())),
+            agreed_drive_name: "report.txt".into(),
+            agreed_local_name: "report.txt".into(),
+            name_key: "report.txt".into(),
+            is_stub: false,
+            was_disambiguated: false,
+            content_sha256: Some("aaa".into()),
+            content_md5: None,
+            revision_id: Some(RevisionId("r1".into())),
+            size: 12,
+            mtime_nanos: 100,
+        })
+        .unwrap();
+
+        for (lid, rel, name) in [
+            (&orig_lid, &orig_path, "report.txt"),
+            (
+                &copy_lid,
+                &copy_path,
+                "report (conflicted copy 2026-01-01).txt",
+            ),
+        ] {
+            db.upsert_local_node(&LocalNodeRow {
+                account_id: acct.clone(),
+                local_file_id: lid.clone(),
+                volume_id: vol.clone(),
+                parent_local_id: None,
+                rel_path: rel.clone(),
+                disk_name: name.into(),
+                name_key: name.to_lowercase(),
+                kind: EntryKind::File,
+                size: 12,
+                mtime_nanos: 100,
+                sha256: Some("aaa".into()),
+                md5: None,
+                item_tag: None,
+                last_scan_gen: 1,
+                disappeared_at: None,
+            })
+            .unwrap();
+        }
+
+        let conflict_id = db
+            .record_conflict(
+                &acct,
+                &FileId("f1".into()),
+                Some(&copy_lid),
+                "edit_edit",
+                None,
+                None,
+                Utc::now(),
+            )
+            .unwrap();
+        let conflict = db.get_conflict(conflict_id).unwrap().unwrap();
+
+        let spy = SpyLocalFs::new(vec![
+            Entry {
+                rel_path: orig_path.clone(),
+                kind: EntryKind::File,
+                fingerprint: Fingerprint {
+                    local_file_id: orig_lid.clone(),
+                    size: 12,
+                    mtime_nanos: 100,
+                },
+                item_tag: None,
+            },
+            Entry {
+                rel_path: copy_path.clone(),
+                kind: EntryKind::File,
+                fingerprint: Fingerprint {
+                    local_file_id: copy_lid.clone(),
+                    size: 12,
+                    mtime_nanos: 100,
+                },
+                item_tag: None,
+            },
+        ]);
+
+        let paths = resolve_conflict_paths(&acct, &conflict, &db, &spy).unwrap();
+        assert_eq!(paths.original_path, Some(orig_path));
+        assert_eq!(paths.conflicted_copy_path, Some(copy_path));
+        assert_eq!(
+            spy.scan_calls.load(Ordering::SeqCst),
+            0,
+            "resolve_conflict_paths must not perform a full tree scan when local_node + stat resolve both IDs"
+        );
     }
 }

@@ -211,6 +211,37 @@ public struct FolderTreeNodeDTO: Codable, Sendable, Identifiable, Equatable {
         children.isEmpty ? nil : children
     }
 
+    /// Merges a lightweight `FolderPendingDTO` snapshot into an already-loaded folder tree,
+    /// propagating pending counts and active-sync indicators upward from leaves to parents.
+    public static func applyingPending(
+        _ pending: FolderPendingDTO,
+        to roots: [FolderTreeNodeDTO]
+    ) -> [FolderTreeNodeDTO] {
+        func apply(_ node: FolderTreeNodeDTO) -> FolderTreeNodeDTO {
+            let directPending = pending.pending_by_folder[node.folder_id] ?? 0
+            let directActive = pending.active_folder_id == node.folder_id
+            let updatedChildren = node.children.map(apply)
+            let childPending = updatedChildren.reduce(UInt64(0)) { acc, child in
+                let (sum, overflow) = acc.addingReportingOverflow(child.pending_changes)
+                return overflow ? UInt64.max : sum
+            }
+            let childActive = updatedChildren.contains { $0.active_syncing }
+            let (totalPending, overflow) = directPending.addingReportingOverflow(childPending)
+            return FolderTreeNodeDTO(
+                folder_id: node.folder_id,
+                name: node.name,
+                total_files: node.total_files,
+                total_bytes: node.total_bytes,
+                rule: node.rule,
+                has_explicit_rule: node.has_explicit_rule,
+                pending_changes: overflow ? UInt64.max : totalPending,
+                active_syncing: directActive || childActive,
+                children: updatedChildren
+            )
+        }
+        return roots.map(apply)
+    }
+
     /// Builds a `folder_id -> Bool` map of whether each folder is effectively included in the saved tree.
     public static func effectiveIncludedMap(_ roots: [FolderTreeNodeDTO]) -> [String: Bool] {
         var out: [String: Bool] = [:]
@@ -477,6 +508,88 @@ public struct ProfileMetadataFile: Codable, Sendable, Identifiable {
     public let paused: Bool
 }
 
+public struct FolderPendingDTO: Codable, Equatable, Sendable {
+    public let pending_by_folder: [String: UInt64]
+    public let active_folder_id: String?
+
+    public init(pending_by_folder: [String: UInt64], active_folder_id: String?) {
+        self.pending_by_folder = pending_by_folder
+        self.active_folder_id = active_folder_id
+    }
+}
+
+/// Decides which secondary Dashboard RPCs should be issued on a live status poll so the
+/// menu bar never triggers Dashboard queries while closed and each tab only refreshes when
+/// its own counter/state actually changed.
+public struct DashboardPollPlan: Equatable, Sendable {
+    public let fetchActivityLog: Bool
+    public let fetchHolding: Bool
+    public let fetchSafetyHolds: Bool
+    public let fetchConflicts: Bool
+    public let fetchDisambiguated: Bool
+    public let fetchFolderTree: Bool
+    public let fetchFolderPending: Bool
+
+    public init(
+        fetchActivityLog: Bool,
+        fetchHolding: Bool,
+        fetchSafetyHolds: Bool,
+        fetchConflicts: Bool,
+        fetchDisambiguated: Bool,
+        fetchFolderTree: Bool,
+        fetchFolderPending: Bool
+    ) {
+        self.fetchActivityLog = fetchActivityLog
+        self.fetchHolding = fetchHolding
+        self.fetchSafetyHolds = fetchSafetyHolds
+        self.fetchConflicts = fetchConflicts
+        self.fetchDisambiguated = fetchDisambiguated
+        self.fetchFolderTree = fetchFolderTree
+        self.fetchFolderPending = fetchFolderPending
+    }
+
+    public static func compute(
+        prev: ProfileStatusDTO?,
+        next: ProfileStatusDTO,
+        isDashboardVisible: Bool,
+        hasFolderTree: Bool
+    ) -> DashboardPollPlan {
+        guard isDashboardVisible else {
+            return DashboardPollPlan(
+                fetchActivityLog: false,
+                fetchHolding: false,
+                fetchSafetyHolds: false,
+                fetchConflicts: false,
+                fetchDisambiguated: false,
+                fetchFolderTree: false,
+                fetchFolderPending: false
+            )
+        }
+        let queueOrPhaseChanged = prev == nil
+            || next.queue != prev?.queue
+            || next.last_sync_pst != prev?.last_sync_pst
+            || next.sync_phase != prev?.sync_phase
+        let isActiveSync = !next.paused && (
+            next.queue.active_transfers > 0
+                || next.queue.queued_downloads > 0
+                || next.queue.queued_uploads > 0
+                || next.sync_phase != nil
+        )
+        let syncCompleted = prev != nil && next.last_sync_pst != prev?.last_sync_pst
+        let fetchFolderTree = !hasFolderTree || syncCompleted
+        let fetchFolderPending = !fetchFolderTree && (isActiveSync || queueOrPhaseChanged)
+        return DashboardPollPlan(
+            fetchActivityLog: queueOrPhaseChanged,
+            fetchHolding: prev == nil || next.held_count != prev?.held_count,
+            fetchSafetyHolds: prev == nil || next.pending_safety_holds != prev?.pending_safety_holds,
+            fetchConflicts: prev == nil || next.open_conflicts != prev?.open_conflicts,
+            fetchDisambiguated: prev == nil || next.disambiguated_count != prev?.disambiguated_count,
+            fetchFolderTree: fetchFolderTree,
+            fetchFolderPending: fetchFolderPending
+        )
+    }
+}
+
 public struct ResponseEnvelopeDTO: Codable, Sendable {
     public let version: UInt32
     public let ok: Bool
@@ -493,6 +606,8 @@ public struct ResponsePayloadDTO: Codable, Sendable {
     public let entries: [ActivityItemDTO]?
     public let folders: [FolderSizeDTO]?
     public let nodes: [FolderTreeNodeDTO]?
+    public let pending_by_folder: [String: UInt64]?
+    public let active_folder_id: String?
     public let items: [HeldItemDTO]?
     public let holds: [SafetyHoldDTO]?
     public let conflicts: [ConflictDTO]?
@@ -528,6 +643,7 @@ public struct ResponsePayloadDTO: Codable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case kind, profile_id, state, url, text, entries, folders, nodes, items, holds, conflicts, drives
+        case pending_by_folder, active_folder_id
         case account_email, sync_root, sync_mode, paused, last_sync_pst, queue
         case open_conflicts, held_count, pending_safety_holds, disambiguated_count
         case pause_on_metered, network_online, network_metered, on_battery, sync_phase
@@ -546,6 +662,8 @@ public struct ResponsePayloadDTO: Codable, Sendable {
         entries = try c.decodeIfPresent([ActivityItemDTO].self, forKey: .entries)
         folders = try c.decodeIfPresent([FolderSizeDTO].self, forKey: .folders)
         nodes = try c.decodeIfPresent([FolderTreeNodeDTO].self, forKey: .nodes)
+        pending_by_folder = try c.decodeIfPresent([String: UInt64].self, forKey: .pending_by_folder)
+        active_folder_id = try c.decodeIfPresent(String.self, forKey: .active_folder_id)
         if kind == "disambiguated" {
             items = nil
             disambiguated_items = try c.decodeIfPresent([DisambiguatedItemDTO].self, forKey: .items)
@@ -627,6 +745,14 @@ public struct ResponsePayloadDTO: Codable, Sendable {
             max_download_bytes_per_sec: max_download_bytes_per_sec,
             max_upload_bytes_per_sec: max_upload_bytes_per_sec,
             timezone: timezone
+        )
+    }
+
+    public func asFolderPending() -> FolderPendingDTO? {
+        guard kind == "folder_pending" else { return nil }
+        return FolderPendingDTO(
+            pending_by_folder: pending_by_folder ?? [:],
+            active_folder_id: active_folder_id
         )
     }
 

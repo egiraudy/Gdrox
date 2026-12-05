@@ -84,7 +84,8 @@ struct AgentState {
     profiles: ProfileStore,
     db: Arc<StateDb>,
     provider: Arc<DriveProvider>,
-    root_folder_id: FileId,
+    root_folder_id: std::sync::RwLock<FileId>,
+    root_folder_id_resolved: AtomicBool,
     controller: Arc<SyncController>,
     echo: Arc<EchoTracker>,
     rebuild_in_progress: AtomicBool,
@@ -97,6 +98,38 @@ struct AgentState {
     sync_trigger: Notify,
     interrupt: Arc<Notify>,
     shutdown: Notify,
+}
+
+impl AgentState {
+    fn root_folder_id(&self) -> FileId {
+        self.root_folder_id
+            .read()
+            .expect("root_folder_id rwlock poisoned")
+            .clone()
+    }
+
+    async fn ensure_root_folder_id_resolved(&self) -> Result<FileId> {
+        if self.root_folder_id_resolved.load(Ordering::SeqCst) {
+            return Ok(self.root_folder_id());
+        }
+        let resolved = self
+            .provider
+            .resolve_my_drive_root_id()
+            .await
+            .context("resolving My Drive root ID")?;
+        if let Ok(mut guard) = self.root_folder_id.write() {
+            *guard = resolved.clone();
+        }
+        self.root_folder_id_resolved.store(true, Ordering::SeqCst);
+        if let Ok(Some(mut cfg)) = self.profiles.load(&self.profile_id)
+            && cfg.root_folder_id.as_ref() != Some(&resolved)
+        {
+            cfg.root_folder_id = Some(resolved.clone());
+            cfg.updated_at = Utc::now();
+            let _ = self.profiles.save(&cfg);
+        }
+        Ok(resolved)
+    }
 }
 
 /// RAII guard that preempts an in-progress background sync cycle so interactive UI/CLI
@@ -332,10 +365,29 @@ async fn main() -> Result<()> {
         ..QuotaConfig::default()
     }));
     let provider = Arc::new(DriveProvider::new(client, governor));
-    let root_folder_id = provider
-        .resolve_my_drive_root_id()
-        .await
-        .context("resolving My Drive root ID")?;
+    // Prefer cached root_folder_id so gdrox-agent always boots cleanly offline and binds its
+    // IPC socket immediately; if uncached, try resolving once and fall back to lazy resolution.
+    let (root_folder_id, root_folder_id_resolved) = if let Some(cached) = cfg.root_folder_id.clone()
+    {
+        (cached, true)
+    } else {
+        match provider.resolve_my_drive_root_id().await {
+            Ok(resolved) => {
+                cfg.root_folder_id = Some(resolved.clone());
+                cfg.updated_at = Utc::now();
+                let _ = profiles.save(&cfg);
+                (resolved, true)
+            }
+            Err(e) => {
+                warn!(
+                    profile = %profile_id,
+                    error = %e,
+                    "offline or unreachable during startup; deferring My Drive root ID resolution until online"
+                );
+                (FileId("root".into()), false)
+            }
+        }
+    };
 
     let (db_raw, rebuilt_from_corrupt) = open_db(&profiles, &profile_id)?;
     let _ = db_raw.set_clean_shutdown(false);
@@ -398,7 +450,8 @@ async fn main() -> Result<()> {
         profiles,
         db,
         provider,
-        root_folder_id,
+        root_folder_id: std::sync::RwLock::new(root_folder_id),
+        root_folder_id_resolved: AtomicBool::new(root_folder_id_resolved),
         controller,
         echo: Arc::new(EchoTracker::default()),
         rebuild_in_progress: AtomicBool::new(rebuilt_from_corrupt),
@@ -624,6 +677,7 @@ fn request_label(req: &Request) -> &'static str {
         Request::QueryActivityLog { .. } => "activity_log",
         Request::ListFoldersWithSizes => "list_folders",
         Request::GetFolderTree => "folder_tree",
+        Request::GetFolderPending => "folder_pending",
         Request::SelectFolder { .. } => "select_folder",
         Request::ApplyFolderSelections { .. } => "apply_folder_selections",
         Request::ListHolding => "list_holding",
@@ -751,11 +805,12 @@ async fn dispatch_request(
                 let acct = cfg.account_id.as_ref().context("account_id missing")?;
                 let fs = MacOsLocalFs::with_internal_dirs(root.clone())?;
                 let info = fs.probe(root)?;
-                let p = compute_plan_cached(&cfg, acct, &st.db, &fs, &st.root_folder_id, &info)?;
+                let root_id = st.root_folder_id();
+                let p = compute_plan_cached(&cfg, acct, &st.db, &fs, &root_id, &info)?;
                 let remote = st.db.list_remote_nodes(acct)?;
                 let synced = st.db.list_synced_nodes(acct)?;
                 let (pending_map, _) =
-                    compute_pending_by_folder(&p.ops, &remote, &synced, &st.root_folder_id);
+                    compute_pending_by_folder(&p.ops, &remote, &synced, &root_id);
                 let active = st.controller.pending_folders_snapshot().active_folder_id;
                 st.controller.set_pending_folders(pending_map, active);
                 Ok(p.report)
@@ -850,7 +905,8 @@ async fn dispatch_request(
                 let acct = cfg.account_id.as_ref().context("account_id missing")?;
                 let remote = st.db.list_remote_nodes(acct)?;
                 let rules = st.db.list_selection_rules(acct)?;
-                let summaries = compute_top_level_folder_sizes(&remote, &st.root_folder_id, &rules);
+                let root_id = st.root_folder_id();
+                let summaries = compute_top_level_folder_sizes(&remote, &root_id, &rules);
                 Ok(summaries
                     .into_iter()
                     .map(|s| FolderSizeDto {
@@ -872,7 +928,8 @@ async fn dispatch_request(
                 let acct = cfg.account_id.as_ref().context("account_id missing")?;
                 let remote = st.db.list_remote_nodes(acct)?;
                 let rules = st.db.list_selection_rules(acct)?;
-                let tree = build_folder_tree(&remote, &st.root_folder_id, &rules);
+                let root_id = st.root_folder_id();
+                let tree = build_folder_tree(&remote, &root_id, &rules);
                 let pending = st.controller.pending_folders_snapshot();
                 Ok(tree
                     .into_iter()
@@ -881,6 +938,20 @@ async fn dispatch_request(
             })
             .await??;
             Ok(Response::FolderTree { nodes })
+        }
+        Request::GetFolderPending => {
+            let snap = state.controller.pending_folders_snapshot();
+            let pending_by_folder = snap
+                .pending_by_folder
+                .into_iter()
+                .filter(|(_, count)| *count > 0)
+                .map(|(fid, count)| (fid.0, count))
+                .collect();
+            let active_folder_id = snap.active_folder_id.map(|f| f.0);
+            Ok(Response::FolderPending {
+                pending_by_folder,
+                active_folder_id,
+            })
         }
         Request::SelectFolder {
             folder,
@@ -904,7 +975,7 @@ async fn dispatch_request(
                     .find(|r| r.id.0 == folder || r.name == folder)
                     .with_context(|| format!("folder '{folder}' not found"))?;
                 let rel_path =
-                    resolve_folder_rel_path(&remote, &synced, &st.root_folder_id, &item.id)
+                    resolve_folder_rel_path(&remote, &synced, &st.root_folder_id(), &item.id)
                         .unwrap_or_else(|| RelPath::new(vec![item.name.clone()]));
                 let now = Utc::now();
 
@@ -974,7 +1045,7 @@ async fn dispatch_request(
                             account_email: cfg.account_email.clone().unwrap_or_default(),
                             volume_rules: info.volume_rules,
                             sync_mode: ProfileSyncMode::DryRunPendingReview,
-                            root_folder_id: st.root_folder_id.clone(),
+                            root_folder_id: st.root_folder_id(),
                         };
                         let preview =
                             recheck_folder_preview(&ctx, acct, &item.id, local_rows, &st.db)?;
@@ -1047,7 +1118,7 @@ async fn dispatch_request(
 
                 match gdrox_core::apply_folder_selection_batch(
                     acct,
-                    &st.root_folder_id,
+                    &st.root_folder_id(),
                     &parsed,
                     Utc::now(),
                     &st.db,
@@ -1267,29 +1338,11 @@ async fn dispatch_request(
             let items = tokio::task::spawn_blocking(move || -> Result<_> {
                 let cfg = load_cfg(&st)?;
                 let acct = cfg.account_id.as_ref().context("account_id missing")?;
-                let synced = st.db.list_synced_nodes(acct)?;
-                let remote = st.db.list_remote_nodes(acct)?;
-                let local = st.db.list_local_nodes(acct)?;
-                let local_by_id: HashMap<LocalFileId, RelPath> = local
-                    .into_iter()
-                    .map(|l| (l.local_file_id, l.rel_path))
-                    .collect();
-                let mut out = Vec::new();
-                for s in &synced {
-                    if !s.was_disambiguated {
-                        continue;
-                    }
-                    let rel = local_by_id
-                        .get(&s.local_file_id)
-                        .cloned()
-                        .or_else(|| {
-                            resolve_folder_rel_path(
-                                &remote,
-                                &synced,
-                                &st.root_folder_id,
-                                &s.file_id,
-                            )
-                        })
+                let disamb = st.db.list_disambiguated_synced_nodes(acct)?;
+                let root_id = st.root_folder_id();
+                let mut out = Vec::with_capacity(disamb.len());
+                for s in &disamb {
+                    let rel = resolve_synced_rel_path_indexed(&st.db, acct, &root_id, s)?
                         .unwrap_or_else(|| RelPath::new(vec![s.agreed_local_name.clone()]));
                     out.push(DisambiguatedItemDto {
                         file_id: s.file_id.0.clone(),
@@ -1326,22 +1379,17 @@ async fn dispatch_request(
             let fs = MacOsLocalFs::with_internal_dirs(root.clone())?;
             let info = fs.probe(&root)?;
             let fid = FileId(file_id.clone());
-            let synced_list = state.db.list_synced_nodes(&acct)?;
-            let mut synced = synced_list
-                .iter()
-                .find(|s| s.file_id == fid)
-                .cloned()
+            let mut synced = state
+                .db
+                .get_synced_node(&acct, &fid)?
                 .with_context(|| format!("synced item '{file_id}' not found"))?;
-            let remote_list = state.db.list_remote_nodes(&acct)?;
-            let local_list = state.db.list_local_nodes(&acct)?;
-            let old_rel = local_list
-                .iter()
-                .find(|l| l.local_file_id == synced.local_file_id)
-                .map(|l| l.rel_path.clone())
-                .or_else(|| {
-                    resolve_folder_rel_path(&remote_list, &synced_list, &state.root_folder_id, &fid)
-                })
-                .with_context(|| format!("could not resolve local path for '{file_id}'"))?;
+            let old_rel = resolve_synced_rel_path_indexed(
+                &state.db,
+                &acct,
+                &state.root_folder_id(),
+                &synced,
+            )?
+            .with_context(|| format!("could not resolve local path for '{file_id}'"))?;
             let parent_rel = old_rel.parent().unwrap_or_else(RelPath::root);
             let new_rel = if parent_rel.is_root() {
                 RelPath::new(vec![trimmed.clone()])
@@ -1352,9 +1400,9 @@ async fn dispatch_request(
                 .stat(&old_rel)?
                 .with_context(|| format!("local item '{old_rel}' not found on disk"))?;
             let stub_kind = if synced.is_stub {
-                remote_list
-                    .iter()
-                    .find(|r| r.id == fid)
+                state
+                    .db
+                    .get_remote_node(&acct, &fid)?
                     .and_then(|r| StubKind::from_mime_type(&r.mime_type))
             } else {
                 None
@@ -1420,7 +1468,7 @@ async fn dispatch_request(
             let acct = cfg.account_id.clone().context("account_id missing")?;
             let rows = match sync_shared_drives_discovery(
                 &acct,
-                &state.root_folder_id,
+                &state.root_folder_id(),
                 Utc::now(),
                 &state.db,
                 state.provider.as_ref(),
@@ -1455,7 +1503,7 @@ async fn dispatch_request(
             if !state.db.set_shared_drive_enabled(&acct, &did, enabled)? {
                 let _ = sync_shared_drives_discovery(
                     &acct,
-                    &state.root_folder_id,
+                    &state.root_folder_id(),
                     Utc::now(),
                     &state.db,
                     state.provider.as_ref(),
@@ -1637,8 +1685,7 @@ async fn dispatch_request(
                     let cfg = load_cfg(&st)?;
                     let acct = cfg.account_id.clone().context("account_id missing")?;
                     let fid = lookup_file_id_by_rel_path(&st, &rel_clone)?;
-                    let remote = st.db.list_remote_nodes(&acct)?;
-                    let item = remote.into_iter().find(|r| r.id == fid);
+                    let item = st.db.get_remote_node(&acct, &fid)?;
                     let exportable = item
                         .as_ref()
                         .and_then(|i| StubKind::from_mime_type(&i.mime_type))
@@ -1808,13 +1855,14 @@ async fn run_sync_cycle(state: &Arc<AgentState>, watcher: Option<&MacOsWatcher>)
 
     state.db.prune_expired_activity(Utc::now())?;
 
+    let resolved_root_id = state.ensure_root_folder_id_resolved().await?;
     let ctx = PlanContext {
         now: Utc::now(),
         device_name: host_device_name(),
         account_email: email,
         volume_rules: info.volume_rules.clone(),
         sync_mode: cfg.sync_mode,
-        root_folder_id: state.root_folder_id.clone(),
+        root_folder_id: resolved_root_id.clone(),
     };
 
     let remote = InterruptibleProvider {
@@ -1926,7 +1974,7 @@ async fn run_sync_cycle(state: &Arc<AgentState>, watcher: Option<&MacOsWatcher>)
     let plan_acct = acct.clone();
     let plan_db = state.db.clone();
     let plan_root = root.clone();
-    let plan_root_id = state.root_folder_id.clone();
+    let plan_root_id = state.root_folder_id();
     let plan_info = info.clone();
     let sync_plan = tokio::task::spawn_blocking(move || -> Result<_> {
         let scan_fs = MacOsLocalFs::with_internal_dirs(plan_root)?;
@@ -2072,15 +2120,8 @@ async fn poll_changes_into_db<R: RemoteProvider>(
         g.is_none_or(|t| t.elapsed() >= Duration::from_secs(15 * 60))
     };
     if should_discover {
-        match sync_shared_drives_discovery(
-            acct,
-            &state.root_folder_id,
-            Utc::now(),
-            &state.db,
-            provider,
-        )
-        .await
-        {
+        let root_id = state.root_folder_id();
+        match sync_shared_drives_discovery(acct, &root_id, Utc::now(), &state.db, provider).await {
             Ok(_) => {
                 *state.last_shared_drive_discovery.lock().await = Some(Instant::now());
             }
@@ -2203,17 +2244,11 @@ async fn build_status_dto(state: &Arc<AgentState>) -> Result<ProfileStatusDto> {
         let cfg = load_cfg(&st)?;
         let (open_conflicts, held_count, pending_safety_holds, disambiguated_count) =
             if let Some(acct) = &cfg.account_id {
-                let disamb = st
-                    .db
-                    .list_synced_nodes(acct)?
-                    .into_iter()
-                    .filter(|s| s.was_disambiguated)
-                    .count() as u64;
                 (
                     st.db.count_open_conflicts(acct)?,
-                    st.db.list_held_items(acct)?.len() as u64,
-                    st.db.list_safety_holds(acct, Some("pending"))?.len() as u64,
-                    disamb,
+                    st.db.count_held_items(acct)?,
+                    st.db.count_safety_holds(acct, Some("pending"))?,
+                    st.db.count_disambiguated_synced_nodes(acct)?,
                 )
             } else {
                 (0, 0, 0, 0)
@@ -2274,10 +2309,10 @@ fn lookup_badge_state(state: &AgentState, rel_path: &str) -> Result<BadgeState> 
         {
             return Ok(BadgeState::Detached);
         }
-        let synced = state.db.list_synced_nodes(acct)?;
-        if synced
-            .iter()
-            .any(|s| s.local_file_id == entry.fingerprint.local_file_id)
+        if state
+            .db
+            .get_synced_node_by_local_id(acct, &entry.fingerprint.local_file_id)?
+            .is_some()
         {
             return Ok(BadgeState::Synced);
         }
@@ -2300,10 +2335,9 @@ fn lookup_file_id_by_rel_path(state: &AgentState, rel_path: &str) -> Result<File
     let entry = fs
         .stat(&rel)?
         .with_context(|| format!("file not found locally: {rel_path}"))?;
-    let synced = state.db.list_synced_nodes(acct)?;
-    synced
-        .into_iter()
-        .find(|s| s.local_file_id == entry.fingerprint.local_file_id)
+    state
+        .db
+        .get_synced_node_by_local_id(acct, &entry.fingerprint.local_file_id)?
         .map(|s| s.file_id)
         .with_context(|| format!("'{rel_path}' is not a synced Drive item"))
 }
@@ -2332,8 +2366,7 @@ fn lookup_drive_link(state: &AgentState, rel_path: &str) -> Result<String> {
     let cfg = load_cfg(state)?;
     let acct = cfg.account_id.as_ref().context("account_id missing")?;
     let email = cfg.account_email.as_deref().filter(|s| !s.is_empty());
-    let remote = state.db.list_remote_nodes(acct)?;
-    if let Some(item) = remote.iter().find(|r| r.id == file_id) {
+    if let Some(item) = state.db.get_remote_node(acct, &file_id)? {
         if let Some(kind) = StubKind::from_mime_type(&item.mime_type) {
             return Ok(kind.open_url_with_hints(
                 &item.id,
@@ -2353,6 +2386,42 @@ fn lookup_drive_link(state: &AgentState, rel_path: &str) -> Result<String> {
         email,
         None,
     ))
+}
+
+/// Resolves the relative local path of a synced node via indexed point queries (`local_node` PK
+/// lookup first, falling back to an O(depth) parent walk across `synced_node` / `remote_node`).
+fn resolve_synced_rel_path_indexed(
+    db: &StateDb,
+    acct: &AccountId,
+    root_folder_id: &FileId,
+    node: &gdrox_core::db::SyncedNodeRow,
+) -> Result<Option<RelPath>> {
+    if let Some(local) = db.get_local_node_by_id(acct, &node.local_file_id)? {
+        return Ok(Some(local.rel_path));
+    }
+    let mut segments = vec![node.agreed_local_name.clone()];
+    let mut cur_parent = node.agreed_parent_file_id.clone();
+    let mut visited = std::collections::HashSet::new();
+    visited.insert(node.file_id.clone());
+    for _ in 0..256 {
+        let Some(pid) = cur_parent else {
+            break;
+        };
+        if pid == *root_folder_id || !visited.insert(pid.clone()) {
+            break;
+        }
+        if let Some(parent_synced) = db.get_synced_node(acct, &pid)? {
+            segments.push(parent_synced.agreed_local_name);
+            cur_parent = parent_synced.agreed_parent_file_id;
+        } else if let Some(parent_remote) = db.get_remote_node(acct, &pid)? {
+            segments.push(parent_remote.name);
+            cur_parent = parent_remote.parent_id;
+        } else {
+            break;
+        }
+    }
+    segments.reverse();
+    Ok(Some(RelPath::new(segments)))
 }
 
 fn scan_local_cached(
@@ -2406,13 +2475,10 @@ fn scan_local_cached(
     let present_ids: std::collections::HashSet<LocalFileId> =
         rows.iter().map(|r| r.local_file_id.clone()).collect();
 
+    let mut to_upsert: Vec<gdrox_core::db::LocalNodeRow> = Vec::new();
     for r in &rows {
-        let was_disappeared = prev_local_by_id
-            .get(&r.local_file_id)
-            .and_then(|p| p.disappeared_at)
-            .is_some();
-        if hashed > 0 || was_disappeared {
-            db.upsert_local_node(r)?;
+        if gdrox_core::db::local_node_needs_upsert(prev_local_by_id.get(&r.local_file_id), r) {
+            to_upsert.push(r.clone());
         }
     }
 
@@ -2426,7 +2492,7 @@ fn scan_local_cached(
         let missing_row = if let Some(mut prev) = prev_local_by_id.remove(&s.local_file_id) {
             if prev.disappeared_at.is_none() {
                 prev.disappeared_at = Some(now);
-                db.upsert_local_node(&prev)?;
+                to_upsert.push(prev.clone());
             }
             prev
         } else {
@@ -2447,10 +2513,14 @@ fn scan_local_cached(
                 last_scan_gen: now.timestamp(),
                 disappeared_at: Some(now),
             };
-            db.upsert_local_node(&synthetic)?;
+            to_upsert.push(synthetic.clone());
             synthetic
         };
         rows.push(missing_row);
+    }
+
+    if !to_upsert.is_empty() {
+        db.upsert_local_nodes_batch(&to_upsert)?;
     }
 
     debug!(

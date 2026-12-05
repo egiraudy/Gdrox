@@ -18,7 +18,7 @@ use std::path::PathBuf;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::types::{AccountId, ProfileId};
+use crate::types::{AccountId, FileId, ProfileId};
 
 /// Explicit lifecycle mode for a profile, enforcing dry-run review and opt-in write mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -55,6 +55,10 @@ pub struct ProfileConfig {
     pub max_upload_bytes_per_sec: Option<u64>,
     #[serde(default)]
     pub timezone: Option<String>,
+    /// Cached Google Drive "My Drive" root folder ID so `gdrox-agent` can start offline
+    /// without making a blocking HTTPS call before binding its IPC socket.
+    #[serde(default)]
+    pub root_folder_id: Option<FileId>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -74,8 +78,28 @@ impl ProfileConfig {
             max_download_bytes_per_sec: None,
             max_upload_bytes_per_sec: None,
             timezone: Some(crate::timezone::detect_system_timezone()),
+            root_folder_id: None,
             created_at: now,
             updated_at: now,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn profile_config_caches_root_folder_id_and_loads_legacy_json() {
+        let mut cfg = ProfileConfig::new(ProfileId::new("personal").unwrap());
+        cfg.root_folder_id = Some(FileId("0ABRootId123".into()));
+        let json = serde_json::to_string(&cfg).unwrap();
+        let parsed: ProfileConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed.root_folder_id, Some(FileId("0ABRootId123".into())));
+
+        // Legacy profile.json without root_folder_id must deserialize with None.
+        let legacy = json.replace(r#","root_folder_id":"0ABRootId123""#, "");
+        let parsed_legacy: ProfileConfig = serde_json::from_str(&legacy).unwrap();
+        assert_eq!(parsed_legacy.root_folder_id, None);
     }
 }

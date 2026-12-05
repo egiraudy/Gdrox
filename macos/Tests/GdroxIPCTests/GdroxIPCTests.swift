@@ -577,3 +577,207 @@ import Testing
     let diffWithReInclude = FolderTreeNodeDTO.computeSelectionDiff(roots: roots, desiredIncluded: desired)
     #expect(diffWithReInclude.contains(FolderSelectionChangeDTO(folder_id: "detached-child", mode: "include")))
 }
+
+@Test func socketOptionsEnableNoSigPipeAndClosedPeerWriteReturnsEpipe() throws {
+    var pair: [Int32] = [-1, -1]
+    #expect(socketpair(AF_UNIX, SOCK_STREAM, 0, &pair) == 0)
+    defer {
+        if pair[0] >= 0 { Darwin.close(pair[0]) }
+        if pair[1] >= 0 { Darwin.close(pair[1]) }
+    }
+
+    GdroxIPCClient.configureSocketOptions(pair[0])
+    var val: Int32 = 0
+    var len = socklen_t(MemoryLayout<Int32>.size)
+    #expect(getsockopt(pair[0], SOL_SOCKET, SO_NOSIGPIPE, &val, &len) == 0)
+    #expect(val != 0, "SO_NOSIGPIPE must be enabled on client IPC sockets")
+
+    // Close the peer and write to pair[0]: must return EPIPE instead of killing the process with SIGPIPE.
+    Darwin.close(pair[1])
+    pair[1] = -1
+    var byte: UInt8 = 0x0A
+    let n = Darwin.write(pair[0], &byte, 1)
+    #expect(n == -1)
+    #expect(errno == EPIPE)
+}
+
+@Test func processOutputRunnerDrainsOutputLargerThanPipeBufferWithoutDeadlocking() throws {
+    // Emit 128 KiB (>2x macOS 64 KiB pipe capacity) and verify it finishes without hanging.
+    let (status, output) = try GdroxIPCClient.runCapturingOutput(
+        executableURL: URL(fileURLWithPath: "/bin/sh"),
+        arguments: ["-c", "dd if=/dev/zero bs=1024 count=128 2>/dev/null | tr '\\0' 'A'"]
+    )
+    #expect(status == 0)
+    #expect(output.count == 128 * 1024)
+}
+
+@Test func folderPendingEnvelopeDecodesAndPropagatesUpFolderTree() throws {
+    let json = """
+    {
+      "version": 1,
+      "ok": true,
+      "payload": {
+        "kind": "folder_pending",
+        "pending_by_folder": { "sub-a": 7, "sub-b": 3 },
+        "active_folder_id": "sub-a"
+      }
+    }
+    """
+    let env = try JSONDecoder().decode(ResponseEnvelopeDTO.self, from: Data(json.utf8))
+    #expect(env.ok == true)
+    let pending = try #require(env.payload?.asFolderPending())
+    #expect(pending.pending_by_folder["sub-a"] == 7)
+    #expect(pending.active_folder_id == "sub-a")
+
+    let tree = [
+        FolderTreeNodeDTO(
+            folder_id: "root-a",
+            name: "Work",
+            total_files: 20,
+            total_bytes: 2000,
+            rule: "include",
+            has_explicit_rule: true,
+            children: [
+                FolderTreeNodeDTO(
+                    folder_id: "sub-a",
+                    name: "Specs",
+                    total_files: 10,
+                    total_bytes: 1000,
+                    rule: "include",
+                    has_explicit_rule: false,
+                    children: []
+                ),
+                FolderTreeNodeDTO(
+                    folder_id: "sub-b",
+                    name: "Archive",
+                    total_files: 10,
+                    total_bytes: 1000,
+                    rule: "include",
+                    has_explicit_rule: false,
+                    children: []
+                ),
+            ]
+        )
+    ]
+
+    let merged = FolderTreeNodeDTO.applyingPending(pending, to: tree)
+    #expect(merged[0].pending_changes == 10)
+    #expect(merged[0].active_syncing == true)
+    #expect(merged[0].children[0].pending_changes == 7)
+    #expect(merged[0].children[0].active_syncing == true)
+    #expect(merged[0].children[1].pending_changes == 3)
+    #expect(merged[0].children[1].active_syncing == false)
+
+    // Empty pending snapshot clears all badges and spinners cleanly.
+    let cleared = FolderTreeNodeDTO.applyingPending(
+        FolderPendingDTO(pending_by_folder: [:], active_folder_id: nil),
+        to: merged
+    )
+    #expect(cleared[0].pending_changes == 0)
+    #expect(cleared[0].active_syncing == false)
+}
+
+@Test func dashboardPollPlanSkipsHeavyRPCsWhenClosedAndOnlyFetchesChangedTabs() throws {
+    func makeStatus(
+        active: UInt64 = 0,
+        queuedUp: UInt64 = 0,
+        lastSync: String? = "2026-04-01 12:00:00 PDT",
+        held: UInt64 = 0,
+        holds: UInt64 = 0,
+        conflicts: UInt64 = 0,
+        disamb: UInt64 = 0,
+        phase: String? = nil
+    ) -> ProfileStatusDTO {
+        ProfileStatusDTO(
+            profile_id: "personal",
+            account_email: "user@example.com",
+            sync_root: "/tmp/sync",
+            sync_mode: "ReadWrite",
+            paused: false,
+            last_sync_pst: lastSync,
+            queue: QueueSnapshotDTO(
+                paused: false,
+                queued_downloads: 0,
+                queued_download_bytes: 0,
+                queued_uploads: queuedUp,
+                queued_upload_bytes: queuedUp * 1024,
+                queued_metadata_ops: 0,
+                active_transfers: active,
+                bytes_per_sec_down: 0,
+                bytes_per_sec_up: active > 0 ? 1024 : 0
+            ),
+            open_conflicts: conflicts,
+            held_count: held,
+            pending_safety_holds: holds,
+            disambiguated_count: disamb,
+            pause_on_metered: false,
+            network_online: true,
+            network_metered: false,
+            on_battery: false,
+            sync_phase: phase
+        )
+    }
+
+    let prev = makeStatus(active: 1, queuedUp: 10, phase: "Syncing changes…")
+    let nextTick = makeStatus(active: 1, queuedUp: 9, phase: "Syncing changes…")
+
+    // 1. Dashboard closed -> zero secondary RPCs even during active sync.
+    let closedPlan = DashboardPollPlan.compute(
+        prev: prev,
+        next: nextTick,
+        isDashboardVisible: false,
+        hasFolderTree: true
+    )
+    #expect(closedPlan == DashboardPollPlan(
+        fetchActivityLog: false,
+        fetchHolding: false,
+        fetchSafetyHolds: false,
+        fetchConflicts: false,
+        fetchDisambiguated: false,
+        fetchFolderTree: false,
+        fetchFolderPending: false
+    ))
+
+    // 2. Dashboard open + active sync queue tick -> lightweight folderPending + activityLog ONLY (no full folderTree or unchanged tab lists).
+    let activePlan = DashboardPollPlan.compute(
+        prev: prev,
+        next: nextTick,
+        isDashboardVisible: true,
+        hasFolderTree: true
+    )
+    #expect(activePlan.fetchFolderTree == false)
+    #expect(activePlan.fetchFolderPending == true)
+    #expect(activePlan.fetchActivityLog == true)
+    #expect(activePlan.fetchHolding == false)
+    #expect(activePlan.fetchSafetyHolds == false)
+    #expect(activePlan.fetchConflicts == false)
+    #expect(activePlan.fetchDisambiguated == false)
+
+    // 3. Only held_count changes -> ONLY fetchHolding turns true.
+    let idle = makeStatus()
+    let heldChanged = makeStatus(held: 2)
+    let heldPlan = DashboardPollPlan.compute(
+        prev: idle,
+        next: heldChanged,
+        isDashboardVisible: true,
+        hasFolderTree: true
+    )
+    #expect(heldPlan.fetchHolding == true)
+    #expect(heldPlan.fetchSafetyHolds == false)
+    #expect(heldPlan.fetchConflicts == false)
+    #expect(heldPlan.fetchDisambiguated == false)
+    #expect(heldPlan.fetchFolderTree == false)
+    #expect(heldPlan.fetchFolderPending == false)
+    #expect(heldPlan.fetchActivityLog == false)
+
+    // 4. Sync cycle completes (last_sync_pst changes) -> refreshes full folderTree once.
+    let finished = makeStatus(lastSync: "2026-04-01 12:01:00 PDT")
+    let donePlan = DashboardPollPlan.compute(
+        prev: prev,
+        next: finished,
+        isDashboardVisible: true,
+        hasFolderTree: true
+    )
+    #expect(donePlan.fetchFolderTree == true)
+    #expect(donePlan.fetchFolderPending == false)
+}

@@ -92,22 +92,33 @@ impl TokenBucket {
     }
 
     fn take_or_wait(&mut self, cost: u64, reserve_floor: f64) -> Duration {
+        if self.refill_per_sec <= 0.0 || cost == 0 {
+            return Duration::ZERO;
+        }
         let now = Instant::now();
         let elapsed = now.duration_since(self.last_refill).as_secs_f64();
         self.tokens = (self.tokens + elapsed * self.refill_per_sec).min(self.capacity);
         self.last_refill = now;
 
         let needed = cost as f64;
-        let available = (self.tokens - reserve_floor).max(0.0);
-        if available >= needed {
+        if reserve_floor == 0.0 {
+            // Debit debt directly so concurrent high-priority callers stagger cleanly instead of
+            // all clamping to 0.0 and transmitting simultaneously.
             self.tokens -= needed;
-            Duration::ZERO
-        } else {
-            let deficit = needed - available;
-            if reserve_floor == 0.0 {
-                self.tokens = 0.0;
+            if self.tokens >= 0.0 {
+                Duration::ZERO
+            } else {
+                Duration::from_secs_f64(((-self.tokens) / self.refill_per_sec).max(0.01))
             }
-            Duration::from_secs_f64((deficit / self.refill_per_sec).max(0.01))
+        } else {
+            let available = (self.tokens - reserve_floor).max(0.0);
+            if available >= needed {
+                self.tokens -= needed;
+                Duration::ZERO
+            } else {
+                let deficit = needed - available;
+                Duration::from_secs_f64((deficit / self.refill_per_sec).max(0.01))
+            }
         }
     }
 }
@@ -121,9 +132,10 @@ struct BandwidthBucket {
 
 impl BandwidthBucket {
     fn new(bytes_per_sec: Option<u64>) -> Self {
+        let rate = bytes_per_sec.filter(|&v| v > 0);
         Self {
-            bytes_per_sec,
-            tokens: bytes_per_sec.unwrap_or(0) as f64,
+            bytes_per_sec: rate,
+            tokens: rate.unwrap_or(0) as f64,
             last_refill: Instant::now(),
         }
     }
@@ -138,7 +150,7 @@ impl BandwidthBucket {
         let Some(rate) = self.bytes_per_sec else {
             return Duration::ZERO;
         };
-        if rate == 0 {
+        if rate == 0 || bytes == 0 {
             return Duration::ZERO;
         }
         let now = Instant::now();
@@ -147,14 +159,13 @@ impl BandwidthBucket {
         self.tokens = (self.tokens + elapsed * cap).min(cap);
         self.last_refill = now;
 
-        let need = bytes as f64;
-        if self.tokens >= need {
-            self.tokens -= need;
+        // Debit into negative debt so concurrent transfers stagger sequentially instead of
+        // sleeping in parallel and exceeding the cap by N×.
+        self.tokens -= bytes as f64;
+        if self.tokens >= 0.0 {
             Duration::ZERO
         } else {
-            let deficit = need - self.tokens;
-            self.tokens = 0.0;
-            Duration::from_secs_f64(deficit / cap)
+            Duration::from_secs_f64((-self.tokens) / cap)
         }
     }
 }
@@ -267,17 +278,12 @@ impl QuotaGovernor {
         let sleep_dur = {
             let mut last = self.last_write_at.lock().unwrap();
             let now = Instant::now();
-            match *last {
-                Some(prev) if now.duration_since(prev) < min_gap => {
-                    let wait = min_gap - now.duration_since(prev);
-                    *last = Some(now + wait);
-                    wait
-                }
-                _ => {
-                    *last = Some(now);
-                    Duration::ZERO
-                }
-            }
+            let next_slot = match *last {
+                Some(prev) => (prev + min_gap).max(now),
+                None => now,
+            };
+            *last = Some(next_slot);
+            next_slot.saturating_duration_since(now)
         };
         if !sleep_dur.is_zero() {
             tokio::time::sleep(sleep_dur).await;
@@ -315,6 +321,10 @@ impl QuotaGovernor {
     pub async fn acquire_transfer_slot(&self) -> TransferSlotGuard {
         loop {
             let notified = self.concurrency_notify.notified();
+            tokio::pin!(notified);
+            // Register waiter before inspecting state so a concurrent drop/notify_one
+            // cannot be missed between unlocking and awaiting.
+            notified.as_mut().enable();
             {
                 let mut g = self.concurrency_state.lock().unwrap();
                 if g.0 < g.1 {
@@ -520,5 +530,67 @@ mod tests {
             .expect("Transport errors must be retried instead of failing immediately");
         assert_eq!(out, "ok");
         assert_eq!(attempts, 2);
+    }
+
+    #[tokio::test]
+    async fn bandwidth_bucket_enforces_cap_under_concurrent_transfers() {
+        let gov = Arc::new(QuotaGovernor::new(QuotaConfig {
+            max_download_bytes_per_sec: Some(200_000),
+            ..Default::default()
+        }));
+        // Drain initial 1-second burst so subsequent requests must be rate-limited.
+        gov.throttle_download_bytes(200_000).await;
+
+        let t0 = Instant::now();
+        let mut tasks = Vec::new();
+        for _ in 0..4 {
+            let g = gov.clone();
+            tasks.push(tokio::spawn(async move {
+                g.throttle_download_bytes(50_000).await;
+            }));
+        }
+        for t in tasks {
+            t.await.unwrap();
+        }
+        let elapsed = t0.elapsed();
+        // 4 * 50 KB = 200 KB at 200 KB/s MUST take ~1.0s (not 0.25s in parallel!).
+        assert!(
+            elapsed >= Duration::from_millis(850),
+            "concurrent transfers exceeded bandwidth cap: 200 KB finished in {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn pace_write_staggers_concurrent_callers_without_saturation() {
+        let gov = Arc::new(QuotaGovernor::new(QuotaConfig {
+            min_write_interval_ms: 40,
+            ..Default::default()
+        }));
+        let t0 = Instant::now();
+        let mut tasks = Vec::new();
+        for _ in 0..4 {
+            let g = gov.clone();
+            tasks.push(tokio::spawn(async move {
+                g.pace_write().await;
+            }));
+        }
+        for t in tasks {
+            t.await.unwrap();
+        }
+        let elapsed = t0.elapsed();
+        // 4 callers spaced by 40ms -> 0, 40, 80, 120ms (>= 105ms with timer slack).
+        assert!(
+            elapsed >= Duration::from_millis(105),
+            "pace_write failed to stagger concurrent callers: elapsed {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn units_per_minute_zero_does_not_panic() {
+        let gov = QuotaGovernor::new(QuotaConfig {
+            units_per_minute: 0,
+            ..Default::default()
+        });
+        gov.acquire_units(50, PriorityLane::MetadataWrites).await;
     }
 }
