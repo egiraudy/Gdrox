@@ -49,7 +49,6 @@ struct Inner {
     /// Optional fault: right before `replace` swaps `rel_path`, overwrite its bytes to simulate
     /// an app saving to the file during the swap race!
     race_overwrite_on_replace: Option<(RelPath, Vec<u8>)>,
-    force_busy_next_replace: bool,
 }
 
 pub struct SimFs {
@@ -71,7 +70,6 @@ impl SimFs {
                 staged: HashMap::new(),
                 held: HashMap::new(),
                 race_overwrite_on_replace: None,
-                force_busy_next_replace: false,
             }),
         }
     }
@@ -89,10 +87,6 @@ impl SimFs {
     /// the app's concurrent save.
     pub fn inject_app_save_during_replace(&self, path: RelPath, concurrent_app_bytes: Vec<u8>) {
         self.inner.lock().unwrap().race_overwrite_on_replace = Some((path, concurrent_app_bytes));
-    }
-
-    pub fn inject_busy_next_replace(&self) {
-        self.inner.lock().unwrap().force_busy_next_replace = true;
     }
 
     /// Pre-populates an existing file on disk (e.g., testing non-empty local directory).
@@ -519,10 +513,6 @@ impl LocalFs for SimFs {
     ) -> Result<Replaced, FsError> {
         let mut g = self.inner.lock().unwrap();
         g.ensure_mounted()?;
-        if g.force_busy_next_replace {
-            g.force_busy_next_replace = false;
-            return Ok(Replaced::Busy);
-        }
 
         let key = norm_key(to, &g.rules);
         let Some(existing) = g.entries.get(&key).cloned() else {

@@ -142,6 +142,20 @@ mod keychain {
     }
 }
 
+/// This Mac's short hostname (e.g. `Alexs-MacBook-Pro`), used in conflicted-copy names.
+pub fn device_name() -> String {
+    let mut buf = [0u8; 256];
+    // SAFETY: buf is writable for buf.len() bytes; gethostname NUL-terminates on success.
+    let ok = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) } == 0;
+    let name = ok
+        .then(|| std::ffi::CStr::from_bytes_until_nul(&buf).ok())
+        .flatten()
+        .and_then(|c| c.to_str().ok())
+        .map(|s| s.trim_end_matches(".local").trim().to_string())
+        .unwrap_or_default();
+    if name.is_empty() { "Mac".into() } else { name }
+}
+
 impl Host for MacOsHost {
     fn get_secret(&self, profile: &ProfileId, key: &str) -> Result<Option<String>, HostError> {
         keychain::get(&Self::keychain_service(profile), key)
@@ -210,6 +224,13 @@ impl Host for MacOsHost {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn device_name_is_nonempty_without_local_suffix() {
+        let name = device_name();
+        assert!(!name.is_empty());
+        assert!(!name.ends_with(".local"));
+    }
 
     #[test]
     fn google_url_validation_rejects_non_google_and_http() {

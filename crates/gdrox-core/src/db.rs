@@ -499,23 +499,6 @@ impl StateDb {
         Ok(())
     }
 
-    /// Upserts a batch of `synced_node` rows inside ONE SQLite transaction.
-    pub fn upsert_synced_nodes_batch(&self, rows: &[SyncedNodeRow]) -> Result<usize, DbError> {
-        if rows.is_empty() {
-            return Ok(0);
-        }
-        let mut conn = self.lock_conn();
-        let tx = conn.transaction()?;
-        {
-            let mut stmt = tx.prepare_cached(UPSERT_SYNCED_NODE_SQL)?;
-            for row in rows {
-                exec_upsert_synced_node(&mut stmt, row)?;
-            }
-        }
-        tx.commit()?;
-        Ok(rows.len())
-    }
-
     /// Atomically commits a batch of `AdoptDir`/`AdoptFile` operations (both `synced_node` upserts
     /// and `activity_log` records) inside ONE SQLite transaction.
     pub fn commit_adoptions_batch(
