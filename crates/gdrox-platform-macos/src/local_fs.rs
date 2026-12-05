@@ -63,6 +63,19 @@ pub struct CachedFileHash {
     pub md5: Option<String>,
 }
 
+/// How much of the sync root [`scan_local_cached_into_db`] walks.
+#[derive(Debug, Clone, Copy)]
+pub enum ScanMode<'a> {
+    /// Walk the whole tree.
+    Full,
+    /// Reuse `baseline` (the previous scan's rows) and rescan only `paths` and everything under
+    /// them. Callers must fall back to `Full` whenever watcher events may have been lost.
+    Dirty {
+        baseline: &'a [gdrox_core::db::LocalNodeRow],
+        paths: &'a [RelPath],
+    },
+}
+
 /// Output of [`scan_local_cached_into_db`]: scanned rows (including any disappeared synced rows
 /// tracked with `disappeared_at`), plus hash-cache stats for logging.
 #[derive(Debug, Clone)]
@@ -82,6 +95,7 @@ pub fn scan_local_cached_into_db(
     fs: &MacOsLocalFs,
     info: &RootInfo,
     now: chrono::DateTime<chrono::Utc>,
+    mode: ScanMode<'_>,
 ) -> Result<LocalScanOutput, gdrox_core::ExecError> {
     let synced_nodes = db.list_synced_nodes(acct)?;
     let prev_local_rows = db.list_local_nodes(acct)?;
@@ -114,13 +128,60 @@ pub fn scan_local_cached_into_db(
         prev_local_by_id.insert(l.local_file_id.clone(), l);
     }
 
-    let (mut rows, complete, hashed, cached) = fs.scan_local_rows_cached(
-        acct,
-        &info.volume_id,
-        &info.volume_rules,
-        now.timestamp(),
-        &cache,
-    )?;
+    let (rows, complete, hashed, cached) = match mode {
+        ScanMode::Full => fs.scan_local_rows_cached(
+            acct,
+            &info.volume_id,
+            &info.volume_rules,
+            now.timestamp(),
+            &cache,
+        )?,
+        ScanMode::Dirty { baseline, paths } => fs.rescan_dirty_rows(
+            acct,
+            &info.volume_id,
+            &info.volume_rules,
+            now.timestamp(),
+            &cache,
+            baseline,
+            paths,
+        )?,
+    };
+    // A synced item missing from a dirty-path scan is only trusted as gone if its last known
+    // path was actually re-checked; otherwise (e.g. a fresh download whose FSEvents hasn't
+    // arrived) fall back to a full walk rather than risk starting a deletion countdown.
+    let (mut rows, complete, hashed, cached) = match mode {
+        ScanMode::Dirty { baseline, paths } if complete => {
+            let present: std::collections::HashSet<&LocalFileId> =
+                rows.iter().map(|r| &r.local_file_id).collect();
+            let roots: std::collections::HashSet<&[String]> =
+                paths.iter().map(|p| p.segments()).collect();
+            let last_path: HashMap<&LocalFileId, &RelPath> = baseline
+                .iter()
+                .map(|b| (&b.local_file_id, &b.rel_path))
+                .collect();
+            let rechecked = |id: &LocalFileId| {
+                last_path.get(id).is_some_and(|p| {
+                    let segs = p.segments();
+                    (1..=segs.len()).any(|n| roots.contains(&segs[..n]))
+                })
+            };
+            let unexplained = synced_nodes
+                .iter()
+                .any(|s| !present.contains(&s.local_file_id) && !rechecked(&s.local_file_id));
+            if unexplained {
+                fs.scan_local_rows_cached(
+                    acct,
+                    &info.volume_id,
+                    &info.volume_rules,
+                    now.timestamp(),
+                    &cache,
+                )?
+            } else {
+                (rows, complete, hashed, cached)
+            }
+        }
+        _ => (rows, complete, hashed, cached),
+    };
     if !complete {
         return Err(FsError::Io(
             "local directory scan was incomplete due to permission/I/O errors; pausing safely"
@@ -291,57 +352,159 @@ impl MacOsLocalFs {
     ) -> Result<(Vec<gdrox_core::db::LocalNodeRow>, bool, usize, usize), FsError> {
         let scan = self.scan(&RelPath::root(), Depth::Infinite)?;
         let mut rows = Vec::with_capacity(scan.entries.len());
-        let mut hashed_count = 0usize;
-        let mut cached_count = 0usize;
-
+        let mut counts = (0usize, 0usize);
         for entry in scan.entries {
-            let disk_name = entry
-                .rel_path
-                .segments()
-                .last()
-                .cloned()
-                .unwrap_or_default();
-            let key = gdrox_core::name_key(&disk_name, rules);
-            let (sha256, md5) = if entry.kind == EntryKind::File {
-                if let Some(c) = cached_hashes.get(&entry.fingerprint.local_file_id)
-                    && c.size == entry.fingerprint.size
-                    && c.mtime_nanos == entry.fingerprint.mtime_nanos
-                    && (c.sha256.is_some() || c.md5.is_some())
-                {
-                    cached_count += 1;
-                    (c.sha256.clone(), c.md5.clone())
-                } else {
-                    hashed_count += 1;
-                    let abs = self.resolve(&entry.rel_path)?;
-                    match hash_file_dual(&abs) {
-                        Ok((_, s, m)) => (Some(s), Some(m)),
-                        Err(_) => (None, None),
-                    }
-                }
-            } else {
-                (None, None)
-            };
-            rows.push(gdrox_core::db::LocalNodeRow {
-                account_id: account_id.clone(),
-                local_file_id: entry.fingerprint.local_file_id,
-                volume_id: volume_id.clone(),
-                parent_local_id: None,
-                rel_path: entry.rel_path,
-                disk_name,
-                name_key: key,
-                kind: entry.kind,
-                size: entry.fingerprint.size,
-                mtime_nanos: entry.fingerprint.mtime_nanos,
-                sha256,
-                md5,
-                item_tag: entry
-                    .item_tag
-                    .map(|t| format!("{}={}", t.key, String::from_utf8_lossy(&t.value))),
-                last_scan_gen: scan_gen,
-                disappeared_at: None,
-            });
+            rows.push(self.entry_to_row(
+                entry,
+                account_id,
+                volume_id,
+                rules,
+                scan_gen,
+                cached_hashes,
+                &mut counts,
+            )?);
         }
-        Ok((rows, scan.complete, hashed_count, cached_count))
+        Ok((rows, scan.complete, counts.0, counts.1))
+    }
+
+    /// Like [`Self::scan_local_rows_cached`], but starts from `baseline` and rescans only the
+    /// `dirty` paths (and everything under them); paths that no longer exist drop out.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rescan_dirty_rows(
+        &self,
+        account_id: &gdrox_core::AccountId,
+        volume_id: &VolumeId,
+        rules: &VolumeRules,
+        scan_gen: i64,
+        cached_hashes: &std::collections::HashMap<LocalFileId, CachedFileHash>,
+        baseline: &[gdrox_core::db::LocalNodeRow],
+        dirty: &[RelPath],
+    ) -> Result<(Vec<gdrox_core::db::LocalNodeRow>, bool, usize, usize), FsError> {
+        // Same exclusions as the full scan, which skips these names at any depth.
+        let dirty: Vec<&RelPath> = dirty
+            .iter()
+            .filter(|p| {
+                !p.segments()
+                    .iter()
+                    .any(|s| s == ".gdrox-internal" || s == ".gdrox-marker")
+            })
+            .collect();
+        let roots: std::collections::HashSet<Vec<String>> =
+            dirty.iter().map(|p| p.segments().to_vec()).collect();
+        let under_root = |segs: &[String]| (1..=segs.len()).any(|n| roots.contains(&segs[..n]));
+
+        let mut fresh = Vec::new();
+        let mut complete = true;
+        let mut counts = (0usize, 0usize);
+        for path in dirty {
+            // A dirty path under another dirty folder is covered by that folder's rescan.
+            let segs = path.segments();
+            if (1..segs.len()).any(|n| roots.contains(&segs[..n])) {
+                continue;
+            }
+            let Some(entry) = self.stat(path)? else {
+                continue;
+            };
+            let is_dir = matches!(entry.kind, EntryKind::Directory | EntryKind::Package);
+            fresh.push(self.entry_to_row(
+                entry,
+                account_id,
+                volume_id,
+                rules,
+                scan_gen,
+                cached_hashes,
+                &mut counts,
+            )?);
+            if is_dir {
+                let sub = self.scan(path, Depth::Infinite)?;
+                complete &= sub.complete;
+                for e in sub.entries {
+                    fresh.push(self.entry_to_row(
+                        e,
+                        account_id,
+                        volume_id,
+                        rules,
+                        scan_gen,
+                        cached_hashes,
+                        &mut counts,
+                    )?);
+                }
+            }
+        }
+
+        // Fresh rows win over baseline rows for the same item (e.g. a path reported with a
+        // different case than the baseline holds).
+        let fresh_ids: std::collections::HashSet<&LocalFileId> =
+            fresh.iter().map(|r| &r.local_file_id).collect();
+        let mut rows: Vec<_> = baseline
+            .iter()
+            .filter(|r| {
+                r.disappeared_at.is_none()
+                    && !under_root(r.rel_path.segments())
+                    && !fresh_ids.contains(&r.local_file_id)
+            })
+            .cloned()
+            .collect();
+        rows.extend(fresh);
+        Ok((rows, complete, counts.0, counts.1))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn entry_to_row(
+        &self,
+        entry: Entry,
+        account_id: &gdrox_core::AccountId,
+        volume_id: &VolumeId,
+        rules: &VolumeRules,
+        scan_gen: i64,
+        cached_hashes: &std::collections::HashMap<LocalFileId, CachedFileHash>,
+        (hashed_count, cached_count): &mut (usize, usize),
+    ) -> Result<gdrox_core::db::LocalNodeRow, FsError> {
+        let disk_name = entry
+            .rel_path
+            .segments()
+            .last()
+            .cloned()
+            .unwrap_or_default();
+        let key = gdrox_core::name_key(&disk_name, rules);
+        let (sha256, md5) = if entry.kind == EntryKind::File {
+            if let Some(c) = cached_hashes.get(&entry.fingerprint.local_file_id)
+                && c.size == entry.fingerprint.size
+                && c.mtime_nanos == entry.fingerprint.mtime_nanos
+                && (c.sha256.is_some() || c.md5.is_some())
+            {
+                *cached_count += 1;
+                (c.sha256.clone(), c.md5.clone())
+            } else {
+                *hashed_count += 1;
+                let abs = self.resolve(&entry.rel_path)?;
+                match hash_file_dual(&abs) {
+                    Ok((_, s, m)) => (Some(s), Some(m)),
+                    Err(_) => (None, None),
+                }
+            }
+        } else {
+            (None, None)
+        };
+        Ok(gdrox_core::db::LocalNodeRow {
+            account_id: account_id.clone(),
+            local_file_id: entry.fingerprint.local_file_id,
+            volume_id: volume_id.clone(),
+            parent_local_id: None,
+            rel_path: entry.rel_path,
+            disk_name,
+            name_key: key,
+            kind: entry.kind,
+            size: entry.fingerprint.size,
+            mtime_nanos: entry.fingerprint.mtime_nanos,
+            sha256,
+            md5,
+            item_tag: entry
+                .item_tag
+                .map(|t| format!("{}={}", t.key, String::from_utf8_lossy(&t.value))),
+            last_scan_gen: scan_gen,
+            disappeared_at: None,
+        })
     }
 
     fn resolve(&self, rel: &RelPath) -> Result<PathBuf, FsError> {
@@ -1218,7 +1381,9 @@ mod tests {
         assert_eq!(disp_len, 8); // "v1-bytes"
         // Replace carries xattrs over (read directly: `stat` only reads the tag on folders).
         assert_eq!(
-            read_detached_tag(&tmp.path().join("report.txt")).unwrap().value,
+            read_detached_tag(&tmp.path().join("report.txt"))
+                .unwrap()
+                .value,
             b"tag-v1"
         );
 
@@ -1343,6 +1508,134 @@ mod tests {
     }
 
     #[test]
+    fn dirty_scan_matches_full_scan_for_changed_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let fs = MacOsLocalFs::with_internal_dirs(root.to_path_buf()).unwrap();
+        let info = fs.probe(root).unwrap();
+        let db = gdrox_core::StateDb::open_in_memory().unwrap();
+        let acct = gdrox_core::AccountId("acct-dirty".into());
+        let rp = |p: &str| RelPath::new(p.split('/').map(str::to_string).collect());
+
+        std::fs::create_dir_all(root.join("keep/deep")).unwrap();
+        std::fs::create_dir_all(root.join("old_dir/sub")).unwrap();
+        std::fs::write(root.join("keep/deep/a.txt"), b"a").unwrap();
+        std::fs::write(root.join("edit.txt"), b"v1").unwrap();
+        std::fs::write(root.join("gone.txt"), b"bye").unwrap();
+        std::fs::write(root.join("old_dir/sub/b.txt"), b"b").unwrap();
+        let t0 = chrono::Utc::now();
+        let base = scan_local_cached_into_db(&acct, &db, &fs, &info, t0, ScanMode::Full).unwrap();
+
+        // Edit, delete, folder rename, and a new nested folder: the paths FSEvents would report.
+        std::fs::write(root.join("edit.txt"), b"version-2").unwrap();
+        std::fs::remove_file(root.join("gone.txt")).unwrap();
+        std::fs::rename(root.join("old_dir"), root.join("new_dir")).unwrap();
+        std::fs::create_dir_all(root.join("fresh/x")).unwrap();
+        std::fs::write(root.join("fresh/x/c.txt"), b"c").unwrap();
+        let dirty = [
+            rp("edit.txt"),
+            rp("gone.txt"),
+            rp("old_dir"),
+            rp("new_dir"),
+            rp("fresh"),
+            rp("fresh/x/c.txt"), // nested under another dirty path: covered once
+        ];
+
+        let t1 = t0 + chrono::Duration::seconds(1);
+        let inc = scan_local_cached_into_db(
+            &acct,
+            &db,
+            &fs,
+            &info,
+            t1,
+            ScanMode::Dirty {
+                baseline: &base.rows,
+                paths: &dirty,
+            },
+        )
+        .unwrap();
+        let full = scan_local_cached_into_db(&acct, &db, &fs, &info, t1, ScanMode::Full).unwrap();
+
+        let key = |rows: &[gdrox_core::db::LocalNodeRow]| {
+            let mut v: Vec<_> = rows
+                .iter()
+                .map(|r| {
+                    (
+                        r.rel_path.clone(),
+                        r.local_file_id.0.clone(),
+                        r.size,
+                        r.sha256.clone(),
+                    )
+                })
+                .collect();
+            v.sort();
+            v
+        };
+        assert_eq!(key(&inc.rows), key(&full.rows));
+        assert!(
+            inc.rows
+                .iter()
+                .any(|r| r.rel_path == rp("new_dir/sub/b.txt"))
+        );
+        assert!(!inc.rows.iter().any(|r| r.rel_path == rp("gone.txt")));
+        assert_eq!(inc.hashed, 2); // only edit.txt and fresh/x/c.txt (b.txt keeps its inode)
+    }
+
+    #[test]
+    fn dirty_scan_falls_back_to_full_when_a_synced_item_was_not_rechecked() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let fs = MacOsLocalFs::with_internal_dirs(root.to_path_buf()).unwrap();
+        let info = fs.probe(root).unwrap();
+        let db = gdrox_core::StateDb::open_in_memory().unwrap();
+        let acct = gdrox_core::AccountId("acct-guard".into());
+        let t0 = chrono::Utc::now();
+        let base = scan_local_cached_into_db(&acct, &db, &fs, &info, t0, ScanMode::Full).unwrap();
+
+        // A file we "downloaded" whose FSEvents never reached the dirty set.
+        std::fs::write(root.join("downloaded.txt"), b"bytes").unwrap();
+        let rel = RelPath::new(vec!["downloaded.txt".into()]);
+        let entry = fs.stat(&rel).unwrap().unwrap();
+        db.upsert_synced_node(&gdrox_core::db::SyncedNodeRow {
+            account_id: acct.clone(),
+            file_id: gdrox_core::FileId("f-dl".into()),
+            local_file_id: entry.fingerprint.local_file_id.clone(),
+            agreed_parent_file_id: Some(gdrox_core::FileId("root".into())),
+            agreed_drive_name: "downloaded.txt".into(),
+            agreed_local_name: "downloaded.txt".into(),
+            name_key: gdrox_core::name_key("downloaded.txt", &info.volume_rules),
+            is_stub: false,
+            was_disambiguated: false,
+            content_sha256: None,
+            content_md5: None,
+            revision_id: None,
+            size: entry.fingerprint.size,
+            mtime_nanos: entry.fingerprint.mtime_nanos,
+        })
+        .unwrap();
+
+        let out = scan_local_cached_into_db(
+            &acct,
+            &db,
+            &fs,
+            &info,
+            t0 + chrono::Duration::seconds(1),
+            ScanMode::Dirty {
+                baseline: &base.rows,
+                paths: &[],
+            },
+        )
+        .unwrap();
+        let row = out
+            .rows
+            .iter()
+            .find(|r| r.local_file_id == entry.fingerprint.local_file_id)
+            .expect("fallback full scan must find the file");
+        assert_eq!(row.disappeared_at, None);
+        assert_eq!(row.rel_path, rel);
+    }
+
+    #[test]
     fn scan_local_cached_into_db_tracks_disappeared_at_and_clears_on_reappear() {
         let tmp = tempfile::tempdir().unwrap();
         let fs = MacOsLocalFs::with_internal_dirs(tmp.path().to_path_buf()).unwrap();
@@ -1358,7 +1651,7 @@ mod tests {
             .unwrap();
 
         let t0 = chrono::Utc::now();
-        let out0 = scan_local_cached_into_db(&acct, &db, &fs, &info, t0).unwrap();
+        let out0 = scan_local_cached_into_db(&acct, &db, &fs, &info, t0, ScanMode::Full).unwrap();
         assert_eq!(out0.hashed, 1);
         assert_eq!(out0.cached, 0);
 
@@ -1382,7 +1675,7 @@ mod tests {
         .unwrap();
 
         // Unchanged second scan hits the hash cache.
-        let out1 = scan_local_cached_into_db(&acct, &db, &fs, &info, t0).unwrap();
+        let out1 = scan_local_cached_into_db(&acct, &db, &fs, &info, t0, ScanMode::Full).unwrap();
         assert_eq!(out1.hashed, 0);
         assert_eq!(out1.cached, 1);
 
@@ -1391,7 +1684,7 @@ mod tests {
         let moved_out = backup.path().join("notes.txt");
         std::fs::rename(&file_path, &moved_out).unwrap();
         let t1 = t0 + chrono::Duration::seconds(5);
-        let out2 = scan_local_cached_into_db(&acct, &db, &fs, &info, t1).unwrap();
+        let out2 = scan_local_cached_into_db(&acct, &db, &fs, &info, t1, ScanMode::Full).unwrap();
         let missing = out2
             .rows
             .iter()
@@ -1401,7 +1694,7 @@ mod tests {
 
         // A subsequent scan at t2 MUST preserve t1 so the 30s hold window advances instead of resetting.
         let t2 = t1 + chrono::Duration::seconds(15);
-        let out3 = scan_local_cached_into_db(&acct, &db, &fs, &info, t2).unwrap();
+        let out3 = scan_local_cached_into_db(&acct, &db, &fs, &info, t2, ScanMode::Full).unwrap();
         let still_missing = out3
             .rows
             .iter()
@@ -1412,7 +1705,7 @@ mod tests {
         // Moving the same file back clears disappeared_at back to None in SQLite.
         std::fs::rename(&moved_out, &file_path).unwrap();
         let t3 = t2 + chrono::Duration::seconds(5);
-        let out4 = scan_local_cached_into_db(&acct, &db, &fs, &info, t3).unwrap();
+        let out4 = scan_local_cached_into_db(&acct, &db, &fs, &info, t3, ScanMode::Full).unwrap();
         let restored = out4
             .rows
             .iter()

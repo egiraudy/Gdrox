@@ -19,6 +19,7 @@
 //! `RootChanged`) so overflows, history gaps, and volume unmounts always trigger safe
 //! rescanning or pausing.
 
+use std::collections::HashSet;
 use std::ffi::{CStr, CString, c_void};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -62,6 +63,7 @@ unsafe extern "C" {
     fn FSEventStreamStop(stream: *mut c_void);
     fn FSEventStreamInvalidate(stream: *mut c_void);
     fn FSEventStreamRelease(stream: *mut c_void);
+    fn FSEventStreamFlushSync(stream: *mut c_void);
     fn FSEventsGetCurrentEventId() -> u64;
 }
 
@@ -130,11 +132,68 @@ struct FSEventStreamContext {
     copy_description: Option<unsafe extern "C" fn(*const c_void) -> *const c_void>,
 }
 
+/// What the next local scan must cover, as recorded by the watcher since the last
+/// [`MacOsWatcher::take_dirty`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DirtyScan {
+    /// Events were lost, the root changed, too many paths changed, or this is the first scan.
+    Full,
+    /// Only these paths (files or folders, which may no longer exist) changed.
+    Paths(Vec<RelPath>),
+}
+
+/// Above this many changed paths a full rescan is cheaper than per-path rescans.
+const MAX_DIRTY_PATHS: usize = 10_000;
+
+#[derive(Debug)]
+struct DirtyPaths {
+    full: bool,
+    paths: HashSet<RelPath>,
+}
+
+impl DirtyPaths {
+    fn new() -> Self {
+        Self {
+            full: true, // the first scan is always full
+            paths: HashSet::new(),
+        }
+    }
+
+    fn mark_full(&mut self) {
+        self.full = true;
+        self.paths.clear();
+    }
+
+    fn insert(&mut self, path: RelPath) {
+        if self.full {
+            return;
+        }
+        // An event on the root itself (or an overflowing set) means rescan everything.
+        if path.segments().is_empty() || self.paths.len() >= MAX_DIRTY_PATHS {
+            self.mark_full();
+        } else {
+            self.paths.insert(path);
+        }
+    }
+
+    fn take(&mut self) -> DirtyScan {
+        let out = if self.full {
+            DirtyScan::Full
+        } else {
+            DirtyScan::Paths(self.paths.drain().collect())
+        };
+        self.full = false;
+        self.paths.clear();
+        out
+    }
+}
+
 #[cfg(target_os = "macos")]
 struct CallbackState {
     root_canon: PathBuf,
     tx: mpsc::Sender<WatchEvent>,
     last_event_id: Arc<AtomicU64>,
+    dirty: Arc<Mutex<DirtyPaths>>,
 }
 
 #[cfg(target_os = "macos")]
@@ -165,6 +224,9 @@ unsafe extern "C" fn fsevents_trampoline(
         if (flags & (K_FSEVENT_FLAG_ROOT_CHANGED | K_FSEVENT_FLAG_MOUNT | K_FSEVENT_FLAG_UNMOUNT))
             != 0
         {
+            if let Ok(mut d) = state.dirty.lock() {
+                d.mark_full();
+            }
             let _ = state.tx.send(WatchEvent::RootChanged);
             continue;
         }
@@ -175,6 +237,9 @@ unsafe extern "C" fn fsevents_trampoline(
                 | K_FSEVENT_FLAG_EVENT_IDS_WRAPPED))
             != 0
         {
+            if let Ok(mut d) = state.dirty.lock() {
+                d.mark_full();
+            }
             let _ = state.tx.send(WatchEvent::Lost);
             continue;
         }
@@ -201,8 +266,14 @@ unsafe extern "C" fn fsevents_trampoline(
             {
                 continue;
             }
+            let path = RelPath::new(segs);
+            // Recorded before echo suppression: the agent's own writes still change what's on
+            // disk, so the next scan must look at them.
+            if let Ok(mut d) = state.dirty.lock() {
+                d.insert(path.clone());
+            }
             let _ = state.tx.send(WatchEvent::Dirty {
-                path: RelPath::new(segs),
+                path,
                 recursive: false,
             });
         }
@@ -222,6 +293,7 @@ unsafe impl Send for StreamHandle {}
 pub struct MacOsWatcher {
     rx: Mutex<mpsc::Receiver<WatchEvent>>,
     last_event_id: Arc<AtomicU64>,
+    dirty: Arc<Mutex<DirtyPaths>>,
     #[cfg(target_os = "macos")]
     handle: Mutex<Option<StreamHandle>>,
 }
@@ -244,10 +316,12 @@ impl MacOsWatcher {
             .filter(|id| *id != 0 && *id != K_FSEVENT_STREAM_EVENT_ID_SINCE_NOW)
             .unwrap_or(K_FSEVENT_STREAM_EVENT_ID_SINCE_NOW);
 
+        let dirty = Arc::new(Mutex::new(DirtyPaths::new()));
         let state_ptr = Box::into_raw(Box::new(CallbackState {
             root_canon,
             tx,
             last_event_id: last_event_id.clone(),
+            dirty: dirty.clone(),
         }));
 
         let (stream, queue) = unsafe {
@@ -311,6 +385,7 @@ impl MacOsWatcher {
         Ok(Self {
             rx: Mutex::new(rx),
             last_event_id,
+            dirty,
             handle: Mutex::new(Some(StreamHandle {
                 stream,
                 queue,
@@ -322,6 +397,21 @@ impl MacOsWatcher {
     /// Returns the latest observed `FSEventStreamEventId` to persist in SQLite `cursor.watcher_token`.
     pub fn latest_event_id(&self) -> u64 {
         self.last_event_id.load(Ordering::SeqCst)
+    }
+
+    /// Delivers any pending FSEvents, then returns and resets what changed since the last call.
+    /// Call it right before scanning, so changes made earlier (including our own writes) are seen.
+    pub fn take_dirty(&self) -> DirtyScan {
+        #[cfg(target_os = "macos")]
+        if let Some(h) = self.handle.lock().ok().as_ref().and_then(|g| g.as_ref()) {
+            // SAFETY: the stream stays valid while the handle is held; FlushSync runs the
+            // callback on its own dispatch queue, never on this thread.
+            unsafe { FSEventStreamFlushSync(h.stream) };
+        }
+        self.dirty
+            .lock()
+            .map(|mut d| d.take())
+            .unwrap_or(DirtyScan::Full)
     }
 
     pub fn try_next_event(&self) -> Option<WatchEvent> {
@@ -360,6 +450,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn dirty_paths_start_full_then_collect_and_overflow_to_full() {
+        let mut d = DirtyPaths::new();
+        d.insert(RelPath::new(vec!["a".into()]));
+        assert_eq!(d.take(), DirtyScan::Full);
+
+        d.insert(RelPath::new(vec!["a".into()]));
+        d.insert(RelPath::new(vec!["a".into()]));
+        assert_eq!(
+            d.take(),
+            DirtyScan::Paths(vec![RelPath::new(vec!["a".into()])])
+        );
+        assert_eq!(d.take(), DirtyScan::Paths(vec![]));
+
+        d.insert(RelPath::root());
+        assert_eq!(d.take(), DirtyScan::Full);
+
+        for i in 0..=MAX_DIRTY_PATHS {
+            d.insert(RelPath::new(vec![format!("f{i}")]));
+        }
+        assert_eq!(d.take(), DirtyScan::Full);
+    }
+
+    #[test]
     fn clone_only_events_are_ignored_but_real_changes_are_not() {
         assert!(is_clone_only(0x0041_0000)); // file + cloned (seen live during uploads)
         assert!(!is_clone_only(0x0041_1000)); // cloned + modified in the same batch
@@ -373,10 +486,15 @@ mod tests {
         let root_canon = std::fs::canonicalize(tmp.path()).unwrap();
         let (tx, rx) = mpsc::channel();
         let last_event_id = Arc::new(AtomicU64::new(100));
+        let dirty = Arc::new(Mutex::new(DirtyPaths {
+            full: false,
+            paths: HashSet::new(),
+        }));
         let state = CallbackState {
             root_canon: root_canon.clone(),
             tx,
             last_event_id: last_event_id.clone(),
+            dirty: dirty.clone(),
         };
 
         let file_path =
@@ -405,6 +523,8 @@ mod tests {
         // Only the real file event should be emitted (plus root_c if not filtered, wait: event 2 had flags=0 on root_c).
         let first = rx.try_recv().expect("expected dirty event for doc.txt");
         assert!(matches!(first, WatchEvent::Dirty { .. }));
+        // The last event is on the root itself, which demands a full rescan.
+        assert_eq!(dirty.lock().unwrap().take(), DirtyScan::Full);
     }
 
     #[test]
@@ -426,6 +546,7 @@ mod tests {
             root_canon: root_canon.clone(),
             tx,
             last_event_id: last_event_id.clone(),
+            dirty: Arc::new(Mutex::new(DirtyPaths::new())),
         };
 
         let internal = CString::new(
