@@ -154,12 +154,6 @@ impl fmt::Display for RelPath {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum ContentHash {
-    Sha256(String),
-    Md5(String),
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Fingerprint {
     pub local_file_id: LocalFileId,

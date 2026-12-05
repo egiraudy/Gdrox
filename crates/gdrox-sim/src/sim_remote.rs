@@ -375,6 +375,21 @@ impl SimRemote {
         }
     }
 
+    /// Enqueues a raw Drive `ChangeEntry` to be returned on the next `changes()` poll for `feed`.
+    pub fn push_change_entry(&self, feed: &FeedId, entry: ChangeEntry) {
+        let key = match feed {
+            FeedId::MyDrive => "mydrive".to_string(),
+            FeedId::SharedDrive(id) => format!("sd-{id}"),
+        };
+        self.inner
+            .lock()
+            .unwrap()
+            .queued_changes
+            .entry(key)
+            .or_default()
+            .push(entry);
+    }
+
     fn take_injected_error(g: &mut Inner) -> Result<(), RemoteError> {
         if let Some(kind) = g.next_error.take() {
             return Err(match kind {

@@ -50,19 +50,34 @@ final class GdroxAppDelegate: NSObject, NSApplicationDelegate {
     }
 }
 
+@MainActor
 enum GdroxAppIcon {
-    static func load() -> NSImage? {
-        if let url = Bundle.module.url(forResource: "AppIcon", withExtension: "png"),
-           let img = NSImage(contentsOf: url) {
-            return img
-        }
-        return nil
+    private struct MenuBarCacheKey: Hashable {
+        let dimmed: Bool
+        let badgeColor: NSColor?
     }
 
-    /// Renders a crisp 18x18pt Retina menu-bar icon from the bundled Gdrox app icon,
+    private static let cachedBase: NSImage? = {
+        guard let url = Bundle.module.url(forResource: "AppIcon", withExtension: "png") else {
+            return nil
+        }
+        return NSImage(contentsOf: url)
+    }()
+
+    private static var menuBarCache: [MenuBarCacheKey: NSImage] = [:]
+
+    static func load() -> NSImage? {
+        cachedBase
+    }
+
+    /// Renders (and caches) a crisp 18x18pt Retina menu-bar icon from the bundled Gdrox app icon,
     /// with optional dimming and a subtle corner status dot (paused / safety hold).
     static func menuBarImage(dimmed: Bool = false, badgeColor: NSColor? = nil) -> NSImage? {
-        guard let base = load() else { return nil }
+        let key = MenuBarCacheKey(dimmed: dimmed, badgeColor: badgeColor)
+        if let cached = menuBarCache[key] {
+            return cached
+        }
+        guard let base = cachedBase else { return nil }
         let ptSize = NSSize(width: 18, height: 18)
         let rendered = NSImage(size: ptSize, flipped: false) { rect in
             NSGraphicsContext.current?.imageInterpolation = .high
@@ -90,6 +105,7 @@ enum GdroxAppIcon {
             return true
         }
         rendered.isTemplate = false
+        menuBarCache[key] = rendered
         return rendered
     }
 }

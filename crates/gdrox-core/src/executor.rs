@@ -53,8 +53,6 @@ pub const DEFAULT_CONCURRENT_UPLOADS: usize = 4;
 
 #[derive(Debug, Error)]
 pub enum ExecError {
-    #[error("profile is paused")]
-    Paused,
     #[error("writes are disabled in sync mode {0:?}")]
     WritesBlocked(ProfileSyncMode),
     #[error("checksum mismatch for {file_id:?}: expected {expected}, got {actual}")]
@@ -401,6 +399,37 @@ impl Drop for ActiveFolderResetGuard<'_> {
             active.clear();
         }
         self.0.set_active_folder(None);
+    }
+}
+
+/// Ensures every serial operation in `execute_plan_with_options` decrements its folder's
+/// pending counter on normal completion OR early `continue` (deferred/skipped ops), while
+/// staying disarmed if aborted by `Interrupted` or a fatal error.
+struct PendingFolderDecrementGuard<'a> {
+    controller: &'a SyncController,
+    folder_id: Option<&'a FileId>,
+    armed: bool,
+}
+
+impl<'a> PendingFolderDecrementGuard<'a> {
+    fn new(controller: &'a SyncController, folder_id: Option<&'a FileId>) -> Self {
+        Self {
+            controller,
+            folder_id,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PendingFolderDecrementGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.controller.decrement_pending_folder(self.folder_id);
+        }
     }
 }
 
@@ -1138,6 +1167,25 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
             return Ok(summary);
         }
         controller.set_active_folder(op_folder_id.clone());
+        let mut pending_guard = PendingFolderDecrementGuard::new(controller, op_folder_id.as_ref());
+
+        macro_rules! stop_paused {
+            () => {{
+                pending_guard.disarm();
+                queue.active_transfers = 0;
+                controller.set_snapshot(queue);
+                summary.stopped_because_paused = true;
+                return Ok(summary);
+            }};
+        }
+        macro_rules! fail_op {
+            ($err:expr) => {{
+                pending_guard.disarm();
+                queue.active_transfers = 0;
+                controller.set_snapshot(queue);
+                return Err($err);
+            }};
+        }
 
         match op {
             PlannedOp::AdoptDir { .. }
@@ -1332,17 +1380,8 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                 .await
                 {
                     Ok(o) => o,
-                    Err(ExecError::Remote(RemoteError::Interrupted)) => {
-                        queue.active_transfers = 0;
-                        controller.set_snapshot(queue);
-                        summary.stopped_because_paused = true;
-                        return Ok(summary);
-                    }
-                    Err(e) => {
-                        queue.active_transfers = 0;
-                        controller.set_snapshot(queue);
-                        return Err(e);
-                    }
+                    Err(ExecError::Remote(RemoteError::Interrupted)) => stop_paused!(),
+                    Err(e) => fail_op!(e),
                 };
                 queue.active_transfers = 0;
                 queue.queued_downloads = queue.queued_downloads.saturating_sub(1);
@@ -1382,10 +1421,7 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                             Some(&format!("from {}", from)),
                         )?;
                     } else {
-                        let prev = db
-                            .list_synced_nodes(account_id)?
-                            .into_iter()
-                            .find(|s| s.file_id == *file_id);
+                        let prev = db.get_synced_node(account_id, file_id)?;
                         db.upsert_synced_node(&SyncedNodeRow {
                             account_id: account_id.clone(),
                             file_id: file_id.clone(),
@@ -1489,17 +1525,8 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                         controller.set_snapshot(queue.clone());
                         summary.deferred_ops += 1;
                     }
-                    Err(ExecError::Remote(RemoteError::Interrupted)) => {
-                        queue.active_transfers = 0;
-                        controller.set_snapshot(queue);
-                        summary.stopped_because_paused = true;
-                        return Ok(summary);
-                    }
-                    Err(e) => {
-                        queue.active_transfers = 0;
-                        controller.set_snapshot(queue);
-                        return Err(e);
-                    }
+                    Err(ExecError::Remote(RemoteError::Interrupted)) => stop_paused!(),
+                    Err(e) => fail_op!(e),
                 }
             }
             PlannedOp::CreateRemoteDir {
@@ -1542,17 +1569,8 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                 .await
                 {
                     Ok(item) => item,
-                    Err(ExecError::Remote(RemoteError::Interrupted)) => {
-                        queue.active_transfers = 0;
-                        controller.set_snapshot(queue);
-                        summary.stopped_because_paused = true;
-                        return Ok(summary);
-                    }
-                    Err(e) => {
-                        queue.active_transfers = 0;
-                        controller.set_snapshot(queue);
-                        return Err(e);
-                    }
+                    Err(ExecError::Remote(RemoteError::Interrupted)) => stop_paused!(),
+                    Err(e) => fail_op!(e),
                 };
                 created_dirs_by_path.insert(rel_path.clone(), created.id);
                 queue.active_transfers = 0;
@@ -1589,17 +1607,12 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                 };
                 let remote_meta = match remote.metadata(file_id).await {
                     Ok(m) => m,
-                    Err(RemoteError::Interrupted) => {
-                        summary.stopped_because_paused = true;
-                        queue.active_transfers = 0;
-                        controller.set_snapshot(queue);
-                        return Ok(summary);
-                    }
+                    Err(RemoteError::Interrupted) => stop_paused!(),
                     Err(RemoteError::NotFound(_)) => {
                         summary.deferred_ops += 1;
                         continue;
                     }
-                    Err(e) => return Err(e.into()),
+                    Err(e) => fail_op!(e.into()),
                 };
                 if remote_meta.trashed {
                     summary.deferred_ops += 1;
@@ -1629,13 +1642,8 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                 };
                 let updated = match remote.update_metadata(file_id, &change).await {
                     Ok(u) => u,
-                    Err(RemoteError::Interrupted) => {
-                        summary.stopped_because_paused = true;
-                        queue.active_transfers = 0;
-                        controller.set_snapshot(queue);
-                        return Ok(summary);
-                    }
-                    Err(e) => return Err(e.into()),
+                    Err(RemoteError::Interrupted) => stop_paused!(),
+                    Err(e) => fail_op!(e.into()),
                 };
                 let target_feed = db.resolve_remote_feed_id(
                     account_id,
@@ -1643,10 +1651,7 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                     Some(file_id),
                 )?;
                 db.upsert_remote_node(account_id, &target_feed, &updated, None)?;
-                let existing_synced = db
-                    .list_synced_nodes(account_id)?
-                    .into_iter()
-                    .find(|s| &s.file_id == file_id);
+                let existing_synced = db.get_synced_node(account_id, file_id)?;
                 let local_fp = fs.stat(rel_path)?.map(|e| e.fingerprint);
                 db.upsert_synced_node(&SyncedNodeRow {
                     account_id: account_id.clone(),
@@ -1745,17 +1750,8 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                 .await
                 {
                     Ok(o) => o,
-                    Err(ExecError::Remote(RemoteError::Interrupted)) => {
-                        queue.active_transfers = 0;
-                        controller.set_snapshot(queue);
-                        summary.stopped_because_paused = true;
-                        return Ok(summary);
-                    }
-                    Err(e) => {
-                        queue.active_transfers = 0;
-                        controller.set_snapshot(queue);
-                        return Err(e);
-                    }
+                    Err(ExecError::Remote(RemoteError::Interrupted)) => stop_paused!(),
+                    Err(e) => fail_op!(e),
                 };
                 queue.active_transfers = 0;
                 queue.queued_downloads = queue.queued_downloads.saturating_sub(1);
@@ -1841,11 +1837,19 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                     .unwrap_or_else(|| ctx.root_folder_id.clone());
                     // Release the old trashed file's `(parent, name_key)` slot before committing the replacement.
                     db.delete_synced_node(account_id, original_file_id)?;
-                    let uploaded = run_journaled_upload_new(
+                    queue.active_transfers = 1;
+                    controller.set_snapshot(queue.clone());
+                    let uploaded = match run_journaled_upload_new(
                         ctx, account_id, parent_id, rel_path, drive_name, local_name, nk, db, fs,
                         remote, opts,
                     )
-                    .await?;
+                    .await
+                    {
+                        Ok(u) => u,
+                        Err(ExecError::Remote(RemoteError::Interrupted)) => stop_paused!(),
+                        Err(e) => fail_op!(e),
+                    };
+                    queue.active_transfers = 0;
                     uploaded_new_id = uploaded.map(|u| u.id);
                     queue.queued_uploads = queue.queued_uploads.saturating_sub(1);
                     queue.queued_upload_bytes =
@@ -1895,7 +1899,7 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                 summary.completed_ops += 1;
             }
         }
-        controller.decrement_pending_folder(op_folder_id.as_ref());
+        let _ = &mut pending_guard;
     }
 
     flush_adoptions(
@@ -4311,6 +4315,73 @@ pub async fn rebuild_remote_index_no_deletes<R: RemoteProvider>(
         )),
     )?;
     Ok(total)
+}
+
+/// Pulls incremental Drive `changes.list` pages for `feed` from the saved cursor and applies
+/// each page + cursor atomically via [`StateDb::apply_change_page_tx`]. If no cursor exists yet
+/// or Drive rejects the saved cursor with [`RemoteError::InvalidChangeToken`], falls back to
+/// [`rebuild_remote_index_no_deletes`] (zero inferred deletes). Returns the number of applied
+/// change events (or rebuilt items on fallback).
+pub async fn poll_feed_changes<R: RemoteProvider>(
+    account_id: &AccountId,
+    feed: &FeedId,
+    watcher_token: Option<&str>,
+    echo: Option<&EchoTracker>,
+    now: DateTime<Utc>,
+    db: &StateDb,
+    remote: &R,
+) -> Result<usize, ExecError> {
+    let Some((mut token, _)) = db.load_cursor(account_id, feed)? else {
+        let count =
+            rebuild_remote_index_no_deletes(account_id, feed, watcher_token, now, db, remote)
+                .await?;
+        return Ok(count as usize);
+    };
+
+    let mut applied = 0usize;
+    loop {
+        let page = match remote.changes(feed, &token).await {
+            Ok(p) => p,
+            Err(RemoteError::InvalidChangeToken) => {
+                let count = rebuild_remote_index_no_deletes(
+                    account_id,
+                    feed,
+                    watcher_token,
+                    now,
+                    db,
+                    remote,
+                )
+                .await?;
+                return Ok(count as usize);
+            }
+            Err(RemoteError::Interrupted) => return Ok(applied),
+            Err(e) => return Err(e.into()),
+        };
+
+        if let Some(echo) = echo {
+            for ch in &page.changes {
+                if let Some(ref item) = ch.item
+                    && let Some(ref rev) = item.head_revision_id
+                {
+                    let _ = echo.consume_remote_echo(&item.id, rev);
+                }
+            }
+        }
+
+        let next_tok = page
+            .next_page_token
+            .as_ref()
+            .or(page.new_start_page_token.as_ref());
+        applied +=
+            db.apply_change_page_tx(account_id, feed, &page.changes, next_tok, watcher_token)?;
+
+        if let Some(next) = page.next_page_token {
+            token = next;
+        } else {
+            break;
+        }
+    }
+    Ok(applied)
 }
 
 /// Adaptive polling cadence for Shared Drives:

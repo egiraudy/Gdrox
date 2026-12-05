@@ -53,15 +53,6 @@ impl VolumeRules {
             disallow_windows_reserved: true,
         }
     }
-
-    pub fn linux_ext4_default() -> Self {
-        Self {
-            case_sensitivity: CaseSensitivity::Sensitive,
-            normalization: Normalization::None,
-            max_name_bytes: 255,
-            disallow_windows_reserved: false,
-        }
-    }
 }
 
 /// Computes the collision-detection key for a filename under the volume's case & normalization rules.

@@ -136,15 +136,6 @@ public struct ActivityItemDTO: Codable, Sendable, Identifiable, Equatable {
     public let detail: String?
 }
 
-public struct FolderSizeDTO: Codable, Sendable, Identifiable, Equatable {
-    public var id: String { folder_id }
-    public let folder_id: String
-    public let name: String
-    public let total_files: UInt64
-    public let total_bytes: UInt64
-    public let rule: String
-}
-
 /// Effective synchronization state for a folder node, propagated up from descendants.
 public enum FolderSyncStatus: Equatable, Sendable {
     /// This folder and all of its subfolders are included for synchronization.
@@ -223,11 +214,6 @@ public struct FolderTreeNodeDTO: Codable, Sendable, Identifiable, Equatable {
         pending_changes = try c.decodeIfPresent(UInt64.self, forKey: .pending_changes) ?? 0
         active_syncing = try c.decodeIfPresent(Bool.self, forKey: .active_syncing) ?? false
         children = try c.decode([FolderTreeNodeDTO].self, forKey: .children)
-    }
-
-    /// Returns `nil` for leaf folders so SwiftUI `OutlineGroup` hides disclosure triangles on leaves.
-    public var optionalChildren: [FolderTreeNodeDTO]? {
-        children.isEmpty ? nil : children
     }
 
     /// Merges a lightweight `FolderPendingDTO` snapshot into an already-loaded folder tree,
@@ -623,7 +609,6 @@ public struct ResponsePayloadDTO: Codable, Sendable {
     public let url: String?
     public let text: String?
     public let entries: [ActivityItemDTO]?
-    public let folders: [FolderSizeDTO]?
     public let nodes: [FolderTreeNodeDTO]?
     public let pending_by_folder: [String: UInt64]?
     public let active_folder_id: String?
@@ -661,7 +646,7 @@ public struct ResponsePayloadDTO: Codable, Sendable {
     public let skipped_count: UInt64?
 
     private enum CodingKeys: String, CodingKey {
-        case kind, profile_id, state, url, text, entries, folders, nodes, items, holds, conflicts, drives
+        case kind, profile_id, state, url, text, entries, nodes, items, holds, conflicts, drives
         case pending_by_folder, active_folder_id
         case account_email, sync_root, sync_mode, paused, last_sync_pst, queue
         case open_conflicts, held_count, pending_safety_holds, disambiguated_count
@@ -679,7 +664,6 @@ public struct ResponsePayloadDTO: Codable, Sendable {
         url = try c.decodeIfPresent(String.self, forKey: .url)
         text = try c.decodeIfPresent(String.self, forKey: .text)
         entries = try c.decodeIfPresent([ActivityItemDTO].self, forKey: .entries)
-        folders = try c.decodeIfPresent([FolderSizeDTO].self, forKey: .folders)
         nodes = try c.decodeIfPresent([FolderTreeNodeDTO].self, forKey: .nodes)
         pending_by_folder = try c.decodeIfPresent([String: UInt64].self, forKey: .pending_by_folder)
         active_folder_id = try c.decodeIfPresent(String.self, forKey: .active_folder_id)

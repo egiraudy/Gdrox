@@ -13,6 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+import Darwin
 import Foundation
 import Testing
 @testable import GdroxIPC
@@ -116,9 +117,9 @@ import Testing
     let nodes = env.payload?.nodes ?? []
     #expect(nodes.count == 1)
     #expect(nodes[0].name == "Work")
-    #expect(nodes[0].optionalChildren?.count == 1)
+    #expect(nodes[0].children.count == 1)
     #expect(nodes[0].children[0].name == "Archive")
-    #expect(nodes[0].children[0].optionalChildren == nil)
+    #expect(nodes[0].children[0].children.isEmpty)
 }
 
 @Test func decodesConflictsResponseEnvelope() throws {
@@ -826,4 +827,81 @@ import Testing
     #expect(status(active: 0, queuedUp: 2895, phase: "Syncing changes…").menuBarSubtitle == "Initial sync in progress…")
     #expect(status(lastSync: "2026-12-04 18:00:00 PST").menuBarSubtitle == "Last sync: 2026-12-04 18:00:00 PST")
     #expect(status(paused: true).menuBarSubtitle == nil)
+}
+
+@Test func ipcClientRoundtripsLiveUnixSocketForStatusPendingAndAgentErrors() throws {
+    func roundtrip(op: String, replyJSON: String) throws -> ResponsePayloadDTO {
+        var pair: [Int32] = [-1, -1]
+        #expect(socketpair(AF_UNIX, SOCK_STREAM, 0, &pair) == 0)
+        let clientFD = pair[0]
+        let serverFD = pair[1]
+        defer {
+            Darwin.close(clientFD)
+        }
+        GdroxIPCClient.configureSocketOptions(clientFD)
+
+        let serverDone = DispatchSemaphore(value: 0)
+        DispatchQueue.global(qos: .userInitiated).async {
+            defer {
+                Darwin.close(serverFD)
+                serverDone.signal()
+            }
+            var reqData = Data()
+            var buf = [UInt8](repeating: 0, count: 4096)
+            while true {
+                let n = Darwin.read(serverFD, &buf, buf.count)
+                if n <= 0 { break }
+                reqData.append(contentsOf: buf[0..<n])
+                if buf[0..<n].contains(0x0A) { break }
+            }
+            let parsedOp = (try? JSONSerialization.jsonObject(with: reqData) as? [String: Any])
+                .flatMap { $0["request"] as? [String: Any] }
+                .flatMap { $0["op"] as? String }
+            let outString = (parsedOp == op) ? replyJSON : #"{"version":1,"ok":false,"error":"unexpected op"}"#
+            let out = Data((outString + "\n").utf8)
+            out.withUnsafeBytes { raw in
+                _ = Darwin.write(serverFD, raw.baseAddress!, raw.count)
+            }
+        }
+
+        let envelope: [String: Any] = [
+            "version": GdroxProtocol.version,
+            "request": ["op": op],
+        ]
+        var reqData = try JSONSerialization.data(withJSONObject: envelope, options: [])
+        reqData.append(0x0A)
+        let result = Result {
+            try GdroxIPCClient.exchangeConnectedSocket(fd: clientFD, requestData: reqData)
+        }
+        #expect(serverDone.wait(timeout: .now() + .seconds(5)) == .success)
+        return try result.get()
+    }
+
+    let statusPayload = try roundtrip(
+        op: "status",
+        replyJSON: #"{"version":1,"ok":true,"payload":{"kind":"status","profile_id":"test","account_email":"u@example.com","sync_root":"/tmp/r","sync_mode":"ReadWrite","paused":false,"last_sync_pst":null,"queue":{"paused":false,"queued_downloads":0,"queued_download_bytes":0,"queued_uploads":2,"queued_upload_bytes":2048,"queued_metadata_ops":0,"active_transfers":1,"bytes_per_sec_down":0,"bytes_per_sec_up":512},"open_conflicts":0,"held_count":0,"pending_safety_holds":0,"sync_phase":"Syncing changes…"}}"#
+    )
+    let st = try #require(statusPayload.asStatus())
+    #expect(st.profile_id == "test")
+    #expect(st.queue.queued_uploads == 2)
+    #expect(st.queue.active_transfers == 1)
+    #expect(st.sync_phase == "Syncing changes…")
+
+    let pendingPayload = try roundtrip(
+        op: "get_folder_pending",
+        replyJSON: #"{"version":1,"ok":true,"payload":{"kind":"folder_pending","pending_by_folder":{"f-work":3},"active_folder_id":"f-work"}}"#
+    )
+    let pending = try #require(pendingPayload.asFolderPending())
+    #expect(pending.pending_by_folder["f-work"] == 3)
+    #expect(pending.active_folder_id == "f-work")
+
+    do {
+        _ = try roundtrip(
+            op: "trigger_error",
+            replyJSON: #"{"version":1,"ok":false,"error":"simulated failure"}"#
+        )
+        Issue.record("expected GdroxIPCError.agentError")
+    } catch let GdroxIPCError.agentError(msg) {
+        #expect(msg == "simulated failure")
+    }
 }

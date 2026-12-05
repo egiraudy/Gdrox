@@ -1052,3 +1052,145 @@ async fn scenario_concurrent_downloads_and_uploads_overlap_and_report_active_tra
         "file created mid-backlog must be discovered and uploaded after slice yield"
     );
 }
+
+#[tokio::test]
+async fn scenario_deferred_ops_still_decrement_pending_folder_counts() {
+    use gdrox_core::VolumeRules;
+
+    let db = StateDb::open_in_memory().unwrap();
+    let acct = AccountId("acct-defer".into());
+    let fs = SimFs::new(VolumeRules::macos_apfs_default());
+    let remote = SimRemote::new();
+    let ctrl = SyncController::new();
+
+    // Sync an existing folder "Work" first so it has a Drive FileId.
+    remote.put_folder("folder-work", "root", "Work", base_time());
+    sync_remote_into_db(&db, &acct, &remote);
+    let rw_ctx = make_ctx(ProfileSyncMode::ReadWrite);
+    let p0 = plan(&rw_ctx, &build_state(&db, &acct, &fs));
+    execute_plan(&rw_ctx, &acct, &p0, &db, &fs, &remote, &ctrl, None)
+        .await
+        .unwrap();
+
+    // Create a local subfolder inside "Work" while in ReadOnly mode -> CreateRemoteDir is deferred!
+    fs.seed_dir(RelPath::new(vec!["Work".into(), "LocalOnly".into()]));
+    let ro_ctx = make_ctx(ProfileSyncMode::ReadOnly);
+    let p1 = plan(&ro_ctx, &build_state(&db, &acct, &fs));
+    assert!(
+        !p1.ops.is_empty(),
+        "expected CreateRemoteDir op in ReadOnly plan"
+    );
+
+    let summary = execute_plan(&ro_ctx, &acct, &p1, &db, &fs, &remote, &ctrl, None)
+        .await
+        .unwrap();
+    assert!(summary.deferred_ops >= 1);
+    assert!(
+        ctrl.pending_folders_snapshot().pending_by_folder.is_empty(),
+        "deferred op via continue must still decrement pending_by_folder (got {:?})",
+        ctrl.pending_folders_snapshot().pending_by_folder
+    );
+}
+
+#[tokio::test]
+async fn scenario_poll_feed_changes_applies_removed_none_consumes_echo_and_rebuilds_invalid_token()
+{
+    use gdrox_core::{ChangeEntry, EchoTracker, PageToken, RevisionId, poll_feed_changes};
+    use gdrox_sim::RemoteErrorKind;
+
+    let db = StateDb::open_in_memory().unwrap();
+    let acct = AccountId("acct-poll".into());
+    let remote = SimRemote::new();
+    let echo = EchoTracker::default();
+
+    // Seed two remote items and bootstrap the initial cursor via poll_feed_changes (no cursor yet).
+    let item_keep = remote.put_file(
+        "f-keep",
+        "root",
+        "keep.txt",
+        "rev-1",
+        b"keep-bytes".to_vec(),
+        base_time(),
+    );
+    remote.put_file(
+        "f-remove",
+        "root",
+        "remove.txt",
+        "rev-1",
+        b"bye".to_vec(),
+        base_time(),
+    );
+    let initial = poll_feed_changes(
+        &acct,
+        &FeedId::MyDrive,
+        Some("42"),
+        Some(&echo),
+        base_time(),
+        &db,
+        &remote,
+    )
+    .await
+    .unwrap();
+    assert_eq!(initial, 2);
+    assert!(db.load_cursor(&acct, &FeedId::MyDrive).unwrap().is_some());
+
+    // Record an agent upload echo for (f-keep, rev-1) and push both that change AND a
+    // `removed=true, item=None` change (lost access / Drive purge).
+    echo.record_remote_upload(&FileId("f-keep".into()), &RevisionId("rev-1".into()));
+    remote.push_change_entry(
+        &FeedId::MyDrive,
+        ChangeEntry {
+            file_id: FileId("f-keep".into()),
+            removed: false,
+            item: Some(item_keep),
+        },
+    );
+    remote.push_change_entry(
+        &FeedId::MyDrive,
+        ChangeEntry {
+            file_id: FileId("f-remove".into()),
+            removed: true,
+            item: None,
+        },
+    );
+
+    let applied = poll_feed_changes(
+        &acct,
+        &FeedId::MyDrive,
+        Some("99"),
+        Some(&echo),
+        base_time(),
+        &db,
+        &remote,
+    )
+    .await
+    .unwrap();
+    assert_eq!(applied, 2);
+    assert!(
+        !echo.consume_remote_echo(&FileId("f-keep".into()), &RevisionId("rev-1".into())),
+        "poll_feed_changes must consume matching remote upload echo"
+    );
+    let removed_row = db
+        .get_remote_node(&acct, &FileId("f-remove".into()))
+        .unwrap()
+        .expect("removed=true with item=None must mark existing row trashed, not vanish silently");
+    assert!(removed_row.trashed);
+
+    // Inject InvalidChangeToken -> poll_feed_changes must rebuild index with zero inferred deletes.
+    remote.inject_next_error(RemoteErrorKind::InvalidChangeToken);
+    let prev_tok: PageToken = db.load_cursor(&acct, &FeedId::MyDrive).unwrap().unwrap().0;
+    let rebuilt = poll_feed_changes(
+        &acct,
+        &FeedId::MyDrive,
+        Some("100"),
+        Some(&echo),
+        base_time(),
+        &db,
+        &remote,
+    )
+    .await
+    .unwrap();
+    assert!(rebuilt >= 1);
+    let new_tok = db.load_cursor(&acct, &FeedId::MyDrive).unwrap().unwrap().0;
+    assert_ne!(new_tok, prev_tok, "rebuild must save fresh start_token");
+}

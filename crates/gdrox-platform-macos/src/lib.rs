@@ -24,7 +24,7 @@ pub mod profile_store;
 pub mod watcher;
 
 pub use host::{MACOS_SUN_PATH_MAX, MacOsHost, validate_google_url};
-pub use local_fs::{CachedFileHash, MacOsLocalFs};
+pub use local_fs::{CachedFileHash, LocalScanOutput, MacOsLocalFs, scan_local_cached_into_db};
 pub use lock::ProfileLock;
 pub use profile_store::ProfileStore;
 pub use watcher::MacOsWatcher;

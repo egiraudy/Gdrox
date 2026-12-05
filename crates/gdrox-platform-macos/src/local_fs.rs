@@ -63,6 +63,130 @@ pub struct CachedFileHash {
     pub md5: Option<String>,
 }
 
+/// Output of [`scan_local_cached_into_db`]: scanned rows (including any disappeared synced rows
+/// tracked with `disappeared_at`), plus hash-cache stats for logging.
+#[derive(Debug, Clone)]
+pub struct LocalScanOutput {
+    pub rows: Vec<gdrox_core::db::LocalNodeRow>,
+    pub hashed: usize,
+    pub cached: usize,
+}
+
+/// Scans the local sync root reusing cached hashes from `synced_node` and `local_node`, persists
+/// only new/changed rows in a single batched SQLite transaction, and stamps `disappeared_at` on
+/// any synced node missing from disk so the planner's 30 s deletion hold window is enforced
+/// consistently by both `gdrox-agent` and `gdrox` CLI.
+pub fn scan_local_cached_into_db(
+    acct: &gdrox_core::AccountId,
+    db: &gdrox_core::StateDb,
+    fs: &MacOsLocalFs,
+    info: &RootInfo,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<LocalScanOutput, gdrox_core::ExecError> {
+    let synced_nodes = db.list_synced_nodes(acct)?;
+    let prev_local_rows = db.list_local_nodes(acct)?;
+
+    let mut cache: HashMap<LocalFileId, CachedFileHash> = HashMap::new();
+    for s in &synced_nodes {
+        cache.insert(
+            s.local_file_id.clone(),
+            CachedFileHash {
+                size: s.size,
+                mtime_nanos: s.mtime_nanos,
+                sha256: s.content_sha256.clone(),
+                md5: s.content_md5.clone(),
+            },
+        );
+    }
+    let mut prev_local_by_id: HashMap<LocalFileId, gdrox_core::db::LocalNodeRow> = HashMap::new();
+    for l in prev_local_rows {
+        if l.sha256.is_some() || l.md5.is_some() {
+            cache.insert(
+                l.local_file_id.clone(),
+                CachedFileHash {
+                    size: l.size,
+                    mtime_nanos: l.mtime_nanos,
+                    sha256: l.sha256.clone(),
+                    md5: l.md5.clone(),
+                },
+            );
+        }
+        prev_local_by_id.insert(l.local_file_id.clone(), l);
+    }
+
+    let (mut rows, complete, hashed, cached) = fs.scan_local_rows_cached(
+        acct,
+        &info.volume_id,
+        &info.volume_rules,
+        now.timestamp(),
+        &cache,
+    )?;
+    if !complete {
+        return Err(FsError::Io(
+            "local directory scan was incomplete due to permission/I/O errors; pausing safely"
+                .into(),
+        )
+        .into());
+    }
+
+    let present_ids: std::collections::HashSet<LocalFileId> =
+        rows.iter().map(|r| r.local_file_id.clone()).collect();
+
+    let mut to_upsert: Vec<gdrox_core::db::LocalNodeRow> = Vec::new();
+    for r in &rows {
+        if gdrox_core::db::local_node_needs_upsert(prev_local_by_id.get(&r.local_file_id), r) {
+            to_upsert.push(r.clone());
+        }
+    }
+
+    // Track local disappearances with a persisted `disappeared_at` timestamp so the planner
+    // enforces the 30s hold window before propagating a local deletion to Drive Trash.
+    let mut seen_missing: std::collections::HashSet<LocalFileId> = std::collections::HashSet::new();
+    for s in &synced_nodes {
+        if present_ids.contains(&s.local_file_id) || !seen_missing.insert(s.local_file_id.clone()) {
+            continue;
+        }
+        let missing_row = if let Some(mut prev) = prev_local_by_id.remove(&s.local_file_id) {
+            if prev.disappeared_at.is_none() {
+                prev.disappeared_at = Some(now);
+                to_upsert.push(prev.clone());
+            }
+            prev
+        } else {
+            let synthetic = gdrox_core::db::LocalNodeRow {
+                account_id: acct.clone(),
+                local_file_id: s.local_file_id.clone(),
+                volume_id: info.volume_id.clone(),
+                parent_local_id: None,
+                rel_path: RelPath::new(vec![s.agreed_local_name.clone()]),
+                disk_name: s.agreed_local_name.clone(),
+                name_key: s.name_key.clone(),
+                kind: EntryKind::File,
+                size: s.size,
+                mtime_nanos: s.mtime_nanos,
+                sha256: s.content_sha256.clone(),
+                md5: s.content_md5.clone(),
+                item_tag: None,
+                last_scan_gen: now.timestamp(),
+                disappeared_at: Some(now),
+            };
+            to_upsert.push(synthetic.clone());
+            synthetic
+        };
+        rows.push(missing_row);
+    }
+
+    if !to_upsert.is_empty() {
+        db.upsert_local_nodes_batch(&to_upsert)?;
+    }
+
+    Ok(LocalScanOutput {
+        rows,
+        hashed,
+        cached,
+    })
+}
+
 pub struct MacOsLocalFs {
     root: PathBuf,
     staging_dir: PathBuf,
@@ -1204,6 +1328,90 @@ mod tests {
         assert_ne!(d1.path, d2.path);
         assert_eq!(std::fs::read(&d1.path).unwrap(), b"short");
         assert_eq!(std::fs::read(&d2.path).unwrap(), b"v2");
+    }
+
+    #[test]
+    fn scan_local_cached_into_db_tracks_disappeared_at_and_clears_on_reappear() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fs = MacOsLocalFs::with_internal_dirs(tmp.path().to_path_buf()).unwrap();
+        let info = fs.probe(tmp.path()).unwrap();
+        let db = gdrox_core::StateDb::open_in_memory().unwrap();
+        let acct = gdrox_core::AccountId("acct-scan".into());
+
+        let file_path = tmp.path().join("notes.txt");
+        std::fs::write(&file_path, b"hello world").unwrap();
+        let entry = fs
+            .stat(&RelPath::new(vec!["notes.txt".into()]))
+            .unwrap()
+            .unwrap();
+
+        let t0 = chrono::Utc::now();
+        let out0 = scan_local_cached_into_db(&acct, &db, &fs, &info, t0).unwrap();
+        assert_eq!(out0.hashed, 1);
+        assert_eq!(out0.cached, 0);
+
+        // Register the file as synced so local disappearance triggers persisted disappeared_at.
+        db.upsert_synced_node(&gdrox_core::db::SyncedNodeRow {
+            account_id: acct.clone(),
+            file_id: gdrox_core::FileId("f-notes".into()),
+            local_file_id: entry.fingerprint.local_file_id.clone(),
+            agreed_parent_file_id: Some(gdrox_core::FileId("root".into())),
+            agreed_drive_name: "notes.txt".into(),
+            agreed_local_name: "notes.txt".into(),
+            name_key: gdrox_core::name_key("notes.txt", &info.volume_rules),
+            is_stub: false,
+            was_disambiguated: false,
+            content_sha256: out0.rows[0].sha256.clone(),
+            content_md5: out0.rows[0].md5.clone(),
+            revision_id: Some(gdrox_core::RevisionId("rev-1".into())),
+            size: entry.fingerprint.size,
+            mtime_nanos: entry.fingerprint.mtime_nanos,
+        })
+        .unwrap();
+
+        // Unchanged second scan hits the hash cache.
+        let out1 = scan_local_cached_into_db(&acct, &db, &fs, &info, t0).unwrap();
+        assert_eq!(out1.hashed, 0);
+        assert_eq!(out1.cached, 1);
+
+        // Move the file outside the sync root (simulating Trash/unmount) -> stamps disappeared_at=t1.
+        let backup = tempfile::tempdir().unwrap();
+        let moved_out = backup.path().join("notes.txt");
+        std::fs::rename(&file_path, &moved_out).unwrap();
+        let t1 = t0 + chrono::Duration::seconds(5);
+        let out2 = scan_local_cached_into_db(&acct, &db, &fs, &info, t1).unwrap();
+        let missing = out2
+            .rows
+            .iter()
+            .find(|r| r.local_file_id == entry.fingerprint.local_file_id)
+            .expect("disappeared synced row must be returned for planner");
+        assert_eq!(missing.disappeared_at, Some(t1));
+
+        // A subsequent scan at t2 MUST preserve t1 so the 30s hold window advances instead of resetting.
+        let t2 = t1 + chrono::Duration::seconds(15);
+        let out3 = scan_local_cached_into_db(&acct, &db, &fs, &info, t2).unwrap();
+        let still_missing = out3
+            .rows
+            .iter()
+            .find(|r| r.local_file_id == entry.fingerprint.local_file_id)
+            .expect("still-disappeared row must remain tracked");
+        assert_eq!(still_missing.disappeared_at, Some(t1));
+
+        // Moving the same file back clears disappeared_at back to None in SQLite.
+        std::fs::rename(&moved_out, &file_path).unwrap();
+        let t3 = t2 + chrono::Duration::seconds(5);
+        let out4 = scan_local_cached_into_db(&acct, &db, &fs, &info, t3).unwrap();
+        let restored = out4
+            .rows
+            .iter()
+            .find(|r| r.local_file_id == entry.fingerprint.local_file_id)
+            .expect("restored file must be present");
+        assert_eq!(restored.disappeared_at, None);
+        let stored = db
+            .get_local_node_by_id(&acct, &entry.fingerprint.local_file_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.disappeared_at, None);
     }
 }
 

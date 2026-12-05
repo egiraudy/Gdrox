@@ -42,91 +42,11 @@ const FILE_FIELDS: &str = "id,name,mimeType,parents,size,md5Checksum,sha256Check
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct RawRichFile {
-    id: String,
-    name: String,
-    mime_type: String,
-    parents: Option<Vec<String>>,
-    size: Option<String>,
-    md5_checksum: Option<String>,
-    sha256_checksum: Option<String>,
-    head_revision_id: Option<String>,
-    version: Option<String>,
-    trashed: Option<bool>,
-    created_time: Option<String>,
-    modified_time: Option<String>,
-    owned_by_me: Option<bool>,
-    resource_key: Option<String>,
-    capabilities: Option<RawCapabilities>,
-    shortcut_details: Option<RawShortcutDetails>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RawCapabilities {
-    can_trash: Option<bool>,
-    can_edit: Option<bool>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RawShortcutDetails {
-    target_id: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
 struct RawFileListResponse {
     next_page_token: Option<String>,
     incomplete_search: Option<bool>,
     #[serde(default)]
-    files: Vec<RawRichFile>,
-}
-
-impl From<RawRichFile> for RemoteItem {
-    fn from(f: RawRichFile) -> Self {
-        Self {
-            id: FileId(f.id),
-            parent_id: f.parents.and_then(|mut p| {
-                if p.is_empty() {
-                    None
-                } else {
-                    Some(FileId(p.remove(0)))
-                }
-            }),
-            name: f.name,
-            mime_type: f.mime_type,
-            size: f.size.and_then(|s| s.parse::<u64>().ok()),
-            sha256: f.sha256_checksum,
-            md5: f.md5_checksum,
-            head_revision_id: f.head_revision_id.map(RevisionId),
-            version: f.version.and_then(|v| v.parse::<i64>().ok()),
-            trashed: f.trashed.unwrap_or(false),
-            created_time: f
-                .created_time
-                .as_deref()
-                .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-                .map(|d| d.with_timezone(&Utc)),
-            modified_time: f
-                .modified_time
-                .as_deref()
-                .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-                .map(|d| d.with_timezone(&Utc)),
-            can_trash: f
-                .capabilities
-                .as_ref()
-                .and_then(|c| c.can_trash)
-                .unwrap_or(false),
-            can_edit: f
-                .capabilities
-                .as_ref()
-                .and_then(|c| c.can_edit)
-                .unwrap_or(false),
-            owned_by_me: f.owned_by_me.unwrap_or(false),
-            resource_key: f.resource_key,
-            shortcut_target_id: f.shortcut_details.and_then(|s| s.target_id).map(FileId),
-        }
-    }
+    files: Vec<RawFile>,
 }
 
 fn raw_file_to_remote_item(f: RawFile) -> RemoteItem {
@@ -167,7 +87,7 @@ fn raw_file_to_remote_item(f: RawFile) -> RemoteItem {
             .as_ref()
             .and_then(|c| c.can_edit)
             .unwrap_or(false),
-        owned_by_me: f.owned_by_me.unwrap_or(true),
+        owned_by_me: f.owned_by_me.unwrap_or(false),
         resource_key: f.resource_key,
         shortcut_target_id: f.shortcut_details.and_then(|s| s.target_id).map(FileId),
     }
@@ -214,7 +134,11 @@ impl DriveProvider {
                 || self.client.list_files_raw(&query, None, FILE_FIELDS),
             )
             .await?;
-        Ok(resp.files.into_iter().map(RemoteItem::from).collect())
+        Ok(resp
+            .files
+            .into_iter()
+            .map(raw_file_to_remote_item)
+            .collect())
     }
 }
 
@@ -323,7 +247,11 @@ impl RemoteProvider for DriveProvider {
             .await?;
 
         Ok(ItemPage {
-            items: resp.files.into_iter().map(RemoteItem::from).collect(),
+            items: resp
+                .files
+                .into_iter()
+                .map(raw_file_to_remote_item)
+                .collect(),
             next_page_token: resp.next_page_token.map(PageToken),
             incomplete_search: resp.incomplete_search.unwrap_or(false),
         })

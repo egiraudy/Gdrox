@@ -13,7 +13,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
@@ -21,17 +20,18 @@ use std::time::Instant;
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Duration, Utc};
 use gdrox_core::{
-    AccountId, ConflictResolution, ExportType, FeedId, FileId, LocalFileId, LocalFs, OpId,
-    PlanContext, PlannedOp, ProfileConfig, ProfileId, ProfileSyncMode, RelPath, RemoteProvider,
-    RootInfo, SafetyGate, SafetyHoldManifest, SelectionMode, StateDb, SyncController, SyncPlan,
-    TreeState, UncheckOutcome, build_folder_tree, compute_top_level_folder_sizes, delete_held_item,
-    detach_folder, execute_plan, plan, purge_expired_held_items, recheck_folder_preview,
-    recover_on_launch, resolve_conflict, resolve_conflict_paths, resolve_folder_rel_path,
-    resolve_timezone, restore_held_item, uncheck_folder,
+    AccountId, ConflictResolution, ExportType, FeedId, FileId, LocalFs, OpId, PlanContext,
+    PlannedOp, ProfileConfig, ProfileId, ProfileSyncMode, RelPath, RemoteProvider, RootInfo,
+    SafetyGate, SafetyHoldManifest, SelectionMode, StateDb, SyncController, SyncPlan,
+    SyncPlanReport, TreeState, UncheckOutcome, build_folder_tree, compute_top_level_folder_sizes,
+    delete_held_item, detach_folder, execute_plan, plan, poll_feed_changes,
+    purge_expired_held_items, recheck_folder_preview, recover_on_launch, resolve_conflict,
+    resolve_conflict_paths, resolve_folder_rel_path, resolve_timezone, restore_held_item,
+    uncheck_folder,
 };
 use gdrox_drive::oauth::load_credentials;
 use gdrox_drive::{DriveClient, DriveProvider, QuotaConfig, QuotaGovernor};
-use gdrox_platform_macos::{CachedFileHash, MacOsHost, MacOsLocalFs, ProfileStore};
+use gdrox_platform_macos::{MacOsHost, MacOsLocalFs, ProfileStore, scan_local_cached_into_db};
 use tracing::debug;
 
 pub fn open_profile_db(profiles: &ProfileStore, profile_id: &ProfileId) -> Result<StateDb> {
@@ -197,45 +197,46 @@ pub async fn refresh_remote_index(
     Ok((root_id, total_items))
 }
 
-/// Pulls incremental Drive `changes.list` from the saved cursor and applies them to `remote_node`.
+/// Pulls incremental Drive `changes.list` from the saved cursor for My Drive and all enabled
+/// Shared Drives, delegating to [`gdrox_core::poll_feed_changes`] so CLI and agent share the
+/// exact same change-feed and invalid-token rebuild behavior.
 pub async fn poll_remote_changes(
     provider: &DriveProvider,
     db: &StateDb,
     account_id: &AccountId,
 ) -> Result<usize> {
-    let Some((mut token, _)) = db.load_cursor(account_id, &FeedId::MyDrive)? else {
-        let (_, count) = refresh_remote_index(provider, db, account_id).await?;
-        return Ok(count);
-    };
+    let mut applied = poll_feed_changes(
+        account_id,
+        &FeedId::MyDrive,
+        None,
+        None,
+        Utc::now(),
+        db,
+        provider,
+    )
+    .await?;
 
-    let mut applied = 0usize;
-    loop {
-        let page = match provider.changes(&FeedId::MyDrive, &token).await {
-            Ok(p) => p,
-            Err(gdrox_core::RemoteError::InvalidChangeToken) => {
-                // Mandatory scenario: change token rejected -> rebuild index with zero inferred deletes.
-                let (_, count) = refresh_remote_index(provider, db, account_id).await?;
-                return Ok(count);
+    for sd in db.list_shared_drives(account_id)? {
+        if !sd.enabled {
+            continue;
+        }
+        let feed = FeedId::SharedDrive(sd.drive_id.0.clone());
+        match poll_feed_changes(account_id, &feed, None, None, Utc::now(), db, provider).await {
+            Ok(sd_applied) => {
+                let _ = db.touch_shared_drive_poll(
+                    account_id,
+                    &sd.drive_id,
+                    Utc::now(),
+                    sd_applied > 0,
+                );
+                applied += sd_applied;
             }
-            Err(e) => return Err(e.into()),
-        };
-
-        let next_cursor = page
-            .next_page_token
-            .as_ref()
-            .or(page.new_start_page_token.as_ref());
-        applied += db.apply_change_page_tx(
-            account_id,
-            &FeedId::MyDrive,
-            &page.changes,
-            next_cursor,
-            None,
-        )?;
-
-        if let Some(next) = page.next_page_token {
-            token = next;
-        } else {
-            break;
+            Err(e) => {
+                eprintln!(
+                    "Warning: Shared Drive '{}' ({}) poll failed: {e}",
+                    sd.name, sd.drive_id.0
+                );
+            }
         }
     }
 
@@ -340,66 +341,15 @@ fn scan_local_with_cache(
     root_info: &RootInfo,
 ) -> Result<Vec<gdrox_core::db::LocalNodeRow>> {
     let started = Instant::now();
-    let mut cache: HashMap<LocalFileId, CachedFileHash> = HashMap::new();
-    for s in db.list_synced_nodes(account_id)? {
-        cache.insert(
-            s.local_file_id,
-            CachedFileHash {
-                size: s.size,
-                mtime_nanos: s.mtime_nanos,
-                sha256: s.content_sha256,
-                md5: s.content_md5,
-            },
-        );
-    }
-    let mut prev_local_by_id: HashMap<LocalFileId, gdrox_core::db::LocalNodeRow> = HashMap::new();
-    for l in db.list_local_nodes(account_id)? {
-        if l.sha256.is_some() || l.md5.is_some() {
-            cache.insert(
-                l.local_file_id.clone(),
-                CachedFileHash {
-                    size: l.size,
-                    mtime_nanos: l.mtime_nanos,
-                    sha256: l.sha256.clone(),
-                    md5: l.md5.clone(),
-                },
-            );
-        }
-        prev_local_by_id.insert(l.local_file_id.clone(), l);
-    }
-
-    let scan_gen = Utc::now().timestamp();
-    let (local_rows, complete, hashed, cached) = fs.scan_local_rows_cached(
-        account_id,
-        &root_info.volume_id,
-        &root_info.volume_rules,
-        scan_gen,
-        &cache,
-    )?;
-    if !complete {
-        bail!("local directory scan was incomplete due to permission/I/O errors; pausing safely");
-    }
-
-    // Persist only new/changed entries in ONE SQLite transaction so subsequent calls reuse them.
-    let to_upsert: Vec<gdrox_core::db::LocalNodeRow> = local_rows
-        .iter()
-        .filter(|r| {
-            gdrox_core::db::local_node_needs_upsert(prev_local_by_id.get(&r.local_file_id), r)
-        })
-        .cloned()
-        .collect();
-    if !to_upsert.is_empty() {
-        db.upsert_local_nodes_batch(&to_upsert)?;
-    }
-
+    let out = scan_local_cached_into_db(account_id, db, fs, root_info, Utc::now())?;
     debug!(
-        entries = local_rows.len(),
-        hashed,
-        cached,
+        entries = out.rows.len(),
+        hashed = out.hashed,
+        cached = out.cached,
         elapsed_ms = started.elapsed().as_millis() as u64,
         "local scan complete"
     );
-    Ok(local_rows)
+    Ok(out.rows)
 }
 
 pub fn compute_plan(
@@ -502,7 +452,10 @@ pub async fn run_read_only_sync_once(
     db.quick_check()?;
     db.prune_expired_activity(Utc::now())?;
 
-    let root_folder_id = provider.resolve_my_drive_root_id().await?;
+    let root_folder_id = match cfg.root_folder_id.clone() {
+        Some(id) => id,
+        None => provider.resolve_my_drive_root_id().await?,
+    };
     let ctx = PlanContext {
         now: Utc::now(),
         device_name: host_device_name(),
@@ -957,8 +910,7 @@ pub async fn handle_export_offline_copy(
     Ok(())
 }
 
-pub fn print_plan_report(plan: &SyncPlan, sample_limit: usize) {
-    let r = &plan.report;
+pub fn print_plan_report_summary(r: &SyncPlanReport) {
     println!("=== Gdrox Dry-Run Synchronization Plan Report ===");
     println!("  Adopt existing identical files/dirs: {}", r.adopt_count);
     println!(
@@ -980,6 +932,10 @@ pub fn print_plan_report(plan: &SyncPlan, sample_limit: usize) {
         r.disambiguation_count
     );
     println!("  Ignored / skipped items:             {}", r.skipped_count);
+}
+
+pub fn print_plan_report(plan: &SyncPlan, sample_limit: usize) {
+    print_plan_report_summary(&plan.report);
 
     if !plan.ops.is_empty() && sample_limit > 0 {
         println!("\nPlanned actions (showing up to {sample_limit}):");

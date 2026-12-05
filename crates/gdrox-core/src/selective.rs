@@ -156,73 +156,23 @@ pub fn resolve_folder_rel_path(
 }
 
 /// Computes recursive file counts and byte sizes for each top-level folder directly under
-/// `root_folder_id` using cached `remote_node` metadata (zero Drive API calls).
+/// `root_folder_id` using cached `remote_node` metadata (zero Drive API calls), delegating to
+/// [`build_folder_tree`] so top-level and nested calculations stay identical.
 pub fn compute_top_level_folder_sizes(
     remote_items: &[RemoteItem],
     root_folder_id: &FileId,
     selection_rules: &HashMap<FileId, SelectionMode>,
 ) -> Vec<FolderSizeSummary> {
-    let mut children_by_parent: HashMap<&FileId, Vec<&RemoteItem>> = HashMap::new();
-    for item in remote_items {
-        if item.trashed {
-            continue;
-        }
-        if let Some(p) = &item.parent_id {
-            children_by_parent.entry(p).or_default().push(item);
-        }
-    }
-
-    let root_default = selection_rules
-        .get(root_folder_id)
-        .copied()
-        .unwrap_or(SelectionMode::Include);
-
-    let Some(top_children) = children_by_parent.get(root_folder_id) else {
-        return Vec::new();
-    };
-
-    let mut summaries = Vec::new();
-    for child in top_children {
-        if !is_drive_folder(&child.mime_type) {
-            continue;
-        }
-        let mut files = 0u64;
-        let mut bytes = 0u64;
-        let mut visited = HashSet::new();
-        let mut stack = vec![&child.id];
-        visited.insert(&child.id);
-
-        while let Some(cur) = stack.pop() {
-            if let Some(kids) = children_by_parent.get(cur) {
-                for k in kids {
-                    if is_drive_folder(&k.mime_type) {
-                        if visited.insert(&k.id) {
-                            stack.push(&k.id);
-                        }
-                    } else {
-                        files += 1;
-                        bytes = bytes.saturating_add(k.size.unwrap_or(0));
-                    }
-                }
-            }
-        }
-
-        let effective_rule = selection_rules
-            .get(&child.id)
-            .copied()
-            .unwrap_or(root_default);
-
-        summaries.push(FolderSizeSummary {
-            folder_id: child.id.clone(),
-            name: child.name.clone(),
-            total_files: files,
-            total_bytes: bytes,
-            effective_rule,
-        });
-    }
-
-    summaries.sort_by_key(|a| a.name.to_lowercase());
-    summaries
+    build_folder_tree(remote_items, root_folder_id, selection_rules)
+        .into_iter()
+        .map(|node| FolderSizeSummary {
+            folder_id: node.folder_id,
+            name: node.name,
+            total_files: node.total_files,
+            total_bytes: node.total_bytes,
+            effective_rule: node.effective_rule,
+        })
+        .collect()
 }
 
 /// Builds the full recursive folder tree under `root_folder_id` from cached `remote_node`

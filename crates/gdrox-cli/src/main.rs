@@ -475,6 +475,7 @@ async fn main() -> Result<()> {
                 timeout_secs,
             } => {
                 let profile_id = ProfileId::new(profile)?;
+                let _lock = acquire_cli_lock(&profiles, &profile_id)?;
                 let mut cfg = profiles
                     .load(&profile_id)?
                     .unwrap_or_else(|| ProfileConfig::new(profile_id.clone()));
@@ -692,6 +693,7 @@ async fn main() -> Result<()> {
             }
             AuthCommands::Logout { profile } => {
                 let profile_id = ProfileId::new(profile)?;
+                let _lock = acquire_cli_lock(&profiles, &profile_id)?;
                 delete_credentials(host.as_ref(), &profile_id)?;
                 println!(
                     "Removed Keychain Google Drive credentials for profile '{}'.",
@@ -1042,20 +1044,36 @@ async fn main() -> Result<()> {
         }
         Commands::Report { profile, limit } => {
             let profile_id = ProfileId::new(profile)?;
-            let cfg = profiles
-                .load(&profile_id)?
-                .with_context(|| format!("profile '{profile_id}' not found"))?;
-            let root = cfg
-                .sync_root
-                .as_ref()
-                .context("profile has no sync_root configured; run `gdrox config` first")?;
-            let provider = sync_ops::build_drive_provider(&http, &host, &profile_id, None)?;
-            let root_id = provider.resolve_my_drive_root_id().await?;
-            let db = sync_ops::open_profile_db(&profiles, &profile_id)?;
-            let fs = MacOsLocalFs::with_internal_dirs(root.clone())?;
-            let info = fs.probe(root)?;
-            let plan = sync_ops::compute_plan(&cfg, &db, &fs, root_id, &info)?;
-            sync_ops::print_plan_report(&plan, limit);
+            if let Some(res) = try_agent_ipc(&host, &profile_id, gdrox_ipc::Request::Report).await {
+                match res? {
+                    gdrox_ipc::Response::Report(report) => {
+                        sync_ops::print_plan_report_summary(&report);
+                    }
+                    other => print_agent_response(other)?,
+                }
+            } else {
+                let _lock = acquire_cli_lock(&profiles, &profile_id)?;
+                let cfg = profiles
+                    .load(&profile_id)?
+                    .with_context(|| format!("profile '{profile_id}' not found"))?;
+                let root = cfg
+                    .sync_root
+                    .as_ref()
+                    .context("profile has no sync_root configured; run `gdrox config` first")?;
+                let root_id = match cfg.root_folder_id.clone() {
+                    Some(id) => id,
+                    None => {
+                        let provider =
+                            sync_ops::build_drive_provider(&http, &host, &profile_id, None)?;
+                        provider.resolve_my_drive_root_id().await?
+                    }
+                };
+                let db = sync_ops::open_profile_db(&profiles, &profile_id)?;
+                let fs = MacOsLocalFs::with_internal_dirs(root.clone())?;
+                let info = fs.probe(root)?;
+                let plan = sync_ops::compute_plan(&cfg, &db, &fs, root_id, &info)?;
+                sync_ops::print_plan_report(&plan, limit);
+            }
         }
         Commands::Approve {
             profile,
@@ -1221,40 +1239,70 @@ async fn main() -> Result<()> {
         }
         Commands::Queue { profile } => {
             let profile_id = ProfileId::new(profile)?;
-            let cfg = profiles
-                .load(&profile_id)?
-                .with_context(|| format!("profile '{profile_id}' not found"))?;
-            let root = cfg
-                .sync_root
-                .as_ref()
-                .context("profile has no sync_root configured")?;
-            let acct = cfg
-                .account_id
-                .as_ref()
-                .context("profile missing account_id")?;
-            let provider = sync_ops::build_drive_provider(&http, &host, &profile_id, None)?;
-            let root_id = provider.resolve_my_drive_root_id().await?;
-            let db = sync_ops::open_profile_db(&profiles, &profile_id)?;
-            let fs = MacOsLocalFs::with_internal_dirs(root.clone())?;
-            let info = fs.probe(root)?;
-            let plan = sync_ops::compute_plan(&cfg, &db, &fs, root_id, &info)?;
-            let conflicts = db.count_open_conflicts(acct)?;
-            let held = db.list_held_items(acct)?.len();
-            println!("=== Gdrox Queue Status ({}) ===", profile_id);
-            println!("  Mode:              {:?}", cfg.sync_mode);
-            println!("  Paused:            {}", cfg.paused);
-            println!(
-                "  Queued downloads:  {} items ({})",
-                plan.queue_preview.queued_downloads,
-                sync_ops::format_bytes(plan.queue_preview.queued_download_bytes)
-            );
-            println!(
-                "  Queued uploads:    {} items ({})",
-                plan.queue_preview.queued_uploads,
-                sync_ops::format_bytes(plan.queue_preview.queued_upload_bytes)
-            );
-            println!("  Open conflicts:    {conflicts}");
-            println!("  Held items (30d):  {held}");
+            if let Some(res) = try_agent_ipc(&host, &profile_id, gdrox_ipc::Request::Status).await {
+                match res? {
+                    gdrox_ipc::Response::Status(st) => {
+                        println!("=== Gdrox Queue Status ({}) ===", st.profile_id);
+                        println!("  Mode:              {:?}", st.sync_mode);
+                        println!("  Paused:            {}", st.paused);
+                        println!(
+                            "  Queued downloads:  {} items ({})",
+                            st.queue.queued_downloads,
+                            sync_ops::format_bytes(st.queue.queued_download_bytes)
+                        );
+                        println!(
+                            "  Queued uploads:    {} items ({})",
+                            st.queue.queued_uploads,
+                            sync_ops::format_bytes(st.queue.queued_upload_bytes)
+                        );
+                        println!("  Open conflicts:    {}", st.open_conflicts);
+                        println!("  Held items (30d):  {}", st.held_count);
+                    }
+                    other => print_agent_response(other)?,
+                }
+            } else {
+                let _lock = acquire_cli_lock(&profiles, &profile_id)?;
+                let cfg = profiles
+                    .load(&profile_id)?
+                    .with_context(|| format!("profile '{profile_id}' not found"))?;
+                let root = cfg
+                    .sync_root
+                    .as_ref()
+                    .context("profile has no sync_root configured")?;
+                let acct = cfg
+                    .account_id
+                    .as_ref()
+                    .context("profile missing account_id")?;
+                let root_id = match cfg.root_folder_id.clone() {
+                    Some(id) => id,
+                    None => {
+                        let provider =
+                            sync_ops::build_drive_provider(&http, &host, &profile_id, None)?;
+                        provider.resolve_my_drive_root_id().await?
+                    }
+                };
+                let db = sync_ops::open_profile_db(&profiles, &profile_id)?;
+                let fs = MacOsLocalFs::with_internal_dirs(root.clone())?;
+                let info = fs.probe(root)?;
+                let plan = sync_ops::compute_plan(&cfg, &db, &fs, root_id, &info)?;
+                let conflicts = db.count_open_conflicts(acct)?;
+                let held = db.count_held_items(acct)?;
+                println!("=== Gdrox Queue Status ({}) ===", profile_id);
+                println!("  Mode:              {:?}", cfg.sync_mode);
+                println!("  Paused:            {}", cfg.paused);
+                println!(
+                    "  Queued downloads:  {} items ({})",
+                    plan.queue_preview.queued_downloads,
+                    sync_ops::format_bytes(plan.queue_preview.queued_download_bytes)
+                );
+                println!(
+                    "  Queued uploads:    {} items ({})",
+                    plan.queue_preview.queued_uploads,
+                    sync_ops::format_bytes(plan.queue_preview.queued_upload_bytes)
+                );
+                println!("  Open conflicts:    {conflicts}");
+                println!("  Held items (30d):  {held}");
+            }
         }
         Commands::Log {
             profile,
@@ -1263,23 +1311,62 @@ async fn main() -> Result<()> {
             limit,
         } => {
             let profile_id = ProfileId::new(profile)?;
-            let cfg = profiles
-                .load(&profile_id)?
-                .with_context(|| format!("profile '{profile_id}' not found"))?;
-            let acct = cfg
-                .account_id
-                .as_ref()
-                .context("profile missing account_id")?;
-            let db = sync_ops::open_profile_db(&profiles, &profile_id)?;
-            db.prune_expired_activity(Utc::now())?;
-            sync_ops::print_activity_log(
-                &db,
-                acct,
-                days,
-                action.as_deref(),
-                limit,
-                cfg.timezone.as_deref(),
-            )?;
+            if let Some(res) = try_agent_ipc(
+                &host,
+                &profile_id,
+                gdrox_ipc::Request::QueryActivityLog {
+                    days,
+                    action: action.clone(),
+                    path_contains: None,
+                    limit,
+                },
+            )
+            .await
+            {
+                match res? {
+                    gdrox_ipc::Response::ActivityLog { entries } => {
+                        if entries.is_empty() {
+                            println!("No journal entries found in the last {days} day(s).");
+                        } else {
+                            println!(
+                                "=== Gdrox Sync Journal (last {days} days, max 45-day retention) ==="
+                            );
+                            for e in entries {
+                                let path = e.rel_path.as_deref().unwrap_or("-");
+                                let size = e
+                                    .bytes
+                                    .map(sync_ops::format_bytes)
+                                    .unwrap_or_else(|| "-".into());
+                                let detail = e.detail.as_deref().unwrap_or("");
+                                println!(
+                                    "{}  {:<18} {:<10} {:>10}  {}  {}",
+                                    e.timestamp_pst, e.action, e.outcome, size, path, detail
+                                );
+                            }
+                        }
+                    }
+                    other => print_agent_response(other)?,
+                }
+            } else {
+                let _lock = acquire_cli_lock(&profiles, &profile_id)?;
+                let cfg = profiles
+                    .load(&profile_id)?
+                    .with_context(|| format!("profile '{profile_id}' not found"))?;
+                let acct = cfg
+                    .account_id
+                    .as_ref()
+                    .context("profile missing account_id")?;
+                let db = sync_ops::open_profile_db(&profiles, &profile_id)?;
+                db.prune_expired_activity(Utc::now())?;
+                sync_ops::print_activity_log(
+                    &db,
+                    acct,
+                    days,
+                    action.as_deref(),
+                    limit,
+                    cfg.timezone.as_deref(),
+                )?;
+            }
         }
         Commands::Pause { profile } => {
             let profile_id = ProfileId::new(profile)?;
@@ -1344,6 +1431,7 @@ async fn main() -> Result<()> {
                         print_agent_response(resp)?;
                     }
                 } else {
+                    let _lock = acquire_cli_lock(&profiles, &profile_id)?;
                     let cfg = profiles
                         .load(&profile_id)?
                         .with_context(|| format!("profile '{profile_id}' not found"))?;
@@ -1352,7 +1440,10 @@ async fn main() -> Result<()> {
                         .as_ref()
                         .context("profile missing account_id")?;
                     let provider = sync_ops::build_drive_provider(&http, &host, &profile_id, None)?;
-                    let root_id = provider.resolve_my_drive_root_id().await?;
+                    let root_id = match cfg.root_folder_id.clone() {
+                        Some(id) => id,
+                        None => provider.resolve_my_drive_root_id().await?,
+                    };
                     let db = sync_ops::open_profile_db(&profiles, &profile_id)?;
                     let drives = gdrox_core::sync_shared_drives_discovery(
                         acct,
@@ -1525,6 +1616,13 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+static CACHED_LOCAL_TZ: std::sync::OnceLock<gdrox_core::DisplayTimeZone> =
+    std::sync::OnceLock::new();
+
+fn cached_local_timezone() -> &'static gdrox_core::DisplayTimeZone {
+    CACHED_LOCAL_TZ.get_or_init(|| resolve_timezone(None))
+}
+
 struct LocalTzTimer;
 
 impl tracing_subscriber::fmt::time::FormatTime for LocalTzTimer {
@@ -1532,7 +1630,7 @@ impl tracing_subscriber::fmt::time::FormatTime for LocalTzTimer {
         write!(
             w,
             "{}",
-            resolve_timezone(None).format_timestamp_millis(Utc::now())
+            cached_local_timezone().format_timestamp_millis(Utc::now())
         )
     }
 }
@@ -1617,4 +1715,38 @@ fn acquire_cli_lock(profiles: &ProfileStore, profile_id: &ProfileId) -> Result<P
             "profile '{profile_id}' is locked by a running gdrox-agent; stop it (`gdrox daemon stop --profile {profile_id}`) before running offline writes"
         )
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cached_local_timezone_returns_stable_pointer_and_formats() {
+        let first = cached_local_timezone() as *const gdrox_core::DisplayTimeZone;
+        let second = cached_local_timezone() as *const gdrox_core::DisplayTimeZone;
+        assert_eq!(first, second, "timezone must be cached in OnceLock");
+        let rendered = cached_local_timezone().format_timestamp_millis(Utc::now());
+        assert!(!rendered.is_empty());
+    }
+
+    #[test]
+    fn acquire_cli_lock_blocks_concurrent_writer_and_releases_on_drop() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = ProfileStore::in_dir(tmp.path().to_path_buf());
+        let pid = ProfileId::new("work").unwrap();
+
+        let lock1 = acquire_cli_lock(&store, &pid).expect("first lock acquisition must succeed");
+        let err = acquire_cli_lock(&store, &pid)
+            .err()
+            .expect("second concurrent lock acquisition must fail");
+        assert!(
+            err.to_string().contains("locked by a running gdrox-agent"),
+            "unexpected error message: {err}"
+        );
+
+        drop(lock1);
+        let _lock2 = acquire_cli_lock(&store, &pid)
+            .expect("lock acquisition must succeed after previous lock is dropped");
+    }
 }

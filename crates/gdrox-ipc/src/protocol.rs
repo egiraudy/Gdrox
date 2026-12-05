@@ -55,7 +55,6 @@ pub enum Request {
         path_contains: Option<String>,
         limit: usize,
     },
-    ListFoldersWithSizes,
     GetFolderTree,
     GetFolderPending,
     SelectFolder {
@@ -222,15 +221,6 @@ pub struct ActivityItemDto {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct FolderSizeDto {
-    pub folder_id: String,
-    pub name: String,
-    pub total_files: u64,
-    pub total_bytes: u64,
-    pub rule: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FolderSelectionChangeDto {
     pub folder_id: String,
     pub mode: String,
@@ -294,9 +284,6 @@ pub enum Response {
     Report(SyncPlanReport),
     ActivityLog {
         entries: Vec<ActivityItemDto>,
-    },
-    Folders {
-        folders: Vec<FolderSizeDto>,
     },
     FolderTree {
         nodes: Vec<FolderTreeNodeDto>,

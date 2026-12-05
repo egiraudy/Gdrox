@@ -395,4 +395,90 @@ mod tests {
             drop(watcher);
         }
     }
+
+    #[test]
+    fn trampoline_classifies_root_changed_lost_and_filters_internal_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root_canon = std::fs::canonicalize(tmp.path()).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let last_event_id = Arc::new(AtomicU64::new(10));
+        let state = CallbackState {
+            root_canon: root_canon.clone(),
+            tx,
+            last_event_id: last_event_id.clone(),
+        };
+
+        let internal = CString::new(
+            root_canon
+                .join(".gdrox-internal/staging/op-1.stage")
+                .to_string_lossy()
+                .as_bytes(),
+        )
+        .unwrap();
+        let marker = CString::new(
+            root_canon
+                .join(".gdrox-marker")
+                .to_string_lossy()
+                .as_bytes(),
+        )
+        .unwrap();
+        let outside = CString::new("/tmp/completely-outside-root/file.txt").unwrap();
+        let nested = CString::new(
+            root_canon
+                .join("Work/Notes.txt")
+                .to_string_lossy()
+                .as_bytes(),
+        )
+        .unwrap();
+        let root_c = CString::new(root_canon.to_string_lossy().as_bytes()).unwrap();
+
+        let mut paths = [
+            root_c.as_ptr(),
+            root_c.as_ptr(),
+            root_c.as_ptr(),
+            root_c.as_ptr(),
+            internal.as_ptr(),
+            marker.as_ptr(),
+            outside.as_ptr(),
+            nested.as_ptr(),
+        ];
+        let flags = [
+            K_FSEVENT_FLAG_ROOT_CHANGED,
+            K_FSEVENT_FLAG_UNMOUNT,
+            K_FSEVENT_FLAG_MUST_SCAN_SUBDIRS,
+            K_FSEVENT_FLAG_KERNEL_DROPPED,
+            0,
+            0,
+            0,
+            0,
+        ];
+        let ids = [11, 12, 13, 14, 15, 16, 17, 18];
+
+        unsafe {
+            fsevents_trampoline(
+                std::ptr::null(),
+                (&state as *const CallbackState as *mut CallbackState).cast(),
+                paths.len(),
+                paths.as_mut_ptr().cast(),
+                flags.as_ptr(),
+                ids.as_ptr(),
+            );
+        }
+
+        assert_eq!(last_event_id.load(Ordering::SeqCst), 18);
+        let events: Vec<WatchEvent> = rx.try_iter().collect();
+        assert_eq!(
+            events,
+            vec![
+                WatchEvent::RootChanged,
+                WatchEvent::RootChanged,
+                WatchEvent::Lost,
+                WatchEvent::Lost,
+                WatchEvent::Dirty {
+                    path: RelPath::new(vec!["Work".into(), "Notes.txt".into()]),
+                    recursive: false,
+                },
+            ]
+        );
+    }
 }
