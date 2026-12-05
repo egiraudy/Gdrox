@@ -412,9 +412,7 @@ pub fn uncheck_folder(
     }
 
     // 4. Remove subtree from `synced_node`, mint `PurgePermit` via SafetyGate, and purge held copy.
-    for fid in &synced_descendant_ids {
-        db.delete_synced_node(account_id, fid)?;
-    }
+    db.delete_synced_nodes_batch(account_id, &synced_descendant_ids)?;
     remove_subtree_synced_rows(account_id, folder_id, db, fs)?;
 
     let permit = SafetyGate::mint_for_verified_uncheck(db, account_id, folder_id, true)?
@@ -603,13 +601,12 @@ fn remove_subtree_synced_rows(
     }
 
     let synced = db.list_synced_nodes(account_id)?;
-    let mut removed = 0u64;
-    for s in synced {
-        if to_remove.contains(&s.file_id) {
-            db.delete_synced_node(account_id, &s.file_id)?;
-            removed += 1;
-        }
-    }
+    let ids_to_delete: Vec<FileId> = synced
+        .into_iter()
+        .filter(|s| to_remove.contains(&s.file_id))
+        .map(|s| s.file_id)
+        .collect();
+    let removed = db.delete_synced_nodes_batch(account_id, &ids_to_delete)? as u64;
     Ok(removed)
 }
 
@@ -882,9 +879,7 @@ pub fn apply_folder_selection_batch(
     for target in purge_targets {
         let op_id = OpId(db.next_op_id()? as u64);
         let held = fs.hold(&target.path, op_id)?;
-        for sfid in &target.synced_ids {
-            db.delete_synced_node(account_id, sfid)?;
-        }
+        db.delete_synced_nodes_batch(account_id, &target.synced_ids)?;
         let permit =
             SafetyGate::mint_for_verified_uncheck(db, account_id, &target.owner_folder_id, true)?
                 .expect("excluded folder verified clean must mint PurgePermit");
@@ -1037,13 +1032,12 @@ fn remove_subtree_synced_rows_preserving(
     }
 
     let synced = db.list_synced_nodes(account_id)?;
-    let mut removed = 0u64;
-    for s in synced {
-        if to_remove.contains(&s.file_id) {
-            db.delete_synced_node(account_id, &s.file_id)?;
-            removed += 1;
-        }
-    }
+    let ids_to_delete: Vec<FileId> = synced
+        .into_iter()
+        .filter(|s| to_remove.contains(&s.file_id))
+        .map(|s| s.file_id)
+        .collect();
+    let removed = db.delete_synced_nodes_batch(account_id, &ids_to_delete)? as u64;
     Ok(removed)
 }
 

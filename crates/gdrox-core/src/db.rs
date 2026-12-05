@@ -111,6 +111,36 @@ pub struct SyncedNodeRow {
     pub mtime_nanos: i128,
 }
 
+/// One adoption (`AdoptDir` / `AdoptFile`) entry committed together in a single SQLite transaction.
+#[derive(Debug, Clone)]
+pub struct AdoptionBatchItem {
+    pub synced: SyncedNodeRow,
+    pub action: &'static str,
+    pub rel_path: RelPath,
+    pub bytes: Option<u64>,
+}
+
+/// Returns `true` when `next` differs from the previously persisted `LocalNodeRow` in any
+/// semantically meaningful field (ignoring `last_scan_gen`), so incremental scans only write
+/// changed/new rows to SQLite instead of rewriting the entire table on every single edit.
+pub fn local_node_needs_upsert(prev: Option<&LocalNodeRow>, next: &LocalNodeRow) -> bool {
+    let Some(p) = prev else {
+        return true;
+    };
+    p.volume_id != next.volume_id
+        || p.parent_local_id != next.parent_local_id
+        || p.rel_path != next.rel_path
+        || p.disk_name != next.disk_name
+        || p.name_key != next.name_key
+        || p.kind != next.kind
+        || p.size != next.size
+        || p.mtime_nanos != next.mtime_nanos
+        || p.sha256 != next.sha256
+        || p.md5 != next.md5
+        || p.item_tag != next.item_tag
+        || p.disappeared_at != next.disappeared_at
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpJournalRow {
     pub op_id: i64,
@@ -350,62 +380,76 @@ impl StateDb {
         item: &RemoteItem,
         full_listing_gen: Option<i64>,
     ) -> Result<(), DbError> {
-        let feed_key = feed_key(feed_id);
-        self.lock_conn().execute(
-            "INSERT INTO remote_node (
-                account_id, file_id, parent_id, drive_name, mime_type,
-                sha256, md5, size, head_revision_id, version, trashed,
-                created_time, modified_time, can_trash, can_edit, owned_by_me,
-                resource_key, shortcut_target_id, feed_id, last_full_listing_gen
-             ) VALUES (
-                ?1, ?2, ?3, ?4, ?5,
-                ?6, ?7, ?8, ?9, ?10, ?11,
-                ?12, ?13, ?14, ?15, ?16,
-                ?17, ?18, ?19, ?20
-             )
-             ON CONFLICT(account_id, file_id) DO UPDATE SET
-                parent_id = excluded.parent_id,
-                drive_name = excluded.drive_name,
-                mime_type = excluded.mime_type,
-                sha256 = excluded.sha256,
-                md5 = excluded.md5,
-                size = excluded.size,
-                head_revision_id = excluded.head_revision_id,
-                version = excluded.version,
-                trashed = excluded.trashed,
-                created_time = excluded.created_time,
-                modified_time = excluded.modified_time,
-                can_trash = excluded.can_trash,
-                can_edit = excluded.can_edit,
-                owned_by_me = excluded.owned_by_me,
-                resource_key = excluded.resource_key,
-                shortcut_target_id = excluded.shortcut_target_id,
-                feed_id = excluded.feed_id,
-                last_full_listing_gen = COALESCE(excluded.last_full_listing_gen, remote_node.last_full_listing_gen)",
-            params![
-                account_id.0,
-                item.id.0,
-                item.parent_id.as_ref().map(|p| p.0.as_str()),
-                item.name,
-                item.mime_type,
-                item.sha256,
-                item.md5,
-                item.size.map(|s| s as i64),
-                item.head_revision_id.as_ref().map(|r| r.0.as_str()),
-                item.version,
-                i64::from(item.trashed),
-                item.created_time.map(|t| t.to_rfc3339()),
-                item.modified_time.map(|t| t.to_rfc3339()),
-                i64::from(item.can_trash),
-                i64::from(item.can_edit),
-                i64::from(item.owned_by_me),
-                item.resource_key,
-                item.shortcut_target_id.as_ref().map(|s| s.0.as_str()),
-                feed_key,
-                full_listing_gen,
-            ],
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare_cached(UPSERT_REMOTE_NODE_SQL)?;
+        exec_upsert_remote_node(
+            &mut stmt,
+            account_id,
+            &feed_key(feed_id),
+            item,
+            full_listing_gen,
         )?;
         Ok(())
+    }
+
+    /// Upserts a batch of `remote_node` rows inside ONE SQLite transaction (avoiding N `fullfsync`
+    /// commits during full remote listings).
+    pub fn upsert_remote_nodes_batch(
+        &self,
+        account_id: &AccountId,
+        feed_id: &FeedId,
+        items: &[RemoteItem],
+        full_listing_gen: Option<i64>,
+    ) -> Result<usize, DbError> {
+        if items.is_empty() {
+            return Ok(0);
+        }
+        let fk = feed_key(feed_id);
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare_cached(UPSERT_REMOTE_NODE_SQL)?;
+            for item in items {
+                exec_upsert_remote_node(&mut stmt, account_id, &fk, item, full_listing_gen)?;
+            }
+        }
+        tx.commit()?;
+        Ok(items.len())
+    }
+
+    pub fn get_remote_node(
+        &self,
+        account_id: &AccountId,
+        file_id: &FileId,
+    ) -> Result<Option<RemoteItem>, DbError> {
+        self.lock_conn()
+            .query_row(
+                "SELECT file_id, parent_id, drive_name, mime_type, sha256, md5, size,
+                        head_revision_id, version, trashed, created_time, modified_time,
+                        can_trash, can_edit, owned_by_me, resource_key, shortcut_target_id
+                 FROM remote_node WHERE account_id = ?1 AND file_id = ?2",
+                params![account_id.0, file_id.0],
+                row_to_remote_item,
+            )
+            .optional()
+            .map_err(DbError::from)
+    }
+
+    /// Indexed PK lookup returning `Ok(None)` if `file_id` is absent from `remote_node`, or
+    /// `Ok(Some(parent_id))` when present.
+    pub fn get_remote_parent_id(
+        &self,
+        account_id: &AccountId,
+        file_id: &FileId,
+    ) -> Result<Option<Option<FileId>>, DbError> {
+        self.lock_conn()
+            .query_row(
+                "SELECT parent_id FROM remote_node WHERE account_id = ?1 AND file_id = ?2",
+                params![account_id.0, file_id.0],
+                |row| Ok(row.get::<_, Option<String>>(0)?.map(FileId)),
+            )
+            .optional()
+            .map_err(DbError::from)
     }
 
     pub fn list_remote_nodes(&self, account_id: &AccountId) -> Result<Vec<RemoteItem>, DbError> {
@@ -416,35 +460,7 @@ impl StateDb {
                     can_trash, can_edit, owned_by_me, resource_key, shortcut_target_id
              FROM remote_node WHERE account_id = ?1",
         )?;
-        let rows = stmt.query_map(params![account_id.0], |row| {
-            let created_raw: Option<String> = row.get(10)?;
-            let modified_raw: Option<String> = row.get(11)?;
-            Ok(RemoteItem {
-                id: FileId(row.get(0)?),
-                parent_id: row.get::<_, Option<String>>(1)?.map(FileId),
-                name: row.get(2)?,
-                mime_type: row.get(3)?,
-                sha256: row.get(4)?,
-                md5: row.get(5)?,
-                size: row.get::<_, Option<i64>>(6)?.map(|s| s as u64),
-                head_revision_id: row.get::<_, Option<String>>(7)?.map(RevisionId),
-                version: row.get(8)?,
-                trashed: row.get::<_, i64>(9)? != 0,
-                created_time: created_raw
-                    .as_deref()
-                    .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-                    .map(|dt| dt.with_timezone(&Utc)),
-                modified_time: modified_raw
-                    .as_deref()
-                    .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-                    .map(|dt| dt.with_timezone(&Utc)),
-                can_trash: row.get::<_, i64>(12)? != 0,
-                can_edit: row.get::<_, i64>(13)? != 0,
-                owned_by_me: row.get::<_, i64>(14)? != 0,
-                resource_key: row.get(15)?,
-                shortcut_target_id: row.get::<_, Option<String>>(16)?.map(FileId),
-            })
-        })?;
+        let rows = stmt.query_map(params![account_id.0], row_to_remote_item)?;
         let mut out = Vec::new();
         for r in rows {
             out.push(r?);
@@ -453,103 +469,91 @@ impl StateDb {
     }
 
     pub fn upsert_local_node(&self, row: &LocalNodeRow) -> Result<(), DbError> {
-        let rel_json = serde_json::to_string(row.rel_path.segments())
-            .map_err(|e| DbError::InvalidData(e.to_string()))?;
-        let kind_str = match row.kind {
-            EntryKind::File => "file",
-            EntryKind::Directory => "dir",
-            EntryKind::Symlink => "symlink",
-            EntryKind::Package => "package",
-        };
-        self.lock_conn().execute(
-            "INSERT INTO local_node (
-                account_id, local_file_id, volume_id, parent_local_id, rel_path_json,
-                disk_name, name_key, kind, size, mtime_nanos, sha256, md5,
-                item_tag, last_scan_gen, disappeared_at
-             ) VALUES (
-                ?1, ?2, ?3, ?4, ?5,
-                ?6, ?7, ?8, ?9, ?10, ?11, ?12,
-                ?13, ?14, ?15
-             )
-             ON CONFLICT(account_id, local_file_id) DO UPDATE SET
-                volume_id = excluded.volume_id,
-                parent_local_id = excluded.parent_local_id,
-                rel_path_json = excluded.rel_path_json,
-                disk_name = excluded.disk_name,
-                name_key = excluded.name_key,
-                kind = excluded.kind,
-                size = excluded.size,
-                mtime_nanos = excluded.mtime_nanos,
-                sha256 = excluded.sha256,
-                md5 = excluded.md5,
-                item_tag = excluded.item_tag,
-                last_scan_gen = excluded.last_scan_gen,
-                disappeared_at = excluded.disappeared_at",
-            params![
-                row.account_id.0,
-                row.local_file_id.0,
-                row.volume_id.0,
-                row.parent_local_id.as_ref().map(|p| p.0.as_slice()),
-                rel_json,
-                row.disk_name,
-                row.name_key,
-                kind_str,
-                row.size as i64,
-                row.mtime_nanos.to_string(),
-                row.sha256,
-                row.md5,
-                row.item_tag,
-                row.last_scan_gen,
-                row.disappeared_at.map(|t| t.to_rfc3339()),
-            ],
-        )?;
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare_cached(UPSERT_LOCAL_NODE_SQL)?;
+        exec_upsert_local_node(&mut stmt, row)?;
         Ok(())
     }
 
+    /// Upserts a batch of `local_node` rows inside ONE SQLite transaction.
+    pub fn upsert_local_nodes_batch(&self, rows: &[LocalNodeRow]) -> Result<usize, DbError> {
+        if rows.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare_cached(UPSERT_LOCAL_NODE_SQL)?;
+            for row in rows {
+                exec_upsert_local_node(&mut stmt, row)?;
+            }
+        }
+        tx.commit()?;
+        Ok(rows.len())
+    }
+
     pub fn upsert_synced_node(&self, row: &SyncedNodeRow) -> Result<(), DbError> {
-        self.lock_conn().execute(
-            "INSERT INTO synced_node (
-                account_id, file_id, local_file_id, agreed_parent_file_id,
-                agreed_drive_name, agreed_local_name, name_key, is_stub,
-                was_disambiguated, content_sha256, content_md5, revision_id,
-                size, mtime_nanos
-             ) VALUES (
-                ?1, ?2, ?3, ?4,
-                ?5, ?6, ?7, ?8,
-                ?9, ?10, ?11, ?12,
-                ?13, ?14
-             )
-             ON CONFLICT(account_id, file_id) DO UPDATE SET
-                local_file_id = excluded.local_file_id,
-                agreed_parent_file_id = excluded.agreed_parent_file_id,
-                agreed_drive_name = excluded.agreed_drive_name,
-                agreed_local_name = excluded.agreed_local_name,
-                name_key = excluded.name_key,
-                is_stub = excluded.is_stub,
-                was_disambiguated = excluded.was_disambiguated,
-                content_sha256 = excluded.content_sha256,
-                content_md5 = excluded.content_md5,
-                revision_id = excluded.revision_id,
-                size = excluded.size,
-                mtime_nanos = excluded.mtime_nanos",
-            params![
-                row.account_id.0,
-                row.file_id.0,
-                row.local_file_id.0,
-                row.agreed_parent_file_id.as_ref().map(|p| p.0.as_str()),
-                row.agreed_drive_name,
-                row.agreed_local_name,
-                row.name_key,
-                i64::from(row.is_stub),
-                i64::from(row.was_disambiguated),
-                row.content_sha256,
-                row.content_md5,
-                row.revision_id.as_ref().map(|r| r.0.as_str()),
-                row.size as i64,
-                row.mtime_nanos.to_string(),
-            ],
-        )?;
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare_cached(UPSERT_SYNCED_NODE_SQL)?;
+        exec_upsert_synced_node(&mut stmt, row)?;
         Ok(())
+    }
+
+    /// Upserts a batch of `synced_node` rows inside ONE SQLite transaction.
+    pub fn upsert_synced_nodes_batch(&self, rows: &[SyncedNodeRow]) -> Result<usize, DbError> {
+        if rows.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare_cached(UPSERT_SYNCED_NODE_SQL)?;
+            for row in rows {
+                exec_upsert_synced_node(&mut stmt, row)?;
+            }
+        }
+        tx.commit()?;
+        Ok(rows.len())
+    }
+
+    /// Atomically commits a batch of `AdoptDir`/`AdoptFile` operations (both `synced_node` upserts
+    /// and `activity_log` records) inside ONE SQLite transaction.
+    pub fn commit_adoptions_batch(
+        &self,
+        account_id: &AccountId,
+        timestamp: DateTime<Utc>,
+        items: &[AdoptionBatchItem],
+    ) -> Result<usize, DbError> {
+        if items.is_empty() {
+            return Ok(0);
+        }
+        let ts_unix = timestamp.timestamp();
+        let ts_iso = timestamp.to_rfc3339();
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction()?;
+        {
+            let mut synced_stmt = tx.prepare_cached(UPSERT_SYNCED_NODE_SQL)?;
+            let mut act_stmt = tx.prepare_cached(
+                "INSERT INTO activity_log (account_id, timestamp_unix, timestamp_iso, action, file_id, rel_path_json, bytes, outcome, detail)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'ok', NULL)",
+            )?;
+            for item in items {
+                exec_upsert_synced_node(&mut synced_stmt, &item.synced)?;
+                let rel_json = serde_json::to_string(item.rel_path.segments())
+                    .map_err(|e| DbError::InvalidData(e.to_string()))?;
+                act_stmt.execute(params![
+                    account_id.0,
+                    ts_unix,
+                    ts_iso,
+                    item.action,
+                    item.synced.file_id.0,
+                    rel_json,
+                    item.bytes.map(|b| b as i64),
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(items.len())
     }
 
     pub fn set_selection_rule(
@@ -1119,6 +1123,24 @@ impl StateDb {
         Ok(conn.last_insert_rowid())
     }
 
+    pub fn get_local_node_by_id(
+        &self,
+        account_id: &AccountId,
+        local_file_id: &LocalFileId,
+    ) -> Result<Option<LocalNodeRow>, DbError> {
+        self.lock_conn()
+            .query_row(
+                "SELECT local_file_id, volume_id, parent_local_id, rel_path_json, disk_name,
+                        name_key, kind, size, mtime_nanos, sha256, md5, item_tag,
+                        last_scan_gen, disappeared_at
+                 FROM local_node WHERE account_id = ?1 AND local_file_id = ?2",
+                params![account_id.0, local_file_id.0],
+                |row| row_to_local_node(account_id, row),
+            )
+            .optional()
+            .map_err(DbError::from)
+    }
+
     pub fn list_local_nodes(&self, account_id: &AccountId) -> Result<Vec<LocalNodeRow>, DbError> {
         let conn = self.lock_conn();
         let mut stmt = conn.prepare(
@@ -1128,37 +1150,74 @@ impl StateDb {
              FROM local_node WHERE account_id = ?1",
         )?;
         let rows = stmt.query_map(params![account_id.0], |row| {
-            let rel_json: String = row.get(3)?;
-            let segments: Vec<String> = serde_json::from_str(&rel_json).unwrap_or_default();
-            let kind_str: String = row.get(6)?;
-            let kind = match kind_str.as_str() {
-                "dir" => EntryKind::Directory,
-                "symlink" => EntryKind::Symlink,
-                "package" => EntryKind::Package,
-                _ => EntryKind::File,
-            };
-            let mtime_str: String = row.get(8)?;
-            let disappeared_raw: Option<String> = row.get(13)?;
-            Ok(LocalNodeRow {
-                account_id: account_id.clone(),
-                local_file_id: LocalFileId(row.get(0)?),
-                volume_id: VolumeId(row.get(1)?),
-                parent_local_id: row.get::<_, Option<Vec<u8>>>(2)?.map(LocalFileId),
-                rel_path: RelPath::new(segments),
-                disk_name: row.get(4)?,
-                name_key: row.get(5)?,
-                kind,
-                size: row.get::<_, i64>(7)? as u64,
-                mtime_nanos: mtime_str.parse::<i128>().unwrap_or(0),
-                sha256: row.get(9)?,
-                md5: row.get(10)?,
-                item_tag: row.get(11)?,
-                last_scan_gen: row.get(12)?,
-                disappeared_at: disappeared_raw
-                    .as_deref()
-                    .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-                    .map(|dt| dt.with_timezone(&Utc)),
-            })
+            row_to_local_node(account_id, row)
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_synced_node(
+        &self,
+        account_id: &AccountId,
+        file_id: &FileId,
+    ) -> Result<Option<SyncedNodeRow>, DbError> {
+        self.lock_conn()
+            .query_row(
+                "SELECT file_id, local_file_id, agreed_parent_file_id, agreed_drive_name,
+                        agreed_local_name, name_key, is_stub, was_disambiguated,
+                        content_sha256, content_md5, revision_id, size, mtime_nanos
+                 FROM synced_node WHERE account_id = ?1 AND file_id = ?2",
+                params![account_id.0, file_id.0],
+                |row| row_to_synced_node(account_id, row),
+            )
+            .optional()
+            .map_err(DbError::from)
+    }
+
+    /// Indexed lookup via `idx_synced_local_id(account_id, local_file_id)`.
+    pub fn get_synced_node_by_local_id(
+        &self,
+        account_id: &AccountId,
+        local_file_id: &LocalFileId,
+    ) -> Result<Option<SyncedNodeRow>, DbError> {
+        self.lock_conn()
+            .query_row(
+                "SELECT file_id, local_file_id, agreed_parent_file_id, agreed_drive_name,
+                        agreed_local_name, name_key, is_stub, was_disambiguated,
+                        content_sha256, content_md5, revision_id, size, mtime_nanos
+                 FROM synced_node WHERE account_id = ?1 AND local_file_id = ?2 LIMIT 1",
+                params![account_id.0, local_file_id.0],
+                |row| row_to_synced_node(account_id, row),
+            )
+            .optional()
+            .map_err(DbError::from)
+    }
+
+    pub fn count_disambiguated_synced_nodes(&self, account_id: &AccountId) -> Result<u64, DbError> {
+        let count: i64 = self.lock_conn().query_row(
+            "SELECT COUNT(*) FROM synced_node WHERE account_id = ?1 AND was_disambiguated != 0",
+            params![account_id.0],
+            |row| row.get(0),
+        )?;
+        Ok(count.max(0) as u64)
+    }
+
+    pub fn list_disambiguated_synced_nodes(
+        &self,
+        account_id: &AccountId,
+    ) -> Result<Vec<SyncedNodeRow>, DbError> {
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare(
+            "SELECT file_id, local_file_id, agreed_parent_file_id, agreed_drive_name,
+                    agreed_local_name, name_key, is_stub, was_disambiguated,
+                    content_sha256, content_md5, revision_id, size, mtime_nanos
+             FROM synced_node WHERE account_id = ?1 AND was_disambiguated != 0",
+        )?;
+        let rows = stmt.query_map(params![account_id.0], |row| {
+            row_to_synced_node(account_id, row)
         })?;
         let mut out = Vec::new();
         for r in rows {
@@ -1176,23 +1235,7 @@ impl StateDb {
              FROM synced_node WHERE account_id = ?1",
         )?;
         let rows = stmt.query_map(params![account_id.0], |row| {
-            let mtime_str: String = row.get(12)?;
-            Ok(SyncedNodeRow {
-                account_id: account_id.clone(),
-                file_id: FileId(row.get(0)?),
-                local_file_id: LocalFileId(row.get(1)?),
-                agreed_parent_file_id: row.get::<_, Option<String>>(2)?.map(FileId),
-                agreed_drive_name: row.get(3)?,
-                agreed_local_name: row.get(4)?,
-                name_key: row.get(5)?,
-                is_stub: row.get::<_, i64>(6)? != 0,
-                was_disambiguated: row.get::<_, i64>(7)? != 0,
-                content_sha256: row.get(8)?,
-                content_md5: row.get(9)?,
-                revision_id: row.get::<_, Option<String>>(10)?.map(RevisionId),
-                size: row.get::<_, i64>(11)? as u64,
-                mtime_nanos: mtime_str.parse::<i128>().unwrap_or(0),
-            })
+            row_to_synced_node(account_id, row)
         })?;
         let mut out = Vec::new();
         for r in rows {
@@ -1211,6 +1254,30 @@ impl StateDb {
             params![account_id.0, file_id.0],
         )?;
         Ok(())
+    }
+
+    /// Deletes a batch of `synced_node` rows inside ONE SQLite transaction, returning the number
+    /// of deleted rows.
+    pub fn delete_synced_nodes_batch(
+        &self,
+        account_id: &AccountId,
+        file_ids: &[FileId],
+    ) -> Result<usize, DbError> {
+        if file_ids.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction()?;
+        let mut deleted = 0usize;
+        {
+            let mut stmt = tx
+                .prepare_cached("DELETE FROM synced_node WHERE account_id = ?1 AND file_id = ?2")?;
+            for fid in file_ids {
+                deleted += stmt.execute(params![account_id.0, fid.0])?;
+            }
+        }
+        tx.commit()?;
+        Ok(deleted)
     }
 
     pub fn list_selection_rules(
@@ -1644,6 +1711,263 @@ fn parse_feed_key(raw: &str) -> FeedId {
     }
 }
 
+const UPSERT_REMOTE_NODE_SQL: &str = "INSERT INTO remote_node (
+    account_id, file_id, parent_id, drive_name, mime_type,
+    sha256, md5, size, head_revision_id, version, trashed,
+    created_time, modified_time, can_trash, can_edit, owned_by_me,
+    resource_key, shortcut_target_id, feed_id, last_full_listing_gen
+ ) VALUES (
+    ?1, ?2, ?3, ?4, ?5,
+    ?6, ?7, ?8, ?9, ?10, ?11,
+    ?12, ?13, ?14, ?15, ?16,
+    ?17, ?18, ?19, ?20
+ )
+ ON CONFLICT(account_id, file_id) DO UPDATE SET
+    parent_id = excluded.parent_id,
+    drive_name = excluded.drive_name,
+    mime_type = excluded.mime_type,
+    sha256 = excluded.sha256,
+    md5 = excluded.md5,
+    size = excluded.size,
+    head_revision_id = excluded.head_revision_id,
+    version = excluded.version,
+    trashed = excluded.trashed,
+    created_time = excluded.created_time,
+    modified_time = excluded.modified_time,
+    can_trash = excluded.can_trash,
+    can_edit = excluded.can_edit,
+    owned_by_me = excluded.owned_by_me,
+    resource_key = excluded.resource_key,
+    shortcut_target_id = excluded.shortcut_target_id,
+    feed_id = excluded.feed_id,
+    last_full_listing_gen = COALESCE(excluded.last_full_listing_gen, remote_node.last_full_listing_gen)";
+
+const UPSERT_LOCAL_NODE_SQL: &str = "INSERT INTO local_node (
+    account_id, local_file_id, volume_id, parent_local_id, rel_path_json,
+    disk_name, name_key, kind, size, mtime_nanos, sha256, md5,
+    item_tag, last_scan_gen, disappeared_at
+ ) VALUES (
+    ?1, ?2, ?3, ?4, ?5,
+    ?6, ?7, ?8, ?9, ?10, ?11, ?12,
+    ?13, ?14, ?15
+ )
+ ON CONFLICT(account_id, local_file_id) DO UPDATE SET
+    volume_id = excluded.volume_id,
+    parent_local_id = excluded.parent_local_id,
+    rel_path_json = excluded.rel_path_json,
+    disk_name = excluded.disk_name,
+    name_key = excluded.name_key,
+    kind = excluded.kind,
+    size = excluded.size,
+    mtime_nanos = excluded.mtime_nanos,
+    sha256 = excluded.sha256,
+    md5 = excluded.md5,
+    item_tag = excluded.item_tag,
+    last_scan_gen = excluded.last_scan_gen,
+    disappeared_at = excluded.disappeared_at";
+
+const UPSERT_SYNCED_NODE_SQL: &str = "INSERT INTO synced_node (
+    account_id, file_id, local_file_id, agreed_parent_file_id,
+    agreed_drive_name, agreed_local_name, name_key, is_stub,
+    was_disambiguated, content_sha256, content_md5, revision_id,
+    size, mtime_nanos
+ ) VALUES (
+    ?1, ?2, ?3, ?4,
+    ?5, ?6, ?7, ?8,
+    ?9, ?10, ?11, ?12,
+    ?13, ?14
+ )
+ ON CONFLICT(account_id, file_id) DO UPDATE SET
+    local_file_id = excluded.local_file_id,
+    agreed_parent_file_id = excluded.agreed_parent_file_id,
+    agreed_drive_name = excluded.agreed_drive_name,
+    agreed_local_name = excluded.agreed_local_name,
+    name_key = excluded.name_key,
+    is_stub = excluded.is_stub,
+    was_disambiguated = excluded.was_disambiguated,
+    content_sha256 = excluded.content_sha256,
+    content_md5 = excluded.content_md5,
+    revision_id = excluded.revision_id,
+    size = excluded.size,
+    mtime_nanos = excluded.mtime_nanos";
+
+fn exec_upsert_remote_node(
+    stmt: &mut rusqlite::CachedStatement<'_>,
+    account_id: &AccountId,
+    feed_key: &str,
+    item: &RemoteItem,
+    full_listing_gen: Option<i64>,
+) -> Result<(), DbError> {
+    stmt.execute(params![
+        account_id.0,
+        item.id.0,
+        item.parent_id.as_ref().map(|p| p.0.as_str()),
+        item.name,
+        item.mime_type,
+        item.sha256,
+        item.md5,
+        item.size.map(|s| s as i64),
+        item.head_revision_id.as_ref().map(|r| r.0.as_str()),
+        item.version,
+        i64::from(item.trashed),
+        item.created_time.map(|t| t.to_rfc3339()),
+        item.modified_time.map(|t| t.to_rfc3339()),
+        i64::from(item.can_trash),
+        i64::from(item.can_edit),
+        i64::from(item.owned_by_me),
+        item.resource_key,
+        item.shortcut_target_id.as_ref().map(|s| s.0.as_str()),
+        feed_key,
+        full_listing_gen,
+    ])?;
+    Ok(())
+}
+
+fn exec_upsert_local_node(
+    stmt: &mut rusqlite::CachedStatement<'_>,
+    row: &LocalNodeRow,
+) -> Result<(), DbError> {
+    let rel_json = serde_json::to_string(row.rel_path.segments())
+        .map_err(|e| DbError::InvalidData(e.to_string()))?;
+    let kind_str = match row.kind {
+        EntryKind::File => "file",
+        EntryKind::Directory => "dir",
+        EntryKind::Symlink => "symlink",
+        EntryKind::Package => "package",
+    };
+    stmt.execute(params![
+        row.account_id.0,
+        row.local_file_id.0,
+        row.volume_id.0,
+        row.parent_local_id.as_ref().map(|p| p.0.as_slice()),
+        rel_json,
+        row.disk_name,
+        row.name_key,
+        kind_str,
+        row.size as i64,
+        row.mtime_nanos.to_string(),
+        row.sha256,
+        row.md5,
+        row.item_tag,
+        row.last_scan_gen,
+        row.disappeared_at.map(|t| t.to_rfc3339()),
+    ])?;
+    Ok(())
+}
+
+fn exec_upsert_synced_node(
+    stmt: &mut rusqlite::CachedStatement<'_>,
+    row: &SyncedNodeRow,
+) -> Result<(), DbError> {
+    stmt.execute(params![
+        row.account_id.0,
+        row.file_id.0,
+        row.local_file_id.0,
+        row.agreed_parent_file_id.as_ref().map(|p| p.0.as_str()),
+        row.agreed_drive_name,
+        row.agreed_local_name,
+        row.name_key,
+        i64::from(row.is_stub),
+        i64::from(row.was_disambiguated),
+        row.content_sha256,
+        row.content_md5,
+        row.revision_id.as_ref().map(|r| r.0.as_str()),
+        row.size as i64,
+        row.mtime_nanos.to_string(),
+    ])?;
+    Ok(())
+}
+
+fn row_to_remote_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<RemoteItem> {
+    let created_raw: Option<String> = row.get(10)?;
+    let modified_raw: Option<String> = row.get(11)?;
+    Ok(RemoteItem {
+        id: FileId(row.get(0)?),
+        parent_id: row.get::<_, Option<String>>(1)?.map(FileId),
+        name: row.get(2)?,
+        mime_type: row.get(3)?,
+        sha256: row.get(4)?,
+        md5: row.get(5)?,
+        size: row.get::<_, Option<i64>>(6)?.map(|s| s as u64),
+        head_revision_id: row.get::<_, Option<String>>(7)?.map(RevisionId),
+        version: row.get(8)?,
+        trashed: row.get::<_, i64>(9)? != 0,
+        created_time: created_raw
+            .as_deref()
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+            .map(|dt| dt.with_timezone(&Utc)),
+        modified_time: modified_raw
+            .as_deref()
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+            .map(|dt| dt.with_timezone(&Utc)),
+        can_trash: row.get::<_, i64>(12)? != 0,
+        can_edit: row.get::<_, i64>(13)? != 0,
+        owned_by_me: row.get::<_, i64>(14)? != 0,
+        resource_key: row.get(15)?,
+        shortcut_target_id: row.get::<_, Option<String>>(16)?.map(FileId),
+    })
+}
+
+fn row_to_local_node(
+    account_id: &AccountId,
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<LocalNodeRow> {
+    let rel_json: String = row.get(3)?;
+    let segments: Vec<String> = serde_json::from_str(&rel_json).unwrap_or_default();
+    let kind_str: String = row.get(6)?;
+    let kind = match kind_str.as_str() {
+        "dir" => EntryKind::Directory,
+        "symlink" => EntryKind::Symlink,
+        "package" => EntryKind::Package,
+        _ => EntryKind::File,
+    };
+    let mtime_str: String = row.get(8)?;
+    let disappeared_raw: Option<String> = row.get(13)?;
+    Ok(LocalNodeRow {
+        account_id: account_id.clone(),
+        local_file_id: LocalFileId(row.get(0)?),
+        volume_id: VolumeId(row.get(1)?),
+        parent_local_id: row.get::<_, Option<Vec<u8>>>(2)?.map(LocalFileId),
+        rel_path: RelPath::new(segments),
+        disk_name: row.get(4)?,
+        name_key: row.get(5)?,
+        kind,
+        size: row.get::<_, i64>(7)? as u64,
+        mtime_nanos: mtime_str.parse::<i128>().unwrap_or(0),
+        sha256: row.get(9)?,
+        md5: row.get(10)?,
+        item_tag: row.get(11)?,
+        last_scan_gen: row.get(12)?,
+        disappeared_at: disappeared_raw
+            .as_deref()
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+            .map(|dt| dt.with_timezone(&Utc)),
+    })
+}
+
+fn row_to_synced_node(
+    account_id: &AccountId,
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<SyncedNodeRow> {
+    let mtime_str: String = row.get(12)?;
+    Ok(SyncedNodeRow {
+        account_id: account_id.clone(),
+        file_id: FileId(row.get(0)?),
+        local_file_id: LocalFileId(row.get(1)?),
+        agreed_parent_file_id: row.get::<_, Option<String>>(2)?.map(FileId),
+        agreed_drive_name: row.get(3)?,
+        agreed_local_name: row.get(4)?,
+        name_key: row.get(5)?,
+        is_stub: row.get::<_, i64>(6)? != 0,
+        was_disambiguated: row.get::<_, i64>(7)? != 0,
+        content_sha256: row.get(8)?,
+        content_md5: row.get(9)?,
+        revision_id: row.get::<_, Option<String>>(10)?.map(RevisionId),
+        size: row.get::<_, i64>(11)? as u64,
+        mtime_nanos: mtime_str.parse::<i128>().unwrap_or(0),
+    })
+}
+
 const SCHEMA_V1: &str = "
 CREATE TABLE profile_meta (
     id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -2002,5 +2326,156 @@ mod tests {
             total_holds,
             "duplicate safety_hold rowid returned under concurrent inserts"
         );
+    }
+
+    #[test]
+    fn batch_upserts_deletes_and_point_lookups_work_in_single_transactions() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = StateDb::open(&dir.path().join("batch.db")).unwrap();
+        let acct = AccountId("acct-batch".into());
+        let vol = VolumeId(vec![7]);
+        let now = Utc::now();
+
+        let remotes: Vec<RemoteItem> = (0..500u64)
+            .map(|i| RemoteItem {
+                id: FileId(format!("f-{i}")),
+                parent_id: Some(FileId(if i == 0 {
+                    "root".into()
+                } else {
+                    format!("f-{}", i - 1)
+                })),
+                name: format!("file-{i}.txt"),
+                mime_type: "text/plain".into(),
+                sha256: Some(format!("sha-{i}")),
+                md5: None,
+                size: Some(i * 10),
+                head_revision_id: Some(RevisionId(format!("r-{i}"))),
+                version: Some(1),
+                trashed: false,
+                created_time: Some(now),
+                modified_time: Some(now),
+                can_trash: true,
+                can_edit: true,
+                owned_by_me: true,
+                resource_key: None,
+                shortcut_target_id: None,
+            })
+            .collect();
+
+        assert_eq!(
+            db.upsert_remote_nodes_batch(&acct, &FeedId::MyDrive, &remotes, Some(42))
+                .unwrap(),
+            500
+        );
+        assert_eq!(
+            db.get_remote_parent_id(&acct, &FileId("f-250".into()))
+                .unwrap(),
+            Some(Some(FileId("f-249".into())))
+        );
+        assert_eq!(
+            db.get_remote_parent_id(&acct, &FileId("missing".into()))
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            db.get_remote_node(&acct, &FileId("f-10".into()))
+                .unwrap()
+                .unwrap()
+                .name,
+            "file-10.txt"
+        );
+
+        let locals: Vec<LocalNodeRow> = (0..200u64)
+            .map(|i| LocalNodeRow {
+                account_id: acct.clone(),
+                local_file_id: LocalFileId(i.to_be_bytes().to_vec()),
+                volume_id: vol.clone(),
+                parent_local_id: None,
+                rel_path: RelPath::new(vec![format!("file-{i}.txt")]),
+                disk_name: format!("file-{i}.txt"),
+                name_key: format!("file-{i}.txt"),
+                kind: EntryKind::File,
+                size: i * 10,
+                mtime_nanos: 1_000 + i as i128,
+                sha256: Some(format!("sha-{i}")),
+                md5: None,
+                item_tag: None,
+                last_scan_gen: 1,
+                disappeared_at: None,
+            })
+            .collect();
+        assert_eq!(db.upsert_local_nodes_batch(&locals).unwrap(), 200);
+        let fetched_local = db
+            .get_local_node_by_id(&acct, &LocalFileId(42u64.to_be_bytes().to_vec()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(fetched_local.disk_name, "file-42.txt");
+
+        // local_node_needs_upsert ignores last_scan_gen but detects content/metadata changes
+        let mut same_new_gen = fetched_local.clone();
+        same_new_gen.last_scan_gen = 99;
+        assert!(!local_node_needs_upsert(
+            Some(&fetched_local),
+            &same_new_gen
+        ));
+        let mut changed_size = fetched_local.clone();
+        changed_size.size += 1;
+        assert!(local_node_needs_upsert(Some(&fetched_local), &changed_size));
+        assert!(local_node_needs_upsert(None, &fetched_local));
+
+        // Commit adoptions (synced_node + activity_log) in ONE transaction
+        let adoptions: Vec<AdoptionBatchItem> = (0..100u64)
+            .map(|i| AdoptionBatchItem {
+                synced: SyncedNodeRow {
+                    account_id: acct.clone(),
+                    file_id: FileId(format!("f-{i}")),
+                    local_file_id: LocalFileId(i.to_be_bytes().to_vec()),
+                    agreed_parent_file_id: Some(FileId("root".into())),
+                    agreed_drive_name: format!("file-{i}.txt"),
+                    agreed_local_name: format!("file-{i}.txt"),
+                    name_key: format!("file-{i}.txt"),
+                    is_stub: false,
+                    was_disambiguated: i % 10 == 0,
+                    content_sha256: Some(format!("sha-{i}")),
+                    content_md5: None,
+                    revision_id: Some(RevisionId(format!("r-{i}"))),
+                    size: i * 10,
+                    mtime_nanos: 1_000 + i as i128,
+                },
+                action: "adopt_file",
+                rel_path: RelPath::new(vec![format!("file-{i}.txt")]),
+                bytes: Some(i * 10),
+            })
+            .collect();
+        assert_eq!(
+            db.commit_adoptions_batch(&acct, now, &adoptions).unwrap(),
+            100
+        );
+        assert_eq!(db.count_disambiguated_synced_nodes(&acct).unwrap(), 10);
+        assert_eq!(db.list_disambiguated_synced_nodes(&acct).unwrap().len(), 10);
+        assert_eq!(
+            db.get_synced_node(&acct, &FileId("f-55".into()))
+                .unwrap()
+                .unwrap()
+                .agreed_local_name,
+            "file-55.txt"
+        );
+        assert_eq!(
+            db.get_synced_node_by_local_id(&acct, &LocalFileId(55u64.to_be_bytes().to_vec()))
+                .unwrap()
+                .unwrap()
+                .file_id,
+            FileId("f-55".into())
+        );
+        assert_eq!(
+            db.query_activity(&acct, None, Some("adopt_file"), 200)
+                .unwrap()
+                .len(),
+            100
+        );
+
+        let to_delete: Vec<FileId> = (0..50).map(|i| FileId(format!("f-{i}"))).collect();
+        assert_eq!(db.delete_synced_nodes_batch(&acct, &to_delete).unwrap(), 50);
+        assert_eq!(db.list_synced_nodes(&acct).unwrap().len(), 50);
     }
 }

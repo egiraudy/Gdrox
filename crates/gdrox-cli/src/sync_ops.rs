@@ -180,10 +180,12 @@ pub async fn refresh_remote_index(
         if page.incomplete_search {
             bail!("Drive returned incompleteSearch=true; refusing partial listing");
         }
-        for item in &page.items {
-            db.upsert_remote_node(account_id, &FeedId::MyDrive, item, Some(listing_gen))?;
-            total_items += 1;
-        }
+        total_items += db.upsert_remote_nodes_batch(
+            account_id,
+            &FeedId::MyDrive,
+            &page.items,
+            Some(listing_gen),
+        )?;
         if let Some(next) = page.next_page_token {
             page_tok = Some(next);
         } else {
@@ -218,23 +220,21 @@ pub async fn poll_remote_changes(
             Err(e) => return Err(e.into()),
         };
 
-        for ch in page.changes {
-            if let Some(mut item) = ch.item {
-                if ch.removed {
-                    item.trashed = true;
-                }
-                db.upsert_remote_node(account_id, &FeedId::MyDrive, &item, None)?;
-                applied += 1;
-            }
-        }
+        let next_cursor = page
+            .next_page_token
+            .as_ref()
+            .or(page.new_start_page_token.as_ref());
+        applied += db.apply_change_page_tx(
+            account_id,
+            &FeedId::MyDrive,
+            &page.changes,
+            next_cursor,
+            None,
+        )?;
 
         if let Some(next) = page.next_page_token {
-            db.save_cursor(account_id, &FeedId::MyDrive, &next, None)?;
             token = next;
         } else {
-            if let Some(new_start) = page.new_start_page_token {
-                db.save_cursor(account_id, &FeedId::MyDrive, &new_start, None)?;
-            }
             break;
         }
     }
@@ -352,18 +352,20 @@ fn scan_local_with_cache(
             },
         );
     }
+    let mut prev_local_by_id: HashMap<LocalFileId, gdrox_core::db::LocalNodeRow> = HashMap::new();
     for l in db.list_local_nodes(account_id)? {
         if l.sha256.is_some() || l.md5.is_some() {
             cache.insert(
-                l.local_file_id,
+                l.local_file_id.clone(),
                 CachedFileHash {
                     size: l.size,
                     mtime_nanos: l.mtime_nanos,
-                    sha256: l.sha256,
-                    md5: l.md5,
+                    sha256: l.sha256.clone(),
+                    md5: l.md5.clone(),
                 },
             );
         }
+        prev_local_by_id.insert(l.local_file_id.clone(), l);
     }
 
     let scan_gen = Utc::now().timestamp();
@@ -378,11 +380,16 @@ fn scan_local_with_cache(
         bail!("local directory scan was incomplete due to permission/I/O errors; pausing safely");
     }
 
-    // Persist newly hashed entries so subsequent sync/report/queue calls reuse them immediately.
-    if hashed > 0 {
-        for row in &local_rows {
-            db.upsert_local_node(row)?;
-        }
+    // Persist only new/changed entries in ONE SQLite transaction so subsequent calls reuse them.
+    let to_upsert: Vec<gdrox_core::db::LocalNodeRow> = local_rows
+        .iter()
+        .filter(|r| {
+            gdrox_core::db::local_node_needs_upsert(prev_local_by_id.get(&r.local_file_id), r)
+        })
+        .cloned()
+        .collect();
+    if !to_upsert.is_empty() {
+        db.upsert_local_nodes_batch(&to_upsert)?;
     }
 
     debug!(

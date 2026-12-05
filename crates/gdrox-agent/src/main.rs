@@ -1395,7 +1395,12 @@ async fn dispatch_request(
                 .find(|l| l.local_file_id == synced.local_file_id)
                 .map(|l| l.rel_path.clone())
                 .or_else(|| {
-                    resolve_folder_rel_path(&remote_list, &synced_list, &state.root_folder_id(), &fid)
+                    resolve_folder_rel_path(
+                        &remote_list,
+                        &synced_list,
+                        &state.root_folder_id(),
+                        &fid,
+                    )
                 })
                 .with_context(|| format!("could not resolve local path for '{file_id}'"))?;
             let parent_rel = old_rel.parent().unwrap_or_else(RelPath::root);
@@ -2456,13 +2461,10 @@ fn scan_local_cached(
     let present_ids: std::collections::HashSet<LocalFileId> =
         rows.iter().map(|r| r.local_file_id.clone()).collect();
 
+    let mut to_upsert: Vec<gdrox_core::db::LocalNodeRow> = Vec::new();
     for r in &rows {
-        let was_disappeared = prev_local_by_id
-            .get(&r.local_file_id)
-            .and_then(|p| p.disappeared_at)
-            .is_some();
-        if hashed > 0 || was_disappeared {
-            db.upsert_local_node(r)?;
+        if gdrox_core::db::local_node_needs_upsert(prev_local_by_id.get(&r.local_file_id), r) {
+            to_upsert.push(r.clone());
         }
     }
 
@@ -2476,7 +2478,7 @@ fn scan_local_cached(
         let missing_row = if let Some(mut prev) = prev_local_by_id.remove(&s.local_file_id) {
             if prev.disappeared_at.is_none() {
                 prev.disappeared_at = Some(now);
-                db.upsert_local_node(&prev)?;
+                to_upsert.push(prev.clone());
             }
             prev
         } else {
@@ -2497,10 +2499,14 @@ fn scan_local_cached(
                 last_scan_gen: now.timestamp(),
                 disappeared_at: Some(now),
             };
-            db.upsert_local_node(&synthetic)?;
+            to_upsert.push(synthetic.clone());
             synthetic
         };
         rows.push(missing_row);
+    }
+
+    if !to_upsert.is_empty() {
+        db.upsert_local_nodes_batch(&to_upsert)?;
     }
 
     debug!(

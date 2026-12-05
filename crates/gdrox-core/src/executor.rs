@@ -28,7 +28,9 @@ use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::db::{DbError, HeldItemRow, OpJournalRow, SelectionMode, StateDb, SyncedNodeRow};
+use crate::db::{
+    AdoptionBatchItem, DbError, HeldItemRow, OpJournalRow, SelectionMode, StateDb, SyncedNodeRow,
+};
 use crate::naming::name_key;
 use crate::planner::{PlanContext, PlannedOp, SyncPlan, conflicted_copy_path};
 use crate::profile::ProfileSyncMode;
@@ -622,9 +624,33 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
         ..ExecutionSummary::default()
     };
     let mut created_dirs_by_path: HashMap<RelPath, FileId> = HashMap::new();
+    const ADOPT_BATCH_LIMIT: usize = 2_000;
+    let mut pending_adoptions: Vec<AdoptionBatchItem> = Vec::new();
+    let mut pending_adoption_folders: Vec<Option<FileId>> = Vec::new();
+
+    let flush_adoptions = |pending: &mut Vec<AdoptionBatchItem>,
+                           folders: &mut Vec<Option<FileId>>,
+                           summary: &mut ExecutionSummary|
+     -> Result<(), ExecError> {
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let committed = db.commit_adoptions_batch(account_id, ctx.now, pending)?;
+        summary.completed_ops += committed as u64;
+        for fid in folders.drain(..) {
+            controller.decrement_pending_folder(fid.as_ref());
+        }
+        pending.clear();
+        Ok(())
+    };
 
     for (op, op_folder_id) in decision.allowed_ops.iter().zip(allowed_op_folders.iter()) {
         if controller.should_stop() {
+            flush_adoptions(
+                &mut pending_adoptions,
+                &mut pending_adoption_folders,
+                &mut summary,
+            )?;
             summary.stopped_because_paused = true;
             queue.active_transfers = 0;
             controller.set_snapshot(queue);
@@ -643,33 +669,36 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                 name_key,
                 was_disambiguated,
             } => {
-                db.upsert_synced_node(&SyncedNodeRow {
-                    account_id: account_id.clone(),
-                    file_id: file_id.clone(),
-                    local_file_id: local_file_id.clone(),
-                    agreed_parent_file_id: parent_file_id.clone(),
-                    agreed_drive_name: drive_name.clone(),
-                    agreed_local_name: local_name.clone(),
-                    name_key: name_key.clone(),
-                    is_stub: false,
-                    was_disambiguated: *was_disambiguated,
-                    content_sha256: None,
-                    content_md5: None,
-                    revision_id: None,
-                    size: 0,
-                    mtime_nanos: 0,
-                })?;
-                db.record_activity(
-                    account_id,
-                    ctx.now,
-                    "adopt_dir",
-                    Some(file_id),
-                    Some(rel_path),
-                    None,
-                    "ok",
-                    None,
-                )?;
-                summary.completed_ops += 1;
+                pending_adoptions.push(AdoptionBatchItem {
+                    synced: SyncedNodeRow {
+                        account_id: account_id.clone(),
+                        file_id: file_id.clone(),
+                        local_file_id: local_file_id.clone(),
+                        agreed_parent_file_id: parent_file_id.clone(),
+                        agreed_drive_name: drive_name.clone(),
+                        agreed_local_name: local_name.clone(),
+                        name_key: name_key.clone(),
+                        is_stub: false,
+                        was_disambiguated: *was_disambiguated,
+                        content_sha256: None,
+                        content_md5: None,
+                        revision_id: None,
+                        size: 0,
+                        mtime_nanos: 0,
+                    },
+                    action: "adopt_dir",
+                    rel_path: rel_path.clone(),
+                    bytes: None,
+                });
+                pending_adoption_folders.push(op_folder_id.clone());
+                if pending_adoptions.len() >= ADOPT_BATCH_LIMIT {
+                    flush_adoptions(
+                        &mut pending_adoptions,
+                        &mut pending_adoption_folders,
+                        &mut summary,
+                    )?;
+                }
+                continue;
             }
             PlannedOp::AdoptFile {
                 file_id,
@@ -686,34 +715,48 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                 size,
                 mtime_nanos,
             } => {
-                db.upsert_synced_node(&SyncedNodeRow {
-                    account_id: account_id.clone(),
-                    file_id: file_id.clone(),
-                    local_file_id: local_file_id.clone(),
-                    agreed_parent_file_id: parent_file_id.clone(),
-                    agreed_drive_name: drive_name.clone(),
-                    agreed_local_name: local_name.clone(),
-                    name_key: name_key.clone(),
-                    is_stub: false,
-                    was_disambiguated: *was_disambiguated,
-                    content_sha256: sha256.clone(),
-                    content_md5: md5.clone(),
-                    revision_id: revision_id.clone(),
-                    size: *size,
-                    mtime_nanos: *mtime_nanos,
-                })?;
-                db.record_activity(
-                    account_id,
-                    ctx.now,
-                    "adopt_file",
-                    Some(file_id),
-                    Some(rel_path),
-                    Some(*size),
-                    "ok",
-                    None,
-                )?;
-                summary.completed_ops += 1;
+                pending_adoptions.push(AdoptionBatchItem {
+                    synced: SyncedNodeRow {
+                        account_id: account_id.clone(),
+                        file_id: file_id.clone(),
+                        local_file_id: local_file_id.clone(),
+                        agreed_parent_file_id: parent_file_id.clone(),
+                        agreed_drive_name: drive_name.clone(),
+                        agreed_local_name: local_name.clone(),
+                        name_key: name_key.clone(),
+                        is_stub: false,
+                        was_disambiguated: *was_disambiguated,
+                        content_sha256: sha256.clone(),
+                        content_md5: md5.clone(),
+                        revision_id: revision_id.clone(),
+                        size: *size,
+                        mtime_nanos: *mtime_nanos,
+                    },
+                    action: "adopt_file",
+                    rel_path: rel_path.clone(),
+                    bytes: Some(*size),
+                });
+                pending_adoption_folders.push(op_folder_id.clone());
+                if pending_adoptions.len() >= ADOPT_BATCH_LIMIT {
+                    flush_adoptions(
+                        &mut pending_adoptions,
+                        &mut pending_adoption_folders,
+                        &mut summary,
+                    )?;
+                }
+                continue;
             }
+            _ => {
+                flush_adoptions(
+                    &mut pending_adoptions,
+                    &mut pending_adoption_folders,
+                    &mut summary,
+                )?;
+            }
+        }
+
+        match op {
+            PlannedOp::AdoptDir { .. } | PlannedOp::AdoptFile { .. } => unreachable!(),
             PlannedOp::CreateLocalDir {
                 file_id,
                 parent_file_id,
@@ -1719,6 +1762,11 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
         controller.decrement_pending_folder(op_folder_id.as_ref());
     }
 
+    flush_adoptions(
+        &mut pending_adoptions,
+        &mut pending_adoption_folders,
+        &mut summary,
+    )?;
     Ok(summary)
 }
 
@@ -1749,29 +1797,24 @@ fn ensure_included_if_parent_excluded(
     new_item_id: &FileId,
 ) -> Result<(), DbError> {
     let rules = db.list_selection_rules(account_id)?;
-    if rules.contains_key(new_item_id) {
+    if rules.is_empty() || rules.contains_key(new_item_id) {
         return Ok(());
     }
-    let remote = db.list_remote_nodes(account_id)?;
-    let parent_by_id: HashMap<&FileId, &FileId> = remote
-        .iter()
-        .filter_map(|r| r.parent_id.as_ref().map(|p| (&r.id, p)))
-        .collect();
 
-    let mut cur = parent_id;
+    let mut cur = parent_id.clone();
     let mut effective_parent_mode: Option<SelectionMode> = None;
-    let mut visited: HashSet<&FileId> = HashSet::new();
+    let mut visited: HashSet<FileId> = HashSet::new();
     for _ in 0..=256 {
-        if let Some(&mode) = rules.get(cur) {
+        if let Some(&mode) = rules.get(&cur) {
             effective_parent_mode = Some(mode);
             break;
         }
-        if cur == root_folder_id || !visited.insert(cur) {
+        if cur == *root_folder_id || !visited.insert(cur.clone()) {
             break;
         }
-        match parent_by_id.get(cur) {
-            Some(next_parent) => cur = next_parent,
-            None => break,
+        match db.get_remote_parent_id(account_id, &cur)? {
+            Some(Some(next_parent)) => cur = next_parent,
+            _ => break,
         }
     }
     let mode = effective_parent_mode.unwrap_or_else(|| {
@@ -3632,10 +3675,8 @@ pub async fn rebuild_remote_index_no_deletes<R: RemoteProvider>(
         if page.incomplete_search {
             incomplete = true;
         }
-        for item in &page.items {
-            db.upsert_remote_node(account_id, feed, item, Some(listing_gen))?;
-            total += 1;
-        }
+        total +=
+            db.upsert_remote_nodes_batch(account_id, feed, &page.items, Some(listing_gen))? as u64;
         if let Some(next) = page.next_page_token {
             page_tok = Some(next);
         } else {
