@@ -41,6 +41,7 @@ struct Inner {
     token_seq: u64,
     rev_seq: u64,
     next_error: Option<RemoteErrorKind>,
+    next_upload_error: Option<RemoteErrorKind>,
     incomplete_listing: bool,
     /// Optional partial download limit (bytes per download call before returning a transient error).
     max_chunk_before_disconnect: Option<usize>,
@@ -63,6 +64,7 @@ impl Default for Inner {
             token_seq: 0,
             rev_seq: 100,
             next_error: None,
+            next_upload_error: None,
             incomplete_listing: false,
             max_chunk_before_disconnect: None,
             download_calls: 0,
@@ -79,6 +81,7 @@ pub enum RemoteErrorKind {
     AuthRevoked,
     RateLimited(Option<u64>),
     InvalidChangeToken,
+    Transport(String),
 }
 
 pub struct SimRemote {
@@ -94,6 +97,10 @@ impl SimRemote {
 
     pub fn inject_next_error(&self, err: RemoteErrorKind) {
         self.inner.lock().unwrap().next_error = Some(err);
+    }
+
+    pub fn inject_next_upload_error(&self, err: RemoteErrorKind) {
+        self.inner.lock().unwrap().next_upload_error = Some(err);
     }
 
     pub fn set_incomplete_listing(&self, incomplete: bool) {
@@ -377,6 +384,7 @@ impl SimRemote {
                     message: "injected rate limit".into(),
                 },
                 RemoteErrorKind::InvalidChangeToken => RemoteError::InvalidChangeToken,
+                RemoteErrorKind::Transport(msg) => RemoteError::Transport(msg),
             });
         }
         Ok(())
@@ -593,9 +601,26 @@ impl RemoteProvider for SimRemote {
         &self,
         req: &UploadRequest,
         fs: &dyn LocalFs,
-        _resume: Option<&gdrox_core::UploadSession>,
-        _journal: &dyn SessionJournal,
+        resume: Option<&gdrox_core::UploadSession>,
+        journal: &dyn SessionJournal,
     ) -> Result<RemoteItem, RemoteError> {
+        if resume.is_none() {
+            let _ = journal.save_session(&gdrox_core::UploadSession {
+                session_uri: "https://sim.upload.example/resumable?upload_id=sim-session".into(),
+                uploaded_bytes: 0,
+            });
+        }
+        if let Some(kind) = self.inner.lock().unwrap().next_upload_error.take() {
+            return Err(match kind {
+                RemoteErrorKind::AuthRevoked => RemoteError::AuthRevoked,
+                RemoteErrorKind::RateLimited(retry_after_secs) => RemoteError::RateLimited {
+                    retry_after_secs,
+                    message: "injected upload rate limit".into(),
+                },
+                RemoteErrorKind::InvalidChangeToken => RemoteError::InvalidChangeToken,
+                RemoteErrorKind::Transport(msg) => RemoteError::Transport(msg),
+            });
+        }
         // Read snapshot bytes via LocalFs (mirrors chunked streaming on real DriveProvider).
         let mut bytes = Vec::with_capacity(req.size as usize);
         let mut offset = 0u64;

@@ -437,9 +437,10 @@ impl RemoteProvider for DriveProvider {
             )
             .await?;
 
-        // If the server ignored Range and returned 200 OK on a non-zero offset, write from byte 0
-        // so staged data is never misaligned/corrupted.
+        // If the server ignored Range and returned 200 OK on a non-zero offset, truncate/recreate
+        // the staging file and write from byte 0 so stale trailing bytes never corrupt the download.
         let mut cursor = if offset > 0 && resp.status() != reqwest::StatusCode::PARTIAL_CONTENT {
+            reset_staging_for_full_restart(fs, to)?;
             0
         } else {
             offset
@@ -508,12 +509,16 @@ impl RemoteProvider for DriveProvider {
             ),
         };
 
-        // 1. Try resuming an existing persisted session URI if supplied; fall back to new session if expired.
+        // 1. Try resuming an existing persisted session URI if supplied; fall back to new session
+        //    only when the session actually expired (404/410), never on offline/transient errors.
         let mut session_uri_and_offset: Option<(String, u64)> = None;
         if let Some(prev) = resume {
             match self
-                .client
-                .query_resumable_upload_offset(&prev.session_uri, req.size)
+                .governor
+                .run_with_retry(self.governor.config.cost_write, lane, 3, || {
+                    self.client
+                        .query_resumable_upload_offset(&prev.session_uri, req.size)
+                })
                 .await
             {
                 Ok(ResumableChunkOutcome::Complete(raw)) => {
@@ -522,8 +527,17 @@ impl RemoteProvider for DriveProvider {
                 Ok(ResumableChunkOutcome::Incomplete { next_offset }) => {
                     session_uri_and_offset = Some((prev.session_uri.clone(), next_offset));
                 }
+                Err(
+                    e @ (RemoteError::Interrupted
+                    | RemoteError::Transport(_)
+                    | RemoteError::Transient { .. }
+                    | RemoteError::RateLimited { .. }
+                    | RemoteError::AuthRevoked),
+                ) => {
+                    return Err(e);
+                }
                 Err(_) => {
-                    // Expired or invalid session -> initiate a fresh session below.
+                    // Expired or invalid session (e.g. 404/410) -> initiate a fresh session below.
                 }
             }
         }
@@ -588,9 +602,29 @@ impl RemoteProvider for DriveProvider {
                     .upload_resumable_chunk(&session_uri, offset, req.size, chunk.clone())
                     .await
                 {
-                    Ok(out) => {
+                    Ok(ResumableChunkOutcome::Complete(raw)) => {
                         self.governor.on_success();
-                        break out;
+                        break ResumableChunkOutcome::Complete(raw);
+                    }
+                    Ok(ResumableChunkOutcome::Incomplete { next_offset }) => {
+                        if let Some(advanced) = advance_resumable_offset(offset, next_offset) {
+                            self.governor.on_success();
+                            break ResumableChunkOutcome::Incomplete {
+                                next_offset: advanced,
+                            };
+                        }
+                        // Drive returned 308 without a Range header (or no forward progress):
+                        // NEVER skip uncommitted bytes — retry the chunk after backoff.
+                        if attempt >= 4 {
+                            return Err(RemoteError::Transient {
+                                status: 308,
+                                message: format!(
+                                    "resumable upload made no forward progress at offset {offset} (server reported {next_offset})"
+                                ),
+                            });
+                        }
+                        tokio::time::sleep(QuotaGovernor::retry_backoff(attempt, None)).await;
+                        attempt += 1;
                     }
                     Err(RemoteError::RateLimited {
                         retry_after_secs,
@@ -648,6 +682,30 @@ impl RemoteProvider for DriveProvider {
                             }
                         }
                     }
+                    Err(RemoteError::Transport(message)) => {
+                        if attempt >= 4 {
+                            return Err(RemoteError::Transport(message));
+                        }
+                        tokio::time::sleep(QuotaGovernor::retry_backoff(attempt, None)).await;
+                        attempt += 1;
+                        if let Ok(q) = self
+                            .client
+                            .query_resumable_upload_offset(&session_uri, req.size)
+                            .await
+                        {
+                            match q {
+                                ResumableChunkOutcome::Complete(raw) => {
+                                    break ResumableChunkOutcome::Complete(raw);
+                                }
+                                ResumableChunkOutcome::Incomplete { next_offset }
+                                    if next_offset > offset =>
+                                {
+                                    break ResumableChunkOutcome::Incomplete { next_offset };
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
                     Err(e) => return Err(e),
                 }
             };
@@ -655,11 +713,7 @@ impl RemoteProvider for DriveProvider {
             match outcome {
                 ResumableChunkOutcome::Complete(raw) => return Ok(raw_file_to_remote_item(*raw)),
                 ResumableChunkOutcome::Incomplete { next_offset } => {
-                    offset = if next_offset > offset {
-                        next_offset
-                    } else {
-                        offset + chunk_len
-                    };
+                    offset = next_offset;
                 }
             }
         }
@@ -806,5 +860,39 @@ impl RemoteProvider for DriveProvider {
             )
             .await?;
         Ok(())
+    }
+}
+
+/// Only advances the resumable upload offset when the server explicitly confirmed bytes beyond
+/// `current_offset`. A `308 Resume Incomplete` with no `Range` header (`next_offset == 0`) or
+/// `next_offset <= current_offset` must NEVER skip uncommitted bytes.
+fn advance_resumable_offset(current_offset: u64, next_offset: u64) -> Option<u64> {
+    if next_offset > current_offset {
+        Some(next_offset)
+    } else {
+        None
+    }
+}
+
+/// Discards and recreates the staging file when a resumed download receives `200 OK` instead of
+/// `206 Partial Content`, preventing stale trailing bytes from remaining in staging.
+fn reset_staging_for_full_restart(fs: &dyn LocalFs, to: &Staged) -> Result<(), RemoteError> {
+    fs.discard_staged(to)
+        .map_err(|e| RemoteError::Transport(e.to_string()))?;
+    fs.open_staging(to.op)
+        .map_err(|e| RemoteError::Transport(e.to_string()))?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resumable_308_without_range_never_advances_offset_past_uncommitted_bytes() {
+        assert_eq!(advance_resumable_offset(0, 0), None);
+        assert_eq!(advance_resumable_offset(262_144, 0), None);
+        assert_eq!(advance_resumable_offset(262_144, 262_144), None);
+        assert_eq!(advance_resumable_offset(262_144, 524_288), Some(524_288));
     }
 }

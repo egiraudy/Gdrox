@@ -490,3 +490,267 @@ fn scenario_corrupt_db_rebuilds_in_union_mode_with_zero_deletes() {
     assert!(rebuilt, "corrupt DB must trigger union rebuild");
     db.quick_check().unwrap();
 }
+
+#[tokio::test]
+async fn scenario_crash_recovery_preserves_displaced_local_edit_and_hashes_md5_only_files() {
+    let acct = AccountId("acct-rec".into());
+    let db = StateDb::open_in_memory().unwrap();
+    let fs = SimFs::new(VolumeRules::macos_apfs_default());
+    let remote = SimRemote::new();
+    let ctrl = SyncController::new();
+    let ctx = make_ctx(ProfileSyncMode::ReadWrite);
+
+    // Part A: Crash after "verified" while an app saved local edits onto the file before recovery.
+    remote.put_file("f-disp", "root", "notes.txt", "r1", b"v1-base".to_vec(), base_time());
+    sync_remote_into_db(&db, &acct, &remote);
+    let p0 = plan(&ctx, &build_state(&db, &acct, &fs));
+    execute_plan(&ctx, &acct, &p0, &db, &fs, &remote, &ctrl, None)
+        .await
+        .unwrap();
+
+    // Remote updates to r2; download crashes right after state == "verified".
+    remote.put_file("f-disp", "root", "notes.txt", "r2", b"v2-remote".to_vec(), base_time());
+    sync_remote_into_db(&db, &acct, &remote);
+    let p1 = plan(&ctx, &build_state(&db, &acct, &fs));
+    let crash_res = execute_plan(
+        &ctx,
+        &acct,
+        &p1,
+        &db,
+        &fs,
+        &remote,
+        &ctrl,
+        Some(gdrox_core::CrashPoint::AfterVerifiedDurable),
+    )
+    .await;
+    assert!(crash_res.is_err(), "expected injected crash after verified");
+
+    // Before recovery runs, user saves a local edit into notes.txt!
+    let notes_path = RelPath::new(vec!["notes.txt".into()]);
+    fs.edit_file_in_place(&notes_path, b"USER-LOCAL-EDIT-BEFORE-RECOVERY".to_vec());
+
+    // Launch recovery replaces notes.txt with v2-remote AND must preserve USER-LOCAL-EDIT as a conflict!
+    gdrox_core::recover_on_launch(&ctx, &acct, &db, &fs, &remote)
+        .await
+        .unwrap();
+
+    assert_eq!(fs.read_file(&notes_path), Some(b"v2-remote".to_vec()));
+    let conflict_preserved = fs
+        .all_paths()
+        .iter()
+        .any(|p| fs.read_file(p) == Some(b"USER-LOCAL-EDIT-BEFORE-RECOVERY".to_vec()));
+    assert!(
+        conflict_preserved,
+        "crash recovery in 'verified' state must preserve displaced local edits as conflicted copy; paths={:?}",
+        fs.all_paths()
+    );
+    assert!(
+        !db.list_conflicts(&acct, Some("open")).unwrap().is_empty(),
+        "expected conflict row recorded for displaced local edit during recovery"
+    );
+
+    // Part B: MD5-only remote file crashes in "swapped" state -> recovery must compute real
+    // content_sha256 (never empty string Some("")) so next plan produces 0 ops.
+    remote.put_md5_only_file(
+        "f-md5",
+        "root",
+        "legacy.bin",
+        "rm1",
+        b"legacy-v1".to_vec(),
+        base_time(),
+    );
+    sync_remote_into_db(&db, &acct, &remote);
+    let p_md5_0 = plan(&ctx, &build_state(&db, &acct, &fs));
+    execute_plan(&ctx, &acct, &p_md5_0, &db, &fs, &remote, &ctrl, None)
+        .await
+        .unwrap();
+
+    remote.put_md5_only_file(
+        "f-md5",
+        "root",
+        "legacy.bin",
+        "rm2",
+        b"legacy-v2-md5-only".to_vec(),
+        base_time(),
+    );
+    sync_remote_into_db(&db, &acct, &remote);
+    let p_md5_1 = plan(&ctx, &build_state(&db, &acct, &fs));
+    let crash_swap = execute_plan(
+        &ctx,
+        &acct,
+        &p_md5_1,
+        &db,
+        &fs,
+        &remote,
+        &ctrl,
+        Some(gdrox_core::CrashPoint::AfterSwapBeforeDbCommit),
+    )
+    .await;
+    assert!(crash_swap.is_err(), "expected injected crash after swap");
+
+    gdrox_core::recover_on_launch(&ctx, &acct, &db, &fs, &remote)
+        .await
+        .unwrap();
+
+    let md5_synced = db
+        .list_synced_nodes(&acct)
+        .unwrap()
+        .into_iter()
+        .find(|s| s.file_id == FileId("f-md5".into()))
+        .expect("f-md5 synced_node");
+    let (_, expected_sha, _) = gdrox_core::hash_bytes(b"legacy-v2-md5-only");
+    assert_eq!(
+        md5_synced.content_sha256.as_deref(),
+        Some(expected_sha.as_str()),
+        "swapped recovery must hash the installed MD5-only file instead of storing empty SHA-256"
+    );
+}
+
+#[tokio::test]
+async fn scenario_upload_transport_error_and_offline_recovery_keep_resumable_session() {
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+    use std::sync::Mutex;
+
+    struct MemHost(Mutex<HashMap<(String, String), String>>);
+    impl gdrox_core::Host for MemHost {
+        fn get_secret(
+            &self,
+            profile: &gdrox_core::ProfileId,
+            key: &str,
+        ) -> Result<Option<String>, gdrox_core::HostError> {
+            Ok(self
+                .0
+                .lock()
+                .unwrap()
+                .get(&(profile.as_str().to_string(), key.to_string()))
+                .cloned())
+        }
+        fn set_secret(
+            &self,
+            profile: &gdrox_core::ProfileId,
+            key: &str,
+            value: &str,
+        ) -> Result<(), gdrox_core::HostError> {
+            self.0.lock().unwrap().insert(
+                (profile.as_str().to_string(), key.to_string()),
+                value.into(),
+            );
+            Ok(())
+        }
+        fn delete_secret(
+            &self,
+            profile: &gdrox_core::ProfileId,
+            key: &str,
+        ) -> Result<(), gdrox_core::HostError> {
+            self.0
+                .lock()
+                .unwrap()
+                .remove(&(profile.as_str().to_string(), key.to_string()));
+            Ok(())
+        }
+        fn data_dir(&self) -> Result<PathBuf, gdrox_core::HostError> {
+            Ok(PathBuf::from("/tmp"))
+        }
+        fn socket_path(&self, _: &gdrox_core::ProfileId) -> Result<PathBuf, gdrox_core::HostError> {
+            Ok(PathBuf::from("/tmp/gdrox.sock"))
+        }
+        fn open_google_url(&self, _: &str) -> Result<(), gdrox_core::HostError> {
+            Ok(())
+        }
+        fn conditions(&self) -> gdrox_core::HostConditions {
+            gdrox_core::HostConditions {
+                network_online: true,
+                network_metered: false,
+                on_battery: false,
+            }
+        }
+    }
+
+    let acct = AccountId("acct-up".into());
+    let pid = gdrox_core::ProfileId::new("prof-up").unwrap();
+    let host = MemHost(Mutex::new(HashMap::new()));
+    let db = StateDb::open_in_memory().unwrap();
+    let fs = SimFs::new(VolumeRules::macos_apfs_default());
+    let remote = SimRemote::new();
+    let ctrl = SyncController::new();
+    let ctx = make_ctx(ProfileSyncMode::ReadWrite);
+
+    fs.seed_file(RelPath::new(vec!["big.bin".into()]), b"big-upload-bytes".to_vec());
+    let p0 = plan(&ctx, &build_state(&db, &acct, &fs));
+
+    // Inject a Transport drop during upload: Keychain session URI, snapshot, and journal op MUST survive!
+    remote.inject_next_upload_error(gdrox_sim::RemoteErrorKind::Transport(
+        "Wi-Fi dropped mid-upload".into(),
+    ));
+    let opts = ExecOptions {
+        host: Some((&host, &pid)),
+        ..ExecOptions::default()
+    };
+    let err = execute_plan_with_options(&ctx, &acct, &p0, &db, &fs, &remote, &ctrl, &opts).await;
+    assert!(err.is_err(), "expected transport error");
+
+    let pending_after_drop = db.list_pending_journal_ops(&acct).unwrap();
+    assert_eq!(
+        pending_after_drop.len(),
+        1,
+        "journal op must stay pending after Transport drop so resumable upload can resume"
+    );
+
+    let secret_key = pending_after_drop[0]
+        .upload_session_key
+        .clone()
+        .expect("upload_session_key must remain recorded on journal op");
+    assert!(
+        gdrox_core::Host::get_secret(&host, &pid, &secret_key)
+            .unwrap()
+            .is_some(),
+        "Keychain resumable upload session URI must NOT be deleted on Transport drop"
+    );
+
+    // Launch recovery while STILL offline (Transport error) MUST keep session URI & journal op intact!
+    remote.inject_next_error(gdrox_sim::RemoteErrorKind::Transport(
+        "still offline on launch".into(),
+    ));
+    let _ = gdrox_core::recover_on_launch_with_host(
+        &ctx,
+        &acct,
+        &db,
+        &fs,
+        &remote,
+        Some((&host, &pid)),
+    )
+    .await;
+
+    assert!(
+        gdrox_core::Host::get_secret(&host, &pid, &secret_key)
+            .unwrap()
+            .is_some(),
+        "offline launch recovery must NOT delete persisted resumable upload session URI"
+    );
+    assert_eq!(
+        db.list_pending_journal_ops(&acct).unwrap().len(),
+        1,
+        "offline launch recovery must keep pending upload journal row for when network returns"
+    );
+
+    // Once back online, recovery resumes and commits the upload cleanly!
+    gdrox_core::recover_on_launch_with_host(
+        &ctx,
+        &acct,
+        &db,
+        &fs,
+        &remote,
+        Some((&host, &pid)),
+    )
+    .await
+    .unwrap();
+    assert!(db.list_pending_journal_ops(&acct).unwrap().is_empty());
+    assert!(
+        gdrox_core::Host::get_secret(&host, &pid, &secret_key)
+            .unwrap()
+            .is_none(),
+        "completed upload recovery must clean up secret"
+    );
+    assert!(remote.all_items().iter().any(|i| i.name == "big.bin"));
+}
