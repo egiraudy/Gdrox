@@ -165,7 +165,7 @@ public struct GdroxIPCClient: Sendable {
         }
 
         var responseBytes = Data()
-        var chunk = [UInt8](repeating: 0, count: 4096)
+        var chunk = [UInt8](repeating: 0, count: 65536)
         while true {
             let n = Darwin.read(fd, &chunk, chunk.count)
             if n < 0 {
@@ -174,8 +174,9 @@ public struct GdroxIPCClient: Sendable {
             if n == 0 {
                 break
             }
-            responseBytes.append(contentsOf: chunk[0..<n])
-            if responseBytes.contains(0x0A) {
+            let slice = chunk[0..<n]
+            responseBytes.append(contentsOf: slice)
+            if slice.contains(0x0A) {
                 break
             }
         }

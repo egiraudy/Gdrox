@@ -254,7 +254,13 @@ struct MenuBarPopoverView: View {
                     }
                     .labelsHidden()
                     .frame(width: 130)
-                    .onChange(of: vm.selectedProfileID) { _, _ in vm.refreshAll() }
+                    .onChange(of: vm.selectedProfileID) { _, _ in
+                        if vm.isDashboardVisible {
+                            vm.refreshAll()
+                        } else {
+                            vm.refreshStatusOnly()
+                        }
+                    }
                 }
             }
 
@@ -391,7 +397,13 @@ struct DashboardView: View {
                         }
                     }
                     .frame(width: 260)
-                    .onChange(of: vm.selectedProfileID) { _, _ in vm.refreshAll() }
+                    .onChange(of: vm.selectedProfileID) { _, _ in
+                        if vm.isDashboardVisible {
+                            vm.refreshAll()
+                        } else {
+                            vm.refreshStatusOnly()
+                        }
+                    }
                 }
                 Button {
                     showOnboarding = true

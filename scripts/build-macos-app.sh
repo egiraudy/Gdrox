@@ -75,9 +75,8 @@ main() {
     echo "warning: GDROX_VERSION (${VERSION}) differs from Cargo.toml workspace version (${CARGO_VERSION}); update Cargo.toml before tagging a release." >&2
   fi
 
-  local WORK_TMP
   WORK_TMP="$(mktemp -d)"
-  trap 'rm -rf "${WORK_TMP}"' RETURN
+  trap 'rm -rf "${WORK_TMP:-}"' EXIT
 
   echo "==> Building Rust binaries (${BUILD_PROFILE})..."
   local CARGO_FLAGS=()

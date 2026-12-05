@@ -661,71 +661,34 @@ impl StateDb {
         let fk = feed_key(feed_id);
         let mut applied = 0usize;
 
-        for ch in changes {
-            if let Some(item) = &ch.item {
-                let trashed = if ch.removed || item.trashed { 1 } else { 0 };
-                tx.execute(
-                    "INSERT INTO remote_node (
-                        account_id, file_id, parent_id, drive_name, mime_type,
-                        sha256, md5, size, head_revision_id, version, trashed,
-                        created_time, modified_time, can_trash, can_edit, owned_by_me,
-                        resource_key, shortcut_target_id, feed_id, last_full_listing_gen
-                     ) VALUES (
-                        ?1, ?2, ?3, ?4, ?5,
-                        ?6, ?7, ?8, ?9, ?10, ?11,
-                        ?12, ?13, ?14, ?15, ?16,
-                        ?17, ?18, ?19, NULL
-                     )
-                     ON CONFLICT(account_id, file_id) DO UPDATE SET
-                        parent_id = excluded.parent_id,
-                        drive_name = excluded.drive_name,
-                        mime_type = excluded.mime_type,
-                        sha256 = excluded.sha256,
-                        md5 = excluded.md5,
-                        size = excluded.size,
-                        head_revision_id = excluded.head_revision_id,
-                        version = excluded.version,
-                        trashed = excluded.trashed,
-                        created_time = excluded.created_time,
-                        modified_time = excluded.modified_time,
-                        can_trash = excluded.can_trash,
-                        can_edit = excluded.can_edit,
-                        owned_by_me = excluded.owned_by_me,
-                        resource_key = excluded.resource_key,
-                        shortcut_target_id = excluded.shortcut_target_id,
-                        feed_id = excluded.feed_id",
-                    params![
-                        account_id.0,
-                        item.id.0,
-                        item.parent_id.as_ref().map(|p| &p.0),
-                        item.name,
-                        item.mime_type,
-                        item.sha256,
-                        item.md5,
-                        item.size.map(|v| v as i64),
-                        item.head_revision_id.as_ref().map(|r| &r.0),
-                        item.version,
-                        trashed,
-                        item.created_time.map(|t| t.to_rfc3339()),
-                        item.modified_time.map(|t| t.to_rfc3339()),
-                        if item.can_trash { 1 } else { 0 },
-                        if item.can_edit { 1 } else { 0 },
-                        if item.owned_by_me { 1 } else { 0 },
-                        item.resource_key,
-                        item.shortcut_target_id.as_ref().map(|s| &s.0),
-                        fk,
-                    ],
-                )?;
-                applied += 1;
-            } else if ch.removed {
-                // Drive `changes.list` returns `removed: true` with `file: null` when access
-                // to a shared item is revoked or a file is permanently purged.
-                let updated = tx.execute(
-                    "UPDATE remote_node SET trashed = 1 WHERE account_id = ?1 AND file_id = ?2",
-                    params![account_id.0, ch.file_id.0],
-                )?;
-                if updated > 0 {
+        {
+            let mut upsert_stmt = tx.prepare_cached(UPSERT_REMOTE_NODE_SQL)?;
+            let mut trash_stmt = tx.prepare_cached(
+                "UPDATE remote_node SET trashed = 1 WHERE account_id = ?1 AND file_id = ?2",
+            )?;
+            for ch in changes {
+                if let Some(item) = &ch.item {
+                    if ch.removed && !item.trashed {
+                        let mut trashed_item = item.clone();
+                        trashed_item.trashed = true;
+                        exec_upsert_remote_node(
+                            &mut upsert_stmt,
+                            account_id,
+                            &fk,
+                            &trashed_item,
+                            None,
+                        )?;
+                    } else {
+                        exec_upsert_remote_node(&mut upsert_stmt, account_id, &fk, item, None)?;
+                    }
                     applied += 1;
+                } else if ch.removed {
+                    // Drive `changes.list` returns `removed: true` with `file: null` when access
+                    // to a shared item is revoked or a file is permanently purged.
+                    let updated = trash_stmt.execute(params![account_id.0, ch.file_id.0])?;
+                    if updated > 0 {
+                        applied += 1;
+                    }
                 }
             }
         }

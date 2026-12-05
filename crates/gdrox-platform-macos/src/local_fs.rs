@@ -361,15 +361,17 @@ impl LocalFs for MacOsLocalFs {
             .truncate(false)
             .open(&path)
             .map_err(map_io_err)?;
-        if let Ok(mut map) = self.staged_files.lock() {
-            map.insert(op, Arc::new(file));
+        let mut map = self.staged_files.lock().unwrap_or_else(|e| e.into_inner());
+        if map.len() >= 64 {
+            map.clear();
         }
+        map.insert(op, Arc::new(file));
         Ok(Staged { op, path })
     }
 
     fn write_staged(&self, staged: &Staged, offset: u64, data: &[u8]) -> Result<(), FsError> {
         let file = {
-            let mut map = self.staged_files.lock().unwrap();
+            let mut map = self.staged_files.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(existing) = map.get(&staged.op) {
                 existing.clone()
             } else {
@@ -379,6 +381,9 @@ impl LocalFs for MacOsLocalFs {
                         .open(&staged.path)
                         .map_err(map_io_err)?,
                 );
+                if map.len() >= 64 {
+                    map.clear();
+                }
                 map.insert(staged.op, opened.clone());
                 opened
             }
