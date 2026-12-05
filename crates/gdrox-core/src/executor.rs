@@ -4352,7 +4352,7 @@ pub async fn poll_feed_changes<R: RemoteProvider>(
                     remote,
                 )
                 .await?;
-                return Ok((count as usize).max(1));
+                return Ok(count as usize);
             }
             Err(RemoteError::Interrupted) => return Ok(applied),
             Err(e) => return Err(e.into()),

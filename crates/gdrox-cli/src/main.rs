@@ -1431,6 +1431,7 @@ async fn main() -> Result<()> {
                         print_agent_response(resp)?;
                     }
                 } else {
+                    let _lock = acquire_cli_lock(&profiles, &profile_id)?;
                     let cfg = profiles
                         .load(&profile_id)?
                         .with_context(|| format!("profile '{profile_id}' not found"))?;
@@ -1439,7 +1440,10 @@ async fn main() -> Result<()> {
                         .as_ref()
                         .context("profile missing account_id")?;
                     let provider = sync_ops::build_drive_provider(&http, &host, &profile_id, None)?;
-                    let root_id = provider.resolve_my_drive_root_id().await?;
+                    let root_id = match cfg.root_folder_id.clone() {
+                        Some(id) => id,
+                        None => provider.resolve_my_drive_root_id().await?,
+                    };
                     let db = sync_ops::open_profile_db(&profiles, &profile_id)?;
                     let drives = gdrox_core::sync_shared_drives_discovery(
                         acct,

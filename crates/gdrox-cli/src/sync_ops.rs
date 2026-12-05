@@ -221,10 +221,23 @@ pub async fn poll_remote_changes(
             continue;
         }
         let feed = FeedId::SharedDrive(sd.drive_id.0.clone());
-        let sd_applied =
-            poll_feed_changes(account_id, &feed, None, None, Utc::now(), db, provider).await?;
-        let _ = db.touch_shared_drive_poll(account_id, &sd.drive_id, Utc::now(), sd_applied > 0);
-        applied += sd_applied;
+        match poll_feed_changes(account_id, &feed, None, None, Utc::now(), db, provider).await {
+            Ok(sd_applied) => {
+                let _ = db.touch_shared_drive_poll(
+                    account_id,
+                    &sd.drive_id,
+                    Utc::now(),
+                    sd_applied > 0,
+                );
+                applied += sd_applied;
+            }
+            Err(e) => {
+                eprintln!(
+                    "Warning: Shared Drive '{}' ({}) poll failed: {e}",
+                    sd.name, sd.drive_id.0
+                );
+            }
+        }
     }
 
     Ok(applied)
@@ -439,7 +452,10 @@ pub async fn run_read_only_sync_once(
     db.quick_check()?;
     db.prune_expired_activity(Utc::now())?;
 
-    let root_folder_id = provider.resolve_my_drive_root_id().await?;
+    let root_folder_id = match cfg.root_folder_id.clone() {
+        Some(id) => id,
+        None => provider.resolve_my_drive_root_id().await?,
+    };
     let ctx = PlanContext {
         now: Utc::now(),
         device_name: host_device_name(),
