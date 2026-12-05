@@ -781,3 +781,49 @@ import Testing
     #expect(donePlan.fetchFolderTree == true)
     #expect(donePlan.fetchFolderPending == false)
 }
+
+@Test func menuBarSubtitleReflectsInitialSyncInsteadOfInitialComparisonOnceSyncing() {
+    func status(
+        lastSync: String? = nil,
+        paused: Bool = false,
+        active: UInt64 = 0,
+        queuedUp: UInt64 = 0,
+        phase: String? = nil
+    ) -> ProfileStatusDTO {
+        ProfileStatusDTO(
+            profile_id: "personal",
+            account_email: "user@example.com",
+            sync_root: "/tmp/sync",
+            sync_mode: "ReadWrite",
+            paused: paused,
+            last_sync_pst: lastSync,
+            queue: QueueSnapshotDTO(
+                paused: paused,
+                queued_downloads: 0,
+                queued_download_bytes: 0,
+                queued_uploads: queuedUp,
+                queued_upload_bytes: queuedUp * 1024,
+                queued_metadata_ops: 0,
+                active_transfers: active,
+                bytes_per_sec_down: 0,
+                bytes_per_sec_up: 0
+            ),
+            open_conflicts: 0,
+            held_count: 0,
+            pending_safety_holds: 0,
+            disambiguated_count: 0,
+            pause_on_metered: false,
+            network_online: true,
+            network_metered: false,
+            on_battery: false,
+            sync_phase: phase
+        )
+    }
+
+    #expect(status(phase: "Comparing local files with Google Drive…").menuBarSubtitle == "Initial comparison in progress…")
+    #expect(status(active: 4, queuedUp: 2895, phase: "Syncing changes…").menuBarSubtitle == "Initial sync in progress (4 active transfers)…")
+    #expect(status(active: 1, queuedUp: 10, phase: "Syncing changes…").menuBarSubtitle == "Initial sync in progress (1 active transfer)…")
+    #expect(status(active: 0, queuedUp: 2895, phase: "Syncing changes…").menuBarSubtitle == "Initial sync in progress…")
+    #expect(status(lastSync: "2026-12-04 18:00:00 PST").menuBarSubtitle == "Last sync: 2026-12-04 18:00:00 PST")
+    #expect(status(paused: true).menuBarSubtitle == nil)
+}

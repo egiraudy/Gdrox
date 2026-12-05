@@ -89,6 +89,9 @@ struct AgentState {
     controller: Arc<SyncController>,
     echo: Arc<EchoTracker>,
     rebuild_in_progress: AtomicBool,
+    /// Set by the independent FSEvents watcher task when local disk changes settle, signaling
+    /// any active transfer slice to yield cleanly at its next worker boundary for a re-scan.
+    local_dirty: AtomicBool,
     sync_lock: Mutex<()>,
     last_sync: Mutex<Option<DateTime<Utc>>>,
     sync_phase: std::sync::Mutex<Option<String>>,
@@ -455,6 +458,7 @@ async fn main() -> Result<()> {
         controller,
         echo: Arc::new(EchoTracker::default()),
         rebuild_in_progress: AtomicBool::new(rebuilt_from_corrupt),
+        local_dirty: AtomicBool::new(false),
         sync_lock: Mutex::new(()),
         last_sync: Mutex::new(None),
         sync_phase: std::sync::Mutex::new(Some("Refreshing initial status…".to_string())),
@@ -466,18 +470,88 @@ async fn main() -> Result<()> {
         shutdown: Notify::new(),
     });
 
-    // Background adaptive polling + FSEvents loop (honors battery, offline, and metered conditions).
+    // Dedicated FSEvents discovery task (runs independently of `sync_lock` and long transfers so
+    // `RootChanged` pauses immediately and new local edits signal active transfer slices to yield).
+    let watch_state = state.clone();
+    let watch_handle = watcher.clone();
+    let watch_task = tokio::spawn(async move {
+        let Some(w) = watch_handle else {
+            return;
+        };
+        let mut watch_tick = tokio::time::interval(Duration::from_secs(1));
+        let mut last_dirty_at: Option<Instant> = None;
+        const QUIET_PERIOD: Duration = Duration::from_secs(2);
+        loop {
+            if watch_state.controller.is_shutting_down() {
+                break;
+            }
+            tokio::select! {
+                biased;
+                _ = watch_state.shutdown.notified() => break,
+                _ = watch_tick.tick() => {
+                    let mut saw_dirty = false;
+                    let mut cached_fs: Option<Option<MacOsLocalFs>> = None;
+                    while let Some(ev) = w.try_next_event() {
+                        match ev {
+                            gdrox_core::WatchEvent::RootChanged => {
+                                warn!("FSEvents reported RootChanged; pausing profile");
+                                watch_state.controller.pause();
+                                watch_state.interrupt.notify_waiters();
+                            }
+                            gdrox_core::WatchEvent::Lost => {
+                                debug!("FSEvents overflow/gap; scheduling full rescan");
+                                saw_dirty = true;
+                            }
+                            gdrox_core::WatchEvent::Dirty { path, .. } => {
+                                // Echo suppression: ignore FSEvents whose current on-disk
+                                // fingerprint exactly matches the agent's own recent write.
+                                let fs_opt = cached_fs.get_or_insert_with(|| {
+                                    load_cfg(&watch_state)
+                                        .ok()
+                                        .and_then(|c| c.sync_root)
+                                        .and_then(|r| MacOsLocalFs::with_internal_dirs(r).ok())
+                                });
+                                let is_own_echo = fs_opt
+                                    .as_ref()
+                                    .and_then(|fs| fs.stat(&path).ok().flatten())
+                                    .is_some_and(|entry| {
+                                        watch_state
+                                            .echo
+                                            .consume_local_echo(&path, &entry.fingerprint)
+                                    });
+                                if is_own_echo {
+                                    debug!(path = %path, "suppressed agent-initiated FSEvents echo");
+                                } else {
+                                    debug!(path = %path, "FSEvents dirty path");
+                                    saw_dirty = true;
+                                }
+                            }
+                        }
+                    }
+                    if saw_dirty {
+                        last_dirty_at = Some(Instant::now());
+                    } else if let Some(since) = last_dirty_at
+                        && since.elapsed() >= QUIET_PERIOD
+                        && !watch_state.controller.should_stop()
+                    {
+                        last_dirty_at = None;
+                        watch_state.local_dirty.store(true, Ordering::SeqCst);
+                        watch_state.sync_trigger.notify_one();
+                    }
+                }
+            }
+        }
+    });
+
+    // Background adaptive polling + time-sliced sync loop (honors battery, offline, and metered).
     let bg_state = state.clone();
     let bg_watcher = watcher.clone();
     let base_poll_secs = args.poll_secs.max(5);
     let bg_task = tokio::spawn(async move {
-        let mut watch_tick = tokio::time::interval(Duration::from_secs(1));
-        let mut last_dirty_at: Option<Instant> = None;
         let mut last_activity_at = Instant::now();
         // Run the first status refresh & comparison immediately on startup rather than waiting poll_secs.
         let mut next_poll_at = Instant::now();
         let mut jitter_seq: u64 = 1;
-        const QUIET_PERIOD: Duration = Duration::from_secs(2);
         loop {
             if bg_state.controller.is_shutting_down() {
                 break;
@@ -487,70 +561,47 @@ async fn main() -> Result<()> {
                 biased;
                 _ = bg_state.shutdown.notified() => break,
                 _ = bg_state.sync_trigger.notified() => {
-                    last_dirty_at = None;
                     last_activity_at = Instant::now();
-                    if !bg_state.controller.should_stop()
-                        && let Err(e) = run_sync_cycle(&bg_state, bg_watcher.as_deref()).await
-                    {
-                        warn!(error = %e, "sync cycle error");
-                    }
-                    jitter_seq = jitter_seq.wrapping_add(1);
-                    next_poll_at = Instant::now() + adaptive_poll_delay(base_poll_secs, &bg_state.host.conditions(), last_activity_at, jitter_seq);
-                }
-                _ = tokio::time::sleep_until(sleep_until) => {
-                    if !bg_state.controller.should_stop()
-                        && let Err(e) = run_sync_cycle(&bg_state, bg_watcher.as_deref()).await
-                    {
-                        warn!(error = %e, "scheduled sync cycle error");
-                    }
-                    jitter_seq = jitter_seq.wrapping_add(1);
-                    next_poll_at = Instant::now() + adaptive_poll_delay(base_poll_secs, &bg_state.host.conditions(), last_activity_at, jitter_seq);
-                }
-                _ = watch_tick.tick() => {
-                    if let Some(w) = &bg_watcher {
-                        let mut saw_dirty = false;
-                        while let Some(ev) = w.try_next_event() {
-                            match ev {
-                                gdrox_core::WatchEvent::RootChanged => {
-                                    warn!("FSEvents reported RootChanged; pausing profile");
-                                    bg_state.controller.pause();
-                                    bg_state.interrupt.notify_waiters();
-                                }
-                                gdrox_core::WatchEvent::Lost => {
-                                    debug!("FSEvents overflow/gap; scheduling full rescan");
-                                    saw_dirty = true;
-                                }
-                                gdrox_core::WatchEvent::Dirty { path, .. } => {
-                                    // Echo suppression: ignore FSEvents whose current on-disk
-                                    // fingerprint exactly matches the agent's own recent write.
-                                    let is_own_echo = load_cfg(&bg_state)
-                                        .ok()
-                                        .and_then(|c| c.sync_root)
-                                        .and_then(|r| MacOsLocalFs::with_internal_dirs(r).ok())
-                                        .and_then(|fs| fs.stat(&path).ok().flatten())
-                                        .is_some_and(|entry| {
-                                            bg_state
-                                                .echo
-                                                .consume_local_echo(&path, &entry.fingerprint)
-                                        });
-                                    if is_own_echo {
-                                        debug!(path = %path, "suppressed agent-initiated FSEvents echo");
-                                    } else {
-                                        debug!(path = %path, "FSEvents dirty path");
-                                        saw_dirty = true;
-                                    }
-                                }
+                    let outcome = if !bg_state.controller.should_stop() {
+                        match run_sync_cycle(&bg_state, bg_watcher.as_deref()).await {
+                            Ok(o) => o,
+                            Err(e) => {
+                                warn!(error = %e, "sync cycle error");
+                                SyncCycleOutcome::IdleOrComplete
                             }
                         }
-                        if saw_dirty {
-                            last_dirty_at = Some(Instant::now());
-                        } else if let Some(since) = last_dirty_at
-                            && since.elapsed() >= QUIET_PERIOD
-                            && !bg_state.controller.should_stop()
-                        {
-                            last_dirty_at = None;
-                            bg_state.sync_trigger.notify_one();
+                    } else {
+                        SyncCycleOutcome::IdleOrComplete
+                    };
+                    if outcome == SyncCycleOutcome::MoreWorkPending
+                        && !bg_state.controller.should_stop()
+                    {
+                        next_poll_at = Instant::now();
+                    } else {
+                        jitter_seq = jitter_seq.wrapping_add(1);
+                        next_poll_at = Instant::now() + adaptive_poll_delay(base_poll_secs, &bg_state.host.conditions(), last_activity_at, jitter_seq);
+                    }
+                }
+                _ = tokio::time::sleep_until(sleep_until) => {
+                    let outcome = if !bg_state.controller.should_stop() {
+                        match run_sync_cycle(&bg_state, bg_watcher.as_deref()).await {
+                            Ok(o) => o,
+                            Err(e) => {
+                                warn!(error = %e, "scheduled sync cycle error");
+                                SyncCycleOutcome::IdleOrComplete
+                            }
                         }
+                    } else {
+                        SyncCycleOutcome::IdleOrComplete
+                    };
+                    if outcome == SyncCycleOutcome::MoreWorkPending
+                        && !bg_state.controller.should_stop()
+                    {
+                        last_activity_at = Instant::now();
+                        next_poll_at = Instant::now();
+                    } else {
+                        jitter_seq = jitter_seq.wrapping_add(1);
+                        next_poll_at = Instant::now() + adaptive_poll_delay(base_poll_secs, &bg_state.host.conditions(), last_activity_at, jitter_seq);
                     }
                 }
             }
@@ -602,17 +653,22 @@ async fn main() -> Result<()> {
         }
     }
 
-    // Give the background sync loop up to 3 seconds to exit cleanly (or abort immediately on a second Ctrl-C).
+    // Give the background sync and watcher loops up to 3 seconds to exit cleanly.
     let bg_abort = bg_task.abort_handle();
+    let watch_abort = watch_task.abort_handle();
     tokio::select! {
-        _ = bg_task => {}
+        _ = async {
+            let _ = tokio::join!(bg_task, watch_task);
+        } => {}
         _ = tokio::signal::ctrl_c() => {
             warn!("received second Ctrl-C; forcing immediate shutdown");
             bg_abort.abort();
+            watch_abort.abort();
         }
         _ = tokio::time::sleep(Duration::from_secs(3)) => {
-            warn!("background sync did not stop within 3s grace period; aborting task");
+            warn!("background sync did not stop within 3s grace period; aborting tasks");
             bg_abort.abort();
+            watch_abort.abort();
         }
     }
 
@@ -1763,13 +1819,23 @@ async fn dispatch_request(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SyncCycleOutcome {
+    IdleOrComplete,
+    MoreWorkPending,
+}
+
 struct SyncPhaseGuard<'a> {
     state: &'a AgentState,
+    clear_on_drop: bool,
 }
 
 impl<'a> SyncPhaseGuard<'a> {
     fn begin(state: &'a AgentState, phase: &str) -> Self {
-        let g = Self { state };
+        let g = Self {
+            state,
+            clear_on_drop: true,
+        };
         g.set(phase);
         g
     }
@@ -1779,45 +1845,54 @@ impl<'a> SyncPhaseGuard<'a> {
             *slot = Some(phase.to_string());
         }
     }
+
+    fn keep_on_drop(&mut self) {
+        self.clear_on_drop = false;
+    }
 }
 
 impl Drop for SyncPhaseGuard<'_> {
     fn drop(&mut self) {
-        if let Ok(mut slot) = self.state.sync_phase.lock() {
+        if self.clear_on_drop
+            && let Ok(mut slot) = self.state.sync_phase.lock()
+        {
             *slot = None;
         }
     }
 }
 
-async fn run_sync_cycle(state: &Arc<AgentState>, watcher: Option<&MacOsWatcher>) -> Result<()> {
-    let phase = SyncPhaseGuard::begin(state.as_ref(), "Refreshing status…");
+async fn run_sync_cycle(
+    state: &Arc<AgentState>,
+    watcher: Option<&MacOsWatcher>,
+) -> Result<SyncCycleOutcome> {
+    let mut phase = SyncPhaseGuard::begin(state.as_ref(), "Refreshing status…");
     if state.controller.should_stop() {
-        return Ok(());
+        return Ok(SyncCycleOutcome::IdleOrComplete);
     }
     let _guard = state.sync_lock.lock().await;
     if state.controller.should_stop() {
-        return Ok(());
+        return Ok(SyncCycleOutcome::IdleOrComplete);
     }
     let cfg = load_cfg(state)?;
     if cfg.paused || state.controller.should_stop() {
-        return Ok(());
+        return Ok(SyncCycleOutcome::IdleOrComplete);
     }
     let cond = state.host.conditions();
     if !cond.network_online {
         debug!("host network offline; skipping sync cycle");
-        return Ok(());
+        return Ok(SyncCycleOutcome::IdleOrComplete);
     }
     if cfg.pause_on_metered && cond.network_metered {
         debug!(
             "network is metered/Low Data Mode and pause_on_metered is enabled; skipping sync cycle"
         );
-        return Ok(());
+        return Ok(SyncCycleOutcome::IdleOrComplete);
     }
     if matches!(
         cfg.sync_mode,
         ProfileSyncMode::Unconfigured | ProfileSyncMode::DryRunPendingReview
     ) {
-        return Ok(());
+        return Ok(SyncCycleOutcome::IdleOrComplete);
     }
 
     let root = cfg.sync_root.clone().context("sync_root not configured")?;
@@ -1830,13 +1905,13 @@ async fn run_sync_cycle(state: &Arc<AgentState>, watcher: Option<&MacOsWatcher>)
         Err(e) => {
             warn!(error = %e, "sync root probe failed (unmounted or inaccessible); pausing profile");
             pause_profile_due_to_error(state, &acct, "root_unmounted_paused", &e.to_string())?;
-            return Ok(());
+            return Ok(SyncCycleOutcome::IdleOrComplete);
         }
     };
     if let Err(e) = fs.claim_or_verify_marker(&state.profile_id, &acct) {
         warn!(error = %e, "sync root marker verification failed; pausing profile");
         pause_profile_due_to_error(state, &acct, "root_marker_mismatch", &e.to_string())?;
-        return Ok(());
+        return Ok(SyncCycleOutcome::IdleOrComplete);
     }
 
     // Periodic PRAGMA quick_check (every 24h) to catch database corruption early.
@@ -1847,7 +1922,7 @@ async fn run_sync_cycle(state: &Arc<AgentState>, watcher: Option<&MacOsWatcher>)
             if let Err(e) = state.db.quick_check() {
                 warn!(error = %e, "periodic SQLite quick_check failed; pausing profile");
                 pause_profile_due_to_error(state, &acct, "db_corrupt_paused", &e.to_string())?;
-                return Ok(());
+                return Ok(SyncCycleOutcome::IdleOrComplete);
             }
             *last_qc = Instant::now();
         }
@@ -1885,7 +1960,7 @@ async fn run_sync_cycle(state: &Arc<AgentState>, watcher: Option<&MacOsWatcher>)
         Ok(_) => {}
         Err(gdrox_core::ExecError::Remote(gdrox_core::RemoteError::Interrupted)) => {
             debug!("recovery interrupted cleanly (paused, preempted, or shutting down)");
-            return Ok(());
+            return Ok(SyncCycleOutcome::IdleOrComplete);
         }
         Err(gdrox_core::ExecError::Remote(gdrox_core::RemoteError::AuthRevoked)) => {
             warn!("OAuth access revoked during recovery; pausing profile with zero deletes");
@@ -1895,13 +1970,13 @@ async fn run_sync_cycle(state: &Arc<AgentState>, watcher: Option<&MacOsWatcher>)
                 "auth_revoked_paused",
                 "OAuth token revoked (invalid_grant); sign in again to resume",
             )?;
-            return Ok(());
+            return Ok(SyncCycleOutcome::IdleOrComplete);
         }
         Err(e) => return Err(e.into()),
     }
 
     if state.controller.should_stop() {
-        return Ok(());
+        return Ok(SyncCycleOutcome::IdleOrComplete);
     }
 
     // Weekly full listing reconciliation (no inferred deletes).
@@ -1936,10 +2011,10 @@ async fn run_sync_cycle(state: &Arc<AgentState>, watcher: Option<&MacOsWatcher>)
                     "auth_revoked_paused",
                     "OAuth token revoked during weekly reconciliation",
                 )?;
-                return Ok(());
+                return Ok(SyncCycleOutcome::IdleOrComplete);
             }
             Err(gdrox_core::ExecError::Remote(gdrox_core::RemoteError::Interrupted)) => {
-                return Ok(());
+                return Ok(SyncCycleOutcome::IdleOrComplete);
             }
             Err(e) => {
                 warn!(error = %e, "weekly reconciliation failed; continuing with changes feed")
@@ -1959,16 +2034,19 @@ async fn run_sync_cycle(state: &Arc<AgentState>, watcher: Option<&MacOsWatcher>)
                 "auth_revoked_paused",
                 "OAuth token revoked (invalid_grant); sign in again to resume",
             )?;
-            return Ok(());
+            return Ok(SyncCycleOutcome::IdleOrComplete);
         }
         return Err(e);
     }
 
     if state.controller.should_stop() {
-        return Ok(());
+        return Ok(SyncCycleOutcome::IdleOrComplete);
     }
 
     phase.set("Comparing local files with Google Drive…");
+    // Clear `local_dirty` right BEFORE scanning local disk so any edit arriving during or after
+    // the scan re-arms `local_dirty` and triggers a prompt slice yield.
+    state.local_dirty.store(false, Ordering::SeqCst);
     // Run local disk scan & planning on Tokio's blocking pool so Ctrl-C and IPC stay responsive.
     let plan_cfg = cfg.clone();
     let plan_acct = acct.clone();
@@ -1990,7 +2068,7 @@ async fn run_sync_cycle(state: &Arc<AgentState>, watcher: Option<&MacOsWatcher>)
     .await??;
 
     if state.controller.should_stop() {
-        return Ok(());
+        return Ok(SyncCycleOutcome::IdleOrComplete);
     }
 
     if sync_plan.ops.is_empty() {
@@ -1999,6 +2077,7 @@ async fn run_sync_cycle(state: &Arc<AgentState>, watcher: Option<&MacOsWatcher>)
         phase.set("Syncing changes…");
     }
 
+    const TRANSFER_SLICE_SECS: u64 = 15;
     let rebuild_active = state.rebuild_in_progress.load(Ordering::SeqCst);
     let exec_opts = ExecOptions {
         crash_at: None,
@@ -2010,6 +2089,10 @@ async fn run_sync_cycle(state: &Arc<AgentState>, watcher: Option<&MacOsWatcher>)
         },
         echo: Some(state.echo.as_ref()),
         host: Some((state.host.as_ref(), &state.profile_id)),
+        max_concurrent_downloads: gdrox_core::DEFAULT_CONCURRENT_DOWNLOADS,
+        max_concurrent_uploads: gdrox_core::DEFAULT_CONCURRENT_UPLOADS,
+        yield_after: Some(Duration::from_secs(TRANSFER_SLICE_SECS)),
+        yield_signal: Some(&state.local_dirty),
     };
     let summary = match execute_plan_with_options(
         &ctx,
@@ -2032,21 +2115,25 @@ async fn run_sync_cycle(state: &Arc<AgentState>, watcher: Option<&MacOsWatcher>)
                 "auth_revoked_paused",
                 "OAuth token revoked (invalid_grant); sign in again to resume",
             )?;
-            return Ok(());
+            return Ok(SyncCycleOutcome::IdleOrComplete);
         }
         Err(e) => return Err(e.into()),
     };
-    if rebuild_active && !summary.stopped_because_paused {
+    if rebuild_active && !summary.stopped_because_paused && !summary.yielded_for_refresh {
         state.rebuild_in_progress.store(false, Ordering::SeqCst);
     }
 
-    if summary.completed_ops > 0 || summary.conflicts_recorded > 0 || summary.stopped_because_paused
+    if summary.completed_ops > 0
+        || summary.conflicts_recorded > 0
+        || summary.stopped_because_paused
+        || summary.yielded_for_refresh
     {
         info!(
             completed = summary.completed_ops,
             deferred = summary.deferred_ops,
             conflicts = summary.conflicts_recorded,
             interrupted = summary.stopped_because_paused,
+            yielded_for_refresh = summary.yielded_for_refresh,
             "sync cycle update"
         );
     } else if summary.deferred_ops > 0 {
@@ -2055,6 +2142,11 @@ async fn run_sync_cycle(state: &Arc<AgentState>, watcher: Option<&MacOsWatcher>)
             sync_mode = ?cfg.sync_mode,
             "sync cycle deferred operations (write mode disabled or parent pending)"
         );
+    }
+
+    if summary.yielded_for_refresh && !state.controller.should_stop() {
+        phase.keep_on_drop();
+        return Ok(SyncCycleOutcome::MoreWorkPending);
     }
 
     if !state.controller.should_stop() {
@@ -2075,7 +2167,7 @@ async fn run_sync_cycle(state: &Arc<AgentState>, watcher: Option<&MacOsWatcher>)
         .await??;
         *state.last_sync.lock().await = Some(Utc::now());
     }
-    Ok(())
+    Ok(SyncCycleOutcome::IdleOrComplete)
 }
 
 fn pause_profile_due_to_error(

@@ -469,13 +469,15 @@ impl RemoteProvider for DriveProvider {
         resume: Option<&UploadSession>,
         journal: &dyn SessionJournal,
     ) -> Result<RemoteItem, RemoteError> {
-        let _slot = self.governor.acquire_transfer_slot().await;
+        // Acquire per-folder write lock BEFORE taking a transfer slot so same-folder uploads
+        // waiting on a sibling never hold a concurrency slot idle.
         let _folder_lock = match &req.target {
             gdrox_core::UploadTarget::Create { parent_id, .. } => {
                 Some(self.governor.acquire_folder_write_lock(parent_id).await)
             }
             gdrox_core::UploadTarget::Update { .. } => None,
         };
+        let _slot = self.governor.acquire_transfer_slot().await;
         self.governor.pace_write().await;
 
         let lane = if req.size <= 256 * 1024 {

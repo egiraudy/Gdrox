@@ -19,10 +19,14 @@
 //! Zero direct OS calls: all disk writes go through [`LocalFs`] and all Drive calls go
 //! through [`RemoteProvider`].
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::future::Future;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::Poll;
+use std::time::{Duration as StdDuration, Instant};
 
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
@@ -44,6 +48,8 @@ use crate::types::{
 };
 
 pub const HOLDING_RETENTION_DAYS: i64 = 30;
+pub const DEFAULT_CONCURRENT_DOWNLOADS: usize = 4;
+pub const DEFAULT_CONCURRENT_UPLOADS: usize = 4;
 
 #[derive(Debug, Error)]
 pub enum ExecError {
@@ -180,13 +186,39 @@ impl SessionJournal for HostSessionJournal<'_> {
 }
 
 /// Optional execution hooks for real runtime preconditions, echo suppression, secret-backed
-/// resumable upload session persistence, and deterministic crash injection.
-#[derive(Default)]
+/// resumable upload session persistence, bounded concurrent transfers, time-sliced refresh
+/// yielding, and deterministic crash injection.
 pub struct ExecOptions<'a> {
     pub crash_at: Option<CrashPoint>,
     pub preconditions: SafetyPreconditions,
     pub echo: Option<&'a EchoTracker>,
     pub host: Option<(&'a dyn Host, &'a ProfileId)>,
+    /// Maximum number of concurrent file downloads (clamped to 1 when `crash_at.is_some()`).
+    pub max_concurrent_downloads: usize,
+    /// Maximum number of concurrent file uploads (clamped to 1 when `crash_at.is_some()`).
+    pub max_concurrent_uploads: usize,
+    /// Optional wall-clock slice budget: once exceeded after at least one completed op, the
+    /// executor yields cleanly with `ExecutionSummary::yielded_for_refresh = true` so the caller
+    /// can refresh local/remote changes before resuming remaining ops.
+    pub yield_after: Option<StdDuration>,
+    /// Optional external dirty signal (e.g. FSEvents watcher): when set to `true` after at least
+    /// one op completes, the executor yields cleanly at the next worker boundary to re-scan.
+    pub yield_signal: Option<&'a AtomicBool>,
+}
+
+impl Default for ExecOptions<'_> {
+    fn default() -> Self {
+        Self {
+            crash_at: None,
+            preconditions: SafetyPreconditions::default(),
+            echo: None,
+            host: None,
+            max_concurrent_downloads: DEFAULT_CONCURRENT_DOWNLOADS,
+            max_concurrent_uploads: DEFAULT_CONCURRENT_UPLOADS,
+            yield_after: None,
+            yield_signal: None,
+        }
+    }
 }
 
 /// Live per-folder pending sync counts and currently-active folder ID.
@@ -207,6 +239,7 @@ pub struct SyncController {
     preempt_count: AtomicUsize,
     queue: Mutex<QueueSnapshot>,
     pending_folders: Mutex<FolderPendingSnapshot>,
+    active_folders: Mutex<HashMap<FileId, usize>>,
 }
 
 impl SyncController {
@@ -310,7 +343,50 @@ impl SyncController {
         }
     }
 
+    pub fn begin_folder_op(&self, folder_id: Option<&FileId>) {
+        let Some(fid) = folder_id else { return };
+        if let Ok(mut active) = self.active_folders.lock() {
+            *active.entry(fid.clone()).or_insert(0) += 1;
+        }
+        if let Ok(mut g) = self.pending_folders.lock() {
+            g.active_folder_id = Some(fid.clone());
+        }
+    }
+
+    pub fn finish_folder_op(&self, folder_id: Option<&FileId>, decrement_pending: bool) {
+        let next_active = if let Ok(mut active) = self.active_folders.lock() {
+            if let Some(fid) = folder_id
+                && let Some(cnt) = active.get_mut(fid)
+            {
+                if *cnt <= 1 {
+                    active.remove(fid);
+                } else {
+                    *cnt -= 1;
+                }
+            }
+            active.keys().next().cloned()
+        } else {
+            None
+        };
+        if let Ok(mut g) = self.pending_folders.lock() {
+            if decrement_pending
+                && let Some(fid) = folder_id
+                && let Some(count) = g.pending_by_folder.get_mut(fid)
+            {
+                if *count <= 1 {
+                    g.pending_by_folder.remove(fid);
+                } else {
+                    *count -= 1;
+                }
+            }
+            g.active_folder_id = next_active;
+        }
+    }
+
     pub fn clear_pending_folders(&self) {
+        if let Ok(mut active) = self.active_folders.lock() {
+            active.clear();
+        }
         if let Ok(mut g) = self.pending_folders.lock() {
             g.pending_by_folder.clear();
             g.active_folder_id = None;
@@ -321,6 +397,9 @@ impl SyncController {
 struct ActiveFolderResetGuard<'a>(&'a SyncController);
 impl Drop for ActiveFolderResetGuard<'_> {
     fn drop(&mut self) {
+        if let Ok(mut active) = self.0.active_folders.lock() {
+            active.clear();
+        }
         self.0.set_active_folder(None);
     }
 }
@@ -547,6 +626,9 @@ pub struct ExecutionSummary {
     pub safety_hold_id: Option<i64>,
     pub safety_held_deletes: u64,
     pub stopped_because_paused: bool,
+    /// `true` when execution yielded cleanly at a slice/dirty boundary with remaining ops still
+    /// pending, signaling the caller to refresh local & remote state and resume immediately.
+    pub yielded_for_refresh: bool,
 }
 
 /// Executes a planned set of operations against `LocalFs` and `RemoteProvider`,
@@ -624,9 +706,37 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
         ..ExecutionSummary::default()
     };
     let mut created_dirs_by_path: HashMap<RelPath, FileId> = HashMap::new();
+    let slice_started = Instant::now();
+    let dl_workers = if crash_at.is_some() {
+        1
+    } else {
+        opts.max_concurrent_downloads.max(1)
+    };
+    let ul_workers = if crash_at.is_some() {
+        1
+    } else {
+        opts.max_concurrent_uploads.max(1)
+    };
+    let should_yield_slice = |completed: u64| -> bool {
+        if completed == 0 {
+            return false;
+        }
+        if opts.yield_signal.is_some_and(|s| s.load(Ordering::SeqCst)) {
+            return true;
+        }
+        opts.yield_after
+            .is_some_and(|limit| slice_started.elapsed() >= limit)
+    };
+
     const ADOPT_BATCH_LIMIT: usize = 2_000;
     let mut pending_adoptions: Vec<AdoptionBatchItem> = Vec::new();
     let mut pending_adoption_folders: Vec<Option<FileId>> = Vec::new();
+    let mut pending_downloads: Vec<PendingDownload> = Vec::new();
+    let mut pending_dl_ids: HashSet<FileId> = HashSet::new();
+    let mut pending_dl_paths: HashSet<RelPath> = HashSet::new();
+    let mut pending_uploads: Vec<PendingUpload> = Vec::new();
+    let mut pending_ul_ids: HashSet<FileId> = HashSet::new();
+    let mut pending_ul_paths: HashSet<RelPath> = HashSet::new();
 
     let flush_adoptions = |pending: &mut Vec<AdoptionBatchItem>,
                            folders: &mut Vec<Option<FileId>>,
@@ -644,20 +754,65 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
         Ok(())
     };
 
-    for (op, op_folder_id) in decision.allowed_ops.iter().zip(allowed_op_folders.iter()) {
-        if controller.should_stop() {
-            flush_adoptions(
-                &mut pending_adoptions,
-                &mut pending_adoption_folders,
-                &mut summary,
-            )?;
-            summary.stopped_because_paused = true;
-            queue.active_transfers = 0;
-            controller.set_snapshot(queue);
-            return Ok(summary);
-        }
-        controller.set_active_folder(op_folder_id.clone());
+    macro_rules! flush_downloads {
+        () => {
+            if !pending_downloads.is_empty() {
+                pending_dl_ids.clear();
+                pending_dl_paths.clear();
+                match flush_downloads_concurrent(
+                    &mut pending_downloads,
+                    dl_workers,
+                    slice_started,
+                    ctx,
+                    account_id,
+                    db,
+                    fs,
+                    remote,
+                    controller,
+                    opts,
+                    &mut queue,
+                    &mut summary,
+                )
+                .await?
+                {
+                    BatchControl::Continue => {}
+                    BatchControl::StopPaused | BatchControl::YieldRefresh => return Ok(summary),
+                }
+            }
+        };
+    }
 
+    macro_rules! flush_uploads {
+        () => {
+            if !pending_uploads.is_empty() {
+                pending_ul_ids.clear();
+                pending_ul_paths.clear();
+                match flush_uploads_concurrent(
+                    &mut pending_uploads,
+                    ul_workers,
+                    slice_started,
+                    ctx,
+                    account_id,
+                    db,
+                    fs,
+                    remote,
+                    controller,
+                    opts,
+                    &mut queue,
+                    &mut summary,
+                )
+                .await?
+                {
+                    BatchControl::Continue => {}
+                    BatchControl::StopPaused | BatchControl::YieldRefresh => return Ok(summary),
+                }
+            }
+        };
+    }
+
+    for (op, op_folder_id) in decision.allowed_ops.iter().zip(allowed_op_folders.iter()) {
+        // Collect consecutive AdoptDir/AdoptFile, DownloadNew/DownloadReplace, and
+        // UploadNew/UploadUpdate runs so each kind executes with its optimal batching/concurrency.
         match op {
             PlannedOp::AdoptDir {
                 file_id,
@@ -669,6 +824,19 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                 name_key,
                 was_disambiguated,
             } => {
+                flush_downloads!();
+                flush_uploads!();
+                if controller.should_stop() {
+                    flush_adoptions(
+                        &mut pending_adoptions,
+                        &mut pending_adoption_folders,
+                        &mut summary,
+                    )?;
+                    summary.stopped_because_paused = true;
+                    queue.active_transfers = 0;
+                    controller.set_snapshot(queue);
+                    return Ok(summary);
+                }
                 pending_adoptions.push(AdoptionBatchItem {
                     synced: SyncedNodeRow {
                         account_id: account_id.clone(),
@@ -715,6 +883,19 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                 size,
                 mtime_nanos,
             } => {
+                flush_downloads!();
+                flush_uploads!();
+                if controller.should_stop() {
+                    flush_adoptions(
+                        &mut pending_adoptions,
+                        &mut pending_adoption_folders,
+                        &mut summary,
+                    )?;
+                    summary.stopped_because_paused = true;
+                    queue.active_transfers = 0;
+                    controller.set_snapshot(queue);
+                    return Ok(summary);
+                }
                 pending_adoptions.push(AdoptionBatchItem {
                     synced: SyncedNodeRow {
                         account_id: account_id.clone(),
@@ -746,17 +927,225 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                 }
                 continue;
             }
+            PlannedOp::DownloadNew {
+                file_id,
+                parent_file_id,
+                rel_path,
+                drive_name,
+                local_name,
+                name_key,
+                was_disambiguated,
+                revision_id,
+                expected_sha256,
+                expected_md5,
+                size,
+                modified_time,
+            } => {
+                flush_adoptions(
+                    &mut pending_adoptions,
+                    &mut pending_adoption_folders,
+                    &mut summary,
+                )?;
+                flush_uploads!();
+                if pending_dl_ids.contains(file_id) || pending_dl_paths.contains(rel_path) {
+                    flush_downloads!();
+                }
+                pending_dl_ids.insert(file_id.clone());
+                pending_dl_paths.insert(rel_path.clone());
+                pending_downloads.push(PendingDownload {
+                    pre: DownloadPreconditions {
+                        file_id: file_id.clone(),
+                        parent_file_id: parent_file_id.clone(),
+                        rel_path: rel_path.clone(),
+                        drive_name: drive_name.clone(),
+                        local_name: local_name.clone(),
+                        name_key: name_key.clone(),
+                        was_disambiguated: *was_disambiguated,
+                        revision_id: revision_id.clone(),
+                        expected_sha256: expected_sha256.clone(),
+                        expected_md5: expected_md5.clone(),
+                        base_sha256: None,
+                        base_md5: None,
+                        size: *size,
+                        modified_time: *modified_time,
+                        is_replace: false,
+                        displaced_path: None,
+                    },
+                    folder_id: op_folder_id.clone(),
+                });
+                continue;
+            }
+            PlannedOp::DownloadReplace {
+                file_id,
+                parent_file_id,
+                rel_path,
+                drive_name,
+                local_name,
+                name_key,
+                was_disambiguated,
+                revision_id,
+                expected_sha256,
+                expected_md5,
+                base_sha256,
+                base_md5,
+                size,
+                modified_time,
+            } => {
+                flush_adoptions(
+                    &mut pending_adoptions,
+                    &mut pending_adoption_folders,
+                    &mut summary,
+                )?;
+                flush_uploads!();
+                if pending_dl_ids.contains(file_id) || pending_dl_paths.contains(rel_path) {
+                    flush_downloads!();
+                }
+                pending_dl_ids.insert(file_id.clone());
+                pending_dl_paths.insert(rel_path.clone());
+                pending_downloads.push(PendingDownload {
+                    pre: DownloadPreconditions {
+                        file_id: file_id.clone(),
+                        parent_file_id: parent_file_id.clone(),
+                        rel_path: rel_path.clone(),
+                        drive_name: drive_name.clone(),
+                        local_name: local_name.clone(),
+                        name_key: name_key.clone(),
+                        was_disambiguated: *was_disambiguated,
+                        revision_id: revision_id.clone(),
+                        expected_sha256: expected_sha256.clone(),
+                        expected_md5: expected_md5.clone(),
+                        base_sha256: base_sha256.clone(),
+                        base_md5: base_md5.clone(),
+                        size: *size,
+                        modified_time: *modified_time,
+                        is_replace: true,
+                        displaced_path: None,
+                    },
+                    folder_id: op_folder_id.clone(),
+                });
+                continue;
+            }
+            PlannedOp::UploadNew {
+                rel_path,
+                local_file_id: _,
+                parent_file_id,
+                parent_rel_path,
+                drive_name,
+                local_name,
+                name_key: nk,
+                size,
+                is_dir: _,
+            } => {
+                flush_adoptions(
+                    &mut pending_adoptions,
+                    &mut pending_adoption_folders,
+                    &mut summary,
+                )?;
+                flush_downloads!();
+                if ctx.sync_mode != ProfileSyncMode::ReadWrite {
+                    summary.deferred_ops += 1;
+                    controller.decrement_pending_folder(op_folder_id.as_ref());
+                    continue;
+                }
+                let Some(parent_id) = resolve_parent_id(
+                    parent_file_id.as_ref(),
+                    parent_rel_path,
+                    &created_dirs_by_path,
+                    &ctx.root_folder_id,
+                ) else {
+                    summary.deferred_ops += 1;
+                    controller.decrement_pending_folder(op_folder_id.as_ref());
+                    continue;
+                };
+                if pending_ul_paths.contains(rel_path) {
+                    flush_uploads!();
+                }
+                pending_ul_paths.insert(rel_path.clone());
+                pending_uploads.push(PendingUpload::New {
+                    parent_id,
+                    rel_path: rel_path.clone(),
+                    drive_name: drive_name.clone(),
+                    local_name: local_name.clone(),
+                    name_key: nk.clone(),
+                    size: *size,
+                    folder_id: op_folder_id.clone(),
+                });
+                continue;
+            }
+            PlannedOp::UploadUpdate {
+                file_id,
+                parent_file_id,
+                rel_path,
+                local_file_id: _,
+                drive_name,
+                local_name,
+                name_key: nk,
+                was_disambiguated,
+                base_revision_id,
+                size,
+            } => {
+                flush_adoptions(
+                    &mut pending_adoptions,
+                    &mut pending_adoption_folders,
+                    &mut summary,
+                )?;
+                flush_downloads!();
+                if ctx.sync_mode != ProfileSyncMode::ReadWrite {
+                    summary.deferred_ops += 1;
+                    controller.decrement_pending_folder(op_folder_id.as_ref());
+                    continue;
+                }
+                if pending_ul_paths.contains(rel_path) || pending_ul_ids.contains(file_id) {
+                    flush_uploads!();
+                }
+                pending_ul_ids.insert(file_id.clone());
+                pending_ul_paths.insert(rel_path.clone());
+                pending_uploads.push(PendingUpload::Update {
+                    file_id: file_id.clone(),
+                    parent_file_id: parent_file_id.clone(),
+                    rel_path: rel_path.clone(),
+                    drive_name: drive_name.clone(),
+                    local_name: local_name.clone(),
+                    name_key: nk.clone(),
+                    was_disambiguated: *was_disambiguated,
+                    base_revision_id: base_revision_id.clone(),
+                    size: *size,
+                    folder_id: op_folder_id.clone(),
+                });
+                continue;
+            }
             _ => {
                 flush_adoptions(
                     &mut pending_adoptions,
                     &mut pending_adoption_folders,
                     &mut summary,
                 )?;
+                flush_downloads!();
+                flush_uploads!();
             }
         }
 
+        if controller.should_stop() {
+            summary.stopped_because_paused = true;
+            queue.active_transfers = 0;
+            controller.set_snapshot(queue);
+            return Ok(summary);
+        }
+        if should_yield_slice(summary.completed_ops) {
+            summary.yielded_for_refresh = true;
+            queue.active_transfers = 0;
+            controller.set_snapshot(queue);
+            return Ok(summary);
+        }
+        controller.set_active_folder(op_folder_id.clone());
+
         match op {
-            PlannedOp::AdoptDir { .. } | PlannedOp::AdoptFile { .. } => unreachable!(),
+            PlannedOp::AdoptDir { .. }
+            | PlannedOp::AdoptFile { .. }
+            | PlannedOp::DownloadNew { .. }
+            | PlannedOp::DownloadReplace { .. }
+            | PlannedOp::UploadNew { .. }
+            | PlannedOp::UploadUpdate { .. } => unreachable!(),
             PlannedOp::CreateLocalDir {
                 file_id,
                 parent_file_id,
@@ -887,128 +1276,6 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                 queue.queued_downloads = queue.queued_downloads.saturating_sub(1);
                 controller.set_snapshot(queue.clone());
                 summary.completed_ops += 1;
-            }
-            PlannedOp::DownloadNew {
-                file_id,
-                parent_file_id,
-                rel_path,
-                drive_name,
-                local_name,
-                name_key,
-                was_disambiguated,
-                revision_id,
-                expected_sha256,
-                expected_md5,
-                size,
-                modified_time,
-            } => {
-                queue.active_transfers = 1;
-                controller.set_snapshot(queue.clone());
-                let pre = DownloadPreconditions {
-                    file_id: file_id.clone(),
-                    parent_file_id: parent_file_id.clone(),
-                    rel_path: rel_path.clone(),
-                    drive_name: drive_name.clone(),
-                    local_name: local_name.clone(),
-                    name_key: name_key.clone(),
-                    was_disambiguated: *was_disambiguated,
-                    revision_id: revision_id.clone(),
-                    expected_sha256: expected_sha256.clone(),
-                    expected_md5: expected_md5.clone(),
-                    base_sha256: None,
-                    base_md5: None,
-                    size: *size,
-                    modified_time: *modified_time,
-                    is_replace: false,
-                    displaced_path: None,
-                };
-                let outcome = match run_journaled_download(
-                    ctx, account_id, pre, db, fs, remote, opts,
-                )
-                .await
-                {
-                    Ok(o) => o,
-                    Err(ExecError::Remote(RemoteError::Interrupted)) => {
-                        queue.active_transfers = 0;
-                        controller.set_snapshot(queue);
-                        summary.stopped_because_paused = true;
-                        return Ok(summary);
-                    }
-                    Err(e) => {
-                        queue.active_transfers = 0;
-                        controller.set_snapshot(queue);
-                        return Err(e);
-                    }
-                };
-                queue.active_transfers = 0;
-                queue.queued_downloads = queue.queued_downloads.saturating_sub(1);
-                queue.queued_download_bytes = queue.queued_download_bytes.saturating_sub(*size);
-                controller.set_snapshot(queue.clone());
-                summary.completed_ops += outcome.completed_ops;
-                summary.deferred_ops += outcome.deferred_ops;
-                summary.conflicts_recorded += outcome.conflicts_recorded;
-            }
-            PlannedOp::DownloadReplace {
-                file_id,
-                parent_file_id,
-                rel_path,
-                drive_name,
-                local_name,
-                name_key,
-                was_disambiguated,
-                revision_id,
-                expected_sha256,
-                expected_md5,
-                base_sha256,
-                base_md5,
-                size,
-                modified_time,
-            } => {
-                queue.active_transfers = 1;
-                controller.set_snapshot(queue.clone());
-                let pre = DownloadPreconditions {
-                    file_id: file_id.clone(),
-                    parent_file_id: parent_file_id.clone(),
-                    rel_path: rel_path.clone(),
-                    drive_name: drive_name.clone(),
-                    local_name: local_name.clone(),
-                    name_key: name_key.clone(),
-                    was_disambiguated: *was_disambiguated,
-                    revision_id: revision_id.clone(),
-                    expected_sha256: expected_sha256.clone(),
-                    expected_md5: expected_md5.clone(),
-                    base_sha256: base_sha256.clone(),
-                    base_md5: base_md5.clone(),
-                    size: *size,
-                    modified_time: *modified_time,
-                    is_replace: true,
-                    displaced_path: None,
-                };
-                let outcome = match run_journaled_download(
-                    ctx, account_id, pre, db, fs, remote, opts,
-                )
-                .await
-                {
-                    Ok(o) => o,
-                    Err(ExecError::Remote(RemoteError::Interrupted)) => {
-                        queue.active_transfers = 0;
-                        controller.set_snapshot(queue);
-                        summary.stopped_because_paused = true;
-                        return Ok(summary);
-                    }
-                    Err(e) => {
-                        queue.active_transfers = 0;
-                        controller.set_snapshot(queue);
-                        return Err(e);
-                    }
-                };
-                queue.active_transfers = 0;
-                queue.queued_downloads = queue.queued_downloads.saturating_sub(1);
-                queue.queued_download_bytes = queue.queued_download_bytes.saturating_sub(*size);
-                controller.set_snapshot(queue.clone());
-                summary.completed_ops += outcome.completed_ops;
-                summary.deferred_ops += outcome.deferred_ops;
-                summary.conflicts_recorded += outcome.conflicts_recorded;
             }
             PlannedOp::ResolveInitialConflict {
                 file_id,
@@ -1292,137 +1559,6 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                 queue.queued_uploads = queue.queued_uploads.saturating_sub(1);
                 controller.set_snapshot(queue.clone());
                 summary.completed_ops += 1;
-            }
-            PlannedOp::UploadNew {
-                rel_path,
-                local_file_id: _,
-                parent_file_id,
-                parent_rel_path,
-                drive_name,
-                local_name,
-                name_key: nk,
-                size,
-                is_dir: _,
-            } => {
-                if ctx.sync_mode != ProfileSyncMode::ReadWrite {
-                    summary.deferred_ops += 1;
-                    continue;
-                }
-                let Some(parent_id) = resolve_parent_id(
-                    parent_file_id.as_ref(),
-                    parent_rel_path,
-                    &created_dirs_by_path,
-                    &ctx.root_folder_id,
-                ) else {
-                    summary.deferred_ops += 1;
-                    continue;
-                };
-                queue.active_transfers = 1;
-                controller.set_snapshot(queue.clone());
-                match run_journaled_upload_new(
-                    ctx, account_id, parent_id, rel_path, drive_name, local_name, nk, db, fs,
-                    remote, opts,
-                )
-                .await
-                {
-                    Ok(Some(uploaded)) => {
-                        if let (Some(echo), Some(rev)) = (opts.echo, &uploaded.head_revision_id) {
-                            echo.record_remote_upload(&uploaded.id, rev);
-                        }
-                        queue.active_transfers = 0;
-                        queue.queued_uploads = queue.queued_uploads.saturating_sub(1);
-                        queue.queued_upload_bytes = queue.queued_upload_bytes.saturating_sub(*size);
-                        controller.set_snapshot(queue.clone());
-                        summary.completed_ops += 1;
-                    }
-                    Ok(None) => {
-                        // Local duplicate of a Google Workspace stub JSON: left local and flagged.
-                        queue.active_transfers = 0;
-                        queue.queued_uploads = queue.queued_uploads.saturating_sub(1);
-                        queue.queued_upload_bytes = queue.queued_upload_bytes.saturating_sub(*size);
-                        controller.set_snapshot(queue.clone());
-                        summary.deferred_ops += 1;
-                    }
-                    Err(ExecError::Remote(RemoteError::Interrupted)) => {
-                        queue.active_transfers = 0;
-                        controller.set_snapshot(queue);
-                        summary.stopped_because_paused = true;
-                        return Ok(summary);
-                    }
-                    Err(ExecError::Fs(FsError::NotFound)) => {
-                        queue.active_transfers = 0;
-                        controller.set_snapshot(queue.clone());
-                        summary.deferred_ops += 1;
-                    }
-                    Err(e) => {
-                        queue.active_transfers = 0;
-                        controller.set_snapshot(queue);
-                        return Err(e);
-                    }
-                }
-            }
-            PlannedOp::UploadUpdate {
-                file_id,
-                parent_file_id,
-                rel_path,
-                local_file_id: _,
-                drive_name,
-                local_name,
-                name_key: nk,
-                was_disambiguated,
-                base_revision_id,
-                size,
-            } => {
-                if ctx.sync_mode != ProfileSyncMode::ReadWrite {
-                    summary.deferred_ops += 1;
-                    continue;
-                }
-                queue.active_transfers = 1;
-                controller.set_snapshot(queue.clone());
-                match run_journaled_upload_update(
-                    ctx,
-                    account_id,
-                    file_id,
-                    parent_file_id.as_ref(),
-                    rel_path,
-                    drive_name,
-                    local_name,
-                    nk,
-                    *was_disambiguated,
-                    base_revision_id.as_ref(),
-                    db,
-                    fs,
-                    remote,
-                    opts,
-                )
-                .await
-                {
-                    Ok(outcome) => {
-                        queue.active_transfers = 0;
-                        queue.queued_uploads = queue.queued_uploads.saturating_sub(1);
-                        queue.queued_upload_bytes = queue.queued_upload_bytes.saturating_sub(*size);
-                        controller.set_snapshot(queue.clone());
-                        summary.completed_ops += outcome.completed_ops;
-                        summary.deferred_ops += outcome.deferred_ops;
-                        summary.conflicts_recorded += outcome.conflicts_recorded;
-                    }
-                    Err(ExecError::Remote(RemoteError::Interrupted)) => {
-                        queue.active_transfers = 0;
-                        controller.set_snapshot(queue);
-                        summary.stopped_because_paused = true;
-                        return Ok(summary);
-                    }
-                    Err(ExecError::Fs(FsError::NotFound)) => {
-                        queue.active_transfers = 0;
-                        controller.set_snapshot(queue.clone());
-                        summary.deferred_ops += 1;
-                    }
-                    Err(e) => {
-                        queue.active_transfers = 0;
-                        controller.set_snapshot(queue);
-                        return Err(e);
-                    }
-                }
             }
             PlannedOp::MoveOrRenameRemote {
                 file_id,
@@ -1767,7 +1903,482 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
         &mut pending_adoption_folders,
         &mut summary,
     )?;
+    if !pending_downloads.is_empty() {
+        let _ = flush_downloads_concurrent(
+            &mut pending_downloads,
+            dl_workers,
+            slice_started,
+            ctx,
+            account_id,
+            db,
+            fs,
+            remote,
+            controller,
+            opts,
+            &mut queue,
+            &mut summary,
+        )
+        .await?;
+    }
+    if !pending_uploads.is_empty()
+        && !summary.stopped_because_paused
+        && !summary.yielded_for_refresh
+    {
+        let _ = flush_uploads_concurrent(
+            &mut pending_uploads,
+            ul_workers,
+            slice_started,
+            ctx,
+            account_id,
+            db,
+            fs,
+            remote,
+            controller,
+            opts,
+            &mut queue,
+            &mut summary,
+        )
+        .await?;
+    }
     Ok(summary)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BatchControl {
+    Continue,
+    StopPaused,
+    YieldRefresh,
+}
+
+struct PendingDownload {
+    pre: DownloadPreconditions,
+    folder_id: Option<FileId>,
+}
+
+enum PendingUpload {
+    New {
+        parent_id: FileId,
+        rel_path: RelPath,
+        drive_name: String,
+        local_name: String,
+        name_key: String,
+        size: u64,
+        folder_id: Option<FileId>,
+    },
+    Update {
+        file_id: FileId,
+        parent_file_id: Option<FileId>,
+        rel_path: RelPath,
+        drive_name: String,
+        local_name: String,
+        name_key: String,
+        was_disambiguated: bool,
+        base_revision_id: Option<RevisionId>,
+        size: u64,
+        folder_id: Option<FileId>,
+    },
+}
+
+impl PendingUpload {
+    fn parent_key(&self) -> Option<FileId> {
+        match self {
+            Self::New { parent_id, .. } => Some(parent_id.clone()),
+            Self::Update { parent_file_id, .. } => parent_file_id.clone(),
+        }
+    }
+
+    fn folder_id(&self) -> Option<&FileId> {
+        match self {
+            Self::New { folder_id, .. } | Self::Update { folder_id, .. } => folder_id.as_ref(),
+        }
+    }
+}
+
+/// Round-robins upload tasks across distinct parent folders (while preserving exact per-folder
+/// order) so concurrent upload workers avoid contending on Drive's per-folder write lock.
+fn interleave_uploads_by_parent(tasks: Vec<PendingUpload>) -> Vec<PendingUpload> {
+    if tasks.len() <= 1 {
+        return tasks;
+    }
+    let mut bucket_idx: HashMap<Option<FileId>, usize> = HashMap::new();
+    let mut buckets: Vec<VecDeque<PendingUpload>> = Vec::new();
+    for task in tasks {
+        let key = task.parent_key();
+        let idx = *bucket_idx.entry(key).or_insert_with(|| {
+            let i = buckets.len();
+            buckets.push(VecDeque::new());
+            i
+        });
+        buckets[idx].push_back(task);
+    }
+    let total: usize = buckets.iter().map(VecDeque::len).sum();
+    let mut out = Vec::with_capacity(total);
+    loop {
+        let mut pushed = false;
+        for q in &mut buckets {
+            if let Some(t) = q.pop_front() {
+                out.push(t);
+                pushed = true;
+            }
+        }
+        if !pushed {
+            break;
+        }
+    }
+    out
+}
+
+/// Drives `items` concurrently with at most `max_concurrency` futures in flight at once using
+/// only `std::future::poll_fn` (zero runtime dependency). Stops launching new items as soon as
+/// `should_stop_launching()` returns `true`, drains all in-flight futures cleanly, and returns
+/// the number of unlaunched items remaining.
+async fn run_bounded_concurrent<T, Fut, Make, Done>(
+    items: Vec<T>,
+    max_concurrency: usize,
+    mut should_stop_launching: impl FnMut() -> bool,
+    mut make_fut: Make,
+    mut on_done: Done,
+) -> usize
+where
+    Make: FnMut(T) -> Fut,
+    Fut: Future,
+    Done: FnMut(Fut::Output),
+{
+    let limit = max_concurrency.max(1);
+    let mut iter = items.into_iter();
+    let mut in_flight: Vec<Pin<Box<Fut>>> = Vec::with_capacity(limit);
+
+    std::future::poll_fn(|cx| {
+        loop {
+            while in_flight.len() < limit && !should_stop_launching() {
+                let Some(item) = iter.next() else {
+                    break;
+                };
+                in_flight.push(Box::pin(make_fut(item)));
+            }
+
+            if in_flight.is_empty() {
+                return Poll::Ready(());
+            }
+
+            let mut any_ready = false;
+            let mut idx = 0;
+            while idx < in_flight.len() {
+                match in_flight[idx].as_mut().poll(cx) {
+                    Poll::Ready(out) => {
+                        in_flight.swap_remove(idx);
+                        on_done(out);
+                        any_ready = true;
+                    }
+                    Poll::Pending => {
+                        idx += 1;
+                    }
+                }
+            }
+
+            if !any_ready {
+                return Poll::Pending;
+            }
+        }
+    })
+    .await;
+
+    iter.len()
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn flush_downloads_concurrent<R: RemoteProvider>(
+    pending: &mut Vec<PendingDownload>,
+    max_concurrency: usize,
+    slice_started: Instant,
+    ctx: &PlanContext,
+    account_id: &AccountId,
+    db: &StateDb,
+    fs: &dyn LocalFs,
+    remote: &R,
+    controller: &SyncController,
+    opts: &ExecOptions<'_>,
+    queue: &mut QueueSnapshot,
+    summary: &mut ExecutionSummary,
+) -> Result<BatchControl, ExecError> {
+    if pending.is_empty() {
+        return Ok(BatchControl::Continue);
+    }
+    let items = std::mem::take(pending);
+    let state = Mutex::new((queue, summary, false, false, None::<ExecError>));
+
+    let remaining = run_bounded_concurrent(
+        items,
+        max_concurrency,
+        || {
+            let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.4.is_some() || st.2 {
+                return true;
+            }
+            if controller.should_stop() {
+                st.2 = true;
+                return true;
+            }
+            let completed = st.1.completed_ops;
+            if completed > 0
+                && (opts.yield_signal.is_some_and(|s| s.load(Ordering::SeqCst))
+                    || opts
+                        .yield_after
+                        .is_some_and(|limit| slice_started.elapsed() >= limit))
+            {
+                st.3 = true;
+                return true;
+            }
+            false
+        },
+        |task| {
+            {
+                let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+                st.0.active_transfers += 1;
+                controller.set_snapshot(st.0.clone());
+            }
+            controller.begin_folder_op(task.folder_id.as_ref());
+            let size = task.pre.size;
+            let folder_id = task.folder_id;
+            async move {
+                let res =
+                    run_journaled_download(ctx, account_id, task.pre, db, fs, remote, opts).await;
+                (res, size, folder_id)
+            }
+        },
+        |(res, size, folder_id)| {
+            let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+            st.0.active_transfers = st.0.active_transfers.saturating_sub(1);
+            match res {
+                Ok(outcome) => {
+                    st.0.queued_downloads = st.0.queued_downloads.saturating_sub(1);
+                    st.0.queued_download_bytes = st.0.queued_download_bytes.saturating_sub(size);
+                    st.1.completed_ops += outcome.completed_ops;
+                    st.1.deferred_ops += outcome.deferred_ops;
+                    st.1.conflicts_recorded += outcome.conflicts_recorded;
+                    controller.finish_folder_op(folder_id.as_ref(), true);
+                }
+                Err(ExecError::Remote(RemoteError::Interrupted)) => {
+                    st.2 = true;
+                    controller.finish_folder_op(folder_id.as_ref(), false);
+                }
+                Err(e) => {
+                    if st.4.is_none() {
+                        st.4 = Some(e);
+                    }
+                    controller.finish_folder_op(folder_id.as_ref(), false);
+                }
+            }
+            controller.set_snapshot(st.0.clone());
+        },
+    )
+    .await;
+
+    let (queue, summary, paused, yielded, fatal_err) =
+        state.into_inner().unwrap_or_else(|e| e.into_inner());
+    queue.active_transfers = 0;
+    controller.set_snapshot(queue.clone());
+
+    if let Some(err) = fatal_err {
+        return Err(err);
+    }
+    if paused {
+        summary.stopped_because_paused = true;
+        return Ok(BatchControl::StopPaused);
+    }
+    if yielded && remaining > 0 {
+        summary.yielded_for_refresh = true;
+        return Ok(BatchControl::YieldRefresh);
+    }
+    Ok(BatchControl::Continue)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn flush_uploads_concurrent<R: RemoteProvider>(
+    pending: &mut Vec<PendingUpload>,
+    max_concurrency: usize,
+    slice_started: Instant,
+    ctx: &PlanContext,
+    account_id: &AccountId,
+    db: &StateDb,
+    fs: &dyn LocalFs,
+    remote: &R,
+    controller: &SyncController,
+    opts: &ExecOptions<'_>,
+    queue: &mut QueueSnapshot,
+    summary: &mut ExecutionSummary,
+) -> Result<BatchControl, ExecError> {
+    if pending.is_empty() {
+        return Ok(BatchControl::Continue);
+    }
+    let items = interleave_uploads_by_parent(std::mem::take(pending));
+    let state = Mutex::new((queue, summary, false, false, None::<ExecError>));
+
+    enum UploadResult {
+        New(Result<Option<(FileId, Option<RevisionId>)>, ExecError>),
+        Update(Result<ExecutionSummary, ExecError>),
+    }
+
+    let remaining = run_bounded_concurrent(
+        items,
+        max_concurrency,
+        || {
+            let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.4.is_some() || st.2 {
+                return true;
+            }
+            if controller.should_stop() {
+                st.2 = true;
+                return true;
+            }
+            let completed = st.1.completed_ops;
+            if completed > 0
+                && (opts.yield_signal.is_some_and(|s| s.load(Ordering::SeqCst))
+                    || opts
+                        .yield_after
+                        .is_some_and(|limit| slice_started.elapsed() >= limit))
+            {
+                st.3 = true;
+                return true;
+            }
+            false
+        },
+        |task| {
+            {
+                let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+                st.0.active_transfers += 1;
+                controller.set_snapshot(st.0.clone());
+            }
+            controller.begin_folder_op(task.folder_id());
+            async move {
+                match task {
+                    PendingUpload::New {
+                        parent_id,
+                        rel_path,
+                        drive_name,
+                        local_name,
+                        name_key: nk,
+                        size,
+                        folder_id,
+                    } => {
+                        let res = run_journaled_upload_new(
+                            ctx,
+                            account_id,
+                            parent_id,
+                            &rel_path,
+                            &drive_name,
+                            &local_name,
+                            &nk,
+                            db,
+                            fs,
+                            remote,
+                            opts,
+                        )
+                        .await
+                        .map(|opt| opt.map(|u| (u.id, u.head_revision_id)));
+                        (UploadResult::New(res), size, folder_id)
+                    }
+                    PendingUpload::Update {
+                        file_id,
+                        parent_file_id,
+                        rel_path,
+                        drive_name,
+                        local_name,
+                        name_key: nk,
+                        was_disambiguated,
+                        base_revision_id,
+                        size,
+                        folder_id,
+                    } => {
+                        let res = run_journaled_upload_update(
+                            ctx,
+                            account_id,
+                            &file_id,
+                            parent_file_id.as_ref(),
+                            &rel_path,
+                            &drive_name,
+                            &local_name,
+                            &nk,
+                            was_disambiguated,
+                            base_revision_id.as_ref(),
+                            db,
+                            fs,
+                            remote,
+                            opts,
+                        )
+                        .await;
+                        (UploadResult::Update(res), size, folder_id)
+                    }
+                }
+            }
+        },
+        |(res, size, folder_id)| {
+            let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+            st.0.active_transfers = st.0.active_transfers.saturating_sub(1);
+            match res {
+                UploadResult::New(Ok(Some((file_id, head_rev)))) => {
+                    if let (Some(echo), Some(rev)) = (opts.echo, &head_rev) {
+                        echo.record_remote_upload(&file_id, rev);
+                    }
+                    st.0.queued_uploads = st.0.queued_uploads.saturating_sub(1);
+                    st.0.queued_upload_bytes = st.0.queued_upload_bytes.saturating_sub(size);
+                    st.1.completed_ops += 1;
+                    controller.finish_folder_op(folder_id.as_ref(), true);
+                }
+                UploadResult::New(Ok(None)) => {
+                    // Local duplicate of a Google Workspace stub JSON: left local and flagged.
+                    st.0.queued_uploads = st.0.queued_uploads.saturating_sub(1);
+                    st.0.queued_upload_bytes = st.0.queued_upload_bytes.saturating_sub(size);
+                    st.1.deferred_ops += 1;
+                    controller.finish_folder_op(folder_id.as_ref(), true);
+                }
+                UploadResult::Update(Ok(outcome)) => {
+                    st.0.queued_uploads = st.0.queued_uploads.saturating_sub(1);
+                    st.0.queued_upload_bytes = st.0.queued_upload_bytes.saturating_sub(size);
+                    st.1.completed_ops += outcome.completed_ops;
+                    st.1.deferred_ops += outcome.deferred_ops;
+                    st.1.conflicts_recorded += outcome.conflicts_recorded;
+                    controller.finish_folder_op(folder_id.as_ref(), true);
+                }
+                UploadResult::New(Err(ExecError::Remote(RemoteError::Interrupted)))
+                | UploadResult::Update(Err(ExecError::Remote(RemoteError::Interrupted))) => {
+                    st.2 = true;
+                    controller.finish_folder_op(folder_id.as_ref(), false);
+                }
+                UploadResult::New(Err(ExecError::Fs(FsError::NotFound)))
+                | UploadResult::Update(Err(ExecError::Fs(FsError::NotFound))) => {
+                    st.1.deferred_ops += 1;
+                    controller.finish_folder_op(folder_id.as_ref(), true);
+                }
+                UploadResult::New(Err(e)) | UploadResult::Update(Err(e)) => {
+                    if st.4.is_none() {
+                        st.4 = Some(e);
+                    }
+                    controller.finish_folder_op(folder_id.as_ref(), false);
+                }
+            }
+            controller.set_snapshot(st.0.clone());
+        },
+    )
+    .await;
+
+    let (queue, summary, paused, yielded, fatal_err) =
+        state.into_inner().unwrap_or_else(|e| e.into_inner());
+    queue.active_transfers = 0;
+    controller.set_snapshot(queue.clone());
+
+    if let Some(err) = fatal_err {
+        return Err(err);
+    }
+    if paused {
+        summary.stopped_because_paused = true;
+        return Ok(BatchControl::StopPaused);
+    }
+    if yielded && remaining > 0 {
+        summary.yielded_for_refresh = true;
+        return Ok(BatchControl::YieldRefresh);
+    }
+    Ok(BatchControl::Continue)
 }
 
 fn resolve_parent_id(

@@ -59,6 +59,25 @@ public struct ProfileStatusDTO: Codable, Sendable, Equatable {
     public let network_metered: Bool
     public let on_battery: Bool
     public let sync_phase: String?
+
+    /// Secondary status line shown below the mode/phase row in the Menu Bar popover.
+    /// Avoids displaying "Initial comparison in progress…" once comparison has finished and
+    /// transfers are actively queued or syncing.
+    public var menuBarSubtitle: String? {
+        if let last = last_sync_pst {
+            return "Last sync: \(last)"
+        }
+        guard !paused else { return nil }
+        let totalQueued = queue.queued_downloads + queue.queued_uploads
+        if queue.active_transfers > 0 {
+            let suffix = queue.active_transfers == 1 ? "" : "s"
+            return "Initial sync in progress (\(queue.active_transfers) active transfer\(suffix))…"
+        }
+        if totalQueued > 0 || sync_phase == "Syncing changes…" {
+            return "Initial sync in progress…"
+        }
+        return "Initial comparison in progress…"
+    }
 }
 
 public struct ProfileSettingsDTO: Codable, Sendable, Equatable {
