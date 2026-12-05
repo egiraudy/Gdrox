@@ -827,6 +827,43 @@ impl StateDb {
         Ok(rows)
     }
 
+    /// Returns the stored `FeedId` for `file_id`, if present in `remote_node`.
+    pub fn get_remote_feed_id(
+        &self,
+        account_id: &AccountId,
+        file_id: &FileId,
+    ) -> Result<Option<FeedId>, DbError> {
+        let raw: Option<String> = self
+            .lock_conn()
+            .query_row(
+                "SELECT feed_id FROM remote_node WHERE account_id = ?1 AND file_id = ?2",
+                params![account_id.0, file_id.0],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(raw.as_deref().map(parse_feed_key))
+    }
+
+    /// Resolves the `FeedId` for `file_id`, falling back to `parent_id`'s feed and finally `FeedId::MyDrive`.
+    pub fn resolve_remote_feed_id(
+        &self,
+        account_id: &AccountId,
+        file_id: Option<&FileId>,
+        parent_id: Option<&FileId>,
+    ) -> Result<FeedId, DbError> {
+        if let Some(fid) = file_id
+            && let Some(feed) = self.get_remote_feed_id(account_id, fid)?
+        {
+            return Ok(feed);
+        }
+        if let Some(pid) = parent_id
+            && let Some(feed) = self.get_remote_feed_id(account_id, pid)?
+        {
+            return Ok(feed);
+        }
+        Ok(FeedId::MyDrive)
+    }
+
     /// Marks all remote_node entries belonging to a Shared Drive feed as trashed/removed
     /// (used when the account loses access to a Shared Drive so the planner quarantines local
     /// copies with `shared_access_revoked` instead of silently unlinking).
@@ -1596,6 +1633,14 @@ fn feed_key(feed: &FeedId) -> String {
     match feed {
         FeedId::MyDrive => "my_drive".to_string(),
         FeedId::SharedDrive(id) => format!("shared:{id}"),
+    }
+}
+
+fn parse_feed_key(raw: &str) -> FeedId {
+    if let Some(id) = raw.strip_prefix("shared:") {
+        FeedId::SharedDrive(id.to_string())
+    } else {
+        FeedId::MyDrive
     }
 }
 

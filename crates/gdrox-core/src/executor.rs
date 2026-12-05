@@ -1458,7 +1458,12 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                     }
                     Err(e) => return Err(e.into()),
                 };
-                db.upsert_remote_node(account_id, &FeedId::MyDrive, &updated, None)?;
+                let target_feed = db.resolve_remote_feed_id(
+                    account_id,
+                    Some(&resolved_new_parent),
+                    Some(file_id),
+                )?;
+                db.upsert_remote_node(account_id, &target_feed, &updated, None)?;
                 let existing_synced = db
                     .list_synced_nodes(account_id)?
                     .into_iter()
@@ -1822,15 +1827,18 @@ async fn run_journaled_trash_remote<R: RemoteProvider>(
         Err(e) => return Err(e.into()),
     };
 
+    let item_feed =
+        db.resolve_remote_feed_id(account_id, Some(file_id), meta.parent_id.as_ref())?;
+
     if meta.trashed {
-        db.upsert_remote_node(account_id, &FeedId::MyDrive, &meta, None)?;
+        db.upsert_remote_node(account_id, &item_feed, &meta, None)?;
         db.delete_synced_node(account_id, file_id)?;
         let _ = db.delete_selection_rule(account_id, file_id);
         return Ok(true);
     }
 
     if !meta.owned_by_me && !meta.can_trash {
-        db.upsert_remote_node(account_id, &FeedId::MyDrive, &meta, None)?;
+        db.upsert_remote_node(account_id, &item_feed, &meta, None)?;
         db.record_activity(
             account_id,
             ctx.now,
@@ -1862,7 +1870,7 @@ async fn run_journaled_trash_remote<R: RemoteProvider>(
             },
         };
         if rev_changed || hash_changed {
-            db.upsert_remote_node(account_id, &FeedId::MyDrive, &meta, None)?;
+            db.upsert_remote_node(account_id, &item_feed, &meta, None)?;
             db.record_activity(
                 account_id,
                 ctx.now,
@@ -1880,22 +1888,22 @@ async fn run_journaled_trash_remote<R: RemoteProvider>(
     if is_dir {
         // Pull latest Drive changes immediately before trashing a folder so newly added remote
         // files inside it are never swept up.
-        if let Some((mut tok, watcher_tok)) = db.load_cursor(account_id, &FeedId::MyDrive)? {
+        if let Some((mut tok, watcher_tok)) = db.load_cursor(account_id, &item_feed)? {
             loop {
-                match remote.changes(&FeedId::MyDrive, &tok).await {
+                match remote.changes(&item_feed, &tok).await {
                     Ok(page) => {
                         for ch in page.changes {
                             if let Some(mut item) = ch.item {
                                 if ch.removed {
                                     item.trashed = true;
                                 }
-                                db.upsert_remote_node(account_id, &FeedId::MyDrive, &item, None)?;
+                                db.upsert_remote_node(account_id, &item_feed, &item, None)?;
                             }
                         }
                         if let Some(next) = page.next_page_token {
                             db.save_cursor(
                                 account_id,
-                                &FeedId::MyDrive,
+                                &item_feed,
                                 &next,
                                 watcher_tok.as_deref(),
                             )?;
@@ -1904,7 +1912,7 @@ async fn run_journaled_trash_remote<R: RemoteProvider>(
                             if let Some(new_start) = page.new_start_page_token {
                                 db.save_cursor(
                                     account_id,
-                                    &FeedId::MyDrive,
+                                    &item_feed,
                                     &new_start,
                                     watcher_tok.as_deref(),
                                 )?;
@@ -1963,7 +1971,7 @@ async fn run_journaled_trash_remote<R: RemoteProvider>(
     remote.set_trashed(file_id, true).await?;
 
     meta.trashed = true;
-    db.upsert_remote_node(account_id, &FeedId::MyDrive, &meta, None)?;
+    db.upsert_remote_node(account_id, &item_feed, &meta, None)?;
     db.delete_synced_node(account_id, file_id)?;
     let _ = db.delete_selection_rule(account_id, file_id);
     db.append_audit_log(
@@ -2049,7 +2057,8 @@ async fn run_journaled_create_dir<R: RemoteProvider>(
         return Err(ExecError::InjectedCrash(CrashPoint::AfterUploadReplyLost));
     }
 
-    db.upsert_remote_node(account_id, &FeedId::MyDrive, &created, None)?;
+    let feed_id = db.resolve_remote_feed_id(account_id, Some(&created.id), Some(&parent_id))?;
+    db.upsert_remote_node(account_id, &feed_id, &created, None)?;
     db.upsert_synced_node(&SyncedNodeRow {
         account_id: account_id.clone(),
         file_id: created.id.clone(),
@@ -2256,7 +2265,8 @@ async fn run_journaled_upload_new<R: RemoteProvider>(
 
     // 3. Commit synced_node using the SNAPSHOT's fingerprint & hash so if the local file
     //    was edited mid-upload, the next sync pass automatically detects and uploads v2!
-    db.upsert_remote_node(account_id, &FeedId::MyDrive, &uploaded, None)?;
+    let feed_id = db.resolve_remote_feed_id(account_id, Some(&uploaded.id), Some(&parent_id))?;
+    db.upsert_remote_node(account_id, &feed_id, &uploaded, None)?;
     db.upsert_synced_node(&SyncedNodeRow {
         account_id: account_id.clone(),
         file_id: uploaded.id.clone(),
@@ -2415,7 +2425,12 @@ async fn run_journaled_upload_update<R: RemoteProvider>(
         )
         .await?;
         let uploaded_id = uploaded.as_ref().map(|u| &u.id);
-        db.upsert_remote_node(account_id, &FeedId::MyDrive, &remote_meta, None)?;
+        let feed_id = db.resolve_remote_feed_id(
+            account_id,
+            Some(&remote_meta.id),
+            remote_meta.parent_id.as_ref().or(parent_file_id),
+        )?;
+        db.upsert_remote_node(account_id, &feed_id, &remote_meta, None)?;
         db.record_conflict_full(
             account_id,
             file_id,
@@ -2569,7 +2584,12 @@ async fn run_journaled_upload_update<R: RemoteProvider>(
     }
 
     // 5. Commit synced_node with SNAPSHOT fingerprint/hash so mid-upload local edits queue v2 next!
-    db.upsert_remote_node(account_id, &FeedId::MyDrive, &uploaded, None)?;
+    let feed_id = db.resolve_remote_feed_id(
+        account_id,
+        Some(&uploaded.id),
+        parent_file_id.or(uploaded.parent_id.as_ref()),
+    )?;
+    db.upsert_remote_node(account_id, &feed_id, &uploaded, None)?;
     db.upsert_synced_node(&SyncedNodeRow {
         account_id: account_id.clone(),
         file_id: uploaded.id.clone(),
@@ -2921,7 +2941,12 @@ pub async fn recover_on_launch_with_host<R: RemoteProvider>(
             {
                 match remote.metadata(&pre.file_id).await {
                     Ok(item) if item.trashed => {
-                        db.upsert_remote_node(account_id, &FeedId::MyDrive, &item, None)?;
+                        let feed = db.resolve_remote_feed_id(
+                            account_id,
+                            Some(&item.id),
+                            item.parent_id.as_ref(),
+                        )?;
+                        db.upsert_remote_node(account_id, &feed, &item, None)?;
                         db.delete_synced_node(account_id, &pre.file_id)?;
                         let _ = db.delete_selection_rule(account_id, &pre.file_id);
                     }
@@ -2945,7 +2970,12 @@ pub async fn recover_on_launch_with_host<R: RemoteProvider>(
             {
                 match remote.metadata(&pre.reserved_file_id).await {
                     Ok(item) if !item.trashed => {
-                        db.upsert_remote_node(account_id, &FeedId::MyDrive, &item, None)?;
+                        let feed = db.resolve_remote_feed_id(
+                            account_id,
+                            Some(&item.id),
+                            Some(&pre.parent_file_id),
+                        )?;
+                        db.upsert_remote_node(account_id, &feed, &item, None)?;
                         let slot_occupied = db.list_synced_nodes(account_id)?.iter().any(|s| {
                             s.file_id != item.id
                                 && s.agreed_parent_file_id.as_ref() == Some(&pre.parent_file_id)
@@ -3001,7 +3031,12 @@ pub async fn recover_on_launch_with_host<R: RemoteProvider>(
                             ) =>
                     {
                         // Upload succeeded remotely before reply was lost -> commit with ZERO duplicate!
-                        db.upsert_remote_node(account_id, &FeedId::MyDrive, &item, None)?;
+                        let feed = db.resolve_remote_feed_id(
+                            account_id,
+                            Some(&item.id),
+                            Some(&pre.parent_file_id),
+                        )?;
+                        db.upsert_remote_node(account_id, &feed, &item, None)?;
                         ensure_included_if_parent_excluded(
                             db,
                             account_id,
@@ -3075,7 +3110,12 @@ pub async fn recover_on_launch_with_host<R: RemoteProvider>(
                                 .upload(&req, fs, Some(&resume), &NoopSessionJournal)
                                 .await
                             {
-                                db.upsert_remote_node(account_id, &FeedId::MyDrive, &item, None)?;
+                                let feed = db.resolve_remote_feed_id(
+                                    account_id,
+                                    Some(&item.id),
+                                    Some(&pre.parent_file_id),
+                                )?;
+                                db.upsert_remote_node(account_id, &feed, &item, None)?;
                                 db.upsert_synced_node(&SyncedNodeRow {
                                     account_id: account_id.clone(),
                                     file_id: item.id.clone(),
@@ -3146,7 +3186,12 @@ pub async fn recover_on_launch_with_host<R: RemoteProvider>(
                                 &pre.snapshot_md5,
                             ) =>
                     {
-                        db.upsert_remote_node(account_id, &FeedId::MyDrive, &item, None)?;
+                        let feed = db.resolve_remote_feed_id(
+                            account_id,
+                            Some(&item.id),
+                            pre.parent_file_id.as_ref().or(item.parent_id.as_ref()),
+                        )?;
+                        db.upsert_remote_node(account_id, &feed, &item, None)?;
                         db.upsert_synced_node(&SyncedNodeRow {
                             account_id: account_id.clone(),
                             file_id: item.id.clone(),
@@ -3201,7 +3246,12 @@ pub async fn recover_on_launch_with_host<R: RemoteProvider>(
                                 .upload(&req, fs, Some(&resume), &NoopSessionJournal)
                                 .await
                             {
-                                db.upsert_remote_node(account_id, &FeedId::MyDrive, &item, None)?;
+                                let feed = db.resolve_remote_feed_id(
+                                    account_id,
+                                    Some(&item.id),
+                                    pre.parent_file_id.as_ref().or(item.parent_id.as_ref()),
+                                )?;
+                                db.upsert_remote_node(account_id, &feed, &item, None)?;
                                 db.upsert_synced_node(&SyncedNodeRow {
                                     account_id: account_id.clone(),
                                     file_id: item.id.clone(),

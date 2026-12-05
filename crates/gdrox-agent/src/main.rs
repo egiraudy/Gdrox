@@ -1495,9 +1495,14 @@ async fn dispatch_request(
                     return Err(e.into());
                 }
             };
+            let feed = state.db.resolve_remote_feed_id(
+                &acct,
+                Some(&updated_remote.id),
+                updated_remote.parent_id.as_ref(),
+            )?;
             state
                 .db
-                .upsert_remote_node(&acct, &FeedId::MyDrive, &updated_remote, None)?;
+                .upsert_remote_node(&acct, &feed, &updated_remote, None)?;
             synced.agreed_drive_name = updated_remote.name.clone();
             synced.agreed_local_name = trimmed.clone();
             synced.name_key = new_nk;
