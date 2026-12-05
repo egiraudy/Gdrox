@@ -764,3 +764,291 @@ async fn scenario_upload_transport_error_and_offline_recovery_keep_resumable_ses
     );
     assert!(remote.all_items().iter().any(|i| i.name == "big.bin"));
 }
+
+#[tokio::test]
+async fn scenario_concurrent_downloads_and_uploads_overlap_and_report_active_transfers() {
+    use gdrox_core::{
+        ChangePage, CopyTarget, ExportType, FileId, ItemPage, LocalFs, MetadataChange, OpId,
+        PageToken, RemoteError, RemoteItem, RemoteProvider, Revision, RevisionId, SessionJournal,
+        Staged, UploadRequest, UploadSession, VolumeRules,
+    };
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    struct LatencyRemote {
+        inner: SimRemote,
+        ctrl: Arc<SyncController>,
+        in_flight_dl: AtomicUsize,
+        peak_dl: AtomicUsize,
+        in_flight_ul: AtomicUsize,
+        peak_ul: AtomicUsize,
+        peak_reported_active: AtomicU64,
+    }
+
+    impl LatencyRemote {
+        fn record_active(&self) {
+            let active = self.ctrl.snapshot().active_transfers;
+            self.peak_reported_active
+                .fetch_max(active, Ordering::SeqCst);
+        }
+    }
+
+    impl RemoteProvider for LatencyRemote {
+        async fn start_token(&self, feed: &FeedId) -> Result<PageToken, RemoteError> {
+            self.inner.start_token(feed).await
+        }
+        async fn changes(
+            &self,
+            feed: &FeedId,
+            after: &PageToken,
+        ) -> Result<ChangePage, RemoteError> {
+            self.inner.changes(feed, after).await
+        }
+        async fn list(
+            &self,
+            feed: &FeedId,
+            page: Option<&PageToken>,
+        ) -> Result<ItemPage, RemoteError> {
+            self.inner.list(feed, page).await
+        }
+        async fn metadata(&self, id: &FileId) -> Result<RemoteItem, RemoteError> {
+            self.inner.metadata(id).await
+        }
+        async fn revisions(&self, id: &FileId) -> Result<Vec<Revision>, RemoteError> {
+            self.inner.revisions(id).await
+        }
+        async fn list_shared_drives(
+            &self,
+        ) -> Result<Vec<gdrox_core::SharedDriveInfo>, RemoteError> {
+            self.inner.list_shared_drives().await
+        }
+        async fn download(
+            &self,
+            id: &FileId,
+            rev: &RevisionId,
+            offset: u64,
+            fs: &dyn LocalFs,
+            to: &Staged,
+        ) -> Result<u64, RemoteError> {
+            let cur = self.in_flight_dl.fetch_add(1, Ordering::SeqCst) + 1;
+            self.peak_dl.fetch_max(cur, Ordering::SeqCst);
+            self.record_active();
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            self.record_active();
+            let res = self.inner.download(id, rev, offset, fs, to).await;
+            self.in_flight_dl.fetch_sub(1, Ordering::SeqCst);
+            res
+        }
+        async fn export(
+            &self,
+            id: &FileId,
+            format: ExportType,
+            fs: &dyn LocalFs,
+            to: &Staged,
+        ) -> Result<u64, RemoteError> {
+            self.inner.export(id, format, fs, to).await
+        }
+        async fn reserve_ids(&self, count: u32) -> Result<Vec<FileId>, RemoteError> {
+            self.inner.reserve_ids(count).await
+        }
+        async fn create_folder(
+            &self,
+            reserved_id: &FileId,
+            parent_id: &FileId,
+            name: &str,
+        ) -> Result<RemoteItem, RemoteError> {
+            self.inner.create_folder(reserved_id, parent_id, name).await
+        }
+        async fn upload(
+            &self,
+            req: &UploadRequest,
+            fs: &dyn LocalFs,
+            resume: Option<&UploadSession>,
+            journal: &dyn SessionJournal,
+        ) -> Result<RemoteItem, RemoteError> {
+            let cur = self.in_flight_ul.fetch_add(1, Ordering::SeqCst) + 1;
+            self.peak_ul.fetch_max(cur, Ordering::SeqCst);
+            self.record_active();
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            self.record_active();
+            let res = self.inner.upload(req, fs, resume, journal).await;
+            self.in_flight_ul.fetch_sub(1, Ordering::SeqCst);
+            res
+        }
+        async fn update_metadata(
+            &self,
+            id: &FileId,
+            change: &MetadataChange,
+        ) -> Result<RemoteItem, RemoteError> {
+            self.inner.update_metadata(id, change).await
+        }
+        async fn copy(
+            &self,
+            id: &FileId,
+            target: &CopyTarget,
+            op: OpId,
+        ) -> Result<RemoteItem, RemoteError> {
+            self.inner.copy(id, target, op).await
+        }
+        async fn find_by_operation(&self, op: OpId) -> Result<Vec<RemoteItem>, RemoteError> {
+            self.inner.find_by_operation(op).await
+        }
+        async fn set_trashed(&self, id: &FileId, trashed: bool) -> Result<(), RemoteError> {
+            self.inner.set_trashed(id, trashed).await
+        }
+    }
+
+    let db = StateDb::open_in_memory().unwrap();
+    let acct = AccountId("acct-conc".into());
+    let fs = SimFs::new(VolumeRules::macos_apfs_default());
+    let ctrl = SyncController::new();
+    let inner = SimRemote::new();
+    for i in 0..8 {
+        inner.put_file(
+            &format!("dl-{i}"),
+            "root",
+            &format!("dl-{i}.bin"),
+            "r1",
+            format!("download-payload-{i}").into_bytes(),
+            base_time(),
+        );
+    }
+    sync_remote_into_db(&db, &acct, &inner);
+
+    let remote = LatencyRemote {
+        inner,
+        ctrl: ctrl.clone(),
+        in_flight_dl: AtomicUsize::new(0),
+        peak_dl: AtomicUsize::new(0),
+        in_flight_ul: AtomicUsize::new(0),
+        peak_ul: AtomicUsize::new(0),
+        peak_reported_active: AtomicU64::new(0),
+    };
+
+    let ctx = make_ctx(ProfileSyncMode::ReadWrite);
+    let p_dl = plan(&ctx, &build_state(&db, &acct, &fs));
+    let s_dl = execute_plan_with_options(
+        &ctx,
+        &acct,
+        &p_dl,
+        &db,
+        &fs,
+        &remote,
+        &ctrl,
+        &ExecOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(s_dl.completed_ops, 8);
+    assert!(
+        remote.peak_dl.load(Ordering::SeqCst) >= 2,
+        "downloads must run concurrently (peak_dl={})",
+        remote.peak_dl.load(Ordering::SeqCst)
+    );
+    assert!(
+        remote.peak_reported_active.load(Ordering::SeqCst) >= 2,
+        "SyncController must report active_transfers > 1 during concurrent downloads (peak={})",
+        remote.peak_reported_active.load(Ordering::SeqCst)
+    );
+
+    // Now seed 8 local files across 2 folders and verify uploads run concurrently too.
+    fs.seed_dir(RelPath::new(vec!["A".into()]));
+    fs.seed_dir(RelPath::new(vec!["B".into()]));
+    for i in 0..4 {
+        fs.seed_file(
+            RelPath::new(vec!["A".into(), format!("a-{i}.txt")]),
+            format!("upload-a-{i}").into_bytes(),
+        );
+        fs.seed_file(
+            RelPath::new(vec!["B".into(), format!("b-{i}.txt")]),
+            format!("upload-b-{i}").into_bytes(),
+        );
+    }
+    let p_ul = plan(&ctx, &build_state(&db, &acct, &fs));
+    let s_ul = execute_plan_with_options(
+        &ctx,
+        &acct,
+        &p_ul,
+        &db,
+        &fs,
+        &remote,
+        &ctrl,
+        &ExecOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(s_ul.completed_ops, 10); // 2 CreateRemoteDir + 8 UploadNew
+    assert!(
+        remote.peak_ul.load(Ordering::SeqCst) >= 2,
+        "uploads must run concurrently (peak_ul={})",
+        remote.peak_ul.load(Ordering::SeqCst)
+    );
+    assert_eq!(ctrl.snapshot().active_transfers, 0);
+
+    // Part C: Verify dirty-signal yielding stops launching new ops cleanly mid-backlog so
+    // discovery/re-planning can run without waiting for the entire backlog to finish.
+    let dirty_signal = std::sync::atomic::AtomicBool::new(false);
+    for i in 0..8 {
+        fs.seed_file(
+            RelPath::new(vec!["A".into(), format!("slice-{i}.txt")]),
+            format!("slice-payload-{i}").into_bytes(),
+        );
+    }
+    let p_slice = plan(&ctx, &build_state(&db, &acct, &fs));
+    // Trigger yield_signal after 10ms while max_concurrent_uploads=2 (each takes 40ms).
+    let sig_ref = &dirty_signal;
+    let slice_opts = ExecOptions {
+        max_concurrent_uploads: 2,
+        yield_signal: Some(sig_ref),
+        ..ExecOptions::default()
+    };
+    let (res, _) = tokio::join!(
+        execute_plan_with_options(&ctx, &acct, &p_slice, &db, &fs, &remote, &ctrl, &slice_opts),
+        async {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            sig_ref.store(true, Ordering::SeqCst);
+        }
+    );
+    let s_yield = res.unwrap();
+    assert!(
+        s_yield.yielded_for_refresh,
+        "executor must yield cleanly when dirty signal fires mid-backlog"
+    );
+    assert!(
+        s_yield.completed_ops >= 1 && s_yield.completed_ops < 8,
+        "expected partial progress before yield, got completed_ops={}",
+        s_yield.completed_ops
+    );
+    assert_eq!(ctrl.snapshot().active_transfers, 0);
+
+    // A new file added mid-backlog is immediately discovered and synced on the next cycle!
+    dirty_signal.store(false, Ordering::SeqCst);
+    fs.seed_file(
+        RelPath::new(vec!["A".into(), "urgent-new.txt".into()]),
+        b"discovered-mid-backlog".to_vec(),
+    );
+    let p_resume = plan(&ctx, &build_state(&db, &acct, &fs));
+    let s_resume = execute_plan_with_options(
+        &ctx,
+        &acct,
+        &p_resume,
+        &db,
+        &fs,
+        &remote,
+        &ctrl,
+        &ExecOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert!(!s_resume.yielded_for_refresh);
+    assert_eq!(s_yield.completed_ops + s_resume.completed_ops, 9);
+    assert!(
+        remote
+            .inner
+            .all_items()
+            .iter()
+            .any(|i| i.name == "urgent-new.txt"),
+        "file created mid-backlog must be discovered and uploaded after slice yield"
+    );
+}

@@ -43,8 +43,9 @@ pub use db::{
     SharedDriveRow, StateDb,
 };
 pub use executor::{
-    CrashPoint, EchoTracker, ExecError, ExecOptions, ExecutionSummary, FolderPendingSnapshot,
-    SyncController, compute_pending_by_folder, execute_plan, execute_plan_with_options,
+    CrashPoint, DEFAULT_CONCURRENT_DOWNLOADS, DEFAULT_CONCURRENT_UPLOADS, EchoTracker, ExecError,
+    ExecOptions, ExecutionSummary, FolderPendingSnapshot, SyncController,
+    compute_pending_by_folder, execute_plan, execute_plan_with_options,
     rebuild_remote_index_no_deletes, recover_on_launch, recover_on_launch_with_host,
     should_poll_shared_drive, sync_shared_drives_discovery,
 };

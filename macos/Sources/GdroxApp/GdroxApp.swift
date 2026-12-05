@@ -277,10 +277,8 @@ struct MenuBarPopoverView: View {
                             ProgressView().controlSize(.mini)
                         }
                     }
-                    if let last = st.last_sync_pst {
-                        Text("Last sync: \(last)").font(.caption2).foregroundStyle(.secondary)
-                    } else if !st.paused {
-                        Text("Initial comparison in progress…").font(.caption2).foregroundStyle(.secondary)
+                    if let subtitle = st.menuBarSubtitle {
+                        Text(subtitle).font(.caption2).foregroundStyle(.secondary)
                     }
                     HStack(spacing: 12) {
                         Label("\(st.queue.queued_downloads) ↓ (\(formatByteCount(st.queue.queued_download_bytes)))", systemImage: "arrow.down.circle")
