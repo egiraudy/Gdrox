@@ -54,7 +54,7 @@ impl Default for QuotaConfig {
             cost_write: 50,
             cost_list_or_changes: 100,
             cost_download_or_export: 200,
-            initial_concurrency: 6,
+            initial_concurrency: 8,
             max_concurrency: 12,
             min_write_interval_ms: 100,
             max_download_bytes_per_sec: None,
@@ -580,5 +580,13 @@ mod tests {
             ..Default::default()
         });
         gov.acquire_units(50, PriorityLane::MetadataWrites).await;
+    }
+
+    #[test]
+    fn default_quota_config_allows_8_initial_concurrent_transfers() {
+        let cfg = QuotaConfig::default();
+        assert_eq!(cfg.initial_concurrency, 8);
+        assert!(cfg.max_concurrency >= 8);
+        assert_eq!(cfg.min_write_interval_ms, 100);
     }
 }

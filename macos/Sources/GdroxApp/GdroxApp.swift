@@ -483,94 +483,287 @@ struct StatusQueueTab: View {
     @ObservedObject var vm: GdroxViewModel
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            if let st = vm.status {
-                GroupBox("Profile & Queue") {
-                    Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 6) {
-                        GridRow { Text("Account:").bold(); Text(st.account_email ?? "-") }
-                        GridRow { Text("Sync Root:").bold(); Text(st.sync_root ?? "-") }
-                        GridRow { Text("Sync Mode:").bold(); Text(st.sync_mode) }
-                        GridRow {
-                            Text("State:").bold()
-                            HStack(spacing: 6) {
-                                Text(st.paused ? "Paused" : (vm.liveActivityPhase ?? "Up to date"))
-                                if !st.paused && vm.liveActivityPhase != nil {
-                                    ProgressView().controlSize(.small)
+        ScrollView {
+            VStack(alignment: .leading, spacing: 12) {
+                if let st = vm.status {
+                    GroupBox("Profile & Queue") {
+                        Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 6) {
+                            GridRow { Text("Account:").bold(); Text(st.account_email ?? "-") }
+                            GridRow { Text("Sync Root:").bold(); Text(st.sync_root ?? "-") }
+                            GridRow { Text("Sync Mode:").bold(); Text(st.sync_mode) }
+                            GridRow {
+                                Text("State:").bold()
+                                HStack(spacing: 6) {
+                                    Text(st.paused ? "Paused" : (vm.liveActivityPhase ?? "Up to date"))
+                                    if !st.paused && vm.liveActivityPhase != nil {
+                                        ProgressView().controlSize(.small)
+                                    }
                                 }
                             }
+                            GridRow {
+                                Text("Last Sync:").bold()
+                                Text(st.last_sync_pst ?? (st.paused ? "Not yet run" : "Refreshing initial status…"))
+                            }
+                            GridRow { Text("Active Transfers:").bold(); Text("\(st.queue.active_transfers)") }
+                            GridRow {
+                                Text("Queued Downloads:").bold()
+                                Text("\(st.queue.queued_downloads) items (\(formatByteCount(st.queue.queued_download_bytes)))")
+                            }
+                            GridRow {
+                                Text("Queued Uploads:").bold()
+                                Text("\(st.queue.queued_uploads) items (\(formatByteCount(st.queue.queued_upload_bytes)))")
+                            }
+                            GridRow { Text("Open Conflicts:").bold(); Text("\(st.open_conflicts)") }
+                            GridRow { Text("Held Items (30d):").bold(); Text("\(st.held_count)") }
+                            GridRow { Text("Pending Safety Holds:").bold(); Text("\(st.pending_safety_holds)") }
                         }
-                        GridRow {
-                            Text("Last Sync:").bold()
-                            Text(st.last_sync_pst ?? (st.paused ? "Not yet run" : "Refreshing initial status…"))
-                        }
-                        GridRow { Text("Active Transfers:").bold(); Text("\(st.queue.active_transfers)") }
-                        GridRow {
-                            Text("Queued Downloads:").bold()
-                            Text("\(st.queue.queued_downloads) items (\(formatByteCount(st.queue.queued_download_bytes)))")
-                        }
-                        GridRow {
-                            Text("Queued Uploads:").bold()
-                            Text("\(st.queue.queued_uploads) items (\(formatByteCount(st.queue.queued_upload_bytes)))")
-                        }
-                        GridRow { Text("Open Conflicts:").bold(); Text("\(st.open_conflicts)") }
-                        GridRow { Text("Held Items (30d):").bold(); Text("\(st.held_count)") }
-                        GridRow { Text("Pending Safety Holds:").bold(); Text("\(st.pending_safety_holds)") }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(6)
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(6)
-                }
 
-                HStack {
-                    Button(st.paused ? "Resume Sync" : "Pause Sync") { vm.togglePause() }
-                    Button("Sync Now") { vm.syncNow() }.disabled(st.paused)
-                    Button("Dry-Run Diff Report") { vm.loadDryRunReport() }
-                    if st.sync_mode == "DryRunPendingReview" {
-                        Button("Approve Read-Only") { vm.approveInitialReport(enableWrite: false) }
+                    HStack {
+                        Button(st.paused ? "Resume Sync" : "Pause Sync") { vm.togglePause() }
+                        Button("Sync Now") { vm.syncNow() }.disabled(st.paused)
+                        Button("Dry-Run Diff Report") { vm.loadDryRunReport() }
+                        if st.sync_mode == "DryRunPendingReview" {
+                            Button("Approve Read-Only") { vm.approveInitialReport(enableWrite: false) }
+                                .buttonStyle(.borderedProminent)
+                        } else if st.sync_mode == "ReadOnly" {
+                            Button("Enable Write Mode") { vm.setWriteMode(enabled: true) }
+                                .help("Allow uploading new local files, edits, moves, and Safety-Gated Drive Trash")
+                        } else if st.sync_mode == "ReadWrite" {
+                            Button("Switch to Read-Only") { vm.setWriteMode(enabled: false) }
+                        }
+                    }
+
+                    SyncWorkersPanel(queue: st.queue, paused: st.paused)
+                } else if vm.isStartingAgent || vm.isLoading {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text("Starting agent & refreshing status for '\(vm.selectedProfileID)'…")
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.vertical, 8)
+                } else {
+                    HStack(spacing: 10) {
+                        Text("Agent is not currently running for '\(vm.selectedProfileID)'.")
+                            .foregroundStyle(.secondary)
+                        Button("Start Agent") { vm.startAgentForSelectedProfile() }
                             .buttonStyle(.borderedProminent)
-                    } else if st.sync_mode == "ReadOnly" {
-                        Button("Enable Write Mode") { vm.setWriteMode(enabled: true) }
-                            .help("Allow uploading new local files, edits, moves, and Safety-Gated Drive Trash")
-                    } else if st.sync_mode == "ReadWrite" {
-                        Button("Switch to Read-Only") { vm.setWriteMode(enabled: false) }
+                        Button("Retry") { vm.refreshAll() }
                     }
                 }
-            } else if vm.isStartingAgent || vm.isLoading {
-                HStack(spacing: 8) {
-                    ProgressView().controlSize(.small)
-                    Text("Starting agent & refreshing status for '\(vm.selectedProfileID)'…")
-                        .foregroundStyle(.secondary)
-                }
-                .padding(.vertical, 8)
-            } else {
-                HStack(spacing: 10) {
-                    Text("Agent is not currently running for '\(vm.selectedProfileID)'.")
-                        .foregroundStyle(.secondary)
-                    Button("Start Agent") { vm.startAgentForSelectedProfile() }
-                        .buttonStyle(.borderedProminent)
-                    Button("Retry") { vm.refreshAll() }
-                }
-            }
 
-            if let rep = vm.report {
-                GroupBox("Dry-Run Plan Report (Zero Writes Executed)") {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("Adopt identical: \(rep.adopt_count)")
-                        Text("Download: \(rep.download_count) items (\(formatByteCount(rep.download_bytes)))")
-                        Text("Local-only (Write Mode): \(rep.upload_count) items (\(formatByteCount(rep.upload_bytes)))")
-                        Text("Conflicts (both preserved): \(rep.conflict_count)")
-                        Text("Name disambiguations: \(rep.disambiguation_count)")
+                if let rep = vm.report {
+                    GroupBox("Dry-Run Plan Report (Zero Writes Executed)") {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("Adopt identical: \(rep.adopt_count)")
+                            Text("Download: \(rep.download_count) items (\(formatByteCount(rep.download_bytes)))")
+                            Text("Local-only (Write Mode): \(rep.upload_count) items (\(formatByteCount(rep.upload_bytes)))")
+                            Text("Conflicts (both preserved): \(rep.conflict_count)")
+                            Text("Name disambiguations: \(rep.disambiguation_count)")
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(6)
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(6)
                 }
-            }
 
-            Toggle("Start Gdrox Supervisor at Login (SMAppService)", isOn: Binding(
-                get: { vm.supervisorRegistered },
-                set: { vm.toggleSupervisor(enable: $0) }
-            ))
-            Spacer()
+                Toggle("Start Gdrox Supervisor at Login (SMAppService)", isOn: Binding(
+                    get: { vm.supervisorRegistered },
+                    set: { vm.toggleSupervisor(enable: $0) }
+                ))
+            }
+            .padding(.bottom, 8)
         }
+    }
+}
+
+private struct SyncWorkersPanel: View {
+    let queue: QueueSnapshotDTO
+    let paused: Bool
+
+    private let gridColumns = [
+        GridItem(.flexible(), spacing: 8),
+        GridItem(.flexible(), spacing: 8),
+    ]
+
+    private var downloadCap: Int { queue.effectiveDownloadWorkers }
+    private var uploadCap: Int { queue.effectiveUploadWorkers }
+    private var activeDownloads: Int { queue.active_workers.filter(\.isDownload).count }
+    private var activeUploads: Int { queue.active_workers.filter(\.isUpload).count }
+
+    var body: some View {
+        GroupBox {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 10) {
+                    Label("Sync Workers", systemImage: "cpu")
+                        .font(.headline)
+                    Spacer()
+                    workerCountPill(
+                        icon: "arrow.down.circle.fill",
+                        label: "\(activeDownloads)/\(downloadCap) DL",
+                        active: activeDownloads > 0,
+                        tint: .blue
+                    )
+                    workerCountPill(
+                        icon: "arrow.up.circle.fill",
+                        label: "\(activeUploads)/\(uploadCap) UL",
+                        active: activeUploads > 0,
+                        tint: .green
+                    )
+                }
+
+                workerPoolSection(
+                    title: "Download Workers",
+                    direction: "download",
+                    capacity: downloadCap,
+                    activeCount: activeDownloads,
+                    tint: .blue,
+                    activeIcon: "arrow.down.circle.fill",
+                    idleIcon: "arrow.down.circle"
+                )
+
+                Divider()
+
+                workerPoolSection(
+                    title: "Upload Workers",
+                    direction: "upload",
+                    capacity: uploadCap,
+                    activeCount: activeUploads,
+                    tint: .green,
+                    activeIcon: "arrow.up.circle.fill",
+                    idleIcon: "arrow.up.circle"
+                )
+            }
+            .padding(6)
+        }
+    }
+
+    private func workerCountPill(icon: String, label: String, active: Bool, tint: Color) -> some View {
+        HStack(spacing: 4) {
+            Image(systemName: icon)
+                .font(.caption)
+                .foregroundStyle(active ? tint : .secondary)
+            Text(label)
+                .font(.caption.monospacedDigit())
+                .fontWeight(active ? .semibold : .regular)
+                .foregroundStyle(active ? tint : .secondary)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 3)
+        .background(active ? tint.opacity(0.14) : Color.secondary.opacity(0.10))
+        .clipShape(Capsule())
+    }
+
+    private func workerPoolSection(
+        title: String,
+        direction: String,
+        capacity: Int,
+        activeCount: Int,
+        tint: Color,
+        activeIcon: String,
+        idleIcon: String
+    ) -> some View {
+        let slotsByID = Dictionary(
+            queue.active_workers
+                .filter { $0.direction == direction }
+                .map { ($0.worker_id, $0) },
+            uniquingKeysWith: { _, latest in latest }
+        )
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Text(title)
+                    .font(.subheadline)
+                    .fontWeight(.semibold)
+                HStack(spacing: 3) {
+                    ForEach(1...capacity, id: \.self) { slot in
+                        let busy = slotsByID[slot] != nil
+                        Circle()
+                            .fill(busy ? tint : Color.secondary.opacity(0.28))
+                            .frame(width: 7, height: 7)
+                    }
+                }
+                Spacer()
+                Text(activeCount == 0 ? (paused ? "Paused" : "Idle") : "\(activeCount) active")
+                    .font(.caption)
+                    .foregroundStyle(activeCount > 0 ? tint : .secondary)
+            }
+
+            LazyVGrid(columns: gridColumns, spacing: 6) {
+                ForEach(1...capacity, id: \.self) { slot in
+                    WorkerSlotCard(
+                        slot: slot,
+                        worker: slotsByID[slot],
+                        paused: paused,
+                        tint: tint,
+                        activeIcon: activeIcon,
+                        idleIcon: idleIcon
+                    )
+                }
+            }
+        }
+    }
+}
+
+private struct WorkerSlotCard: View {
+    let slot: Int
+    let worker: ActiveWorkerDTO?
+    let paused: Bool
+    let tint: Color
+    let activeIcon: String
+    let idleIcon: String
+
+    var body: some View {
+        HStack(spacing: 8) {
+            HStack(spacing: 4) {
+                Image(systemName: worker != nil ? activeIcon : idleIcon)
+                    .font(.caption)
+                    .foregroundStyle(worker != nil ? tint : .secondary)
+                Text("#\(slot)")
+                    .font(.caption.monospacedDigit())
+                    .fontWeight(.semibold)
+                    .foregroundStyle(worker != nil ? .primary : .secondary)
+            }
+            .frame(width: 34, alignment: .leading)
+
+            if let worker {
+                ProgressView()
+                    .controlSize(.mini)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(worker.fileName)
+                        .font(.caption)
+                        .fontWeight(.medium)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    if let parent = worker.parentPath {
+                        Text(parent)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.head)
+                    }
+                }
+                Spacer(minLength: 4)
+                Text(formatByteCount(worker.size_bytes))
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            } else {
+                Text(paused ? "Paused" : "Idle")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Spacer()
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+        .frame(maxWidth: .infinity, minHeight: 34, alignment: .leading)
+        .background(worker != nil ? tint.opacity(0.09) : Color.secondary.opacity(0.05))
+        .overlay(
+            RoundedRectangle(cornerRadius: 6)
+                .stroke(worker != nil ? tint.opacity(0.32) : Color.secondary.opacity(0.14), lineWidth: 1)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 6))
+        .help(worker?.rel_path ?? "Worker #\(slot) idle")
     }
 }
 

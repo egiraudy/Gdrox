@@ -399,6 +399,24 @@ pub struct SyncPlanReport {
     pub skipped_count: u64,
 }
 
+/// Direction of an in-flight worker transfer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkerDirection {
+    Download,
+    Upload,
+}
+
+/// Live state of one active transfer worker slot for Dashboard/CLI observability.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActiveWorkerInfo {
+    /// 1-based slot index within its pool (`1..=max_download_workers` or `1..=max_upload_workers`).
+    pub worker_id: usize,
+    pub direction: WorkerDirection,
+    pub rel_path: String,
+    pub size_bytes: u64,
+}
+
 /// Real-time telemetry for the synchronization queue.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QueueSnapshot {
@@ -411,6 +429,12 @@ pub struct QueueSnapshot {
     pub active_transfers: u64,
     pub bytes_per_sec_down: u64,
     pub bytes_per_sec_up: u64,
+    #[serde(default)]
+    pub max_download_workers: usize,
+    #[serde(default)]
+    pub max_upload_workers: usize,
+    #[serde(default)]
+    pub active_workers: Vec<ActiveWorkerInfo>,
 }
 
 /// User-facing journal record of a synchronization action (retained for 45 days).

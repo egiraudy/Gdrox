@@ -42,14 +42,14 @@ use crate::safety::{SafetyGate, SafetyPreconditions};
 use crate::stubs::StubPayload;
 use crate::traits::{FsError, Host, LocalFs, RemoteError, RemoteProvider, SessionJournal};
 use crate::types::{
-    AccountId, DurableItem, FeedId, FileId, Fingerprint, LocalFileId, MetadataChange, OpId,
-    ProfileId, QueueSnapshot, RelPath, RemoteItem, Replaced, RevisionId, Staged, UploadRequest,
-    UploadSession, UploadTarget,
+    AccountId, ActiveWorkerInfo, DurableItem, FeedId, FileId, Fingerprint, LocalFileId,
+    MetadataChange, OpId, ProfileId, QueueSnapshot, RelPath, RemoteItem, Replaced, RevisionId,
+    Staged, UploadRequest, UploadSession, UploadTarget, WorkerDirection,
 };
 
 pub const HOLDING_RETENTION_DAYS: i64 = 30;
-pub const DEFAULT_CONCURRENT_DOWNLOADS: usize = 4;
-pub const DEFAULT_CONCURRENT_UPLOADS: usize = 4;
+pub const DEFAULT_CONCURRENT_DOWNLOADS: usize = 8;
+pub const DEFAULT_CONCURRENT_UPLOADS: usize = 6;
 
 #[derive(Debug, Error)]
 pub enum ExecError {
@@ -292,6 +292,12 @@ impl SyncController {
     pub fn snapshot(&self) -> QueueSnapshot {
         let mut snap = self.queue.lock().map(|g| g.clone()).unwrap_or_default();
         snap.paused = self.is_paused();
+        if snap.max_download_workers == 0 {
+            snap.max_download_workers = DEFAULT_CONCURRENT_DOWNLOADS;
+        }
+        if snap.max_upload_workers == 0 {
+            snap.max_upload_workers = DEFAULT_CONCURRENT_UPLOADS;
+        }
         snap
     }
 
@@ -397,6 +403,10 @@ impl Drop for ActiveFolderResetGuard<'_> {
     fn drop(&mut self) {
         if let Ok(mut active) = self.0.active_folders.lock() {
             active.clear();
+        }
+        if let Ok(mut q) = self.0.queue.lock() {
+            q.active_transfers = 0;
+            q.active_workers.clear();
         }
         self.0.set_active_folder(None);
     }
@@ -706,7 +716,21 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
     let gate = SafetyGate::default();
     let decision = gate.evaluate_plan(db, account_id, ctx.now, opts.preconditions, &plan.ops)?;
 
+    let dl_workers = if crash_at.is_some() {
+        1
+    } else {
+        opts.max_concurrent_downloads.max(1)
+    };
+    let ul_workers = if crash_at.is_some() {
+        1
+    } else {
+        opts.max_concurrent_uploads.max(1)
+    };
+
     let mut queue = plan.queue_preview.clone();
+    queue.max_download_workers = dl_workers;
+    queue.max_upload_workers = ul_workers;
+    queue.active_workers.clear();
     controller.set_snapshot(queue.clone());
 
     let remote_nodes_for_pending = db.list_remote_nodes(account_id).unwrap_or_default();
@@ -736,16 +760,6 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
     };
     let mut created_dirs_by_path: HashMap<RelPath, FileId> = HashMap::new();
     let slice_started = Instant::now();
-    let dl_workers = if crash_at.is_some() {
-        1
-    } else {
-        opts.max_concurrent_downloads.max(1)
-    };
-    let ul_workers = if crash_at.is_some() {
-        1
-    } else {
-        opts.max_concurrent_uploads.max(1)
-    };
     let should_yield_slice = |completed: u64| -> bool {
         if completed == 0 {
             return false;
@@ -1157,12 +1171,14 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
         if controller.should_stop() {
             summary.stopped_because_paused = true;
             queue.active_transfers = 0;
+            queue.active_workers.clear();
             controller.set_snapshot(queue);
             return Ok(summary);
         }
         if should_yield_slice(summary.completed_ops) {
             summary.yielded_for_refresh = true;
             queue.active_transfers = 0;
+            queue.active_workers.clear();
             controller.set_snapshot(queue);
             return Ok(summary);
         }
@@ -1173,6 +1189,7 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
             () => {{
                 pending_guard.disarm();
                 queue.active_transfers = 0;
+                queue.active_workers.clear();
                 controller.set_snapshot(queue);
                 summary.stopped_because_paused = true;
                 return Ok(summary);
@@ -1182,6 +1199,7 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
             ($err:expr) => {{
                 pending_guard.disarm();
                 queue.active_transfers = 0;
+                queue.active_workers.clear();
                 controller.set_snapshot(queue);
                 return Err($err);
             }};
@@ -1373,6 +1391,15 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                     displaced_path: None,
                 };
                 queue.active_transfers = 1;
+                set_active_worker(
+                    &mut queue.active_workers,
+                    ActiveWorkerInfo {
+                        worker_id: 1,
+                        direction: WorkerDirection::Download,
+                        rel_path: rel_path.to_string(),
+                        size_bytes: *size,
+                    },
+                );
                 controller.set_snapshot(queue.clone());
                 let outcome = match run_journaled_download(
                     ctx, account_id, pre, db, fs, remote, opts,
@@ -1384,6 +1411,7 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                     Err(e) => fail_op!(e),
                 };
                 queue.active_transfers = 0;
+                clear_active_worker(&mut queue.active_workers, WorkerDirection::Download, 1);
                 queue.queued_downloads = queue.queued_downloads.saturating_sub(1);
                 queue.queued_download_bytes = queue.queued_download_bytes.saturating_sub(*size);
                 controller.set_snapshot(queue.clone());
@@ -1725,6 +1753,15 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
 
                 // 2. Download remote version to original path (remote keeps original name).
                 queue.active_transfers = 1;
+                set_active_worker(
+                    &mut queue.active_workers,
+                    ActiveWorkerInfo {
+                        worker_id: 1,
+                        direction: WorkerDirection::Download,
+                        rel_path: rel_path.to_string(),
+                        size_bytes: *remote_size,
+                    },
+                );
                 controller.set_snapshot(queue.clone());
                 let pre = DownloadPreconditions {
                     file_id: file_id.clone(),
@@ -1754,6 +1791,7 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                     Err(e) => fail_op!(e),
                 };
                 queue.active_transfers = 0;
+                clear_active_worker(&mut queue.active_workers, WorkerDirection::Download, 1);
                 queue.queued_downloads = queue.queued_downloads.saturating_sub(1);
                 queue.queued_download_bytes =
                     queue.queued_download_bytes.saturating_sub(*remote_size);
@@ -1767,6 +1805,17 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                         .clone()
                         .unwrap_or_else(|| ctx.root_folder_id.clone());
                     let conflict_nk = name_key(&conflict_name, &ctx.volume_rules);
+                    queue.active_transfers = 1;
+                    set_active_worker(
+                        &mut queue.active_workers,
+                        ActiveWorkerInfo {
+                            worker_id: 1,
+                            direction: WorkerDirection::Upload,
+                            rel_path: conflict_path.to_string(),
+                            size_bytes: *local_size,
+                        },
+                    );
+                    controller.set_snapshot(queue.clone());
                     if let Ok(Some(uploaded)) = run_journaled_upload_new(
                         ctx,
                         account_id,
@@ -1784,6 +1833,8 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                     {
                         conflict_remote_id = Some(uploaded.id);
                     }
+                    queue.active_transfers = 0;
+                    clear_active_worker(&mut queue.active_workers, WorkerDirection::Upload, 1);
                     queue.queued_uploads = queue.queued_uploads.saturating_sub(1);
                     queue.queued_upload_bytes =
                         queue.queued_upload_bytes.saturating_sub(*local_size);
@@ -1838,6 +1889,15 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                     // Release the old trashed file's `(parent, name_key)` slot before committing the replacement.
                     db.delete_synced_node(account_id, original_file_id)?;
                     queue.active_transfers = 1;
+                    set_active_worker(
+                        &mut queue.active_workers,
+                        ActiveWorkerInfo {
+                            worker_id: 1,
+                            direction: WorkerDirection::Upload,
+                            rel_path: rel_path.to_string(),
+                            size_bytes: *local_size,
+                        },
+                    );
                     controller.set_snapshot(queue.clone());
                     let uploaded = match run_journaled_upload_new(
                         ctx, account_id, parent_id, rel_path, drive_name, local_name, nk, db, fs,
@@ -1850,6 +1910,7 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                         Err(e) => fail_op!(e),
                     };
                     queue.active_transfers = 0;
+                    clear_active_worker(&mut queue.active_workers, WorkerDirection::Upload, 1);
                     uploaded_new_id = uploaded.map(|u| u.id);
                     queue.queued_uploads = queue.queued_uploads.saturating_sub(1);
                     queue.queued_upload_bytes =
@@ -1996,6 +2057,39 @@ impl PendingUpload {
             Self::New { folder_id, .. } | Self::Update { folder_id, .. } => folder_id.as_ref(),
         }
     }
+
+    fn rel_path(&self) -> &RelPath {
+        match self {
+            Self::New { rel_path, .. } | Self::Update { rel_path, .. } => rel_path,
+        }
+    }
+
+    fn size(&self) -> u64 {
+        match self {
+            Self::New { size, .. } | Self::Update { size, .. } => *size,
+        }
+    }
+}
+
+fn worker_direction_rank(dir: WorkerDirection) -> u8 {
+    match dir {
+        WorkerDirection::Download => 0,
+        WorkerDirection::Upload => 1,
+    }
+}
+
+fn set_active_worker(workers: &mut Vec<ActiveWorkerInfo>, info: ActiveWorkerInfo) {
+    workers.retain(|w| !(w.direction == info.direction && w.worker_id == info.worker_id));
+    workers.push(info);
+    workers.sort_by_key(|w| (worker_direction_rank(w.direction), w.worker_id));
+}
+
+fn clear_active_worker(
+    workers: &mut Vec<ActiveWorkerInfo>,
+    dir: WorkerDirection,
+    worker_id: usize,
+) {
+    workers.retain(|w| !(w.direction == dir && w.worker_id == worker_id));
 }
 
 /// Round-robins upload tasks across distinct parent folders (while preserving exact per-folder
@@ -2033,7 +2127,8 @@ fn interleave_uploads_by_parent(tasks: Vec<PendingUpload>) -> Vec<PendingUpload>
 }
 
 /// Drives `items` concurrently with at most `max_concurrency` futures in flight at once using
-/// only `std::future::poll_fn` (zero runtime dependency). Stops launching new items as soon as
+/// only `std::future::poll_fn` (zero runtime dependency). Assigns stable 1-based worker slot IDs
+/// (`1..=limit`) to each active task, stops launching new items as soon as
 /// `should_stop_launching()` returns `true`, drains all in-flight futures cleanly, and returns
 /// the number of unlaunched items remaining.
 async fn run_bounded_concurrent<T, Fut, Make, Done>(
@@ -2044,13 +2139,14 @@ async fn run_bounded_concurrent<T, Fut, Make, Done>(
     mut on_done: Done,
 ) -> usize
 where
-    Make: FnMut(T) -> Fut,
+    Make: FnMut(usize, T) -> Fut,
     Fut: Future,
-    Done: FnMut(Fut::Output),
+    Done: FnMut(usize, Fut::Output),
 {
     let limit = max_concurrency.max(1);
     let mut iter = items.into_iter();
-    let mut in_flight: Vec<Pin<Box<Fut>>> = Vec::with_capacity(limit);
+    let mut free_slots: VecDeque<usize> = (1..=limit).collect();
+    let mut in_flight: Vec<(usize, Pin<Box<Fut>>)> = Vec::with_capacity(limit);
 
     std::future::poll_fn(|cx| {
         loop {
@@ -2058,7 +2154,8 @@ where
                 let Some(item) = iter.next() else {
                     break;
                 };
-                in_flight.push(Box::pin(make_fut(item)));
+                let slot_id = free_slots.pop_front().unwrap_or(in_flight.len() + 1);
+                in_flight.push((slot_id, Box::pin(make_fut(slot_id, item))));
             }
 
             if in_flight.is_empty() {
@@ -2068,10 +2165,11 @@ where
             let mut any_ready = false;
             let mut idx = 0;
             while idx < in_flight.len() {
-                match in_flight[idx].as_mut().poll(cx) {
+                match in_flight[idx].1.as_mut().poll(cx) {
                     Poll::Ready(out) => {
-                        in_flight.swap_remove(idx);
-                        on_done(out);
+                        let (slot_id, _) = in_flight.swap_remove(idx);
+                        free_slots.push_back(slot_id);
+                        on_done(slot_id, out);
                         any_ready = true;
                     }
                     Poll::Pending => {
@@ -2135,10 +2233,19 @@ async fn flush_downloads_concurrent<R: RemoteProvider>(
             }
             false
         },
-        |task| {
+        |slot_id, task| {
             {
                 let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
                 st.0.active_transfers += 1;
+                set_active_worker(
+                    &mut st.0.active_workers,
+                    ActiveWorkerInfo {
+                        worker_id: slot_id,
+                        direction: WorkerDirection::Download,
+                        rel_path: task.pre.rel_path.to_string(),
+                        size_bytes: task.pre.size,
+                    },
+                );
                 controller.set_snapshot(st.0.clone());
             }
             controller.begin_folder_op(task.folder_id.as_ref());
@@ -2150,9 +2257,10 @@ async fn flush_downloads_concurrent<R: RemoteProvider>(
                 (res, size, folder_id)
             }
         },
-        |(res, size, folder_id)| {
+        |slot_id, (res, size, folder_id)| {
             let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
             st.0.active_transfers = st.0.active_transfers.saturating_sub(1);
+            clear_active_worker(&mut st.0.active_workers, WorkerDirection::Download, slot_id);
             match res {
                 Ok(outcome) => {
                     st.0.queued_downloads = st.0.queued_downloads.saturating_sub(1);
@@ -2181,6 +2289,7 @@ async fn flush_downloads_concurrent<R: RemoteProvider>(
     let (queue, summary, paused, yielded, fatal_err) =
         state.into_inner().unwrap_or_else(|e| e.into_inner());
     queue.active_transfers = 0;
+    queue.active_workers.clear();
     controller.set_snapshot(queue.clone());
 
     if let Some(err) = fatal_err {
@@ -2247,10 +2356,19 @@ async fn flush_uploads_concurrent<R: RemoteProvider>(
             }
             false
         },
-        |task| {
+        |slot_id, task| {
             {
                 let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
                 st.0.active_transfers += 1;
+                set_active_worker(
+                    &mut st.0.active_workers,
+                    ActiveWorkerInfo {
+                        worker_id: slot_id,
+                        direction: WorkerDirection::Upload,
+                        rel_path: task.rel_path().to_string(),
+                        size_bytes: task.size(),
+                    },
+                );
                 controller.set_snapshot(st.0.clone());
             }
             controller.begin_folder_op(task.folder_id());
@@ -2316,9 +2434,10 @@ async fn flush_uploads_concurrent<R: RemoteProvider>(
                 }
             }
         },
-        |(res, size, folder_id)| {
+        |slot_id, (res, size, folder_id)| {
             let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
             st.0.active_transfers = st.0.active_transfers.saturating_sub(1);
+            clear_active_worker(&mut st.0.active_workers, WorkerDirection::Upload, slot_id);
             match res {
                 UploadResult::New(Ok(Some((file_id, head_rev)))) => {
                     if let (Some(echo), Some(rev)) = (opts.echo, &head_rev) {
@@ -2369,6 +2488,7 @@ async fn flush_uploads_concurrent<R: RemoteProvider>(
     let (queue, summary, paused, yielded, fatal_err) =
         state.into_inner().unwrap_or_else(|e| e.into_inner());
     queue.active_transfers = 0;
+    queue.active_workers.clear();
     controller.set_snapshot(queue.clone());
 
     if let Some(err) = fatal_err {
@@ -4600,5 +4720,14 @@ mod tests {
                 .pending_by_folder
                 .contains_key(&folder_a)
         );
+    }
+
+    #[test]
+    fn default_worker_concurrency_is_8_downloads_and_6_uploads() {
+        assert_eq!(DEFAULT_CONCURRENT_DOWNLOADS, 8);
+        assert_eq!(DEFAULT_CONCURRENT_UPLOADS, 6);
+        let opts = ExecOptions::default();
+        assert_eq!(opts.max_concurrent_downloads, 8);
+        assert_eq!(opts.max_concurrent_uploads, 6);
     }
 }
