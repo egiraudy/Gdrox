@@ -1525,6 +1525,13 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+static CACHED_LOCAL_TZ: std::sync::OnceLock<gdrox_core::DisplayTimeZone> =
+    std::sync::OnceLock::new();
+
+fn cached_local_timezone() -> &'static gdrox_core::DisplayTimeZone {
+    CACHED_LOCAL_TZ.get_or_init(|| resolve_timezone(None))
+}
+
 struct LocalTzTimer;
 
 impl tracing_subscriber::fmt::time::FormatTime for LocalTzTimer {
@@ -1532,7 +1539,7 @@ impl tracing_subscriber::fmt::time::FormatTime for LocalTzTimer {
         write!(
             w,
             "{}",
-            resolve_timezone(None).format_timestamp_millis(Utc::now())
+            cached_local_timezone().format_timestamp_millis(Utc::now())
         )
     }
 }
@@ -1617,4 +1624,18 @@ fn acquire_cli_lock(profiles: &ProfileStore, profile_id: &ProfileId) -> Result<P
             "profile '{profile_id}' is locked by a running gdrox-agent; stop it (`gdrox daemon stop --profile {profile_id}`) before running offline writes"
         )
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cached_local_timezone_returns_stable_pointer_and_formats() {
+        let first = cached_local_timezone() as *const gdrox_core::DisplayTimeZone;
+        let second = cached_local_timezone() as *const gdrox_core::DisplayTimeZone;
+        assert_eq!(first, second, "timezone must be cached in OnceLock");
+        let rendered = cached_local_timezone().format_timestamp_millis(Utc::now());
+        assert!(!rendered.is_empty());
+    }
 }
