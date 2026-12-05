@@ -1007,3 +1007,36 @@ import Testing
     #expect(legacy.quota_used_percent == 0)
     #expect(legacy.rate_limited_secs == 0)
 }
+
+@Test func attentionItemsDescribeHoldsPauseReasonAndConflicts() throws {
+    let json = """
+    {"version":1,"ok":true,"payload":{"kind":"status","profile_id":"work","sync_mode":"ReadWrite",
+     "paused":true,"pause_reason":"auth_revoked_paused","open_conflicts":3,"held_count":0,
+     "pending_safety_holds":1,"queue":{"paused":true,"queued_downloads":0,"queued_download_bytes":0,
+     "queued_uploads":0,"queued_upload_bytes":0,"queued_metadata_ops":0,"active_transfers":0,
+     "bytes_per_sec_down":0,"bytes_per_sec_up":0}}}
+    """
+    let st = try #require(try JSONDecoder().decode(ResponseEnvelopeDTO.self, from: Data(json.utf8)).payload?.asStatus())
+    #expect(st.pause_reason == "auth_revoked_paused")
+    let hold = SafetyHoldDTO(id: 1, status: "pending", direction: "local_to_remote", reason: "mass delete",
+                             item_count: 2, total_bytes: 0, created_at_pst: "", sample_paths: [])
+    let items = st.attentionItems(holds: [hold])
+    #expect(items.map(\.kind) == [.safetyHold, .authRevoked, .conflicts])
+    #expect(items[0].message.hasPrefix("2 deletions on Google Drive"))
+    #expect(items[0].id == "work.safetyHold")
+}
+
+@Test func attentionTrackerNotifiesOnceUntilWorseAndWithdrawsResolved() {
+    func item(_ kind: AttentionItem.Kind, _ n: UInt64) -> AttentionItem {
+        AttentionItem(profileID: "p", kind: kind, count: n, message: "")
+    }
+    var t = AttentionTracker()
+    #expect(t.update(profileID: "p", current: [item(.conflicts, 2)]).post.count == 1)
+    #expect(t.update(profileID: "p", current: [item(.conflicts, 2)]).post.isEmpty)
+    #expect(t.update(profileID: "p", current: [item(.conflicts, 1)]).post.isEmpty)
+    #expect(t.update(profileID: "p", current: [item(.conflicts, 3)]).post.count == 1)
+    let resolved = t.update(profileID: "p", current: [])
+    #expect(resolved.withdraw == ["p.conflicts"])
+    #expect(t.update(profileID: "other", current: []).withdraw.isEmpty)
+    #expect(t.update(profileID: "p", current: [item(.conflicts, 1)]).post.count == 1)
+}

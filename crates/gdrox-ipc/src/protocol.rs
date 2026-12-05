@@ -159,6 +159,10 @@ pub struct ProfileStatusDto {
     pub sync_root: Option<String>,
     pub sync_mode: ProfileSyncMode,
     pub paused: bool,
+    /// Set when the agent paused itself and needs the user: `auth_revoked_paused`,
+    /// `root_unmounted_paused`, `root_marker_mismatch` or `disk_full_paused`.
+    #[serde(default)]
+    pub pause_reason: Option<String>,
     pub last_sync_pst: Option<String>,
     pub queue: QueueSnapshot,
     pub open_conflicts: u64,
@@ -276,6 +280,8 @@ pub struct ConflictDto {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
+// One value per IPC round trip; boxing the status variant would buy nothing.
+#[allow(clippy::large_enum_variant)]
 pub enum Response {
     Pong {
         profile_id: String,

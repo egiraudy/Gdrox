@@ -1379,6 +1379,7 @@ async fn main() -> Result<()> {
                     .load(&profile_id)?
                     .with_context(|| format!("profile '{profile_id}' not found"))?;
                 cfg.paused = false;
+                cfg.pause_reason = None;
                 cfg.updated_at = Utc::now();
                 profiles.save(&cfg)?;
                 if let Some(acct) = &cfg.account_id {

@@ -47,6 +47,9 @@ pub struct ProfileConfig {
     pub sync_root: Option<PathBuf>,
     pub sync_mode: ProfileSyncMode,
     pub paused: bool,
+    /// Why the agent paused itself (e.g. `auth_revoked_paused`); `None` when the user paused or it is running.
+    #[serde(default)]
+    pub pause_reason: Option<String>,
     #[serde(default)]
     pub pause_on_metered: bool,
     #[serde(default)]
@@ -74,6 +77,7 @@ impl ProfileConfig {
             sync_root: None,
             sync_mode: ProfileSyncMode::Unconfigured,
             paused: false,
+            pause_reason: None,
             pause_on_metered: false,
             max_download_bytes_per_sec: None,
             max_upload_bytes_per_sec: None,

@@ -828,6 +828,7 @@ async fn dispatch_request(
             tokio::task::spawn_blocking(move || -> Result<()> {
                 if let Some(mut cfg) = st.profiles.load(&st.profile_id)? {
                     cfg.paused = false;
+                    cfg.pause_reason = None;
                     cfg.updated_at = Utc::now();
                     st.profiles.save(&cfg)?;
                     if let Some(acct) = &cfg.account_id {
@@ -2134,6 +2135,16 @@ async fn run_sync_cycle(
             )?;
             return Ok(SyncCycleOutcome::IdleOrComplete);
         }
+        Err(gdrox_core::ExecError::Fs(gdrox_core::FsError::DiskFull)) => {
+            warn!("local disk full during sync execution; pausing profile");
+            pause_profile_due_to_error(
+                state,
+                &acct,
+                "disk_full_paused",
+                "Local disk is full; free up space, then resume",
+            )?;
+            return Ok(SyncCycleOutcome::IdleOrComplete);
+        }
         Err(e) => return Err(e.into()),
     };
     if rebuild_active && !summary.stopped_because_paused && !summary.yielded_for_refresh {
@@ -2203,6 +2214,7 @@ fn pause_profile_due_to_error(
     state.interrupt.notify_waiters();
     if let Ok(Some(mut cfg)) = state.profiles.load(&state.profile_id) {
         cfg.paused = true;
+        cfg.pause_reason = Some(action.to_string());
         cfg.updated_at = Utc::now();
         let _ = state.profiles.save(&cfg);
     }
@@ -2320,6 +2332,7 @@ async fn build_status_dto(state: &Arc<AgentState>) -> Result<ProfileStatusDto> {
             sync_root: cfg.sync_root.map(|p| p.display().to_string()),
             sync_mode: cfg.sync_mode,
             paused: st.controller.is_paused(),
+            pause_reason: cfg.pause_reason.filter(|_| st.controller.is_paused()),
             last_sync_pst,
             queue: {
                 let mut q = st.controller.snapshot();
