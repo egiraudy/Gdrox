@@ -84,6 +84,33 @@ public struct GdroxIPCClient: Sendable {
         return results.sorted { $0.profile_id < $1.profile_id }
     }
 
+    /// Configures timeouts and `SO_NOSIGPIPE` on a client Unix socket so writing to a
+    /// restarting/closed agent socket returns `EPIPE` instead of terminating the app with `SIGPIPE`.
+    public static func configureSocketOptions(_ fd: Int32) {
+        var noSigPipe: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+        var tv = timeval(tv_sec: 10, tv_usec: 0)
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+    }
+
+    /// Runs a subprocess and drains stdout/stderr BEFORE `waitUntilExit()` so output exceeding
+    /// the 64 KiB macOS pipe buffer never deadlocks.
+    public static func runCapturingOutput(executableURL: URL, arguments: [String]) throws -> (status: Int32, output: String) {
+        let proc = Process()
+        proc.executableURL = executableURL
+        proc.arguments = arguments
+        let pipe = Pipe()
+        proc.standardOutput = pipe
+        proc.standardError = pipe
+        try proc.run()
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        proc.waitUntilExit()
+        let text = String(data: data, encoding: .utf8)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return (proc.terminationStatus, text)
+    }
+
     public func sendRaw(requestObject: [String: Any]) throws -> ResponsePayloadDTO {
         let envelope: [String: Any] = [
             "version": GdroxProtocol.version,
@@ -99,9 +126,7 @@ public struct GdroxIPCClient: Sendable {
         }
         defer { Darwin.close(fd) }
 
-        var tv = timeval(tv_sec: 10, tv_usec: 0)
-        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
-        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        Self.configureSocketOptions(fd)
 
         var addr = sockaddr_un()
         addr.sun_family = sa_family_t(AF_UNIX)

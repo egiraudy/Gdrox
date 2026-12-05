@@ -24,7 +24,7 @@ final class GdroxViewModel: ObservableObject {
     @Published var selectedProfileID: String = "personal" {
         didSet {
             if oldValue != selectedProfileID {
-                stagedFolderSelections = nil
+                clearActiveProfileState()
             }
         }
     }
@@ -290,6 +290,25 @@ final class GdroxViewModel: ObservableObject {
         }
     }
 
+    /// Clears all per-profile UI state immediately on profile switch so stale data from
+    /// another profile can never be displayed or acted on while the new profile loads.
+    private func clearActiveProfileState() {
+        status = nil
+        report = nil
+        folderTree = []
+        stagedFolderSelections = nil
+        isSavingFolderSelections = false
+        activityLog = []
+        heldItems = []
+        safetyHolds = []
+        conflicts = []
+        disambiguatedItems = []
+        sharedDrives = []
+        settings = nil
+        lastError = nil
+        bannerMessage = nil
+    }
+
     func refreshAll() {
         refreshProfiles()
         let pid = selectedProfileID
@@ -312,6 +331,7 @@ final class GdroxViewModel: ObservableObject {
                 let drives = (try? client.sharedDrives()) ?? []
                 let sets = try? client.getSettings()
                 await MainActor.run {
+                    guard self.selectedProfileID == pid else { return }
                     self.isStartingAgent = false
                     self.status = st
                     self.folderTree = tree
@@ -326,6 +346,7 @@ final class GdroxViewModel: ObservableObject {
                 }
             } catch {
                 await MainActor.run {
+                    guard self.selectedProfileID == pid else { return }
                     self.status = nil
                     self.bannerMessage = nil
                     self.lastError = self.isStartingAgent ? nil : error.localizedDescription
@@ -340,10 +361,11 @@ final class GdroxViewModel: ObservableObject {
         let jDays = journalDays
         let jAction = journalActionFilter.isEmpty ? nil : journalActionFilter
         let jPath = journalPathFilter.isEmpty ? nil : journalPathFilter
-        runAgentAction {
+        runAgentAction(forProfile: pid) {
             let client = GdroxIPCClient(profileID: pid)
             let logs = try client.activityLog(days: jDays, action: jAction, pathContains: jPath, limit: 200)
             await MainActor.run {
+                guard self.selectedProfileID == pid else { return }
                 self.activityLog = logs
             }
         }
@@ -352,10 +374,11 @@ final class GdroxViewModel: ObservableObject {
     func togglePause() {
         let pid = selectedProfileID
         let shouldResume = status?.paused == true
-        runAgentAction {
+        runAgentAction(forProfile: pid) {
             let client = GdroxIPCClient(profileID: pid)
             let updated = shouldResume ? try client.resume() : try client.pause()
             await MainActor.run {
+                guard self.selectedProfileID == pid else { return }
                 self.status = updated
                 self.bannerMessage = updated.paused ? "Synchronization paused." : "Synchronization resumed."
             }
@@ -364,10 +387,11 @@ final class GdroxViewModel: ObservableObject {
 
     func syncNow() {
         let pid = selectedProfileID
-        runAgentAction {
+        runAgentAction(forProfile: pid) {
             let client = GdroxIPCClient(profileID: pid)
             let updated = try client.syncNow()
             await MainActor.run {
+                guard self.selectedProfileID == pid else { return }
                 self.status = updated
                 self.bannerMessage = "Sync cycle triggered."
             }
@@ -376,19 +400,23 @@ final class GdroxViewModel: ObservableObject {
 
     func loadDryRunReport() {
         let pid = selectedProfileID
-        runAgentAction {
+        runAgentAction(forProfile: pid) {
             let client = GdroxIPCClient(profileID: pid)
             let rep = try client.report()
-            await MainActor.run { self.report = rep }
+            await MainActor.run {
+                guard self.selectedProfileID == pid else { return }
+                self.report = rep
+            }
         }
     }
 
     func approveInitialReport(enableWrite: Bool) {
         let pid = selectedProfileID
-        runAgentAction {
+        runAgentAction(forProfile: pid) {
             let client = GdroxIPCClient(profileID: pid)
             let updated = try client.approve(enableWrite: enableWrite)
             await MainActor.run {
+                guard self.selectedProfileID == pid else { return }
                 self.status = updated
                 self.bannerMessage = "Approved profile mode: \(updated.sync_mode)."
             }
@@ -464,7 +492,7 @@ final class GdroxViewModel: ObservableObject {
             do {
                 let msg = try client.applyFolderSelections(changes)
                 await MainActor.run {
-                    guard let self else { return }
+                    guard let self, self.selectedProfileID == pid else { return }
                     self.isSavingFolderSelections = false
                     self.stagedFolderSelections = nil
                     self.bannerMessage = msg
@@ -472,7 +500,7 @@ final class GdroxViewModel: ObservableObject {
                 }
             } catch {
                 await MainActor.run {
-                    guard let self else { return }
+                    guard let self, self.selectedProfileID == pid else { return }
                     self.isSavingFolderSelections = false
                     self.lastError = error.localizedDescription
                     self.refreshAll()
@@ -483,10 +511,11 @@ final class GdroxViewModel: ObservableObject {
 
     func selectFolder(folderID: String, mode: String, apply: Bool = true) {
         let pid = selectedProfileID
-        runAgentAction {
+        runAgentAction(forProfile: pid) {
             let client = GdroxIPCClient(profileID: pid)
             let msg = try client.selectFolder(folder: folderID, mode: mode, apply: apply)
             await MainActor.run {
+                guard self.selectedProfileID == pid else { return }
                 self.bannerMessage = msg
                 self.refreshAll()
             }
@@ -495,10 +524,11 @@ final class GdroxViewModel: ObservableObject {
 
     func restoreHeldItem(id: Int64) {
         let pid = selectedProfileID
-        runAgentAction {
+        runAgentAction(forProfile: pid) {
             let client = GdroxIPCClient(profileID: pid)
             let msg = try client.restoreHolding(id: id)
             await MainActor.run {
+                guard self.selectedProfileID == pid else { return }
                 self.bannerMessage = msg
                 self.refreshAll()
             }
@@ -507,10 +537,11 @@ final class GdroxViewModel: ObservableObject {
 
     func deleteHeldItem(id: Int64) {
         let pid = selectedProfileID
-        runAgentAction {
+        runAgentAction(forProfile: pid) {
             let client = GdroxIPCClient(profileID: pid)
             let msg = try client.deleteHolding(id: id)
             await MainActor.run {
+                guard self.selectedProfileID == pid else { return }
                 self.bannerMessage = msg
                 self.refreshAll()
             }
@@ -519,10 +550,11 @@ final class GdroxViewModel: ObservableObject {
 
     func resolveSafetyHold(id: Int64, approve: Bool) {
         let pid = selectedProfileID
-        runAgentAction {
+        runAgentAction(forProfile: pid) {
             let client = GdroxIPCClient(profileID: pid)
             let msg = approve ? try client.approveSafetyHold(id: id) : try client.restoreSafetyHold(id: id)
             await MainActor.run {
+                guard self.selectedProfileID == pid else { return }
                 self.bannerMessage = msg
                 self.refreshAll()
             }
@@ -531,10 +563,11 @@ final class GdroxViewModel: ObservableObject {
 
     func resolveConflict(id: Int64, resolution: String) {
         let pid = selectedProfileID
-        runAgentAction {
+        runAgentAction(forProfile: pid) {
             let client = GdroxIPCClient(profileID: pid)
             let msg = try client.resolveConflict(id: id, resolution: resolution)
             await MainActor.run {
+                guard self.selectedProfileID == pid else { return }
                 self.bannerMessage = msg
                 self.refreshAll()
             }
@@ -543,10 +576,11 @@ final class GdroxViewModel: ObservableObject {
 
     func renameDisambiguated(fileID: String, newName: String) {
         let pid = selectedProfileID
-        runAgentAction {
+        runAgentAction(forProfile: pid) {
             let client = GdroxIPCClient(profileID: pid)
             let msg = try client.renameDisambiguated(fileID: fileID, newName: newName)
             await MainActor.run {
+                guard self.selectedProfileID == pid else { return }
                 self.bannerMessage = msg
                 self.refreshAll()
             }
@@ -555,10 +589,11 @@ final class GdroxViewModel: ObservableObject {
 
     func toggleSharedDrive(driveID: String, enabled: Bool) {
         let pid = selectedProfileID
-        runAgentAction {
+        runAgentAction(forProfile: pid) {
             let client = GdroxIPCClient(profileID: pid)
             let msg = try client.enableSharedDrive(driveID: driveID, enabled: enabled)
             await MainActor.run {
+                guard self.selectedProfileID == pid else { return }
                 self.bannerMessage = msg
                 self.refreshAll()
             }
@@ -567,10 +602,11 @@ final class GdroxViewModel: ObservableObject {
 
     func pollSharedDriveNow(driveID: String) {
         let pid = selectedProfileID
-        runAgentAction {
+        runAgentAction(forProfile: pid) {
             let client = GdroxIPCClient(profileID: pid)
             let msg = try client.pollSharedDriveNow(driveID: driveID)
             await MainActor.run {
+                guard self.selectedProfileID == pid else { return }
                 self.bannerMessage = msg
                 self.refreshAll()
             }
@@ -620,7 +656,7 @@ final class GdroxViewModel: ObservableObject {
         let dlBytes = maxDownloadKBps.flatMap { $0 > 0 ? $0 * 1024 : nil }
         let ulBytes = maxUploadKBps.flatMap { $0 > 0 ? $0 * 1024 : nil }
         let trimmedTZ = timezone?.trimmingCharacters(in: .whitespacesAndNewlines)
-        runAgentAction {
+        runAgentAction(forProfile: pid) {
             let client = GdroxIPCClient(profileID: pid)
             let updated = try client.updateSettings(
                 pauseOnMetered: pauseOnMetered,
@@ -629,6 +665,7 @@ final class GdroxViewModel: ObservableObject {
                 timezone: (trimmedTZ?.isEmpty == false) ? trimmedTZ : nil
             )
             await MainActor.run {
+                guard self.selectedProfileID == pid else { return }
                 self.settings = updated
                 self.bannerMessage = "Updated settings."
                 self.refreshAll()
@@ -748,18 +785,9 @@ final class GdroxViewModel: ObservableObject {
                 "Could not locate `gdrox` CLI binary. Build with `cargo build -p gdrox-cli -p gdrox-agent` or run from the bundled Gdrox.app."
             )
         }
-        let proc = Process()
-        proc.executableURL = bin
-        proc.arguments = args
-        let pipe = Pipe()
-        proc.standardOutput = pipe
-        proc.standardError = pipe
-        try proc.run()
-        proc.waitUntilExit()
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        let text = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        if proc.terminationStatus != 0 {
-            throw GdroxIPCError.agentError(text.isEmpty ? "gdrox exited with status \(proc.terminationStatus)" : text)
+        let (status, text) = try GdroxIPCClient.runCapturingOutput(executableURL: bin, arguments: args)
+        if status != 0 {
+            throw GdroxIPCError.agentError(text.isEmpty ? "gdrox exited with status \(status)" : text)
         }
         return text
     }
@@ -792,10 +820,11 @@ final class GdroxViewModel: ObservableObject {
 
     func setWriteMode(enabled: Bool) {
         let pid = selectedProfileID
-        runAgentAction {
+        runAgentAction(forProfile: pid) {
             let client = GdroxIPCClient(profileID: pid)
             let updated = try client.setWriteMode(enabled: enabled)
             await MainActor.run {
+                guard self.selectedProfileID == pid else { return }
                 self.status = updated
                 self.bannerMessage = enabled
                     ? "Write Mode enabled (local uploads, edits, moves, and Safety-Gated Drive Trash active)."
@@ -804,16 +833,20 @@ final class GdroxViewModel: ObservableObject {
         }
     }
 
-    private func runAgentAction(_ work: @escaping @Sendable () async throws -> Void) {
+    private func runAgentAction(forProfile pid: String, _ work: @escaping @Sendable () async throws -> Void) {
         isLoading = true
         lastError = nil
         bannerMessage = nil
-        Task.detached {
+        Task.detached { [pid] in
             do {
                 try await work()
-                await MainActor.run { self.isLoading = false }
+                await MainActor.run {
+                    guard self.selectedProfileID == pid else { return }
+                    self.isLoading = false
+                }
             } catch {
                 await MainActor.run {
+                    guard self.selectedProfileID == pid else { return }
                     self.bannerMessage = nil
                     self.lastError = error.localizedDescription
                     self.isLoading = false

@@ -273,6 +273,7 @@ pub async fn configure_profile(
 
     // Pull full remote index & scan existing (possibly non-empty) local directory.
     let (root_folder_id, remote_count) = refresh_remote_index(provider, &db, &account_id).await?;
+    cfg.root_folder_id = Some(root_folder_id.clone());
     println!("Indexed {remote_count} items from Google Drive.");
 
     // Save selective sync rules cleanly:

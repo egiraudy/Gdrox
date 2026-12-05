@@ -84,7 +84,8 @@ struct AgentState {
     profiles: ProfileStore,
     db: Arc<StateDb>,
     provider: Arc<DriveProvider>,
-    root_folder_id: FileId,
+    root_folder_id: std::sync::RwLock<FileId>,
+    root_folder_id_resolved: AtomicBool,
     controller: Arc<SyncController>,
     echo: Arc<EchoTracker>,
     rebuild_in_progress: AtomicBool,
@@ -97,6 +98,38 @@ struct AgentState {
     sync_trigger: Notify,
     interrupt: Arc<Notify>,
     shutdown: Notify,
+}
+
+impl AgentState {
+    fn root_folder_id(&self) -> FileId {
+        self.root_folder_id
+            .read()
+            .expect("root_folder_id rwlock poisoned")
+            .clone()
+    }
+
+    async fn ensure_root_folder_id_resolved(&self) -> Result<FileId> {
+        if self.root_folder_id_resolved.load(Ordering::SeqCst) {
+            return Ok(self.root_folder_id());
+        }
+        let resolved = self
+            .provider
+            .resolve_my_drive_root_id()
+            .await
+            .context("resolving My Drive root ID")?;
+        if let Ok(mut guard) = self.root_folder_id.write() {
+            *guard = resolved.clone();
+        }
+        self.root_folder_id_resolved.store(true, Ordering::SeqCst);
+        if let Ok(Some(mut cfg)) = self.profiles.load(&self.profile_id)
+            && cfg.root_folder_id.as_ref() != Some(&resolved)
+        {
+            cfg.root_folder_id = Some(resolved.clone());
+            cfg.updated_at = Utc::now();
+            let _ = self.profiles.save(&cfg);
+        }
+        Ok(resolved)
+    }
 }
 
 /// RAII guard that preempts an in-progress background sync cycle so interactive UI/CLI
@@ -332,10 +365,29 @@ async fn main() -> Result<()> {
         ..QuotaConfig::default()
     }));
     let provider = Arc::new(DriveProvider::new(client, governor));
-    let root_folder_id = provider
-        .resolve_my_drive_root_id()
-        .await
-        .context("resolving My Drive root ID")?;
+    // Prefer cached root_folder_id so gdrox-agent always boots cleanly offline and binds its
+    // IPC socket immediately; if uncached, try resolving once and fall back to lazy resolution.
+    let (root_folder_id, root_folder_id_resolved) = if let Some(cached) = cfg.root_folder_id.clone()
+    {
+        (cached, true)
+    } else {
+        match provider.resolve_my_drive_root_id().await {
+            Ok(resolved) => {
+                cfg.root_folder_id = Some(resolved.clone());
+                cfg.updated_at = Utc::now();
+                let _ = profiles.save(&cfg);
+                (resolved, true)
+            }
+            Err(e) => {
+                warn!(
+                    profile = %profile_id,
+                    error = %e,
+                    "offline or unreachable during startup; deferring My Drive root ID resolution until online"
+                );
+                (FileId("root".into()), false)
+            }
+        }
+    };
 
     let (db_raw, rebuilt_from_corrupt) = open_db(&profiles, &profile_id)?;
     let _ = db_raw.set_clean_shutdown(false);
@@ -398,7 +450,8 @@ async fn main() -> Result<()> {
         profiles,
         db,
         provider,
-        root_folder_id,
+        root_folder_id: std::sync::RwLock::new(root_folder_id),
+        root_folder_id_resolved: AtomicBool::new(root_folder_id_resolved),
         controller,
         echo: Arc::new(EchoTracker::default()),
         rebuild_in_progress: AtomicBool::new(rebuilt_from_corrupt),
@@ -751,11 +804,12 @@ async fn dispatch_request(
                 let acct = cfg.account_id.as_ref().context("account_id missing")?;
                 let fs = MacOsLocalFs::with_internal_dirs(root.clone())?;
                 let info = fs.probe(root)?;
-                let p = compute_plan_cached(&cfg, acct, &st.db, &fs, &st.root_folder_id, &info)?;
+                let root_id = st.root_folder_id();
+                let p = compute_plan_cached(&cfg, acct, &st.db, &fs, &root_id, &info)?;
                 let remote = st.db.list_remote_nodes(acct)?;
                 let synced = st.db.list_synced_nodes(acct)?;
                 let (pending_map, _) =
-                    compute_pending_by_folder(&p.ops, &remote, &synced, &st.root_folder_id);
+                    compute_pending_by_folder(&p.ops, &remote, &synced, &root_id);
                 let active = st.controller.pending_folders_snapshot().active_folder_id;
                 st.controller.set_pending_folders(pending_map, active);
                 Ok(p.report)
@@ -850,7 +904,8 @@ async fn dispatch_request(
                 let acct = cfg.account_id.as_ref().context("account_id missing")?;
                 let remote = st.db.list_remote_nodes(acct)?;
                 let rules = st.db.list_selection_rules(acct)?;
-                let summaries = compute_top_level_folder_sizes(&remote, &st.root_folder_id, &rules);
+                let root_id = st.root_folder_id();
+                let summaries = compute_top_level_folder_sizes(&remote, &root_id, &rules);
                 Ok(summaries
                     .into_iter()
                     .map(|s| FolderSizeDto {
@@ -872,7 +927,8 @@ async fn dispatch_request(
                 let acct = cfg.account_id.as_ref().context("account_id missing")?;
                 let remote = st.db.list_remote_nodes(acct)?;
                 let rules = st.db.list_selection_rules(acct)?;
-                let tree = build_folder_tree(&remote, &st.root_folder_id, &rules);
+                let root_id = st.root_folder_id();
+                let tree = build_folder_tree(&remote, &root_id, &rules);
                 let pending = st.controller.pending_folders_snapshot();
                 Ok(tree
                     .into_iter()
@@ -904,7 +960,7 @@ async fn dispatch_request(
                     .find(|r| r.id.0 == folder || r.name == folder)
                     .with_context(|| format!("folder '{folder}' not found"))?;
                 let rel_path =
-                    resolve_folder_rel_path(&remote, &synced, &st.root_folder_id, &item.id)
+                    resolve_folder_rel_path(&remote, &synced, &st.root_folder_id(), &item.id)
                         .unwrap_or_else(|| RelPath::new(vec![item.name.clone()]));
                 let now = Utc::now();
 
@@ -974,7 +1030,7 @@ async fn dispatch_request(
                             account_email: cfg.account_email.clone().unwrap_or_default(),
                             volume_rules: info.volume_rules,
                             sync_mode: ProfileSyncMode::DryRunPendingReview,
-                            root_folder_id: st.root_folder_id.clone(),
+                            root_folder_id: st.root_folder_id(),
                         };
                         let preview =
                             recheck_folder_preview(&ctx, acct, &item.id, local_rows, &st.db)?;
@@ -1047,7 +1103,7 @@ async fn dispatch_request(
 
                 match gdrox_core::apply_folder_selection_batch(
                     acct,
-                    &st.root_folder_id,
+                    &st.root_folder_id(),
                     &parsed,
                     Utc::now(),
                     &st.db,
@@ -1286,7 +1342,7 @@ async fn dispatch_request(
                             resolve_folder_rel_path(
                                 &remote,
                                 &synced,
-                                &st.root_folder_id,
+                                &st.root_folder_id(),
                                 &s.file_id,
                             )
                         })
@@ -1339,7 +1395,7 @@ async fn dispatch_request(
                 .find(|l| l.local_file_id == synced.local_file_id)
                 .map(|l| l.rel_path.clone())
                 .or_else(|| {
-                    resolve_folder_rel_path(&remote_list, &synced_list, &state.root_folder_id, &fid)
+                    resolve_folder_rel_path(&remote_list, &synced_list, &state.root_folder_id(), &fid)
                 })
                 .with_context(|| format!("could not resolve local path for '{file_id}'"))?;
             let parent_rel = old_rel.parent().unwrap_or_else(RelPath::root);
@@ -1420,7 +1476,7 @@ async fn dispatch_request(
             let acct = cfg.account_id.clone().context("account_id missing")?;
             let rows = match sync_shared_drives_discovery(
                 &acct,
-                &state.root_folder_id,
+                &state.root_folder_id(),
                 Utc::now(),
                 &state.db,
                 state.provider.as_ref(),
@@ -1455,7 +1511,7 @@ async fn dispatch_request(
             if !state.db.set_shared_drive_enabled(&acct, &did, enabled)? {
                 let _ = sync_shared_drives_discovery(
                     &acct,
-                    &state.root_folder_id,
+                    &state.root_folder_id(),
                     Utc::now(),
                     &state.db,
                     state.provider.as_ref(),
@@ -1808,13 +1864,14 @@ async fn run_sync_cycle(state: &Arc<AgentState>, watcher: Option<&MacOsWatcher>)
 
     state.db.prune_expired_activity(Utc::now())?;
 
+    let resolved_root_id = state.ensure_root_folder_id_resolved().await?;
     let ctx = PlanContext {
         now: Utc::now(),
         device_name: host_device_name(),
         account_email: email,
         volume_rules: info.volume_rules.clone(),
         sync_mode: cfg.sync_mode,
-        root_folder_id: state.root_folder_id.clone(),
+        root_folder_id: resolved_root_id.clone(),
     };
 
     let remote = InterruptibleProvider {
@@ -1926,7 +1983,7 @@ async fn run_sync_cycle(state: &Arc<AgentState>, watcher: Option<&MacOsWatcher>)
     let plan_acct = acct.clone();
     let plan_db = state.db.clone();
     let plan_root = root.clone();
-    let plan_root_id = state.root_folder_id.clone();
+    let plan_root_id = state.root_folder_id();
     let plan_info = info.clone();
     let sync_plan = tokio::task::spawn_blocking(move || -> Result<_> {
         let scan_fs = MacOsLocalFs::with_internal_dirs(plan_root)?;
@@ -2072,15 +2129,8 @@ async fn poll_changes_into_db<R: RemoteProvider>(
         g.is_none_or(|t| t.elapsed() >= Duration::from_secs(15 * 60))
     };
     if should_discover {
-        match sync_shared_drives_discovery(
-            acct,
-            &state.root_folder_id,
-            Utc::now(),
-            &state.db,
-            provider,
-        )
-        .await
-        {
+        let root_id = state.root_folder_id();
+        match sync_shared_drives_discovery(acct, &root_id, Utc::now(), &state.db, provider).await {
             Ok(_) => {
                 *state.last_shared_drive_discovery.lock().await = Some(Instant::now());
             }

@@ -1394,22 +1394,33 @@ struct SettingsTab: View {
             Spacer()
         }
         .onAppear { syncFieldsFromSettings() }
+        .onChange(of: vm.selectedProfileID) { _, _ in
+            loadedFromAgent = false
+            syncFieldsFromSettings()
+        }
         .onChange(of: vm.settings) { _, _ in syncFieldsFromSettings() }
     }
 
     private func syncFieldsFromSettings() {
-        guard let s = vm.settings else { return }
+        guard let s = vm.settings else {
+            pauseOnMetered = false
+            downloadLimitEnabled = false
+            uploadLimitEnabled = false
+            selectedTimezone = TimeZone.current.identifier
+            loadedFromAgent = false
+            return
+        }
         pauseOnMetered = s.pause_on_metered
         if let dl = s.max_download_bytes_per_sec, dl > 0 {
             downloadLimitEnabled = true
             downloadKBpsText = "\(max(1, dl / 1024))"
-        } else if !loadedFromAgent {
+        } else {
             downloadLimitEnabled = false
         }
         if let ul = s.max_upload_bytes_per_sec, ul > 0 {
             uploadLimitEnabled = true
             uploadKBpsText = "\(max(1, ul / 1024))"
-        } else if !loadedFromAgent {
+        } else {
             uploadLimitEnabled = false
         }
         if let tz = s.timezone, !tz.isEmpty {

@@ -577,3 +577,36 @@ import Testing
     let diffWithReInclude = FolderTreeNodeDTO.computeSelectionDiff(roots: roots, desiredIncluded: desired)
     #expect(diffWithReInclude.contains(FolderSelectionChangeDTO(folder_id: "detached-child", mode: "include")))
 }
+
+@Test func socketOptionsEnableNoSigPipeAndClosedPeerWriteReturnsEpipe() throws {
+    var pair: [Int32] = [-1, -1]
+    #expect(socketpair(AF_UNIX, SOCK_STREAM, 0, &pair) == 0)
+    defer {
+        if pair[0] >= 0 { Darwin.close(pair[0]) }
+        if pair[1] >= 0 { Darwin.close(pair[1]) }
+    }
+
+    GdroxIPCClient.configureSocketOptions(pair[0])
+    var val: Int32 = 0
+    var len = socklen_t(MemoryLayout<Int32>.size)
+    #expect(getsockopt(pair[0], SOL_SOCKET, SO_NOSIGPIPE, &val, &len) == 0)
+    #expect(val != 0, "SO_NOSIGPIPE must be enabled on client IPC sockets")
+
+    // Close the peer and write to pair[0]: must return EPIPE instead of killing the process with SIGPIPE.
+    Darwin.close(pair[1])
+    pair[1] = -1
+    var byte: UInt8 = 0x0A
+    let n = Darwin.write(pair[0], &byte, 1)
+    #expect(n == -1)
+    #expect(errno == EPIPE)
+}
+
+@Test func processOutputRunnerDrainsOutputLargerThanPipeBufferWithoutDeadlocking() throws {
+    // Emit 128 KiB (>2x macOS 64 KiB pipe capacity) and verify it finishes without hanging.
+    let (status, output) = try GdroxIPCClient.runCapturingOutput(
+        executableURL: URL(fileURLWithPath: "/bin/sh"),
+        arguments: ["-c", "dd if=/dev/zero bs=1024 count=128 2>/dev/null | tr '\\0' 'A'"]
+    )
+    #expect(status == 0)
+    #expect(output.count == 128 * 1024)
+}
