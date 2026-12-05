@@ -677,6 +677,7 @@ fn request_label(req: &Request) -> &'static str {
         Request::QueryActivityLog { .. } => "activity_log",
         Request::ListFoldersWithSizes => "list_folders",
         Request::GetFolderTree => "folder_tree",
+        Request::GetFolderPending => "folder_pending",
         Request::SelectFolder { .. } => "select_folder",
         Request::ApplyFolderSelections { .. } => "apply_folder_selections",
         Request::ListHolding => "list_holding",
@@ -937,6 +938,20 @@ async fn dispatch_request(
             })
             .await??;
             Ok(Response::FolderTree { nodes })
+        }
+        Request::GetFolderPending => {
+            let snap = state.controller.pending_folders_snapshot();
+            let pending_by_folder = snap
+                .pending_by_folder
+                .into_iter()
+                .filter(|(_, count)| *count > 0)
+                .map(|(fid, count)| (fid.0, count))
+                .collect();
+            let active_folder_id = snap.active_folder_id.map(|f| f.0);
+            Ok(Response::FolderPending {
+                pending_by_folder,
+                active_folder_id,
+            })
         }
         Request::SelectFolder {
             folder,
@@ -1323,29 +1338,11 @@ async fn dispatch_request(
             let items = tokio::task::spawn_blocking(move || -> Result<_> {
                 let cfg = load_cfg(&st)?;
                 let acct = cfg.account_id.as_ref().context("account_id missing")?;
-                let synced = st.db.list_synced_nodes(acct)?;
-                let remote = st.db.list_remote_nodes(acct)?;
-                let local = st.db.list_local_nodes(acct)?;
-                let local_by_id: HashMap<LocalFileId, RelPath> = local
-                    .into_iter()
-                    .map(|l| (l.local_file_id, l.rel_path))
-                    .collect();
-                let mut out = Vec::new();
-                for s in &synced {
-                    if !s.was_disambiguated {
-                        continue;
-                    }
-                    let rel = local_by_id
-                        .get(&s.local_file_id)
-                        .cloned()
-                        .or_else(|| {
-                            resolve_folder_rel_path(
-                                &remote,
-                                &synced,
-                                &st.root_folder_id(),
-                                &s.file_id,
-                            )
-                        })
+                let disamb = st.db.list_disambiguated_synced_nodes(acct)?;
+                let root_id = st.root_folder_id();
+                let mut out = Vec::with_capacity(disamb.len());
+                for s in &disamb {
+                    let rel = resolve_synced_rel_path_indexed(&st.db, acct, &root_id, s)?
                         .unwrap_or_else(|| RelPath::new(vec![s.agreed_local_name.clone()]));
                     out.push(DisambiguatedItemDto {
                         file_id: s.file_id.0.clone(),
@@ -1382,27 +1379,17 @@ async fn dispatch_request(
             let fs = MacOsLocalFs::with_internal_dirs(root.clone())?;
             let info = fs.probe(&root)?;
             let fid = FileId(file_id.clone());
-            let synced_list = state.db.list_synced_nodes(&acct)?;
-            let mut synced = synced_list
-                .iter()
-                .find(|s| s.file_id == fid)
-                .cloned()
+            let mut synced = state
+                .db
+                .get_synced_node(&acct, &fid)?
                 .with_context(|| format!("synced item '{file_id}' not found"))?;
-            let remote_list = state.db.list_remote_nodes(&acct)?;
-            let local_list = state.db.list_local_nodes(&acct)?;
-            let old_rel = local_list
-                .iter()
-                .find(|l| l.local_file_id == synced.local_file_id)
-                .map(|l| l.rel_path.clone())
-                .or_else(|| {
-                    resolve_folder_rel_path(
-                        &remote_list,
-                        &synced_list,
-                        &state.root_folder_id(),
-                        &fid,
-                    )
-                })
-                .with_context(|| format!("could not resolve local path for '{file_id}'"))?;
+            let old_rel = resolve_synced_rel_path_indexed(
+                &state.db,
+                &acct,
+                &state.root_folder_id(),
+                &synced,
+            )?
+            .with_context(|| format!("could not resolve local path for '{file_id}'"))?;
             let parent_rel = old_rel.parent().unwrap_or_else(RelPath::root);
             let new_rel = if parent_rel.is_root() {
                 RelPath::new(vec![trimmed.clone()])
@@ -1413,9 +1400,9 @@ async fn dispatch_request(
                 .stat(&old_rel)?
                 .with_context(|| format!("local item '{old_rel}' not found on disk"))?;
             let stub_kind = if synced.is_stub {
-                remote_list
-                    .iter()
-                    .find(|r| r.id == fid)
+                state
+                    .db
+                    .get_remote_node(&acct, &fid)?
                     .and_then(|r| StubKind::from_mime_type(&r.mime_type))
             } else {
                 None
@@ -1698,8 +1685,7 @@ async fn dispatch_request(
                     let cfg = load_cfg(&st)?;
                     let acct = cfg.account_id.clone().context("account_id missing")?;
                     let fid = lookup_file_id_by_rel_path(&st, &rel_clone)?;
-                    let remote = st.db.list_remote_nodes(&acct)?;
-                    let item = remote.into_iter().find(|r| r.id == fid);
+                    let item = st.db.get_remote_node(&acct, &fid)?;
                     let exportable = item
                         .as_ref()
                         .and_then(|i| StubKind::from_mime_type(&i.mime_type))
@@ -2258,17 +2244,11 @@ async fn build_status_dto(state: &Arc<AgentState>) -> Result<ProfileStatusDto> {
         let cfg = load_cfg(&st)?;
         let (open_conflicts, held_count, pending_safety_holds, disambiguated_count) =
             if let Some(acct) = &cfg.account_id {
-                let disamb = st
-                    .db
-                    .list_synced_nodes(acct)?
-                    .into_iter()
-                    .filter(|s| s.was_disambiguated)
-                    .count() as u64;
                 (
                     st.db.count_open_conflicts(acct)?,
-                    st.db.list_held_items(acct)?.len() as u64,
-                    st.db.list_safety_holds(acct, Some("pending"))?.len() as u64,
-                    disamb,
+                    st.db.count_held_items(acct)?,
+                    st.db.count_safety_holds(acct, Some("pending"))?,
+                    st.db.count_disambiguated_synced_nodes(acct)?,
                 )
             } else {
                 (0, 0, 0, 0)
@@ -2329,10 +2309,10 @@ fn lookup_badge_state(state: &AgentState, rel_path: &str) -> Result<BadgeState> 
         {
             return Ok(BadgeState::Detached);
         }
-        let synced = state.db.list_synced_nodes(acct)?;
-        if synced
-            .iter()
-            .any(|s| s.local_file_id == entry.fingerprint.local_file_id)
+        if state
+            .db
+            .get_synced_node_by_local_id(acct, &entry.fingerprint.local_file_id)?
+            .is_some()
         {
             return Ok(BadgeState::Synced);
         }
@@ -2355,10 +2335,9 @@ fn lookup_file_id_by_rel_path(state: &AgentState, rel_path: &str) -> Result<File
     let entry = fs
         .stat(&rel)?
         .with_context(|| format!("file not found locally: {rel_path}"))?;
-    let synced = state.db.list_synced_nodes(acct)?;
-    synced
-        .into_iter()
-        .find(|s| s.local_file_id == entry.fingerprint.local_file_id)
+    state
+        .db
+        .get_synced_node_by_local_id(acct, &entry.fingerprint.local_file_id)?
         .map(|s| s.file_id)
         .with_context(|| format!("'{rel_path}' is not a synced Drive item"))
 }
@@ -2387,8 +2366,7 @@ fn lookup_drive_link(state: &AgentState, rel_path: &str) -> Result<String> {
     let cfg = load_cfg(state)?;
     let acct = cfg.account_id.as_ref().context("account_id missing")?;
     let email = cfg.account_email.as_deref().filter(|s| !s.is_empty());
-    let remote = state.db.list_remote_nodes(acct)?;
-    if let Some(item) = remote.iter().find(|r| r.id == file_id) {
+    if let Some(item) = state.db.get_remote_node(acct, &file_id)? {
         if let Some(kind) = StubKind::from_mime_type(&item.mime_type) {
             return Ok(kind.open_url_with_hints(
                 &item.id,
@@ -2408,6 +2386,42 @@ fn lookup_drive_link(state: &AgentState, rel_path: &str) -> Result<String> {
         email,
         None,
     ))
+}
+
+/// Resolves the relative local path of a synced node via indexed point queries (`local_node` PK
+/// lookup first, falling back to an O(depth) parent walk across `synced_node` / `remote_node`).
+fn resolve_synced_rel_path_indexed(
+    db: &StateDb,
+    acct: &AccountId,
+    root_folder_id: &FileId,
+    node: &gdrox_core::db::SyncedNodeRow,
+) -> Result<Option<RelPath>> {
+    if let Some(local) = db.get_local_node_by_id(acct, &node.local_file_id)? {
+        return Ok(Some(local.rel_path));
+    }
+    let mut segments = vec![node.agreed_local_name.clone()];
+    let mut cur_parent = node.agreed_parent_file_id.clone();
+    let mut visited = std::collections::HashSet::new();
+    visited.insert(node.file_id.clone());
+    for _ in 0..256 {
+        let Some(pid) = cur_parent else {
+            break;
+        };
+        if pid == *root_folder_id || !visited.insert(pid.clone()) {
+            break;
+        }
+        if let Some(parent_synced) = db.get_synced_node(acct, &pid)? {
+            segments.push(parent_synced.agreed_local_name);
+            cur_parent = parent_synced.agreed_parent_file_id;
+        } else if let Some(parent_remote) = db.get_remote_node(acct, &pid)? {
+            segments.push(parent_remote.name);
+            cur_parent = parent_remote.parent_id;
+        } else {
+            break;
+        }
+    }
+    segments.reverse();
+    Ok(Some(RelPath::new(segments)))
 }
 
 fn scan_local_cached(

@@ -273,6 +273,14 @@ public struct GdroxIPCClient: Sendable {
         return payload.nodes ?? []
     }
 
+    public func folderPending() throws -> FolderPendingDTO {
+        let payload = try sendRaw(requestObject: ["op": "get_folder_pending"])
+        guard let dto = payload.asFolderPending() else {
+            throw GdroxIPCError.invalidResponse("expected folder_pending payload")
+        }
+        return dto
+    }
+
     public func selectFolder(folder: String, mode: String, apply: Bool) throws -> String {
         let payload = try sendRaw(requestObject: [
             "op": "select_folder",

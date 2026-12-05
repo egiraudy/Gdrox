@@ -53,6 +53,9 @@ final class GdroxViewModel: ObservableObject {
     @Published var isLoading: Bool = false
     @Published var isStartingAgent: Bool = false
     @Published var supervisorRegistered: Bool = false
+    /// Tracks whether the Dashboard window is currently open; when closed, live polling
+    /// only refreshes `status()` for the Menu Bar without querying heavy Dashboard tabs.
+    var isDashboardVisible: Bool = false
 
     private let supervisorPlistName = "com.gdrox.supervisor.plist"
     /// Child `gdrox-agent` processes launched directly by `GdroxApp` (when `SMAppService`
@@ -204,39 +207,44 @@ final class GdroxViewModel: ObservableObject {
     private func pollLiveStatus() async {
         let pid = selectedProfileID
         let prev = status
-        let needsTree = folderTree.isEmpty
+        let dashboardVisible = isDashboardVisible
+        let hasTree = !folderTree.isEmpty
         let jDays = journalDays
         let jAction = journalActionFilter.isEmpty ? nil : journalActionFilter
         let jPath = journalPathFilter.isEmpty ? nil : journalPathFilter
 
         let result: Result<
-            (ProfileStatusDTO, [ActivityItemDTO]?, [HeldItemDTO]?, [SafetyHoldDTO]?, [ConflictDTO]?, [DisambiguatedItemDTO]?, [FolderTreeNodeDTO]?),
+            (
+                ProfileStatusDTO,
+                [ActivityItemDTO]?,
+                [HeldItemDTO]?,
+                [SafetyHoldDTO]?,
+                [ConflictDTO]?,
+                [DisambiguatedItemDTO]?,
+                [FolderTreeNodeDTO]?,
+                FolderPendingDTO?
+            ),
             Error
-        > = await Task.detached { [pid, prev, needsTree, jDays, jAction, jPath] in
+        > = await Task.detached { [pid, prev, dashboardVisible, hasTree, jDays, jAction, jPath] in
             let client = GdroxIPCClient(profileID: pid)
             do {
                 let st = try client.status()
-                let changed = prev == nil
-                    || st.queue != prev?.queue
-                    || st.last_sync_pst != prev?.last_sync_pst
-                    || st.sync_phase != prev?.sync_phase
-                    || st.held_count != prev?.held_count
-                    || st.pending_safety_holds != prev?.pending_safety_holds
-                    || st.open_conflicts != prev?.open_conflicts
-                    || st.disambiguated_count != prev?.disambiguated_count
-                let isActiveSync = !st.paused && (
-                    st.queue.active_transfers > 0
-                        || st.queue.queued_downloads > 0
-                        || st.queue.queued_uploads > 0
-                        || st.sync_phase != nil
+                let plan = DashboardPollPlan.compute(
+                    prev: prev,
+                    next: st,
+                    isDashboardVisible: dashboardVisible,
+                    hasFolderTree: hasTree
                 )
-                let logs = changed ? (try? client.activityLog(days: jDays, action: jAction, pathContains: jPath, limit: 150)) : nil
-                let held = changed ? (try? client.holdingList()) : nil
-                let holds = changed ? (try? client.safetyHolds()) : nil
-                let conflicts = changed ? (try? client.conflicts()) : nil
-                let disamb = changed ? (try? client.disambiguatedItems()) : nil
-                let tree = (needsTree || changed || isActiveSync) ? (try? client.folderTree()) : nil
-                return .success((st, logs, held, holds, conflicts, disamb, tree))
+                let logs = plan.fetchActivityLog
+                    ? (try? client.activityLog(days: jDays, action: jAction, pathContains: jPath, limit: 150))
+                    : nil
+                let held = plan.fetchHolding ? (try? client.holdingList()) : nil
+                let holds = plan.fetchSafetyHolds ? (try? client.safetyHolds()) : nil
+                let conflicts = plan.fetchConflicts ? (try? client.conflicts()) : nil
+                let disamb = plan.fetchDisambiguated ? (try? client.disambiguatedItems()) : nil
+                let tree = plan.fetchFolderTree ? (try? client.folderTree()) : nil
+                let pending = plan.fetchFolderPending ? (try? client.folderPending()) : nil
+                return .success((st, logs, held, holds, conflicts, disamb, tree, pending))
             } catch {
                 return .failure(error)
             }
@@ -246,7 +254,7 @@ final class GdroxViewModel: ObservableObject {
         guard pid == selectedProfileID else { return }
 
         switch result {
-        case let .success((st, logs, held, holds, conflicts, disamb, tree)):
+        case let .success((st, logs, held, holds, conflicts, disamb, tree, pending)):
             self.isStartingAgent = false
             self.status = st
             self.lastError = nil
@@ -255,10 +263,34 @@ final class GdroxViewModel: ObservableObject {
             if let holds { self.safetyHolds = holds }
             if let conflicts { self.conflicts = conflicts }
             if let disamb { self.disambiguatedItems = disamb }
-            if let tree, tree != self.folderTree { self.folderTree = tree }
+            if let tree, tree != self.folderTree {
+                self.folderTree = tree
+            } else if let pending, !self.folderTree.isEmpty {
+                let merged = FolderTreeNodeDTO.applyingPending(pending, to: self.folderTree)
+                if merged != self.folderTree {
+                    self.folderTree = merged
+                }
+            }
         case .failure:
             // Only clear status if the agent actually disconnected; preserve any user action error.
             self.status = nil
+        }
+    }
+
+    /// Lightweight refresh used when opening the Menu Bar popover while the Dashboard is closed.
+    func refreshStatusOnly() {
+        refreshProfiles()
+        let pid = selectedProfileID
+        Task.detached { [weak self, pid] in
+            let st = try? GdroxIPCClient(profileID: pid).status()
+            await MainActor.run {
+                guard let self, self.selectedProfileID == pid else { return }
+                if let st {
+                    self.isStartingAgent = false
+                    self.status = st
+                    self.lastError = nil
+                }
+            }
         }
     }
 

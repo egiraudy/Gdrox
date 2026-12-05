@@ -1449,7 +1449,30 @@ impl StateDb {
             params![account_id.0],
             |row| row.get(0),
         )?;
-        Ok(count as u64)
+        Ok(count.max(0) as u64)
+    }
+
+    pub fn count_held_items(&self, account_id: &AccountId) -> Result<u64, DbError> {
+        let count: i64 = self.lock_conn().query_row(
+            "SELECT COUNT(*) FROM held_item WHERE account_id = ?1",
+            params![account_id.0],
+            |row| row.get(0),
+        )?;
+        Ok(count.max(0) as u64)
+    }
+
+    pub fn count_safety_holds(
+        &self,
+        account_id: &AccountId,
+        status_filter: Option<&str>,
+    ) -> Result<u64, DbError> {
+        let count: i64 = self.lock_conn().query_row(
+            "SELECT COUNT(*) FROM safety_hold
+             WHERE account_id = ?1 AND (?2 IS NULL OR status = ?2)",
+            params![account_id.0, status_filter],
+            |row| row.get(0),
+        )?;
+        Ok(count.max(0) as u64)
     }
 
     pub fn list_held_items(&self, account_id: &AccountId) -> Result<Vec<HeldItemRow>, DbError> {

@@ -176,7 +176,11 @@ struct GdroxApp: App {
                     appDelegate.onWillTerminate = { [weak viewModel] in
                         viewModel?.stopManagedAgentsIfNotSupervised()
                     }
-                    vm.refreshAll()
+                    if vm.isDashboardVisible {
+                        vm.refreshAll()
+                    } else {
+                        vm.refreshStatusOnly()
+                    }
                 }
         } label: {
             if let icon = menuBarIconImage {
@@ -197,7 +201,11 @@ struct GdroxApp: App {
                     appDelegate.onWillTerminate = { [weak viewModel] in
                         viewModel?.stopManagedAgentsIfNotSupervised()
                     }
+                    vm.isDashboardVisible = true
                     vm.refreshAll()
+                }
+                .onDisappear {
+                    vm.isDashboardVisible = false
                 }
         }
     }

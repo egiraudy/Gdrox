@@ -57,6 +57,7 @@ pub enum Request {
     },
     ListFoldersWithSizes,
     GetFolderTree,
+    GetFolderPending,
     SelectFolder {
         folder: String,
         mode: String,
@@ -286,19 +287,47 @@ pub struct ConflictDto {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Response {
-    Pong { profile_id: String },
+    Pong {
+        profile_id: String,
+    },
     Status(ProfileStatusDto),
     Report(SyncPlanReport),
-    ActivityLog { entries: Vec<ActivityItemDto> },
-    Folders { folders: Vec<FolderSizeDto> },
-    FolderTree { nodes: Vec<FolderTreeNodeDto> },
-    HoldingList { items: Vec<HeldItemDto> },
-    SafetyHolds { holds: Vec<SafetyHoldDto> },
-    Conflicts { conflicts: Vec<ConflictDto> },
-    Disambiguated { items: Vec<DisambiguatedItemDto> },
-    SharedDrives { drives: Vec<SharedDriveDto> },
+    ActivityLog {
+        entries: Vec<ActivityItemDto>,
+    },
+    Folders {
+        folders: Vec<FolderSizeDto>,
+    },
+    FolderTree {
+        nodes: Vec<FolderTreeNodeDto>,
+    },
+    FolderPending {
+        pending_by_folder: std::collections::HashMap<String, u64>,
+        active_folder_id: Option<String>,
+    },
+    HoldingList {
+        items: Vec<HeldItemDto>,
+    },
+    SafetyHolds {
+        holds: Vec<SafetyHoldDto>,
+    },
+    Conflicts {
+        conflicts: Vec<ConflictDto>,
+    },
+    Disambiguated {
+        items: Vec<DisambiguatedItemDto>,
+    },
+    SharedDrives {
+        drives: Vec<SharedDriveDto>,
+    },
     Settings(ProfileSettingsDto),
-    Badge { state: BadgeState },
-    DriveLink { url: String },
-    Message { text: String },
+    Badge {
+        state: BadgeState,
+    },
+    DriveLink {
+        url: String,
+    },
+    Message {
+        text: String,
+    },
 }
