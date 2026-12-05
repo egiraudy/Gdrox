@@ -905,3 +905,89 @@ import Testing
         #expect(msg == "simulated failure")
     }
 }
+
+@Test func decodesActiveWorkersAndFallsBackCleanlyWhenOmitted() throws {
+    let richJSON = """
+    {
+      "version": 1,
+      "ok": true,
+      "payload": {
+        "kind": "status",
+        "profile_id": "personal",
+        "account_email": "user@example.com",
+        "sync_root": "/Users/test/Gdrox",
+        "sync_mode": "ReadWrite",
+        "paused": false,
+        "last_sync_pst": null,
+        "queue": {
+          "paused": false,
+          "queued_downloads": 2,
+          "queued_download_bytes": 4096,
+          "queued_uploads": 1,
+          "queued_upload_bytes": 2048,
+          "queued_metadata_ops": 0,
+          "active_transfers": 2,
+          "bytes_per_sec_down": 0,
+          "bytes_per_sec_up": 0,
+          "max_download_workers": 8,
+          "max_upload_workers": 6,
+          "active_workers": [
+            {
+              "worker_id": 1,
+              "direction": "download",
+              "rel_path": "Projects/2026/Report.pdf",
+              "size_bytes": 2048
+            },
+            {
+              "worker_id": 3,
+              "direction": "upload",
+              "rel_path": "Notes.txt",
+              "size_bytes": 1024
+            }
+          ]
+        },
+        "open_conflicts": 0,
+        "held_count": 0,
+        "pending_safety_holds": 0
+      }
+    }
+    """
+    let richEnv = try JSONDecoder().decode(ResponseEnvelopeDTO.self, from: Data(richJSON.utf8))
+    let st = try #require(richEnv.payload?.asStatus())
+    #expect(st.queue.effectiveDownloadWorkers == 8)
+    #expect(st.queue.effectiveUploadWorkers == 6)
+    #expect(st.queue.active_workers.count == 2)
+
+    let dl1 = try #require(st.queue.activeWorker(direction: "download", slot: 1))
+    #expect(dl1.isDownload)
+    #expect(dl1.fileName == "Report.pdf")
+    #expect(dl1.parentPath == "Projects/2026")
+    #expect(dl1.size_bytes == 2048)
+
+    let ul3 = try #require(st.queue.activeWorker(direction: "upload", slot: 3))
+    #expect(ul3.isUpload)
+    #expect(ul3.fileName == "Notes.txt")
+    #expect(ul3.parentPath == nil)
+    #expect(st.queue.activeWorker(direction: "download", slot: 2) == nil)
+
+    // Older agent payload omitting worker fields must still decode with defaults (8 DL / 6 UL, empty list).
+    let legacyJSON = """
+    {
+      "paused": false,
+      "queued_downloads": 0,
+      "queued_download_bytes": 0,
+      "queued_uploads": 0,
+      "queued_upload_bytes": 0,
+      "queued_metadata_ops": 0,
+      "active_transfers": 0,
+      "bytes_per_sec_down": 0,
+      "bytes_per_sec_up": 0
+    }
+    """
+    let legacyQueue = try JSONDecoder().decode(QueueSnapshotDTO.self, from: Data(legacyJSON.utf8))
+    #expect(legacyQueue.max_download_workers == 0)
+    #expect(legacyQueue.max_upload_workers == 0)
+    #expect(legacyQueue.effectiveDownloadWorkers == 8)
+    #expect(legacyQueue.effectiveUploadWorkers == 6)
+    #expect(legacyQueue.active_workers.isEmpty)
+}

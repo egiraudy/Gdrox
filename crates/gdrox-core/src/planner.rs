@@ -1189,6 +1189,9 @@ pub fn plan(ctx: &PlanContext, state: &TreeState) -> SyncPlan {
         active_transfers: 0,
         bytes_per_sec_down: 0,
         bytes_per_sec_up: 0,
+        max_download_workers: crate::executor::DEFAULT_CONCURRENT_DOWNLOADS,
+        max_upload_workers: crate::executor::DEFAULT_CONCURRENT_UPLOADS,
+        active_workers: Vec::new(),
     };
 
     SyncPlan {

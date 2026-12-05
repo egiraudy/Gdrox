@@ -1194,3 +1194,266 @@ async fn scenario_poll_feed_changes_applies_removed_none_consumes_echo_and_rebui
     let new_tok = db.load_cursor(&acct, &FeedId::MyDrive).unwrap().unwrap().0;
     assert_ne!(new_tok, prev_tok, "rebuild must save fresh start_token");
 }
+
+#[tokio::test]
+async fn scenario_default_8_download_6_upload_workers_report_live_active_worker_files() {
+    use gdrox_core::{
+        ActiveWorkerInfo, CopyTarget, ExecOptions, ExportType, LocalFs, MetadataChange, OpId,
+        PageToken, RemoteError, RemoteItem, RemoteProvider, Revision, RevisionId, SessionJournal,
+        Staged, UploadRequest, UploadSession, VolumeRules, WorkerDirection,
+        execute_plan_with_options,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    struct WorkerObserverRemote {
+        inner: SimRemote,
+        ctrl: Arc<SyncController>,
+        in_flight_dl: AtomicUsize,
+        peak_dl: AtomicUsize,
+        in_flight_ul: AtomicUsize,
+        peak_ul: AtomicUsize,
+        observed_dl: Mutex<Vec<ActiveWorkerInfo>>,
+        observed_ul: Mutex<Vec<ActiveWorkerInfo>>,
+    }
+
+    impl WorkerObserverRemote {
+        fn capture(&self, dir: WorkerDirection) {
+            let snap = self.ctrl.snapshot();
+            assert_eq!(snap.max_download_workers, 8);
+            assert_eq!(snap.max_upload_workers, 6);
+            let target = match dir {
+                WorkerDirection::Download => &self.observed_dl,
+                WorkerDirection::Upload => &self.observed_ul,
+            };
+            let mut g = target.lock().unwrap();
+            for w in snap.active_workers {
+                if w.direction == dir && !g.contains(&w) {
+                    g.push(w);
+                }
+            }
+        }
+    }
+
+    impl RemoteProvider for WorkerObserverRemote {
+        async fn start_token(&self, feed: &FeedId) -> Result<PageToken, RemoteError> {
+            self.inner.start_token(feed).await
+        }
+        async fn changes(
+            &self,
+            feed: &FeedId,
+            after: &PageToken,
+        ) -> Result<gdrox_core::ChangePage, RemoteError> {
+            self.inner.changes(feed, after).await
+        }
+        async fn list(
+            &self,
+            feed: &FeedId,
+            page: Option<&PageToken>,
+        ) -> Result<gdrox_core::ItemPage, RemoteError> {
+            self.inner.list(feed, page).await
+        }
+        async fn metadata(&self, id: &FileId) -> Result<RemoteItem, RemoteError> {
+            self.inner.metadata(id).await
+        }
+        async fn revisions(&self, id: &FileId) -> Result<Vec<Revision>, RemoteError> {
+            self.inner.revisions(id).await
+        }
+        async fn list_shared_drives(
+            &self,
+        ) -> Result<Vec<gdrox_core::SharedDriveInfo>, RemoteError> {
+            self.inner.list_shared_drives().await
+        }
+        async fn download(
+            &self,
+            id: &FileId,
+            rev: &RevisionId,
+            offset: u64,
+            fs: &dyn LocalFs,
+            to: &Staged,
+        ) -> Result<u64, RemoteError> {
+            let cur = self.in_flight_dl.fetch_add(1, Ordering::SeqCst) + 1;
+            self.peak_dl.fetch_max(cur, Ordering::SeqCst);
+            self.capture(WorkerDirection::Download);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            self.capture(WorkerDirection::Download);
+            let res = self.inner.download(id, rev, offset, fs, to).await;
+            self.in_flight_dl.fetch_sub(1, Ordering::SeqCst);
+            res
+        }
+        async fn export(
+            &self,
+            id: &FileId,
+            format: ExportType,
+            fs: &dyn LocalFs,
+            to: &Staged,
+        ) -> Result<u64, RemoteError> {
+            self.inner.export(id, format, fs, to).await
+        }
+        async fn reserve_ids(&self, count: u32) -> Result<Vec<FileId>, RemoteError> {
+            self.inner.reserve_ids(count).await
+        }
+        async fn create_folder(
+            &self,
+            reserved_id: &FileId,
+            parent_id: &FileId,
+            name: &str,
+        ) -> Result<RemoteItem, RemoteError> {
+            self.inner.create_folder(reserved_id, parent_id, name).await
+        }
+        async fn upload(
+            &self,
+            req: &UploadRequest,
+            fs: &dyn LocalFs,
+            resume: Option<&UploadSession>,
+            journal: &dyn SessionJournal,
+        ) -> Result<RemoteItem, RemoteError> {
+            let cur = self.in_flight_ul.fetch_add(1, Ordering::SeqCst) + 1;
+            self.peak_ul.fetch_max(cur, Ordering::SeqCst);
+            self.capture(WorkerDirection::Upload);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            self.capture(WorkerDirection::Upload);
+            let res = self.inner.upload(req, fs, resume, journal).await;
+            self.in_flight_ul.fetch_sub(1, Ordering::SeqCst);
+            res
+        }
+        async fn update_metadata(
+            &self,
+            id: &FileId,
+            change: &MetadataChange,
+        ) -> Result<RemoteItem, RemoteError> {
+            self.inner.update_metadata(id, change).await
+        }
+        async fn copy(
+            &self,
+            id: &FileId,
+            target: &CopyTarget,
+            op: OpId,
+        ) -> Result<RemoteItem, RemoteError> {
+            self.inner.copy(id, target, op).await
+        }
+        async fn find_by_operation(&self, op: OpId) -> Result<Vec<RemoteItem>, RemoteError> {
+            self.inner.find_by_operation(op).await
+        }
+        async fn set_trashed(&self, id: &FileId, trashed: bool) -> Result<(), RemoteError> {
+            self.inner.set_trashed(id, trashed).await
+        }
+    }
+
+    let db = StateDb::open_in_memory().unwrap();
+    let acct = AccountId("acct-workers-8-6".into());
+    let fs = SimFs::new(VolumeRules::macos_apfs_default());
+    let ctrl = SyncController::new();
+    let inner = SimRemote::new();
+
+    // Seed 10 remote files -> default 8 concurrent download workers should all be active.
+    for i in 0..10 {
+        inner.put_file(
+            &format!("dl-{i}"),
+            "root",
+            &format!("dl-{i}.bin"),
+            "r1",
+            format!("download-data-{i:02}").into_bytes(),
+            base_time(),
+        );
+    }
+    sync_remote_into_db(&db, &acct, &inner);
+
+    let remote = WorkerObserverRemote {
+        inner,
+        ctrl: ctrl.clone(),
+        in_flight_dl: AtomicUsize::new(0),
+        peak_dl: AtomicUsize::new(0),
+        in_flight_ul: AtomicUsize::new(0),
+        peak_ul: AtomicUsize::new(0),
+        observed_dl: Mutex::new(Vec::new()),
+        observed_ul: Mutex::new(Vec::new()),
+    };
+
+    let ctx = make_ctx(ProfileSyncMode::ReadWrite);
+    let p_dl = plan(&ctx, &build_state(&db, &acct, &fs));
+    let s_dl = execute_plan_with_options(
+        &ctx,
+        &acct,
+        &p_dl,
+        &db,
+        &fs,
+        &remote,
+        &ctrl,
+        &ExecOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(s_dl.completed_ops, 10);
+    assert_eq!(
+        remote.peak_dl.load(Ordering::SeqCst),
+        8,
+        "default download concurrency must run 8 workers in parallel"
+    );
+    let dl_seen = remote.observed_dl.lock().unwrap().clone();
+    assert!(
+        dl_seen.iter().any(|w| w.worker_id == 8),
+        "expected worker slot #8 to be reported in active_workers (got {dl_seen:?})"
+    );
+    assert!(
+        dl_seen.iter().all(|w| (1..=8).contains(&w.worker_id)
+            && w.direction == WorkerDirection::Download
+            && w.rel_path.ends_with(".bin")
+            && w.size_bytes == 16),
+        "unexpected download worker metadata: {dl_seen:?}"
+    );
+    assert!(
+        ctrl.snapshot().active_workers.is_empty(),
+        "active_workers must clear after downloads complete"
+    );
+
+    // Seed 8 local files across 2 folders -> default 6 concurrent upload workers should all be active.
+    fs.seed_dir(RelPath::new(vec!["Docs".into()]));
+    fs.seed_dir(RelPath::new(vec!["Media".into()]));
+    for i in 0..4 {
+        fs.seed_file(
+            RelPath::new(vec!["Docs".into(), format!("doc-{i}.txt")]),
+            format!("upload-doc-{i:02}").into_bytes(),
+        );
+        fs.seed_file(
+            RelPath::new(vec!["Media".into(), format!("clip-{i}.txt")]),
+            format!("upload-vid-{i:02}").into_bytes(),
+        );
+    }
+    let p_ul = plan(&ctx, &build_state(&db, &acct, &fs));
+    let s_ul = execute_plan_with_options(
+        &ctx,
+        &acct,
+        &p_ul,
+        &db,
+        &fs,
+        &remote,
+        &ctrl,
+        &ExecOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(s_ul.completed_ops, 10); // 2 dirs + 8 files
+    assert_eq!(
+        remote.peak_ul.load(Ordering::SeqCst),
+        6,
+        "default upload concurrency must run 6 workers in parallel"
+    );
+    let ul_seen = remote.observed_ul.lock().unwrap().clone();
+    assert!(
+        ul_seen.iter().any(|w| w.worker_id == 6),
+        "expected upload worker slot #6 to be reported in active_workers (got {ul_seen:?})"
+    );
+    assert!(
+        ul_seen.iter().all(|w| (1..=6).contains(&w.worker_id)
+            && w.direction == WorkerDirection::Upload
+            && w.rel_path.ends_with(".txt")
+            && w.size_bytes == 13),
+        "unexpected upload worker metadata: {ul_seen:?}"
+    );
+    assert!(
+        ctrl.snapshot().active_workers.is_empty(),
+        "active_workers must clear after uploads complete"
+    );
+}

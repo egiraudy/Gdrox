@@ -30,6 +30,34 @@ public enum BadgeState: String, Codable, Sendable {
     case unknown
 }
 
+public struct ActiveWorkerDTO: Codable, Sendable, Equatable, Identifiable {
+    public var id: String { "\(direction)-\(worker_id)" }
+    public let worker_id: Int
+    public let direction: String
+    public let rel_path: String
+    public let size_bytes: UInt64
+
+    public init(worker_id: Int, direction: String, rel_path: String, size_bytes: UInt64) {
+        self.worker_id = worker_id
+        self.direction = direction
+        self.rel_path = rel_path
+        self.size_bytes = size_bytes
+    }
+
+    public var isDownload: Bool { direction == "download" }
+    public var isUpload: Bool { direction == "upload" }
+
+    public var fileName: String {
+        rel_path.split(separator: "/").last.map(String.init) ?? rel_path
+    }
+
+    public var parentPath: String? {
+        let parts = rel_path.split(separator: "/")
+        guard parts.count > 1 else { return nil }
+        return parts.dropLast().joined(separator: "/")
+    }
+}
+
 public struct QueueSnapshotDTO: Codable, Sendable, Equatable {
     public let paused: Bool
     public let queued_downloads: UInt64
@@ -40,6 +68,65 @@ public struct QueueSnapshotDTO: Codable, Sendable, Equatable {
     public let active_transfers: UInt64
     public let bytes_per_sec_down: UInt64
     public let bytes_per_sec_up: UInt64
+    public let max_download_workers: Int
+    public let max_upload_workers: Int
+    public let active_workers: [ActiveWorkerDTO]
+
+    public init(
+        paused: Bool,
+        queued_downloads: UInt64,
+        queued_download_bytes: UInt64,
+        queued_uploads: UInt64,
+        queued_upload_bytes: UInt64,
+        queued_metadata_ops: UInt64,
+        active_transfers: UInt64,
+        bytes_per_sec_down: UInt64,
+        bytes_per_sec_up: UInt64,
+        max_download_workers: Int = 8,
+        max_upload_workers: Int = 6,
+        active_workers: [ActiveWorkerDTO] = []
+    ) {
+        self.paused = paused
+        self.queued_downloads = queued_downloads
+        self.queued_download_bytes = queued_download_bytes
+        self.queued_uploads = queued_uploads
+        self.queued_upload_bytes = queued_upload_bytes
+        self.queued_metadata_ops = queued_metadata_ops
+        self.active_transfers = active_transfers
+        self.bytes_per_sec_down = bytes_per_sec_down
+        self.bytes_per_sec_up = bytes_per_sec_up
+        self.max_download_workers = max_download_workers
+        self.max_upload_workers = max_upload_workers
+        self.active_workers = active_workers
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        paused = try c.decode(Bool.self, forKey: .paused)
+        queued_downloads = try c.decode(UInt64.self, forKey: .queued_downloads)
+        queued_download_bytes = try c.decode(UInt64.self, forKey: .queued_download_bytes)
+        queued_uploads = try c.decode(UInt64.self, forKey: .queued_uploads)
+        queued_upload_bytes = try c.decode(UInt64.self, forKey: .queued_upload_bytes)
+        queued_metadata_ops = try c.decode(UInt64.self, forKey: .queued_metadata_ops)
+        active_transfers = try c.decode(UInt64.self, forKey: .active_transfers)
+        bytes_per_sec_down = try c.decode(UInt64.self, forKey: .bytes_per_sec_down)
+        bytes_per_sec_up = try c.decode(UInt64.self, forKey: .bytes_per_sec_up)
+        max_download_workers = try c.decodeIfPresent(Int.self, forKey: .max_download_workers) ?? 0
+        max_upload_workers = try c.decodeIfPresent(Int.self, forKey: .max_upload_workers) ?? 0
+        active_workers = try c.decodeIfPresent([ActiveWorkerDTO].self, forKey: .active_workers) ?? []
+    }
+
+    public var effectiveDownloadWorkers: Int {
+        max_download_workers > 0 ? max_download_workers : 8
+    }
+
+    public var effectiveUploadWorkers: Int {
+        max_upload_workers > 0 ? max_upload_workers : 6
+    }
+
+    public func activeWorker(direction: String, slot: Int) -> ActiveWorkerDTO? {
+        active_workers.first { $0.direction == direction && $0.worker_id == slot }
+    }
 }
 
 public struct ProfileStatusDTO: Codable, Sendable, Equatable {
