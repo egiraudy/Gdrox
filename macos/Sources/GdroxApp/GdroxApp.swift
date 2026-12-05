@@ -22,6 +22,11 @@ import UniformTypeIdentifiers
 final class GdroxAppDelegate: NSObject, NSApplicationDelegate {
     var onWillTerminate: (@MainActor () -> Void)?
 
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        // Before launch completes, so a click on a notification that launched the app is delivered.
+        AttentionNotifier.shared.install()
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         // Ensure normal macOS window focus & Dock/Cmd+Tab icon even when launched via `swift run`.
         NSApp.setActivationPolicy(.regular)
@@ -199,12 +204,7 @@ struct GdroxApp: App {
                     }
                 }
         } label: {
-            if let icon = menuBarIconImage {
-                Image(nsImage: icon)
-                    .accessibilityLabel("Gdrox")
-            } else {
-                Image(systemName: "checkmark.icloud")
-            }
+            MenuBarLabel(vm: vm, icon: menuBarIconImage)
         }
         .menuBarExtraStyle(.window)
 
@@ -227,14 +227,15 @@ struct GdroxApp: App {
     }
 
     private var menuBarIconImage: NSImage? {
+        // Red means some profile needs the user; the popover's top rows say what.
+        if !vm.attention.isEmpty {
+            return GdroxAppIcon.menuBarImage(dimmed: false, badgeColor: .systemRed)
+        }
         guard let st = vm.status else {
             if vm.isStartingAgent || vm.isLoading {
                 return GdroxAppIcon.menuBarImage(dimmed: false, badgeColor: .systemBlue)
             }
             return GdroxAppIcon.menuBarImage(dimmed: true, badgeColor: nil)
-        }
-        if st.pending_safety_holds > 0 {
-            return GdroxAppIcon.menuBarImage(dimmed: false, badgeColor: .systemRed)
         }
         if st.paused {
             return GdroxAppIcon.menuBarImage(dimmed: true, badgeColor: .systemOrange)
@@ -243,6 +244,46 @@ struct GdroxApp: App {
             return GdroxAppIcon.menuBarImage(dimmed: false, badgeColor: .systemBlue)
         }
         return GdroxAppIcon.menuBarImage(dimmed: false, badgeColor: nil)
+    }
+}
+
+/// Always-rendered label: the one place with `openWindow` that can answer notification clicks.
+private struct MenuBarLabel: View {
+    @ObservedObject var vm: GdroxViewModel
+    let icon: NSImage?
+    @Environment(\.openWindow) private var openWindow
+
+    var body: some View {
+        Group {
+            if let icon {
+                Image(nsImage: icon)
+            } else {
+                Image(systemName: "checkmark.icloud")
+            }
+        }
+        .accessibilityLabel(vm.attention.isEmpty ? "Gdrox" : "Gdrox needs your attention")
+        .onChange(of: vm.dashboardOpenRequest) { _, _ in
+            bringDashboardToFront(openWindow: openWindow)
+        }
+    }
+}
+
+/// One "needs you" line with a button to the view that resolves it.
+private struct AttentionRow: View {
+    let item: AttentionItem
+    let showProfile: Bool
+    let onReview: () -> Void
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+            Image(systemName: "exclamationmark.circle.fill").foregroundStyle(.red)
+            Text(showProfile ? "\(item.profileID): \(item.message)" : item.message)
+                .font(.caption)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 4)
+            Button(item.kind == .authRevoked ? "Sign In" : "Review", action: onReview)
+                .controlSize(.small)
+        }
     }
 }
 
@@ -282,6 +323,18 @@ struct MenuBarPopoverView: View {
 
             Divider()
 
+            if !vm.attention.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(vm.attention) { item in
+                        AttentionRow(item: item, showProfile: vm.profiles.count > 1) {
+                            vm.review(item)
+                            bringDashboardToFront(openWindow: openWindow)
+                        }
+                    }
+                }
+                Divider()
+            }
+
             if let st = vm.status {
                 VStack(alignment: .leading, spacing: 4) {
                     Text(st.account_email ?? "Authenticated").font(.subheadline).bold()
@@ -303,16 +356,6 @@ struct MenuBarPopoverView: View {
                     .font(.caption)
                     .padding(.top, 4)
 
-                    if st.pending_safety_holds > 0 {
-                        Text("Safety Gate: \(st.pending_safety_holds) hold(s) require review")
-                            .font(.caption)
-                            .foregroundStyle(.orange)
-                    }
-                    if st.open_conflicts > 0 {
-                        Text("Conflicts: \(st.open_conflicts) open item(s) need review")
-                            .font(.caption)
-                            .foregroundStyle(.red)
-                    }
                     if !st.network_online {
                         Text("Network offline — sync paused automatically")
                             .font(.caption2)
@@ -377,7 +420,6 @@ struct MenuBarPopoverView: View {
 
 struct DashboardView: View {
     @ObservedObject var vm: GdroxViewModel
-    @State private var showOnboarding = false
     private let appIcon = GdroxAppIcon.load()
 
     var body: some View {
@@ -420,14 +462,14 @@ struct DashboardView: View {
                     }
                 }
                 Button {
-                    showOnboarding = true
+                    vm.showOnboarding = true
                 } label: {
                     Label("Add Account", systemImage: "person.badge.plus")
                 }
                 Button("Refresh") { vm.refreshAll() }
             }
             .padding()
-            .sheet(isPresented: $showOnboarding) {
+            .sheet(isPresented: $vm.showOnboarding) {
                 OnboardingSheet(vm: vm)
             }
 
@@ -451,13 +493,27 @@ struct DashboardView: View {
                     .padding(.bottom, 4)
             }
 
-            TabView {
+            let profileAttention = vm.attention.filter { $0.profileID == vm.selectedProfileID }
+            if !profileAttention.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(profileAttention) { item in
+                        AttentionRow(item: item, showProfile: false) { vm.review(item) }
+                    }
+                }
+                .padding(.horizontal)
+                .padding(.bottom, 6)
+            }
+
+            TabView(selection: $vm.dashboardTab) {
                 StatusQueueTab(vm: vm)
                     .tabItem { Label("Status & Queue", systemImage: "gauge") }
+                    .tag(DashboardTab.status)
                 SelectiveSyncTab(vm: vm)
                     .tabItem { Label("Folders", systemImage: "folder") }
+                    .tag(DashboardTab.folders)
                 ConflictsTab(vm: vm)
                     .tabItem { Label("Conflicts", systemImage: "exclamationmark.triangle") }
+                    .tag(DashboardTab.conflicts)
                 DisambiguatedTab(vm: vm)
                     .tabItem {
                         Label(
@@ -465,14 +521,19 @@ struct DashboardView: View {
                             systemImage: "doc.on.doc"
                         )
                     }
+                    .tag(DashboardTab.duplicates)
                 JournalTab(vm: vm)
                     .tabItem { Label("Journal (45d)", systemImage: "list.bullet.rectangle") }
+                    .tag(DashboardTab.journal)
                 HoldingTab(vm: vm)
                     .tabItem { Label("Holding (30d)", systemImage: "archivebox") }
+                    .tag(DashboardTab.holding)
                 SafetyGateTab(vm: vm)
                     .tabItem { Label("Safety Gate", systemImage: "shield.lefthalf.filled") }
+                    .tag(DashboardTab.safetyGate)
                 SettingsTab(vm: vm)
                     .tabItem { Label("Settings", systemImage: "gearshape") }
+                    .tag(DashboardTab.settings)
             }
             .padding()
         }

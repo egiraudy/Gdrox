@@ -156,6 +156,8 @@ public struct ProfileStatusDTO: Codable, Sendable, Equatable {
     public let network_metered: Bool
     public let on_battery: Bool
     public let sync_phase: String?
+    /// Why the agent paused itself, e.g. `auth_revoked_paused`; nil when user-paused or running.
+    public var pause_reason: String? = nil
 
     /// Secondary status line shown below the mode/phase row in the Menu Bar popover.
     /// Avoids displaying "Initial comparison in progress…" once comparison has finished and
@@ -730,6 +732,7 @@ public struct ResponsePayloadDTO: Codable, Sendable {
     public let network_metered: Bool?
     public let on_battery: Bool?
     public let sync_phase: String?
+    public let pause_reason: String?
     public let max_download_bytes_per_sec: UInt64?
     public let max_upload_bytes_per_sec: UInt64?
     public let timezone: String?
@@ -747,7 +750,7 @@ public struct ResponsePayloadDTO: Codable, Sendable {
         case pending_by_folder, active_folder_id
         case account_email, sync_root, sync_mode, paused, last_sync_pst, queue
         case open_conflicts, held_count, pending_safety_holds, disambiguated_count
-        case pause_on_metered, network_online, network_metered, on_battery, sync_phase
+        case pause_on_metered, network_online, network_metered, on_battery, sync_phase, pause_reason
         case max_download_bytes_per_sec, max_upload_bytes_per_sec, timezone
         case adopt_count, download_count, download_bytes, upload_count, upload_bytes
         case conflict_count, disambiguation_count, skipped_count
@@ -789,6 +792,7 @@ public struct ResponsePayloadDTO: Codable, Sendable {
         network_metered = try c.decodeIfPresent(Bool.self, forKey: .network_metered)
         on_battery = try c.decodeIfPresent(Bool.self, forKey: .on_battery)
         sync_phase = try c.decodeIfPresent(String.self, forKey: .sync_phase)
+        pause_reason = try c.decodeIfPresent(String.self, forKey: .pause_reason)
         max_download_bytes_per_sec = try c.decodeIfPresent(UInt64.self, forKey: .max_download_bytes_per_sec)
         max_upload_bytes_per_sec = try c.decodeIfPresent(UInt64.self, forKey: .max_upload_bytes_per_sec)
         timezone = try c.decodeIfPresent(String.self, forKey: .timezone)
@@ -834,7 +838,8 @@ public struct ResponsePayloadDTO: Codable, Sendable {
             network_online: network_online ?? true,
             network_metered: network_metered ?? false,
             on_battery: on_battery ?? false,
-            sync_phase: sync_phase
+            sync_phase: sync_phase,
+            pause_reason: pause_reason
         )
     }
 

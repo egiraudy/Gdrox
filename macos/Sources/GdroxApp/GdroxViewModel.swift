@@ -18,8 +18,19 @@ import GdroxIPC
 import ServiceManagement
 import SwiftUI
 
+enum DashboardTab: Hashable {
+    case status, folders, conflicts, duplicates, journal, holding, safetyGate, settings
+}
+
 @MainActor
 final class GdroxViewModel: ObservableObject {
+    @Published var dashboardTab: DashboardTab = .status
+    @Published var showOnboarding = false
+    /// Bumped to ask the menu bar label (which has `openWindow`) to bring the Dashboard forward.
+    @Published var dashboardOpenRequest = 0
+    /// What every configured profile is waiting on the user for.
+    @Published var attention: [AttentionItem] = []
+    private var attentionTracker = AttentionTracker()
     @Published var profiles: [ProfileMetadataFile] = []
     @Published var selectedProfileID: String = "personal" {
         didSet {
@@ -67,6 +78,61 @@ final class GdroxViewModel: ObservableObject {
         refreshSupervisorState()
         ensureAgentsRunningForConfiguredProfiles()
         startLivePolling()
+        startAttentionPolling()
+        AttentionNotifier.shared.onOpen = { [weak self] profileID, kind in
+            guard let self, let item = self.attention.first(where: { $0.profileID == profileID && $0.kind.rawValue == kind })
+            else { return }
+            self.review(item)
+        }
+    }
+
+    /// Opens the Dashboard on the view that resolves `item`.
+    func review(_ item: AttentionItem) {
+        selectedProfileID = item.profileID
+        switch item.kind {
+        case .safetyHold: dashboardTab = .safetyGate
+        case .conflicts: dashboardTab = .conflicts
+        case .rootUnavailable, .diskFull: dashboardTab = .status
+        case .authRevoked:
+            dashboardTab = .status
+            showOnboarding = true
+        }
+        dashboardOpenRequest += 1
+    }
+
+    /// Polls every profile (not just the selected one) for items waiting on the user.
+    private func startAttentionPolling() {
+        Task { [weak self] in
+            while !Task.isCancelled {
+                guard let self else { return }
+                await self.pollAttention()
+                try? await Task.sleep(nanoseconds: 15_000_000_000)
+            }
+        }
+    }
+
+    private func pollAttention() async {
+        let ids = profiles.map(\.profile_id)
+        let fetched: [String: [AttentionItem]] = await Task.detached {
+            var out: [String: [AttentionItem]] = [:]
+            for pid in ids {
+                let client = GdroxIPCClient(profileID: pid)
+                // Unreachable agent: keep the last known items rather than flapping notifications.
+                guard let st = try? client.status() else { continue }
+                let holds = st.pending_safety_holds > 0 ? ((try? client.safetyHolds()) ?? []) : []
+                out[pid] = st.attentionItems(holds: holds)
+            }
+            return out
+        }.value
+        var next = attention.filter { ids.contains($0.profileID) && fetched[$0.profileID] == nil }
+        for pid in ids {
+            guard let items = fetched[pid] else { continue }
+            next += items
+            let (post, withdraw) = attentionTracker.update(profileID: pid, current: items)
+            AttentionNotifier.shared.withdraw(ids: withdraw)
+            AttentionNotifier.shared.post(post)
+        }
+        if next != attention { attention = next }
     }
 
     /// True whenever the app is starting the agent, performing initial refresh, or executing a sync cycle.
