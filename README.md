@@ -1,6 +1,14 @@
 # Gdrox
 
-Portable Google Drive sync client in Rust with a native macOS SwiftUI menu bar app & Finder Sync shell (macOS first, Linux & Windows later).
+**Gdrox keeps Google Drive folders in sync with a folder on your Mac, without ever losing a file.**
+
+It lives in the macOS menu bar and mirrors the Drive folders you choose (down to any nested subfolder, Dropbox-style) as real local files, uploading your local edits back once you opt in to Write Mode. Every step is built around data safety: Gdrox never permanently deletes anything on Google Drive, holds files it removes from your Mac for 30 days, and pauses for your review before mass deletions, ransomware-like bursts of changes, or anything it isn't sure about.
+
+| Menu bar | Dashboard |
+| --- | --- |
+| ![Gdrox menu bar popover](docs/images/menu-bar.png) | ![Gdrox Dashboard, Status & Queue tab](docs/images/status-queue.png) |
+
+The sync engine is written in Rust and runs as a background agent; the app is native SwiftUI with a Finder Sync extension. macOS first; Linux and Windows are planned. See the [User Guide](docs/user-guide.md) for a tour.
 
 ## Core Safety Invariants
 
