@@ -326,6 +326,7 @@ impl RemoteProvider for InterruptibleProvider {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    let launched = Instant::now();
     let args = Args::parse();
     init_logging(args.debug);
 
@@ -346,9 +347,12 @@ async fn main() -> Result<()> {
     let lock_path = profiles.profile_dir(&profile_id).join("agent.lock");
     let _profile_lock = ProfileLock::acquire(&lock_path)?;
 
+    // Can block for as long as a macOS keychain access prompt stays unanswered.
+    let keychain_started = Instant::now();
     let Some(credentials) = load_credentials(host.as_ref(), &profile_id)? else {
         bail!("profile '{profile_id}' has no stored Google Drive credentials");
     };
+    let keychain_ms = keychain_started.elapsed().as_millis() as u64;
     let http = reqwest::Client::builder()
         .user_agent(concat!("gdrox-agent/", env!("CARGO_PKG_VERSION")))
         .build()?;
@@ -394,7 +398,9 @@ async fn main() -> Result<()> {
         }
     };
 
+    let db_started = Instant::now();
     let (db_raw, rebuilt_from_corrupt) = open_db(&profiles, &profile_id)?;
+    let db_ms = db_started.elapsed().as_millis() as u64;
     let _ = db_raw.set_clean_shutdown(false);
     if rebuilt_from_corrupt {
         warn!(
@@ -424,6 +430,9 @@ async fn main() -> Result<()> {
         profile = %profile_id,
         socket = %socket_path.display(),
         poll_secs = args.poll_secs,
+        startup_ms = launched.elapsed().as_millis() as u64,
+        keychain_ms,
+        db_ms,
         "gdrox-agent started"
     );
 
