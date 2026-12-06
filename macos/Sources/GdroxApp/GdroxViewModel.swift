@@ -731,7 +731,7 @@ final class GdroxViewModel: ObservableObject {
     }
 
     func checkForUpdates(
-        manifestURLString: String = "https://github.com/gdrox/gdrox/releases/latest/download/update-manifest.json"
+        manifestURLString: String = "https://github.com/egiraudy/Gdrox/releases/latest/download/update-manifest.json"
     ) {
         let currentVersion = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.1.0"
         updateStatusMessage = "Checking signed release manifest…"
