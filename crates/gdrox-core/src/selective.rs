@@ -132,34 +132,52 @@ pub fn resolve_folder_rel_path(
     root_folder_id: &FileId,
     folder_id: &FileId,
 ) -> Option<RelPath> {
-    let by_id: HashMap<&FileId, &RemoteItem> = remote_items.iter().map(|r| (&r.id, r)).collect();
-    let synced_name: HashMap<&FileId, &str> = synced_rows
-        .iter()
-        .map(|s| (&s.file_id, s.agreed_local_name.as_str()))
-        .collect();
+    FolderPathResolver::new(remote_items, synced_rows).resolve(root_folder_id, folder_id)
+}
 
-    let mut segments = Vec::new();
-    let mut cur = folder_id;
-    let mut guard = 0usize;
-    while cur != root_folder_id {
-        let item = by_id.get(cur)?;
-        let local_seg = synced_name
-            .get(cur)
-            .copied()
-            .unwrap_or(item.name.as_str())
-            .to_string();
-        segments.push(local_seg);
-        let Some(parent) = item.parent_id.as_ref() else {
-            break;
-        };
-        cur = parent;
-        guard += 1;
-        if guard > 256 {
-            return None;
+/// Lookup maps for [`resolve_folder_rel_path`], built once so resolving many folders stays
+/// linear: rebuilding them per folder made a Save take minutes on large Drives (#49).
+struct FolderPathResolver<'a> {
+    by_id: HashMap<&'a FileId, &'a RemoteItem>,
+    synced_name: HashMap<&'a FileId, &'a str>,
+}
+
+impl<'a> FolderPathResolver<'a> {
+    fn new(remote_items: &'a [RemoteItem], synced_rows: &'a [crate::db::SyncedNodeRow]) -> Self {
+        Self {
+            by_id: remote_items.iter().map(|r| (&r.id, r)).collect(),
+            synced_name: synced_rows
+                .iter()
+                .map(|s| (&s.file_id, s.agreed_local_name.as_str()))
+                .collect(),
         }
     }
-    segments.reverse();
-    Some(RelPath::new(segments))
+
+    fn resolve(&self, root_folder_id: &FileId, folder_id: &FileId) -> Option<RelPath> {
+        let mut segments = Vec::new();
+        let mut cur = folder_id;
+        let mut guard = 0usize;
+        while cur != root_folder_id {
+            let item = self.by_id.get(cur)?;
+            let local_seg = self
+                .synced_name
+                .get(cur)
+                .copied()
+                .unwrap_or(item.name.as_str())
+                .to_string();
+            segments.push(local_seg);
+            let Some(parent) = item.parent_id.as_ref() else {
+                break;
+            };
+            cur = parent;
+            guard += 1;
+            if guard > 256 {
+                return None;
+            }
+        }
+        segments.reverse();
+        Some(RelPath::new(segments))
+    }
 }
 
 /// Computes recursive file counts and byte sizes for each top-level folder directly under
@@ -640,18 +658,19 @@ pub fn apply_folder_selection_batch(
         .filter(|(_, mode)| matches!(mode, SelectionMode::Include | SelectionMode::Detached))
         .map(|(fid, _)| fid.clone())
         .collect();
+    let paths = FolderPathResolver::new(&remote, &synced);
     let kept_paths: HashSet<RelPath> = kept_folder_ids
         .iter()
-        .filter_map(|fid| resolve_folder_rel_path(&remote, &synced, root_folder_id, fid))
+        .filter_map(|fid| paths.resolve(root_folder_id, fid))
+        .collect();
+    // Every proper ancestor of a kept path, so the descendant check is one lookup.
+    let kept_ancestors: HashSet<RelPath> = kept_paths
+        .iter()
+        .flat_map(|kp| (0..kp.segments().len()).map(|n| RelPath::new(kp.segments()[..n].to_vec())))
         .collect();
 
     let is_kept_path = |p: &RelPath| -> bool { kept_paths.contains(p) };
-    let has_kept_descendant = |p: &RelPath| -> bool {
-        let segs = p.segments();
-        kept_paths
-            .iter()
-            .any(|kp| kp.segments().len() > segs.len() && kp.segments()[..segs.len()] == *segs)
-    };
+    let has_kept_descendant = |p: &RelPath| -> bool { kept_ancestors.contains(p) };
 
     // Folders transitioning Include -> Exclude. Keep every transitioning folder whose direct
     // parent is NOT itself transitioning (handles alternating Include/Exclude nesting cleanly).
@@ -700,7 +719,8 @@ pub fn apply_folder_selection_batch(
     let mut blocked: Vec<BlockedFolder> = Vec::new();
     'folders: for fid in &top_transitioning {
         let item = remote_by_id[fid];
-        let folder_rel = resolve_folder_rel_path(&remote, &synced, root_folder_id, fid)
+        let folder_rel = paths
+            .resolve(root_folder_id, fid)
             .unwrap_or_else(|| RelPath::new(vec![item.name.clone()]));
         let keep_folder_itself = has_kept_descendant(&folder_rel);
         folders_to_clean_synced.push((fid.clone(), keep_folder_itself));
@@ -834,11 +854,11 @@ pub fn apply_folder_selection_batch(
         match ch.mode {
             FolderSelectionChangeMode::Include => {
                 db.set_selection_rule(account_id, &ch.folder_id, SelectionMode::Include, None)?;
-                let rel_path =
-                    resolve_folder_rel_path(&remote, &synced, root_folder_id, &ch.folder_id)
-                        .unwrap_or_else(|| {
-                            RelPath::new(vec![remote_by_id[&ch.folder_id].name.clone()])
-                        });
+                let rel_path = paths
+                    .resolve(root_folder_id, &ch.folder_id)
+                    .unwrap_or_else(|| {
+                        RelPath::new(vec![remote_by_id[&ch.folder_id].name.clone()])
+                    });
                 db.record_activity(
                     account_id,
                     now,
