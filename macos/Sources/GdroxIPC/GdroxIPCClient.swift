@@ -86,10 +86,10 @@ public struct GdroxIPCClient: Sendable {
 
     /// Configures timeouts and `SO_NOSIGPIPE` on a client Unix socket so writing to a
     /// restarting/closed agent socket returns `EPIPE` instead of terminating the app with `SIGPIPE`.
-    public static func configureSocketOptions(_ fd: Int32) {
+    public static func configureSocketOptions(_ fd: Int32, timeoutSecs: Int = 10) {
         var noSigPipe: Int32 = 1
         setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
-        var tv = timeval(tv_sec: 10, tv_usec: 0)
+        var tv = timeval(tv_sec: timeoutSecs, tv_usec: 0)
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
         setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
     }
@@ -111,6 +111,13 @@ public struct GdroxIPCClient: Sendable {
         return (proc.terminationStatus, text)
     }
 
+    /// Requests the agent serialises behind the running sync cycle (`sync_lock`): it first waits for
+    /// the cycle to yield, then does the work (e.g. scanning large folders), so 10 s is far too short.
+    static let syncLockedOps: Set<String> = [
+        "select_folder", "apply_folder_selections", "restore_holding", "delete_holding",
+        "resolve_conflict", "rename_disambiguated", "enable_shared_drive", "poll_shared_drive_now",
+    ]
+
     public func sendRaw(requestObject: [String: Any]) throws -> ResponsePayloadDTO {
         let envelope: [String: Any] = [
             "version": GdroxProtocol.version,
@@ -126,7 +133,8 @@ public struct GdroxIPCClient: Sendable {
         }
         defer { Darwin.close(fd) }
 
-        Self.configureSocketOptions(fd)
+        let op = requestObject["op"] as? String ?? ""
+        Self.configureSocketOptions(fd, timeoutSecs: Self.syncLockedOps.contains(op) ? 300 : 10)
 
         var addr = sockaddr_un()
         addr.sun_family = sa_family_t(AF_UNIX)
@@ -175,6 +183,12 @@ public struct GdroxIPCClient: Sendable {
         while true {
             let n = Darwin.read(fd, &chunk, chunk.count)
             if n < 0 {
+                if errno == EAGAIN {
+                    // SO_RCVTIMEO expired: the agent may still finish the request after we stop waiting.
+                    throw GdroxIPCError.ioFailed(
+                        "gdrox-agent did not answer in time; it may still complete the change. Refresh to check."
+                    )
+                }
                 throw GdroxIPCError.ioFailed(String(cString: strerror(errno)))
             }
             if n == 0 {

@@ -1040,3 +1040,19 @@ import Testing
     #expect(t.update(profileID: "other", current: []).withdraw.isEmpty)
     #expect(t.update(profileID: "p", current: [item(.conflicts, 1)]).post.count == 1)
 }
+
+@Test func silentAgentTimesOutWithActionableMessageAndLockedOpsWaitLonger() throws {
+    var pair: [Int32] = [-1, -1]
+    #expect(socketpair(AF_UNIX, SOCK_STREAM, 0, &pair) == 0)
+    defer { pair.forEach { Darwin.close($0) } }
+    GdroxIPCClient.configureSocketOptions(pair[0], timeoutSecs: 1)
+
+    // The peer reads nothing and never replies, like an agent still waiting on its sync lock.
+    #expect {
+        _ = try GdroxIPCClient.exchangeConnectedSocket(fd: pair[0], requestData: Data("{}\n".utf8))
+    } throws: { error in
+        error.localizedDescription.contains("did not answer in time")
+    }
+    #expect(GdroxIPCClient.syncLockedOps.contains("apply_folder_selections"))
+    #expect(!GdroxIPCClient.syncLockedOps.contains("status"))
+}
