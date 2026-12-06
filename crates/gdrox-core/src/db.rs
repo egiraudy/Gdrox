@@ -442,6 +442,24 @@ impl StateDb {
             .map_err(DbError::from)
     }
 
+    /// Every byte size a Drive file of this account has: a local file of any other size cannot
+    /// match one by content, so it needs no hash to be planned.
+    pub fn remote_file_sizes(
+        &self,
+        account_id: &AccountId,
+    ) -> Result<std::collections::HashSet<u64>, DbError> {
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT size FROM remote_node WHERE account_id = ?1 AND size IS NOT NULL",
+        )?;
+        let rows = stmt.query_map(params![account_id.0], |r| r.get::<_, i64>(0))?;
+        let mut out = std::collections::HashSet::new();
+        for r in rows {
+            out.insert(r?.max(0) as u64);
+        }
+        Ok(out)
+    }
+
     pub fn list_remote_nodes(&self, account_id: &AccountId) -> Result<Vec<RemoteItem>, DbError> {
         let conn = self.lock_conn();
         let mut stmt = conn.prepare(

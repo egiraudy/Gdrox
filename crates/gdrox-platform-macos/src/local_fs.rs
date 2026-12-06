@@ -128,6 +128,7 @@ pub fn scan_local_cached_into_db(
         prev_local_by_id.insert(l.local_file_id.clone(), l);
     }
 
+    let remote_sizes = db.remote_file_sizes(acct)?;
     let (rows, complete, hashed, cached) = match mode {
         ScanMode::Full => fs.scan_local_rows_cached(
             acct,
@@ -135,6 +136,7 @@ pub fn scan_local_cached_into_db(
             &info.volume_rules,
             now.timestamp(),
             &cache,
+            Some(&remote_sizes),
         )?,
         ScanMode::Dirty { baseline, paths } => fs.rescan_dirty_rows(
             acct,
@@ -142,6 +144,7 @@ pub fn scan_local_cached_into_db(
             &info.volume_rules,
             now.timestamp(),
             &cache,
+            Some(&remote_sizes),
             baseline,
             paths,
         )?,
@@ -175,6 +178,7 @@ pub fn scan_local_cached_into_db(
                     &info.volume_rules,
                     now.timestamp(),
                     &cache,
+                    Some(&remote_sizes),
                 )?
             } else {
                 (rows, complete, hashed, cached)
@@ -349,6 +353,7 @@ impl MacOsLocalFs {
         rules: &VolumeRules,
         scan_gen: i64,
         cached_hashes: &std::collections::HashMap<LocalFileId, CachedFileHash>,
+        remote_sizes: Option<&std::collections::HashSet<u64>>,
     ) -> Result<(Vec<gdrox_core::db::LocalNodeRow>, bool, usize, usize), FsError> {
         let scan = self.scan(&RelPath::root(), Depth::Infinite)?;
         let (rows, hashed, cached) = self.entries_to_rows(
@@ -358,6 +363,7 @@ impl MacOsLocalFs {
             rules,
             scan_gen,
             cached_hashes,
+            remote_sizes,
         )?;
         Ok((rows, scan.complete, hashed, cached))
     }
@@ -372,6 +378,7 @@ impl MacOsLocalFs {
         rules: &VolumeRules,
         scan_gen: i64,
         cached_hashes: &std::collections::HashMap<LocalFileId, CachedFileHash>,
+        remote_sizes: Option<&std::collections::HashSet<u64>>,
         baseline: &[gdrox_core::db::LocalNodeRow],
         dirty: &[RelPath],
     ) -> Result<(Vec<gdrox_core::db::LocalNodeRow>, bool, usize, usize), FsError> {
@@ -414,6 +421,7 @@ impl MacOsLocalFs {
             rules,
             scan_gen,
             cached_hashes,
+            remote_sizes,
         )?;
 
         // Fresh rows win over baseline rows for the same item (e.g. a path reported with a
@@ -436,6 +444,7 @@ impl MacOsLocalFs {
     /// Converts scanned entries to rows, hashing new or changed files on several threads: a
     /// large new folder is otherwise read and hashed one file at a time before anything syncs.
     /// Returns `(rows in entry order, hashed_count, cached_count)`.
+    #[allow(clippy::too_many_arguments)]
     fn entries_to_rows(
         &self,
         entries: &[Entry],
@@ -444,6 +453,7 @@ impl MacOsLocalFs {
         rules: &VolumeRules,
         scan_gen: i64,
         cached_hashes: &std::collections::HashMap<LocalFileId, CachedFileHash>,
+        remote_sizes: Option<&std::collections::HashSet<u64>>,
     ) -> Result<(Vec<gdrox_core::db::LocalNodeRow>, usize, usize), FsError> {
         use std::sync::OnceLock;
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -467,6 +477,7 @@ impl MacOsLocalFs {
                             rules,
                             scan_gen,
                             cached_hashes,
+                            remote_sizes,
                         ));
                     }
                 });
@@ -490,6 +501,7 @@ impl MacOsLocalFs {
     }
 
     /// Builds one row; the `bool` says whether the file had to be hashed (no cached hash).
+    #[allow(clippy::too_many_arguments)]
     fn entry_to_row(
         &self,
         entry: &Entry,
@@ -498,6 +510,7 @@ impl MacOsLocalFs {
         rules: &VolumeRules,
         scan_gen: i64,
         cached_hashes: &std::collections::HashMap<LocalFileId, CachedFileHash>,
+        remote_sizes: Option<&std::collections::HashSet<u64>>,
     ) -> Result<(gdrox_core::db::LocalNodeRow, bool), FsError> {
         let disk_name = entry
             .rel_path
@@ -514,6 +527,12 @@ impl MacOsLocalFs {
                 && (c.sha256.is_some() || c.md5.is_some())
             {
                 (c.sha256.clone(), c.md5.clone())
+            } else if !cached_hashes.contains_key(&entry.fingerprint.local_file_id)
+                && remote_sizes.is_some_and(|s| !s.contains(&entry.fingerprint.size))
+            {
+                // A new file no Drive file could equal (no Drive file has its size): the planner
+                // only compares a new file's hash against Drive, and the upload hashes it anyway.
+                (None, None)
             } else {
                 was_hashed = true;
                 let abs = self.resolve(&entry.rel_path)?;
@@ -1377,6 +1396,53 @@ fn map_io_err(err: std::io::Error) -> FsError {
 mod tests {
     use super::*;
 
+    /// Gives Drive files of these sizes, so local files of the same sizes get hashed.
+    fn seed_remote_sizes(db: &gdrox_core::StateDb, acct: &gdrox_core::AccountId, sizes: &[u64]) {
+        for (i, size) in sizes.iter().enumerate() {
+            let item = gdrox_core::RemoteItem {
+                id: gdrox_core::FileId(format!("remote-{i}")),
+                parent_id: Some(gdrox_core::FileId("root".into())),
+                name: format!("remote-{i}.bin"),
+                mime_type: "application/octet-stream".into(),
+                size: Some(*size),
+                sha256: None,
+                md5: None,
+                head_revision_id: None,
+                version: Some(1),
+                trashed: false,
+                created_time: None,
+                modified_time: None,
+                can_trash: true,
+                can_edit: true,
+                owned_by_me: true,
+                resource_key: None,
+                shortcut_target_id: None,
+            };
+            db.upsert_remote_node(acct, &gdrox_core::FeedId::MyDrive, &item, None)
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn new_files_no_drive_file_could_match_are_not_hashed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fs = MacOsLocalFs::with_internal_dirs(tmp.path().to_path_buf()).unwrap();
+        let info = fs.probe(tmp.path()).unwrap();
+        let db = gdrox_core::StateDb::open_in_memory().unwrap();
+        let acct = gdrox_core::AccountId("acct-skip".into());
+        seed_remote_sizes(&db, &acct, &[5]);
+        std::fs::write(tmp.path().join("same.txt"), b"12345").unwrap(); // a Drive file has size 5
+        std::fs::write(tmp.path().join("unique.txt"), b"123456").unwrap();
+
+        let out =
+            scan_local_cached_into_db(&acct, &db, &fs, &info, chrono::Utc::now(), ScanMode::Full)
+                .unwrap();
+        let row = |n: &str| out.rows.iter().find(|r| r.disk_name == n).unwrap();
+        assert!(row("same.txt").sha256.is_some() && row("same.txt").md5.is_some());
+        assert!(row("unique.txt").sha256.is_none() && row("unique.txt").md5.is_none());
+        assert_eq!(out.hashed, 1);
+    }
+
     #[test]
     fn available_bytes_reports_the_volumes_free_space() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1490,7 +1556,14 @@ mod tests {
         let acct = gdrox_core::AccountId("acct-test".into());
         let empty_cache = std::collections::HashMap::new();
         let (rows1, complete1, hashed1, cached1) = fs
-            .scan_local_rows_cached(&acct, &info.volume_id, &info.volume_rules, 1, &empty_cache)
+            .scan_local_rows_cached(
+                &acct,
+                &info.volume_id,
+                &info.volume_rules,
+                1,
+                &empty_cache,
+                None,
+            )
             .unwrap();
         assert!(complete1);
         assert_eq!(hashed1, 1);
@@ -1511,7 +1584,7 @@ mod tests {
             })
             .collect();
         let (_rows2, complete2, hashed2, cached2) = fs
-            .scan_local_rows_cached(&acct, &info.volume_id, &info.volume_rules, 2, &cache)
+            .scan_local_rows_cached(&acct, &info.volume_id, &info.volume_rules, 2, &cache, None)
             .unwrap();
         assert!(complete2);
         assert_eq!(hashed2, 0);
@@ -1603,6 +1676,7 @@ mod tests {
         let info = fs.probe(root).unwrap();
         let db = gdrox_core::StateDb::open_in_memory().unwrap();
         let acct = gdrox_core::AccountId("acct-dirty".into());
+        seed_remote_sizes(&db, &acct, &[1, 2, 3, 9]);
         let rp = |p: &str| RelPath::new(p.split('/').map(str::to_string).collect());
 
         std::fs::create_dir_all(root.join("keep/deep")).unwrap();
@@ -1730,6 +1804,7 @@ mod tests {
         let info = fs.probe(tmp.path()).unwrap();
         let db = gdrox_core::StateDb::open_in_memory().unwrap();
         let acct = gdrox_core::AccountId("acct-scan".into());
+        seed_remote_sizes(&db, &acct, &[11]);
 
         let file_path = tmp.path().join("notes.txt");
         std::fs::write(&file_path, b"hello world").unwrap();
