@@ -53,6 +53,8 @@ struct Inner {
     next_upload_race_rev: Option<(FileId, RevisionId, Vec<u8>)>,
     /// Queued changes per feed (`"mydrive"` or `"sd-<id>"`) served by `changes()`.
     queued_changes: HashMap<String, Vec<ChangeEntry>>,
+    /// When set, `list()` reports `incompleteSearch = true` (Drive could not search everything).
+    incomplete_listing: bool,
 }
 
 impl Default for Inner {
@@ -70,6 +72,7 @@ impl Default for Inner {
             next_upload_hook: None,
             next_upload_race_rev: None,
             queued_changes: HashMap::new(),
+            incomplete_listing: false,
         }
     }
 }
@@ -362,6 +365,11 @@ impl SimRemote {
             .remove(&FileId(id.into()));
     }
 
+    /// Makes `list()` report `incompleteSearch = true` until cleared.
+    pub fn set_incomplete_listing(&self, incomplete: bool) {
+        self.inner.lock().unwrap().incomplete_listing = incomplete;
+    }
+
     /// Simulates an item being trashed remotely on Google Drive.
     pub fn mark_trashed_remotely(&self, id: &str) {
         if let Some(rec) = self.inner.lock().unwrap().files.get_mut(&FileId(id.into())) {
@@ -475,7 +483,7 @@ impl RemoteProvider for SimRemote {
         Ok(ItemPage {
             items,
             next_page_token: None,
-            incomplete_search: false,
+            incomplete_search: g.incomplete_listing,
         })
     }
 

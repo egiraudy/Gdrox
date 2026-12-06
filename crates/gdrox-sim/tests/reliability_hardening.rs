@@ -1579,3 +1579,69 @@ async fn scenario_local_delete_of_non_owned_file_restores_it_without_trashing() 
     assert_eq!(fs.read_file(&path).as_deref(), Some(&b"theirs"[..]));
     assert_eq!(remote.write_calls(), writes);
 }
+
+/// #31 / invariant 2: a rebuild whose listing Drive flags `incompleteSearch` must not advance the
+/// cursor (so the next poll rebuilds again) and infers no deletions; a later complete listing
+/// advances it.
+#[tokio::test]
+async fn scenario_incomplete_search_rebuild_keeps_cursor_and_infers_no_deletes() {
+    let acct = AccountId("acct-1".into());
+    let db = StateDb::open_in_memory().unwrap();
+    let fs = SimFs::new(VolumeRules::macos_apfs_default());
+    let remote = SimRemote::new();
+    let ctrl = SyncController::new();
+    let ctx = make_ctx(ProfileSyncMode::ReadWrite);
+
+    remote.put_folder("dir-docs", "root", "Docs", base_time());
+    remote.put_file(
+        "f-keep",
+        "dir-docs",
+        "keep.txt",
+        "r1",
+        b"important".to_vec(),
+        base_time(),
+    );
+    sync_remote_into_db(&db, &acct, &remote);
+    let p0 = plan(&ctx, &build_state(&db, &acct, &fs));
+    execute_plan(&ctx, &acct, &p0, &db, &fs, &remote, &ctrl, None)
+        .await
+        .unwrap();
+
+    remote.set_incomplete_listing(true);
+    rebuild_remote_index_no_deletes(
+        &acct,
+        &FeedId::MyDrive,
+        Some("7"),
+        base_time(),
+        &db,
+        &remote,
+    )
+    .await
+    .unwrap();
+    assert!(
+        db.load_cursor(&acct, &FeedId::MyDrive).unwrap().is_none(),
+        "an incomplete listing must not save a cursor"
+    );
+    let rebuilt = db
+        .query_activity(&acct, None, Some("index_rebuilt"), 10)
+        .unwrap();
+    assert_eq!(rebuilt.len(), 1);
+    assert_eq!(rebuilt[0].outcome, "incomplete");
+    let p1 = plan(&ctx, &build_state(&db, &acct, &fs));
+    assert!(p1.ops.is_empty(), "no deletions inferred, got {:?}", p1.ops);
+
+    remote.set_incomplete_listing(false);
+    rebuild_remote_index_no_deletes(
+        &acct,
+        &FeedId::MyDrive,
+        Some("8"),
+        base_time(),
+        &db,
+        &remote,
+    )
+    .await
+    .unwrap();
+    let (tok, wtok) = db.load_cursor(&acct, &FeedId::MyDrive).unwrap().unwrap();
+    assert!(!tok.0.is_empty());
+    assert_eq!(wtok.as_deref(), Some("8"));
+}
