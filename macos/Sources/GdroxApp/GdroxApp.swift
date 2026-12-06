@@ -431,18 +431,25 @@ struct DashboardView: View {
                         .interpolation(.high)
                         .frame(width: 28, height: 28)
                 }
-                Text("Gdrox — Google Drive Sync").font(.title3).bold()
-                if let phase = vm.liveActivityPhase {
+                // Status sits under the title, in a row that keeps its height when idle, so its
+                // changing length never moves the title, the profile picker or the content below.
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Gdrox — Google Drive Sync").font(.title3).bold()
+                        .lineLimit(1)
+                        .fixedSize()
                     HStack(spacing: 5) {
                         ProgressView().controlSize(.mini)
-                        Text(phase)
+                        Text(vm.liveActivityPhase ?? " ")
                             .font(.caption)
                             .foregroundStyle(.teal)
+                            .lineLimit(1)
+                            .fixedSize()
                     }
                     .padding(.horizontal, 8)
                     .padding(.vertical, 3)
                     .background(Color.teal.opacity(0.14))
                     .clipShape(Capsule())
+                    .opacity(vm.liveActivityPhase == nil ? 0 : 1)
                 }
                 Spacer()
                 if !vm.profiles.isEmpty {
