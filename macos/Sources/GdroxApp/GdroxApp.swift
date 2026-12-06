@@ -447,20 +447,27 @@ struct DashboardView: View {
                     Text("Gdrox — Google Drive Sync").font(.title3).bold()
                         .lineLimit(1)
                         .fixedSize()
+                    // A confirmation (banner) briefly takes the row over the live phase (#68).
+                    let banner = vm.bannerMessage
+                    let tint: Color = banner == nil ? .teal : .green
                     HStack(spacing: 5) {
-                        ProgressView().controlSize(.mini)
-                        Text(vm.liveActivityPhase ?? " ")
+                        if banner == nil {
+                            ProgressView().controlSize(.mini)
+                        }
+                        Text(banner ?? vm.liveActivityPhase ?? " ")
                             .font(.caption)
-                            .foregroundStyle(.teal)
+                            .foregroundStyle(tint)
                             .lineLimit(1)
-                            .fixedSize()
+                            .truncationMode(.middle)
                     }
                     .padding(.horizontal, 8)
                     .padding(.vertical, 3)
-                    .background(Color.teal.opacity(0.14))
+                    .background(tint.opacity(0.14))
                     .clipShape(Capsule())
-                    .opacity(vm.liveActivityPhase == nil ? 0 : 1)
+                    .help(banner ?? "")
+                    .opacity(banner == nil && vm.liveActivityPhase == nil ? 0 : 1)
                 }
+                .layoutPriority(1)
                 Spacer()
                 if !vm.profiles.isEmpty {
                     Picker("Profile", selection: $vm.selectedProfileID) {
@@ -490,15 +497,6 @@ struct DashboardView: View {
                 OnboardingSheet(vm: vm)
             }
 
-            if let msg = vm.bannerMessage {
-                Text(msg)
-                    .font(.caption)
-                    .foregroundStyle(.green)
-                    .textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal)
-                    .padding(.bottom, 4)
-            }
             if let err = vm.lastError {
                 Text(err)
                     .font(.caption)

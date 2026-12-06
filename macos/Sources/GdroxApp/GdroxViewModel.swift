@@ -62,7 +62,16 @@ final class GdroxViewModel: ObservableObject {
     @Published var onboardingBusy: Bool = false
     @Published var onboardingLog: String = ""
     @Published var lastError: String?
-    @Published var bannerMessage: String?
+    /// Shown in the dashboard header's status row; clears itself after a few seconds so the row
+    /// goes back to the live sync phase.
+    @Published var bannerMessage: String? {
+        didSet {
+            guard let msg = bannerMessage, msg != oldValue else { return }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
+                if self?.bannerMessage == msg { self?.bannerMessage = nil }
+            }
+        }
+    }
     @Published var isLoading: Bool = false
     @Published var isStartingAgent: Bool = false
     @Published var supervisorRegistered: Bool = false
