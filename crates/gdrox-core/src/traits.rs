@@ -210,6 +210,10 @@ pub trait Host: Send + Sync {
     fn get_secret(&self, profile: &ProfileId, key: &str) -> Result<Option<String>, HostError>;
     fn set_secret(&self, profile: &ProfileId, key: &str, value: &str) -> Result<(), HostError>;
     fn delete_secret(&self, profile: &ProfileId, key: &str) -> Result<(), HostError>;
+    /// Names of the profile's stored secrets (no values, so the OS never prompts for access).
+    fn list_secret_keys(&self, _profile: &ProfileId) -> Result<Vec<String>, HostError> {
+        Ok(Vec::new())
+    }
     fn data_dir(&self) -> Result<PathBuf, HostError>;
     fn socket_path(&self, profile: &ProfileId) -> Result<PathBuf, HostError>;
     fn open_google_url(&self, url: &str) -> Result<(), HostError>;

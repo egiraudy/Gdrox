@@ -427,6 +427,17 @@ async fn main() -> Result<()> {
         "gdrox-agent started"
     );
 
+    if let Some(acct) = cfg.account_id.as_ref() {
+        match gdrox_core::prune_orphan_upload_sessions(host.as_ref(), &profile_id, acct, &db) {
+            Ok(0) => {}
+            Ok(n) => info!(
+                removed = n,
+                "removed leftover upload-session keychain items"
+            ),
+            Err(e) => warn!(error = %e, "could not clean leftover upload-session keychain items"),
+        }
+    }
+
     // Start macOS FSEvents watcher if sync root is configured.
     let watcher = if let Some(root) = &cfg.sync_root {
         let since_id = cfg

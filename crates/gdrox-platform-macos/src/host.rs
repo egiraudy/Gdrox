@@ -119,6 +119,25 @@ mod keychain {
             Err(err) => Err(HostError::Other(format!("keychain delete error: {err}"))),
         }
     }
+
+    /// Account names under `service`, read from attributes only (no data, so no access prompt).
+    pub fn list_accounts(service: &str) -> Result<Vec<String>, HostError> {
+        use security_framework::item::{ItemClass, ItemSearchOptions, Limit};
+        let found = ItemSearchOptions::new()
+            .class(ItemClass::generic_password())
+            .service(service)
+            .load_attributes(true)
+            .limit(Limit::All)
+            .search();
+        match found {
+            Ok(items) => Ok(items
+                .iter()
+                .filter_map(|r| r.simplify_dict()?.get("acct").cloned())
+                .collect()),
+            Err(err) if err.code() == ERR_SEC_ITEM_NOT_FOUND => Ok(Vec::new()),
+            Err(err) => Err(HostError::Other(format!("keychain list error: {err}"))),
+        }
+    }
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -139,6 +158,9 @@ mod keychain {
         Err(HostError::Other(
             "macOS Keychain unavailable on this OS".into(),
         ))
+    }
+    pub fn list_accounts(_service: &str) -> Result<Vec<String>, HostError> {
+        Ok(Vec::new())
     }
 }
 
@@ -167,6 +189,10 @@ impl Host for MacOsHost {
 
     fn delete_secret(&self, profile: &ProfileId, key: &str) -> Result<(), HostError> {
         keychain::delete(&Self::keychain_service(profile), key)
+    }
+
+    fn list_secret_keys(&self, profile: &ProfileId) -> Result<Vec<String>, HostError> {
+        keychain::list_accounts(&Self::keychain_service(profile))
     }
 
     fn data_dir(&self) -> Result<PathBuf, HostError> {
