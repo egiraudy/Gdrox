@@ -293,22 +293,6 @@ impl RemoteProvider for InterruptibleProvider {
         self.race(self.inner.update_metadata(id, change)).await
     }
 
-    async fn copy(
-        &self,
-        id: &FileId,
-        to: &gdrox_core::CopyTarget,
-        op: OpId,
-    ) -> Result<gdrox_core::RemoteItem, gdrox_core::RemoteError> {
-        self.race(self.inner.copy(id, to, op)).await
-    }
-
-    async fn find_by_operation(
-        &self,
-        op: OpId,
-    ) -> Result<Vec<gdrox_core::RemoteItem>, gdrox_core::RemoteError> {
-        self.race(self.inner.find_by_operation(op)).await
-    }
-
     async fn export(
         &self,
         id: &FileId,

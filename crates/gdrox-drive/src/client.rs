@@ -669,61 +669,6 @@ impl DriveClient {
         parse_json_response(resp).await
     }
 
-    /// Copies a Drive file tagged with `appProperties.clientOpId` so lost replies can be deduplicated.
-    pub async fn copy_file_with_op_id(
-        &self,
-        file_id: &str,
-        parent_id: &str,
-        name: &str,
-        op_id: u64,
-    ) -> Result<RawFile, RemoteError> {
-        let token = self.bearer_token().await?;
-        let body = json!({
-            "name": name,
-            "parents": [parent_id],
-            "appProperties": {
-                "clientOpId": op_id.to_string(),
-            }
-        });
-        let req = self
-            .http
-            .post(format!("{DRIVE_API_BASE}/files/{file_id}/copy"))
-            .bearer_auth(token)
-            .query(&[
-                ("supportsAllDrives", "true"),
-                (
-                    "fields",
-                    "id,name,mimeType,parents,size,md5Checksum,sha256Checksum,headRevisionId,version,trashed,createdTime,modifiedTime",
-                ),
-            ])
-            .json(&body);
-        let resp = self.send_logged("files.copy", req).await?;
-        parse_json_response(resp).await
-    }
-
-    /// Searches Drive for items created by a tagged `files.copy` operation ID.
-    pub async fn find_files_by_client_op_id(
-        &self,
-        op_id: u64,
-    ) -> Result<Vec<RawFile>, RemoteError> {
-        #[derive(Deserialize)]
-        struct FileListResp {
-            #[serde(default)]
-            files: Vec<RawFile>,
-        }
-        let query = format!(
-            "appProperties has {{ key='clientOpId' and value='{op_id}' }} and trashed = false"
-        );
-        let resp: FileListResp = self
-            .list_files_raw(
-                &query,
-                None,
-                "files(id,name,mimeType,parents,size,md5Checksum,sha256Checksum,headRevisionId,version,trashed,createdTime,modifiedTime)",
-            )
-            .await?;
-        Ok(resp.files)
-    }
-
     pub async fn move_file(
         &self,
         file_id: &str,

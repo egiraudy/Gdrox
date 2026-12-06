@@ -793,9 +793,9 @@ async fn scenario_upload_transport_error_and_offline_recovery_keep_resumable_ses
 #[tokio::test]
 async fn scenario_concurrent_downloads_and_uploads_overlap_and_report_active_transfers() {
     use gdrox_core::{
-        ChangePage, CopyTarget, ExportType, FileId, ItemPage, LocalFs, MetadataChange, OpId,
-        PageToken, RemoteError, RemoteItem, RemoteProvider, Revision, RevisionId, SessionJournal,
-        Staged, UploadRequest, UploadSession, VolumeRules,
+        ChangePage, ExportType, FileId, ItemPage, LocalFs, MetadataChange, PageToken, RemoteError,
+        RemoteItem, RemoteProvider, Revision, RevisionId, SessionJournal, Staged, UploadRequest,
+        UploadSession, VolumeRules,
     };
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -907,17 +907,6 @@ async fn scenario_concurrent_downloads_and_uploads_overlap_and_report_active_tra
             change: &MetadataChange,
         ) -> Result<RemoteItem, RemoteError> {
             self.inner.update_metadata(id, change).await
-        }
-        async fn copy(
-            &self,
-            id: &FileId,
-            target: &CopyTarget,
-            op: OpId,
-        ) -> Result<RemoteItem, RemoteError> {
-            self.inner.copy(id, target, op).await
-        }
-        async fn find_by_operation(&self, op: OpId) -> Result<Vec<RemoteItem>, RemoteError> {
-            self.inner.find_by_operation(op).await
         }
         async fn set_trashed(&self, id: &FileId, trashed: bool) -> Result<(), RemoteError> {
             self.inner.set_trashed(id, trashed).await
@@ -1223,10 +1212,9 @@ async fn scenario_poll_feed_changes_applies_removed_none_consumes_echo_and_rebui
 #[tokio::test]
 async fn scenario_default_8_download_6_upload_workers_report_live_active_worker_files() {
     use gdrox_core::{
-        ActiveWorkerInfo, CopyTarget, ExecOptions, ExportType, LocalFs, MetadataChange, OpId,
-        PageToken, RemoteError, RemoteItem, RemoteProvider, Revision, RevisionId, SessionJournal,
-        Staged, UploadRequest, UploadSession, VolumeRules, WorkerDirection,
-        execute_plan_with_options,
+        ActiveWorkerInfo, ExecOptions, ExportType, LocalFs, MetadataChange, PageToken, RemoteError,
+        RemoteItem, RemoteProvider, Revision, RevisionId, SessionJournal, Staged, UploadRequest,
+        UploadSession, VolumeRules, WorkerDirection, execute_plan_with_options,
     };
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
@@ -1349,17 +1337,6 @@ async fn scenario_default_8_download_6_upload_workers_report_live_active_worker_
             change: &MetadataChange,
         ) -> Result<RemoteItem, RemoteError> {
             self.inner.update_metadata(id, change).await
-        }
-        async fn copy(
-            &self,
-            id: &FileId,
-            target: &CopyTarget,
-            op: OpId,
-        ) -> Result<RemoteItem, RemoteError> {
-            self.inner.copy(id, target, op).await
-        }
-        async fn find_by_operation(&self, op: OpId) -> Result<Vec<RemoteItem>, RemoteError> {
-            self.inner.find_by_operation(op).await
         }
         async fn set_trashed(&self, id: &FileId, trashed: bool) -> Result<(), RemoteError> {
             self.inner.set_trashed(id, trashed).await

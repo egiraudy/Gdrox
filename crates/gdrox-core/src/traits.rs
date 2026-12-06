@@ -127,9 +127,6 @@ pub trait RemoteProvider: Send + Sync {
         id: &FileId,
         change: &MetadataChange,
     ) -> Result<RemoteItem, RemoteError>;
-    async fn copy(&self, id: &FileId, to: &CopyTarget, op: OpId)
-    -> Result<RemoteItem, RemoteError>;
-    async fn find_by_operation(&self, op: OpId) -> Result<Vec<RemoteItem>, RemoteError>;
     async fn export(
         &self,
         id: &FileId,

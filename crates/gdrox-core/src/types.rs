@@ -371,12 +371,6 @@ pub struct MetadataChange {
     pub remove_parent: Option<FileId>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CopyTarget {
-    pub parent_id: FileId,
-    pub name: String,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ExportType {
     Docx,

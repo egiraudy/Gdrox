@@ -24,9 +24,9 @@ use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 use gdrox_core::{
-    ChangeEntry, ChangePage, CopyTarget, ExportType, FOLDER_MIME_TYPE, FeedId, FileId, ItemPage,
-    LocalFs, MetadataChange, OpId, PageToken, RemoteError, RemoteItem, RemoteProvider, Revision,
-    RevisionId, SessionJournal, SharedDriveInfo, Staged, UploadRequest, UploadSession,
+    ChangeEntry, ChangePage, ExportType, FOLDER_MIME_TYPE, FeedId, FileId, ItemPage, LocalFs,
+    MetadataChange, PageToken, RemoteError, RemoteItem, RemoteProvider, Revision, RevisionId,
+    SessionJournal, SharedDriveInfo, Staged, UploadRequest, UploadSession,
 };
 use serde::Deserialize;
 
@@ -653,42 +653,6 @@ impl RemoteProvider for DriveProvider {
             )
             .await?;
         Ok(raw_file_to_remote_item(raw))
-    }
-
-    async fn copy(
-        &self,
-        id: &FileId,
-        to: &CopyTarget,
-        op: OpId,
-    ) -> Result<RemoteItem, RemoteError> {
-        let _folder_lock = self.governor.acquire_folder_write_lock(&to.parent_id).await;
-        self.governor.pace_write().await;
-        let raw = self
-            .governor
-            .run_with_retry(
-                self.governor.config.cost_write,
-                PriorityLane::MetadataWrites,
-                5,
-                || {
-                    self.client
-                        .copy_file_with_op_id(&id.0, &to.parent_id.0, &to.name, op.0)
-                },
-            )
-            .await?;
-        Ok(raw_file_to_remote_item(raw))
-    }
-
-    async fn find_by_operation(&self, op: OpId) -> Result<Vec<RemoteItem>, RemoteError> {
-        let files = self
-            .governor
-            .run_with_retry(
-                self.governor.config.cost_list_or_changes,
-                PriorityLane::MetadataWrites,
-                5,
-                || self.client.find_files_by_client_op_id(op.0),
-            )
-            .await?;
-        Ok(files.into_iter().map(raw_file_to_remote_item).collect())
     }
 
     async fn export(
