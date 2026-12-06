@@ -90,8 +90,17 @@ cargo run -p gdrox-cli -- drives enable <SHARED_DRIVE_ID> --profile personal
 cargo run -p gdrox-cli -- drives poll <SHARED_DRIVE_ID> --profile personal
 cargo run -p gdrox-cli -- drives disable <SHARED_DRIVE_ID> --profile personal
 
-# Check signed HTTPS release manifest (SemVer + SHA-256 validation)
+# Check the signed HTTPS release manifest (Ed25519 signature, SemVer and SHA-256 validation)
 cargo run -p gdrox-cli -- update check
+```
+
+Each release publishes `update-manifest.json` and `update-manifest.json.sig`, a base64 Ed25519 signature over the manifest's exact bytes. The app and `gdrox update check` refuse any manifest whose signature doesn't verify against the public key built into Gdrox (`UPDATE_SIGNING_PUBLIC_KEY_B64` in `crates/gdrox-core/src/updater.rs` and `UpdateManifestValidator.signingPublicKeyBase64` in the macOS app; keep both in sync).
+
+The private key lives at `~/.gdrox/update-signing-key.pem` (override with `GDROX_UPDATE_SIGNING_KEY`). Keep a backup, for example in a password manager: without it, installed apps can't verify new releases. To rotate it, generate a new key with OpenSSL 3 (macOS's built-in LibreSSL can't make Ed25519 keys), then update both public key constants:
+
+```zsh
+openssl genpkey -algorithm ed25519 -out ~/.gdrox/update-signing-key.pem && chmod 600 ~/.gdrox/update-signing-key.pem
+openssl pkey -in ~/.gdrox/update-signing-key.pem -pubout -outform DER | tail -c 32 | base64
 ```
 
 ---
@@ -120,7 +129,7 @@ Fast incremental debug `.app` bundle:
 BUILD_PROFILE=debug ./scripts/build-macos-app.sh
 ```
 
-Developer ID signed, Apple notarized release with `.dmg` and SHA-256 `dist/update-manifest.json`:
+Developer ID signed, Apple notarized release with `.dmg`, SHA-256 `dist/update-manifest.json` and its Ed25519 signature `dist/update-manifest.json.sig` (the build fails if the signing key is missing):
 
 ```zsh
 set -a && source .env.local && set +a

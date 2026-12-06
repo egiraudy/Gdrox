@@ -13,6 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+import CryptoKit
 import Darwin
 import Foundation
 import Testing
@@ -281,7 +282,7 @@ import Testing
     let goodManifest = """
     {
       "version": "0.2.0",
-      "download_url": "https://github.com/gdrox/gdrox/releases/download/v0.2.0/Gdrox-0.2.0-arm64.zip",
+      "download_url": "https://github.com/egiraudy/Gdrox/releases/download/v0.2.0/Gdrox-0.2.0-arm64.zip",
       "sha256": "\(sha)"
     }
     """
@@ -304,6 +305,36 @@ import Testing
             manifestData: Data(httpManifest.utf8)
         )
     }
+}
+
+@Test func updateManifestRequiresValidSignature() throws {
+    let key = Curve25519.Signing.PrivateKey()
+    let publicKey = key.publicKey.rawRepresentation.base64EncodedString()
+    let manifest = Data("""
+    {"version":"0.2.0","download_url":"https://github.com/egiraudy/Gdrox/releases/download/v0.2.0/Gdrox.zip","sha256":"\(String(repeating: "a", count: 64))"}
+    """.utf8)
+    let signature = Data(try key.signature(for: manifest).base64EncodedString().utf8)
+
+    let upgrade = try UpdateManifestValidator.evaluateSigned(
+        currentVersion: "0.1.0", manifestData: manifest, signatureData: signature, publicKeyBase64: publicKey
+    )
+    #expect(upgrade?.version == "0.2.0")
+
+    // A changed manifest, a garbage signature, or the real release key must all be refused.
+    var tampered = manifest
+    tampered[tampered.startIndex + 12] = UInt8(ascii: "9")
+    for (m, sig, pk) in [
+        (tampered, signature, publicKey),
+        (manifest, Data("not base64!".utf8), publicKey),
+        (manifest, signature, UpdateManifestValidator.signingPublicKeyBase64),
+    ] {
+        #expect(throws: GdroxIPCError.self) {
+            _ = try UpdateManifestValidator.evaluateSigned(
+                currentVersion: "0.1.0", manifestData: m, signatureData: sig, publicKeyBase64: pk
+            )
+        }
+    }
+    #expect(Data(base64Encoded: UpdateManifestValidator.signingPublicKeyBase64)?.count == 32)
 }
 
 @Test func folderTreeSyncStatusPropagatesUpwardThroughAncestors() {

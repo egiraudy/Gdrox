@@ -18,7 +18,7 @@
 set -euo pipefail
 
 # Builds, signs, optionally notarizes, and packages a self-contained macOS Gdrox.app bundle
-# plus a signed-update-ready SHA-256 release manifest in dist/.
+# plus an Ed25519-signed SHA-256 release manifest (update-manifest.json + .sig) in dist/.
 #
 # Optional environment variables:
 #   BUILD_PROFILE             - release (default) or debug
@@ -36,6 +36,9 @@ set -euo pipefail
 #   GDROX_NOTARY_PROFILE      - `xcrun notarytool` keychain profile name for Apple notarization
 #   GDROX_RELEASE_BASE_URL    - HTTPS base URL for `update-manifest.json` download_url
 #   GDROX_CREATE_DMG          - set to 1 to also generate, sign, and notarize a compressed .dmg image
+#   GDROX_UPDATE_SIGNING_KEY  - Ed25519 PEM key that signs update-manifest.json into
+#                               update-manifest.json.sig (default: ~/.gdrox/update-signing-key.pem).
+#                               Required for Developer ID builds; skipped with a warning otherwise.
 
 extract_team_id() {
   local identity="${1:-}"
@@ -241,6 +244,20 @@ main() {
   "release_notes": "Gdrox ${VERSION} for macOS (${ARCH})"
 }
 EOF
+
+  # The app refuses a manifest without a valid signature, so a release must ship the .sig file.
+  local SIGNING_KEY="${GDROX_UPDATE_SIGNING_KEY:-${HOME}/.gdrox/update-signing-key.pem}"
+  rm -f "${DIST_DIR}/update-manifest.json.sig"
+  if [[ -f "${SIGNING_KEY}" ]]; then
+    echo "==> Signing update manifest with ${SIGNING_KEY}..."
+    "${APP_BUNDLE}/Contents/MacOS/gdrox" update sign-manifest --key "${SIGNING_KEY}" \
+      "${DIST_DIR}/update-manifest.json"
+  elif [[ -n "${GDROX_CODESIGN_IDENTITY:-}" ]]; then
+    echo "error: release builds need the update signing key (${SIGNING_KEY}); set GDROX_UPDATE_SIGNING_KEY." >&2
+    exit 1
+  else
+    echo "warning: ${SIGNING_KEY} not found; update-manifest.json is unsigned and the app will reject it." >&2
+  fi
 
   echo "==> Built ${APP_BUNDLE}"
   echo "==> Archive:  ${ZIP_PATH} (sha256: ${SHA256})"

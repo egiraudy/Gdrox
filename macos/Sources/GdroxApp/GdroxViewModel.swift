@@ -738,14 +738,19 @@ final class GdroxViewModel: ObservableObject {
         availableUpdate = nil
         Task.detached { [manifestURLString, currentVersion] in
             do {
-                let url = try UpdateManifestValidator.validateDownloadURL(manifestURLString)
-                let (data, response) = try await URLSession.shared.data(from: url)
-                if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
-                    throw GdroxIPCError.ioFailed("release server returned HTTP \(http.statusCode)")
+                var bodies: [Data] = []
+                for urlString in [manifestURLString, manifestURLString + ".sig"] {
+                    let url = try UpdateManifestValidator.validateDownloadURL(urlString)
+                    let (data, response) = try await URLSession.shared.data(from: url)
+                    if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+                        throw GdroxIPCError.ioFailed("release server returned HTTP \(http.statusCode)")
+                    }
+                    bodies.append(data)
                 }
-                let upgrade = try UpdateManifestValidator.evaluate(
+                let upgrade = try UpdateManifestValidator.evaluateSigned(
                     currentVersion: currentVersion,
-                    manifestData: data
+                    manifestData: bodies[0],
+                    signatureData: bodies[1]
                 )
                 await MainActor.run {
                     if let upgrade {
