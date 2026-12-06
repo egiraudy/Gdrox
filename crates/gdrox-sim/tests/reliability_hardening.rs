@@ -16,7 +16,7 @@
 use chrono::{DateTime, Utc};
 use gdrox_core::{
     AccountId, ChangeEntry, ConflictError, ConflictResolution, EchoTracker, ExecOptions, FeedId,
-    FileId, LocalFs, PageToken, PlanContext, PlannedOp, ProfileSyncMode, RelPath, RemoteItem,
+    FileId, LocalFs, OpId, PageToken, PlanContext, PlannedOp, ProfileSyncMode, RelPath, RemoteItem,
     RemoteProvider, SafetyPreconditions, StateDb, SyncController, TreeState, VolumeRules,
     execute_plan, execute_plan_with_options, plan, rebuild_remote_index_no_deletes,
     resolve_conflict,
@@ -1481,4 +1481,101 @@ async fn scenario_default_8_download_6_upload_workers_report_live_active_worker_
         ctrl.snapshot().active_workers.is_empty(),
         "active_workers must clear after uploads complete"
     );
+}
+
+/// #30: deleting locally a Drive file the user doesn't own never trashes it. Whether the index
+/// already knows it isn't trashable (planner) or only Drive does (executor re-check), the file is
+/// restored locally, the refusal is logged once, and no trash is retried.
+#[tokio::test]
+async fn scenario_local_delete_of_non_owned_file_restores_it_without_trashing() {
+    let acct = AccountId("acct-1".into());
+    let db = StateDb::open_in_memory().unwrap();
+    let fs = SimFs::new(VolumeRules::macos_apfs_default());
+    let remote = SimRemote::new();
+    let ctrl = SyncController::new();
+    let ctx = make_ctx(ProfileSyncMode::ReadWrite);
+    let path = RelPath::new(vec!["Shared".into(), "partner.pdf".into()]);
+
+    remote.put_folder("dir-shared", "root", "Shared", base_time());
+    remote.put_file(
+        "f-shared",
+        "dir-shared",
+        "partner.pdf",
+        "rs1",
+        b"theirs".to_vec(),
+        base_time(),
+    );
+    sync_remote_into_db(&db, &acct, &remote);
+    let p0 = plan(&ctx, &build_state(&db, &acct, &fs));
+    execute_plan(&ctx, &acct, &p0, &db, &fs, &remote, &ctrl, None)
+        .await
+        .unwrap();
+    assert!(fs.read_file(&path).is_some());
+
+    // Ownership changed on Drive only; the local index still says the file is trashable.
+    remote.mark_not_owned("f-shared");
+    let mut missing = fs.snapshot_local_rows(&acct, 1);
+    missing.retain(|r| r.rel_path == path);
+    for r in &mut missing {
+        r.disappeared_at = Some(base_time());
+    }
+    let _ = fs.hold(&path, OpId(900)).unwrap();
+
+    let later = PlanContext {
+        now: base_time() + chrono::Duration::seconds(35),
+        ..make_ctx(ProfileSyncMode::ReadWrite)
+    };
+    let mut state = build_state(&db, &acct, &fs);
+    state.local.extend(missing.clone());
+    let p1 = plan(&later, &state);
+    assert!(
+        p1.ops
+            .iter()
+            .any(|op| matches!(op, PlannedOp::TrashRemote { .. })),
+        "{:?}",
+        p1.ops
+    );
+    let writes = remote.write_calls();
+    execute_plan(&later, &acct, &p1, &db, &fs, &remote, &ctrl, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        remote.write_calls(),
+        writes,
+        "a non-owned file must never be trashed"
+    );
+    assert!(
+        !remote
+            .all_items()
+            .iter()
+            .any(|i| i.id.0 == "f-shared" && i.trashed)
+    );
+    let denied = db
+        .query_activity(&acct, None, Some("trash_remote_denied"), 10)
+        .unwrap();
+    assert_eq!(denied.len(), 1);
+
+    // Next cycle: the index now knows, so the planner restores it instead of retrying the trash.
+    let mut state = build_state(&db, &acct, &fs);
+    state.local.extend(missing);
+    let p2 = plan(&later, &state);
+    assert!(
+        !p2.ops
+            .iter()
+            .any(|op| matches!(op, PlannedOp::TrashRemote { .. })),
+        "{:?}",
+        p2.ops
+    );
+    assert!(
+        p2.ops
+            .iter()
+            .any(|op| matches!(op, PlannedOp::DownloadNew { .. })),
+        "{:?}",
+        p2.ops
+    );
+    execute_plan(&later, &acct, &p2, &db, &fs, &remote, &ctrl, None)
+        .await
+        .unwrap();
+    assert_eq!(fs.read_file(&path).as_deref(), Some(&b"theirs"[..]));
+    assert_eq!(remote.write_calls(), writes);
 }
