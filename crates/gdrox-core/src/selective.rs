@@ -45,6 +45,18 @@ pub enum SelectiveError {
     Db(#[from] DbError),
     #[error("filesystem error: {0}")]
     Fs(#[from] FsError),
+    #[error(
+        "not enough free space: these folders need about {} to download but only {} is free on this Mac (keeping {} spare)",
+        fmt_gb(*.needed), fmt_gb(*.available), fmt_gb(FREE_SPACE_MARGIN)
+    )]
+    InsufficientSpace { needed: u64, available: u64 },
+}
+
+/// Space left free on the sync volume after a newly selected folder downloads.
+pub const FREE_SPACE_MARGIN: u64 = 1 << 30;
+
+fn fmt_gb(bytes: u64) -> String {
+    format!("{:.1} GB", bytes as f64 / 1e9)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -589,6 +601,112 @@ fn remove_subtree_synced_rows(
     Ok(removed)
 }
 
+/// Bytes that `changes` would download: files under folders that become Included, minus files
+/// already synced or already on disk at the same path with the same size (union merge adopts those).
+pub fn selection_download_bytes(
+    account_id: &AccountId,
+    root_folder_id: &FileId,
+    changes: &[FolderSelectionChange],
+    db: &StateDb,
+    fs: &dyn LocalFs,
+) -> Result<u64, SelectiveError> {
+    // Unchecking alone never downloads anything.
+    if changes
+        .iter()
+        .all(|c| c.mode == FolderSelectionChangeMode::Exclude)
+    {
+        return Ok(0);
+    }
+    let remote = db.list_remote_nodes(account_id)?;
+    let synced = db.list_synced_nodes(account_id)?;
+    let rules = db.list_selection_rules(account_id)?;
+    let mut new_rules = rules.clone();
+    for ch in changes {
+        match ch.mode {
+            FolderSelectionChangeMode::Include => {
+                new_rules.insert(ch.folder_id.clone(), SelectionMode::Include);
+            }
+            FolderSelectionChangeMode::Exclude => {
+                new_rules.insert(ch.folder_id.clone(), SelectionMode::Exclude);
+            }
+            FolderSelectionChangeMode::Inherit => {
+                new_rules.remove(&ch.folder_id);
+            }
+        }
+    }
+    let before = effective_modes(&remote, root_folder_id, &rules);
+    let after = effective_modes(&remote, root_folder_id, &new_rules);
+    let newly_included: HashSet<&FileId> = after
+        .iter()
+        .filter(|(fid, mode)| **mode == SelectionMode::Include && before.get(*fid) != Some(mode))
+        .map(|(fid, _)| fid)
+        .collect();
+    if newly_included.is_empty() {
+        return Ok(0);
+    }
+    let synced_ids: HashSet<&FileId> = synced.iter().map(|s| &s.file_id).collect();
+    let paths = FolderPathResolver::new(&remote, &synced);
+    let mut needed = 0u64;
+    for r in &remote {
+        let Some(parent) = r.parent_id.as_ref() else {
+            continue;
+        };
+        if r.trashed
+            || r.mime_type.starts_with("application/vnd.google-apps.")
+            || !newly_included.contains(parent)
+            || synced_ids.contains(&r.id)
+        {
+            continue;
+        }
+        let size = r.size.unwrap_or(0);
+        let on_disk = paths.resolve(root_folder_id, parent).and_then(|dir| {
+            let mut segs = dir.segments().to_vec();
+            segs.push(r.name.clone());
+            fs.stat(&RelPath::new(segs)).ok().flatten()
+        });
+        if on_disk.is_some_and(|e| e.kind == EntryKind::File && e.fingerprint.size == size) {
+            continue;
+        }
+        needed += size;
+    }
+    Ok(needed)
+}
+
+/// Refuses a selection whose downloads would not fit with [`FREE_SPACE_MARGIN`] to spare.
+pub fn check_selection_fits(
+    account_id: &AccountId,
+    root_folder_id: &FileId,
+    changes: &[FolderSelectionChange],
+    db: &StateDb,
+    fs: &dyn LocalFs,
+) -> Result<(), SelectiveError> {
+    let needed = selection_download_bytes(account_id, root_folder_id, changes, db, fs)?;
+    if needed == 0 {
+        return Ok(());
+    }
+    let available = fs.available_bytes()?;
+    if needed.saturating_add(FREE_SPACE_MARGIN) > available {
+        return Err(SelectiveError::InsufficientSpace { needed, available });
+    }
+    Ok(())
+}
+
+fn effective_modes(
+    remote: &[RemoteItem],
+    root_folder_id: &FileId,
+    rules: &HashMap<FileId, SelectionMode>,
+) -> HashMap<FileId, SelectionMode> {
+    fn collect(nodes: &[FolderTreeNode], out: &mut HashMap<FileId, SelectionMode>) {
+        for n in nodes {
+            out.insert(n.folder_id.clone(), n.effective_rule);
+            collect(&n.children, out);
+        }
+    }
+    let mut out = HashMap::new();
+    collect(&build_folder_tree(remote, root_folder_id, rules), &mut out);
+    out
+}
+
 /// Atomically validates and applies a batch of folder selection edits (`Include`, `Exclude`, `Inherit`):
 /// 1. Simulates the final effective rules across the entire tree so kept subtrees (`Include` or
 ///    `Detached` descendants under a newly excluded parent) are NEVER dirty-checked or purged.
@@ -622,6 +740,8 @@ pub fn apply_folder_selection_batch(
             return Err(SelectiveError::FolderNotFound(ch.folder_id.clone()));
         }
     }
+    // Spec: "Checking: verify free disk space, then queue downloads" (#32), before any change.
+    check_selection_fits(account_id, root_folder_id, changes, db, fs)?;
 
     fn collect_effective(nodes: &[FolderTreeNode], out: &mut HashMap<FileId, SelectionMode>) {
         for n in nodes {

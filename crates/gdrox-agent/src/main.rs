@@ -1102,6 +1102,16 @@ async fn dispatch_request(
                         let preview =
                             recheck_folder_preview(&ctx, acct, &item.id, local_rows, &st.db)?;
                         if apply {
+                            gdrox_core::check_selection_fits(
+                                acct,
+                                &st.root_folder_id(),
+                                &[gdrox_core::FolderSelectionChange {
+                                    folder_id: item.id.clone(),
+                                    mode: gdrox_core::FolderSelectionChangeMode::Include,
+                                }],
+                                &st.db,
+                                &fs,
+                            )?;
                             st.db
                                 .set_selection_rule(acct, &item.id, SelectionMode::Include, None)?;
                             format!(
