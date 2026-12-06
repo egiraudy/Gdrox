@@ -249,6 +249,14 @@ enum UpdateCommands {
         )]
         manifest_url: String,
     },
+    /// Sign a release manifest with the Ed25519 release key, writing `<manifest>.sig` (maintainers)
+    SignManifest {
+        /// Path to update-manifest.json
+        manifest: PathBuf,
+        /// PKCS#8 PEM private key (`openssl genpkey -algorithm ed25519`)
+        #[arg(long)]
+        key: PathBuf,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -1551,6 +1559,23 @@ async fn main() -> Result<()> {
             }
         },
         Commands::Update { action } => match action {
+            UpdateCommands::SignManifest { manifest, key } => {
+                let bytes = std::fs::read(&manifest)
+                    .with_context(|| format!("reading {}", manifest.display()))?;
+                let pem = std::fs::read_to_string(&key)
+                    .with_context(|| format!("reading {}", key.display()))?;
+                let signature = gdrox_core::sign_manifest(&bytes, &pem)?;
+                // Don't publish a signature the app would reject.
+                gdrox_core::verify_manifest_signature(
+                    &bytes,
+                    &signature,
+                    gdrox_core::UPDATE_SIGNING_PUBLIC_KEY_B64,
+                )
+                .context("this key doesn't match the public key built into Gdrox")?;
+                let sig_path = PathBuf::from(format!("{}.sig", manifest.display()));
+                std::fs::write(&sig_path, format!("{signature}\n"))?;
+                println!("Wrote {}", sig_path.display());
+            }
             UpdateCommands::Check { manifest_url } => {
                 gdrox_core::validate_update_url(
                     &manifest_url,
@@ -1572,16 +1597,26 @@ async fn main() -> Result<()> {
                     }))
                     .build()
                     .context("building update HTTP client")?;
-                let body = update_http
-                    .get(&manifest_url)
-                    .send()
-                    .await
-                    .with_context(|| format!("fetching update manifest {manifest_url}"))?
-                    .error_for_status()?
-                    .text()
-                    .await?;
+                let mut texts = Vec::with_capacity(2);
+                for url in [manifest_url.clone(), format!("{manifest_url}.sig")] {
+                    texts.push(
+                        update_http
+                            .get(&url)
+                            .send()
+                            .await
+                            .with_context(|| format!("fetching {url}"))?
+                            .error_for_status()?
+                            .text()
+                            .await?,
+                    );
+                }
                 let current = env!("CARGO_PKG_VERSION");
-                match gdrox_core::evaluate_release_manifest(current, &body, None)? {
+                match gdrox_core::evaluate_signed_release_manifest(
+                    current,
+                    &texts[0],
+                    &texts[1],
+                    gdrox_core::UPDATE_SIGNING_PUBLIC_KEY_B64,
+                )? {
                     gdrox_core::UpdateCheckOutcome::UpToDate { current } => {
                         println!("Gdrox {current} is up to date.");
                     }

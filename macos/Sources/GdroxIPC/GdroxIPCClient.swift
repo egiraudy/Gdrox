@@ -13,6 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+import CryptoKit
 import Darwin
 import Foundation
 
@@ -640,7 +641,31 @@ public enum UpdateManifestValidator {
     }
 
     /// Returns the validated manifest if it represents a strict SemVer upgrade over `currentVersion`, else `nil`.
-    public static func evaluate(currentVersion: String, manifestData: Data) throws -> ReleaseManifestDTO? {
+    /// Raw Ed25519 public key (base64) of the release signing key. Keep in sync with
+    /// `UPDATE_SIGNING_PUBLIC_KEY_B64` in `crates/gdrox-core/src/updater.rs`.
+    public static let signingPublicKeyBase64 = "algU9C8t7Ic3BETV6JGw8Tyyq3vvOnUKCTGkREkAaXM="
+
+    /// Verifies `signatureData` (the base64 `update-manifest.json.sig`) over the manifest's exact
+    /// bytes, then validates the manifest. The only entry point for manifests from the network.
+    public static func evaluateSigned(
+        currentVersion: String,
+        manifestData: Data,
+        signatureData: Data,
+        publicKeyBase64: String = signingPublicKeyBase64
+    ) throws -> ReleaseManifestDTO? {
+        let sigText = String(decoding: signatureData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let signature = Data(base64Encoded: sigText),
+              let keyData = Data(base64Encoded: publicKeyBase64),
+              let key = try? Curve25519.Signing.PublicKey(rawRepresentation: keyData),
+              key.isValidSignature(signature, for: manifestData)
+        else {
+            throw GdroxIPCError.invalidResponse("release manifest signature is missing or invalid")
+        }
+        return try evaluate(currentVersion: currentVersion, manifestData: manifestData)
+    }
+
+    /// Internal: callers go through `evaluateSigned` so the signature can't be skipped.
+    static func evaluate(currentVersion: String, manifestData: Data) throws -> ReleaseManifestDTO? {
         let manifest = try JSONDecoder().decode(ReleaseManifestDTO.self, from: manifestData)
         guard let cur = SemVer(currentVersion), let next = SemVer(manifest.version) else {
             throw GdroxIPCError.invalidResponse("invalid semantic version in release manifest")

@@ -15,7 +15,10 @@
 
 //! Signed release manifest parsing and verification for Gdrox auto-updates.
 //!
-//! Enforces HTTPS-only download URLs on trusted release origins, strict SemVer
+//! `update-manifest.json` is published with `update-manifest.json.sig`, a base64 Ed25519
+//! signature over the manifest's exact bytes made by `scripts/build-macos-app.sh` with the
+//! release signing key. A manifest is only trusted when that signature verifies against
+//! [`UPDATE_SIGNING_PUBLIC_KEY_B64`]. On top of that this module enforces HTTPS-only download URLs on trusted release origins, strict SemVer
 //! upgrade ordering (never downgrades), and SHA-256 artifact checksum validation
 //! before staging any macOS `.app` update (which is further verified with `codesign`
 //! and Gatekeeper `spctl` on macOS).
@@ -39,7 +42,14 @@ pub enum UpdateError {
     ChecksumMismatch { expected: String, actual: String },
     #[error("manifest JSON error: {0}")]
     ParseError(String),
+    #[error("release manifest signature is missing or invalid")]
+    BadSignature,
 }
+
+/// Raw Ed25519 public key (base64) of the release signing key; the private half lives with the
+/// maintainer (default `~/.gdrox/update-signing-key.pem`). Keep in sync with
+/// `UpdateManifestValidator.signingPublicKeyBase64` in the macOS app.
+pub const UPDATE_SIGNING_PUBLIC_KEY_B64: &str = "algU9C8t7Ic3BETV6JGw8Tyyq3vvOnUKCTGkREkAaXM=";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SemVer {
@@ -133,9 +143,6 @@ pub struct ReleaseManifest {
     pub published_at: Option<DateTime<Utc>>,
     #[serde(default)]
     pub min_macos_version: Option<String>,
-    /// Optional detached signature (hex) for release signing verification.
-    #[serde(default)]
-    pub signature_hex: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -193,8 +200,57 @@ pub fn validate_update_url(raw_url: &str, allowed_hosts: &[&str]) -> Result<(), 
     Ok(())
 }
 
+/// Checks that `signature_b64` is a valid Ed25519 signature of `manifest` by `public_key_b64`.
+pub fn verify_manifest_signature(
+    manifest: &[u8],
+    signature_b64: &str,
+    public_key_b64: &str,
+) -> Result<(), UpdateError> {
+    use base64::Engine as _;
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let signature = b64
+        .decode(signature_b64.trim())
+        .map_err(|_| UpdateError::BadSignature)?;
+    let public_key = b64
+        .decode(public_key_b64.trim())
+        .map_err(|_| UpdateError::BadSignature)?;
+    ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, public_key)
+        .verify(manifest, &signature)
+        .map_err(|_| UpdateError::BadSignature)
+}
+
+/// Signs `manifest` with a PKCS#8 PEM Ed25519 private key (as written by
+/// `openssl genpkey -algorithm ed25519`), returning the base64 signature for `update-manifest.json.sig`.
+pub fn sign_manifest(manifest: &[u8], private_key_pem: &str) -> Result<String, UpdateError> {
+    use base64::Engine as _;
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let body: String = private_key_pem
+        .lines()
+        .filter(|line| !line.starts_with("-----"))
+        .collect();
+    let der = b64
+        .decode(body.trim())
+        .map_err(|_| UpdateError::BadSignature)?;
+    let key = ring::signature::Ed25519KeyPair::from_pkcs8_maybe_unchecked(&der)
+        .map_err(|_| UpdateError::BadSignature)?;
+    Ok(b64.encode(key.sign(manifest).as_ref()))
+}
+
+/// Verifies the manifest's signature, then validates it and compares its SemVer against
+/// `current_version`. The only entry point for manifests fetched from the network.
+pub fn evaluate_signed_release_manifest(
+    current_version: &str,
+    manifest_json: &str,
+    signature_b64: &str,
+    public_key_b64: &str,
+) -> Result<UpdateCheckOutcome, UpdateError> {
+    verify_manifest_signature(manifest_json.as_bytes(), signature_b64, public_key_b64)?;
+    evaluate_release_manifest(current_version, manifest_json, None)
+}
+
 /// Validates a parsed [`ReleaseManifest`] and compares its SemVer against `current_version`.
-pub fn evaluate_release_manifest(
+/// Private: callers go through [`evaluate_signed_release_manifest`] so the signature can't be skipped.
+fn evaluate_release_manifest(
     current_version: &str,
     manifest_json: &str,
     allowed_hosts: Option<&[&str]>,
@@ -292,6 +348,70 @@ mod tests {
             evaluate_release_manifest("0.1.0", &evil_host, None),
             Err(UpdateError::DisallowedUrl(_))
         ));
+    }
+
+    #[test]
+    fn requires_a_valid_manifest_signature() {
+        use base64::Engine as _;
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let rng = ring::rand::SystemRandom::new();
+        let key =
+            Ed25519KeyPair::from_pkcs8(Ed25519KeyPair::generate_pkcs8(&rng).unwrap().as_ref())
+                .unwrap();
+        let public_key = b64.encode(key.public_key().as_ref());
+        let (_, sha, _) = hash_bytes(b"payload");
+        let manifest = format!(
+            r#"{{"version":"0.2.0","download_url":"https://github.com/egiraudy/Gdrox/releases/download/v0.2.0/Gdrox.zip","sha256":"{sha}"}}"#
+        );
+        let signature = b64.encode(key.sign(manifest.as_bytes()).as_ref());
+
+        assert!(matches!(
+            evaluate_signed_release_manifest("0.1.0", &manifest, &signature, &public_key),
+            Ok(UpdateCheckOutcome::UpdateAvailable { .. })
+        ));
+        // A changed manifest, a garbage or missing signature, or another key must all fail.
+        let tampered = manifest.replace("0.2.0", "9.9.9");
+        for (m, sig, pk) in [
+            (tampered.as_str(), signature.as_str(), public_key.as_str()),
+            (manifest.as_str(), "not base64!", public_key.as_str()),
+            (manifest.as_str(), "", public_key.as_str()),
+            (
+                manifest.as_str(),
+                signature.as_str(),
+                UPDATE_SIGNING_PUBLIC_KEY_B64,
+            ),
+        ] {
+            assert_eq!(
+                evaluate_signed_release_manifest("0.1.0", m, sig, pk),
+                Err(UpdateError::BadSignature)
+            );
+        }
+        assert_eq!(b64.decode(UPDATE_SIGNING_PUBLIC_KEY_B64).unwrap().len(), 32);
+    }
+
+    #[test]
+    fn sign_manifest_round_trips_with_a_pem_key() {
+        use base64::Engine as _;
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).unwrap();
+        let public_key = b64.encode(
+            Ed25519KeyPair::from_pkcs8(pkcs8.as_ref())
+                .unwrap()
+                .public_key()
+                .as_ref(),
+        );
+        let pem = format!(
+            "-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----\n",
+            b64.encode(pkcs8.as_ref())
+        );
+        let signature = sign_manifest(b"{}", &pem).unwrap();
+        assert!(verify_manifest_signature(b"{}", &signature, &public_key).is_ok());
+        assert_eq!(
+            sign_manifest(b"{}", "not a key"),
+            Err(UpdateError::BadSignature)
+        );
     }
 
     #[test]
