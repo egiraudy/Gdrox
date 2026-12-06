@@ -637,11 +637,58 @@ fn create_or_reuse_hold(
     let manifest_json =
         serde_json::to_string(manifest).map_err(|e| DbError::InvalidData(e.to_string()))?;
 
-    // Avoid duplicate pending holds for the exact same manifest on repeated sync cycles.
+    // A pending hold that shares any item with this batch is the same review: keep its id and
+    // make it show the current batch, so later cycles never stack a second hold on it (#55).
+    let batch_ids: BTreeSet<&str> = manifest.file_ids.iter().map(String::as_str).collect();
+    let mut kept: Option<i64> = None;
     for existing in db.list_safety_holds(account_id, Some("pending"))? {
-        if existing.direction == direction && existing.manifest_json == manifest_json {
-            return Ok(existing.id);
+        if existing.direction != direction {
+            continue;
         }
+        if existing.manifest_json == manifest_json && kept.is_none() {
+            kept = Some(existing.id);
+            continue;
+        }
+        let overlaps = serde_json::from_str::<SafetyHoldManifest>(&existing.manifest_json)
+            .map(|m| m.file_ids.iter().any(|f| batch_ids.contains(f.as_str())))
+            .unwrap_or(false);
+        if !overlaps {
+            continue;
+        }
+        if kept.is_none() {
+            db.update_safety_hold_contents(
+                existing.id,
+                reason,
+                item_count,
+                total_bytes,
+                &manifest_json,
+            )?;
+            db.append_audit_log(
+                account_id,
+                now,
+                "safety_hold_updated",
+                None,
+                None,
+                &format!(
+                    "hold_id={}, direction={direction}, items={} -> {item_count}",
+                    existing.id, existing.item_count
+                ),
+            )?;
+            kept = Some(existing.id);
+        } else {
+            db.update_safety_hold_status(existing.id, "superseded")?;
+            db.append_audit_log(
+                account_id,
+                now,
+                "safety_hold_superseded",
+                None,
+                None,
+                &format!("hold_id={}, by={}", existing.id, kept.unwrap_or_default()),
+            )?;
+        }
+    }
+    if let Some(id) = kept {
+        return Ok(id);
     }
 
     let id = db.insert_safety_hold(
@@ -699,6 +746,82 @@ fn find_approved_manifest(
 mod tests {
     use super::*;
     use crate::types::{FileId, RelPath};
+
+    #[test]
+    fn growing_batch_reuses_the_pending_hold() {
+        let db = StateDb::open_in_memory().unwrap();
+        let acct = AccountId("acct-1".into());
+        let now = Utc::now();
+        let pre = SafetyPreconditions {
+            root_verified: true,
+            scan_complete: true,
+            account_matches: true,
+            rebuild_in_progress: false,
+        };
+        let gate = SafetyGate::default();
+        let op = |id: &str, name: &str, is_dir: bool| PlannedOp::HoldLocal {
+            file_id: FileId(id.into()),
+            rel_path: RelPath::new(vec![name.into()]),
+            size: 10,
+            is_dir,
+            reason: "remote_deleted_or_excluded".into(),
+        };
+        let first = vec![op("dir-1", "Work", true), op("f-1", "a.txt", false)];
+        let h1 = gate
+            .evaluate_plan(&db, &acct, now, pre, &first)
+            .unwrap()
+            .hold_id
+            .unwrap();
+
+        // A later cycle sees the same deletions plus one more: same hold, now showing all three.
+        let mut grown = first.clone();
+        grown.push(op("dir-2", "dev", true));
+        let h2 = gate
+            .evaluate_plan(&db, &acct, now, pre, &grown)
+            .unwrap()
+            .hold_id
+            .unwrap();
+        assert_eq!(h1, h2);
+        let pending = db.list_safety_holds(&acct, Some("pending")).unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].item_count, 3);
+
+        // Holds already duplicated by older builds collapse into one.
+        let dup = db
+            .insert_safety_hold(
+                &acct,
+                "remote_to_local",
+                "old",
+                2,
+                20,
+                &pending[0].manifest_json,
+                now,
+            )
+            .unwrap();
+        let h3 = gate
+            .evaluate_plan(&db, &acct, now, pre, &grown)
+            .unwrap()
+            .hold_id
+            .unwrap();
+        assert_eq!(h3, dup);
+        assert_eq!(
+            db.list_safety_holds(&acct, Some("pending")).unwrap().len(),
+            1
+        );
+        assert_eq!(
+            db.get_safety_hold(h1).unwrap().unwrap().status,
+            "superseded"
+        );
+
+        // Unrelated deletions still get their own hold.
+        let other = vec![op("dir-9", "Other", true)];
+        let h4 = gate
+            .evaluate_plan(&db, &acct, now, pre, &other)
+            .unwrap()
+            .hold_id
+            .unwrap();
+        assert_ne!(h4, h3);
+    }
 
     #[test]
     fn purge_permit_can_be_minted_internally() {

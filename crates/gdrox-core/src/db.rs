@@ -1494,6 +1494,23 @@ impl StateDb {
             .map_err(DbError::from)
     }
 
+    /// Replaces a pending hold's contents with the current batch (same hold id, same review card).
+    pub fn update_safety_hold_contents(
+        &self,
+        id: i64,
+        reason: &str,
+        item_count: u64,
+        total_bytes: u64,
+        manifest_json: &str,
+    ) -> Result<(), DbError> {
+        self.lock_conn().execute(
+            "UPDATE safety_hold SET reason = ?2, item_count = ?3, total_bytes = ?4, manifest_json = ?5
+             WHERE id = ?1 AND status = 'pending'",
+            params![id, reason, item_count as i64, total_bytes as i64, manifest_json],
+        )?;
+        Ok(())
+    }
+
     pub fn update_safety_hold_status(&self, id: i64, status: &str) -> Result<(), DbError> {
         self.lock_conn().execute(
             "UPDATE safety_hold SET status = ?2 WHERE id = ?1",
