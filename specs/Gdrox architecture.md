@@ -180,7 +180,6 @@ Order operations by dependency: create parents first, apply moves, then transfer
 ### Selective sync rules
 
 - A folder tree with **Include** / **Exclude** controls, showing sizes computed from cached metadata and a propagated synchronization indicator rolling up from synced descendants (`Synced` / `Syncing`, `Partial` when an ancestor contains synced subfolders or an included folder has excluded subfolders, `Excluded`). A child inherits its parent unless it has its own rule. Advanced `detach` and `inherit` rules remain supported in the engine and CLI (`gdrox select detach` / `inherit`) without cluttering the end-user Dashboard UI.
-- New top-level folders: user setting (default off above a size threshold). New subfolders inherit.
 - **Unchecking:** require every local descendant to be clean and uploaded. Commit the exclusion to the database first, move the folder to the app's holding area, verify it again, then purge. Never-uploaded temp and backup files (`*~`, `.tmp`, `.swp`, …) and symlinks (never uploaded either) go to Holding for 30 days and are reported, so they don't block the folder forever. Unsynced edits and lock files of open documents block the Save, and every blocking folder is reported at once. This path can never emit a remote delete.
 - **Keep local copies, stop syncing:** a second choice when unchecking; removal stays the default. Commit a detached rule first and leave the files in place. Nothing is uploaded, downloaded or deleted in either direction, and the rule follows the folder's file ID if it is renamed or moved inside the sync root. The conflict rename below does not apply to it. Moving a synced item into it stops syncing that item and keeps the Drive copy, with a notice. Moving an item out into a synced folder uploads it as a new file. Badge the folder as not syncing, and mark it with an item tag (an extended attribute on macOS) so a database rebuild does not upload it.
 - **Re-checking a detached folder:** merge by relative path and hash, with no deletes. Identical files are adopted, differences become conflicts with the remote version keeping the name, and files found on one side are copied to the other. Preview the uploads first, since some may have been deleted on Drive on purpose.
@@ -226,11 +225,11 @@ Every request passes through one component.
 - Retry 429, 5xx and rate-limit 403s with `min(2^n s + jitter, 64 s)`. Read the 403 `reason`: permission, storage-full and similar errors are not retryable. Honor `Retry-After` if present.
 - Independent discovery & adaptive polling: a dedicated FSEvents watcher task runs independently of `sync_lock` and long transfers (catching `RootChanged` immediately and signaling active transfer slices via `local_dirty`). Long transfer backlogs yield cleanly every ~15 s, stretched to at least 10× the last scan-and-plan time on large trees so idle workers stay under ~10% of a cycle (or immediately when new local edits settle) so Drive `changes.list` polling and incremental local scans discover new files/folders without waiting for the entire queue to drain. Poll immediately on agent startup, then about 10–30 s while active, minutes when idle, on battery or asleep; poll at once on wake or when the app is opened, reporting live cycle phases (`sync_phase`) and active transfer counts (`active_transfers`) over IPC. Add server-driven jitter so clients do not synchronize.
 - Push (`changes.watch`) needs a public HTTPS webhook and channel renewal. Skip it in v1; add a relay that carries only "something changed" pings if polling cost demands it.
-- Instances of one user that share a project cannot see each other's request counts. Give each profile a configurable share of the budget and let backoff absorb the rest.
+- Instances of one user that share a project cannot see each other's request counts. Backoff absorbs the contention.
 
 ### Bandwidth controls
 
-- Separate upload and download speed limits: unlimited, fixed or automatic. They throttle transfer streams, independently of quota units.
+- Separate upload and download speed limits: unlimited or fixed. They throttle transfer streams, independently of quota units.
 - A pause button, plus optional pausing on metered or low-data networks, as reported by the host layer (on macOS by `NWPathMonitor`).
 - Speed limits exempt change polling and metadata calls. Pause stops file transfers but keeps staging files and upload sessions for resuming.
 
@@ -257,7 +256,7 @@ The app registers these extensions and opens the URL in the default browser, wit
 | Rename or move | Rename or move the Drive file |
 | Delete | Trash it, with confirmation: the stub is tiny but the document is not |
 | Edit the JSON | Restore the stub; upload nothing |
-| Copy or duplicate | Offer `files.copy`, tagged with an operation ID (see Idempotent uploads); otherwise leave it local and flag it |
+| Copy or duplicate | Leave it local and flag it; upload nothing |
 | Drag out of the sync root | Counts as delete; warn that the file outside is only a link |
 
 Identity comes from the database and the item tag, never from JSON a user can edit.
@@ -289,7 +288,7 @@ Drive names are labels, not paths: siblings may share a name and names may conta
 - **User renames:** if the user edits a suffixed name, that new name is an intentional rename and goes to Drive.
 - Duplicate names view: the menu bar app lists every disambiguated item with its Drive name and local name, with a rename action.
 - **Bundles** (`.key`, `.pages` packages, `.app`): sync as folders but apply a package's changes as one group. This is macOS-only. Warn that Drive does not preserve all macOS metadata.
-- **Parents and limits:** model one parent per item. My Drive allows [100 folder levels and 500,000 items per folder](https://knowledge.workspace.google.com/admin/drive/storage-and-upload-limits-for-google-workspace) (root excepted); report violations per item.
+- **Parents and limits:** model one parent per item. My Drive allows [100 folder levels and 500,000 items per folder](https://knowledge.workspace.google.com/admin/drive/storage-and-upload-limits-for-google-workspace) (root excepted).
 - **Shared with me:** items outside My Drive appear only through a shortcut or an explicitly added virtual root.
 
 ## Atomic writes and crash recovery
@@ -314,7 +313,6 @@ Probe each root at setup and require local storage with exclusive create; versio
 
 - Create: get an ID from `files.generateIds` and journal it first. A retry of a successful create returns [409 instead of a duplicate](https://developers.google.com/drive/api/guides/manage-uploads); verify the checksum.
 - Large files: [resumable upload](https://developers.google.com/drive/api/guides/manage-uploads) in multiples of 256 KiB. Persist the session URI as a secret; it expires after a week. Strip URLs (`without_url()`) and redact `upload_id=` from both debug logs and transport errors so resumable upload tokens never reach logs, UI, or SQLite. Retry transient and transport errors (preserving Keychain sessions and snapshots across offline drops and launch recovery), never advance offset when `308` reports no `Range` progress, and truncate/recreate staging when a ranged download falls back to `200 OK`. On restart, ask for the received range; start a new session only if the old one actually expired.
-- Copies: journal an operation ID and send it as appProperties.clientOpId on files.copy. After a lost reply, search for that value before retrying. If the search finds nothing, wait and search again before reissuing, and flag any extra copy instead of deleting it.
 - If the source changed mid-upload, the clone keeps this upload consistent; queue the newer version next.
 
 ### Recovery on launch

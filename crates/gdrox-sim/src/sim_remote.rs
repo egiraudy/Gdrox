@@ -18,9 +18,9 @@ use std::sync::Mutex;
 
 use chrono::{DateTime, Utc};
 use gdrox_core::{
-    ChangeEntry, ChangePage, CopyTarget, ExportType, FOLDER_MIME_TYPE, FeedId, FileId, ItemPage,
-    LocalFs, MetadataChange, OpId, PageToken, RemoteError, RemoteItem, RemoteProvider, Revision,
-    RevisionId, SessionJournal, SharedDriveInfo, Staged, UploadRequest, UploadTarget, hash_bytes,
+    ChangeEntry, ChangePage, ExportType, FOLDER_MIME_TYPE, FeedId, FileId, ItemPage, LocalFs,
+    MetadataChange, PageToken, RemoteError, RemoteItem, RemoteProvider, Revision, RevisionId,
+    SessionJournal, SharedDriveInfo, Staged, UploadRequest, UploadTarget, hash_bytes,
 };
 
 use crate::sim_fs::sha256_hex;
@@ -32,7 +32,6 @@ struct SimFileRecord {
     item: RemoteItem,
     revisions: HashMap<RevisionId, Vec<u8>>,
     revision_order: Vec<RevisionId>,
-    client_op_id: Option<u64>,
 }
 
 struct Inner {
@@ -169,7 +168,6 @@ impl SimRemote {
                 item: item.clone(),
                 revisions: HashMap::new(),
                 revision_order: Vec::new(),
-                client_op_id: None,
             },
         );
         item
@@ -233,7 +231,6 @@ impl SimRemote {
                 item: item.clone(),
                 revisions: HashMap::new(),
                 revision_order: Vec::new(),
-                client_op_id: None,
             });
         entry.item = item.clone();
         if !entry.revisions.contains_key(&rev) {
@@ -282,7 +279,6 @@ impl SimRemote {
                 item: item.clone(),
                 revisions: HashMap::new(),
                 revision_order: Vec::new(),
-                client_op_id: None,
             });
         entry.item = item.clone();
         if !entry.revisions.contains_key(&rev) {
@@ -327,7 +323,6 @@ impl SimRemote {
                 item: item.clone(),
                 revisions: HashMap::new(),
                 revision_order: Vec::new(),
-                client_op_id: None,
             },
         );
         item
@@ -571,7 +566,6 @@ impl RemoteProvider for SimRemote {
                 item: item.clone(),
                 revisions: HashMap::new(),
                 revision_order: Vec::new(),
-                client_op_id: None,
             },
         );
         Ok(item)
@@ -714,7 +708,6 @@ impl RemoteProvider for SimRemote {
                         item: item.clone(),
                         revisions: HashMap::from([(rev.clone(), bytes)]),
                         revision_order: vec![rev],
-                        client_op_id: None,
                     },
                 );
                 Ok(item)
@@ -769,47 +762,6 @@ impl RemoteProvider for SimRemote {
         }
         rec.item.version = Some(rec.item.version.unwrap_or(1) + 1);
         Ok(rec.item.clone())
-    }
-
-    async fn copy(
-        &self,
-        id: &FileId,
-        to: &CopyTarget,
-        op: OpId,
-    ) -> Result<RemoteItem, RemoteError> {
-        let mut g = self.inner.lock().unwrap();
-        Self::take_injected_error(&mut g)?;
-        g.write_calls += 1;
-        let src = g
-            .files
-            .get(id)
-            .ok_or_else(|| RemoteError::NotFound(id.0.clone()))?
-            .clone();
-        g.token_seq += 1;
-        let new_id = FileId(format!("sim-copy-{}", g.token_seq));
-        let mut new_item = src.item.clone();
-        new_item.id = new_id.clone();
-        new_item.parent_id = Some(to.parent_id.clone());
-        new_item.name = to.name.clone();
-        g.files.insert(
-            new_id,
-            SimFileRecord {
-                item: new_item.clone(),
-                revisions: src.revisions,
-                revision_order: src.revision_order,
-                client_op_id: Some(op.0),
-            },
-        );
-        Ok(new_item)
-    }
-
-    async fn find_by_operation(&self, op: OpId) -> Result<Vec<RemoteItem>, RemoteError> {
-        let g = self.inner.lock().unwrap();
-        Ok(g.files
-            .values()
-            .filter(|r| r.client_op_id == Some(op.0))
-            .map(|r| r.item.clone())
-            .collect())
     }
 
     async fn export(
