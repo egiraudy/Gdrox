@@ -1197,7 +1197,7 @@ async fn dispatch_request(
                             .join("; ");
                         bail!(
                             "Nothing was saved: {} folder(s) hold local items that are not on Google Drive \
-                             (unsynced edits, open documents or links), so unchecking them would lose them. \
+                             (unsynced edits or open documents), so unchecking them would lose them. \
                              {folders}. Wait for them to upload, close the apps, or keep those folders selected.",
                             blocked.len(),
                         );
@@ -1862,9 +1862,7 @@ async fn run_sync_cycle_checked(
         Err(e) => e,
     };
     warn!(error = %err, "disk full; pausing profile");
-    let acct = load_cfg(state)?
-        .account_id
-        .context("account_id missing")?;
+    let acct = load_cfg(state)?.account_id.context("account_id missing")?;
     pause_profile_due_to_error(
         state,
         &acct,
