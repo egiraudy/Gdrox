@@ -29,12 +29,12 @@ use gdrox_core::{
     ProfileId, ProfileSyncMode, RelPath, RemoteProvider, SafetyGate, SafetyHoldManifest,
     SafetyPreconditions, SelectionMode, StateDb, StubKind, SyncController, TreeState,
     UncheckOutcome, append_google_url_hints, build_folder_tree, compute_pending_by_folder,
-    delete_held_item, detach_folder, detect_system_timezone, execute_plan_with_options,
-    local_name_to_drive_name, name_key, plan, poll_feed_changes, purge_expired_held_items,
-    rebuild_remote_index_no_deletes, recheck_folder_preview, recover_on_launch_with_host,
-    resolve_conflict, resolve_conflict_paths, resolve_folder_rel_path, resolve_timezone,
-    restore_held_item, should_poll_shared_drive, sync_shared_drives_discovery, uncheck_folder,
-    validate_timezone,
+    delete_held_item, detach_folder, detect_system_timezone, empty_holding,
+    execute_plan_with_options, local_name_to_drive_name, name_key, plan, poll_feed_changes,
+    purge_expired_held_items, rebuild_remote_index_no_deletes, recheck_folder_preview,
+    recover_on_launch_with_host, resolve_conflict, resolve_conflict_paths, resolve_folder_rel_path,
+    resolve_timezone, restore_held_item, should_poll_shared_drive, sync_shared_drives_discovery,
+    uncheck_folder, validate_timezone,
 };
 use gdrox_drive::oauth::load_credentials;
 use gdrox_drive::{DriveClient, DriveProvider, QuotaConfig, QuotaGovernor};
@@ -741,6 +741,7 @@ fn request_label(req: &Request) -> &'static str {
         Request::ListHolding => "list_holding",
         Request::RestoreHolding { .. } => "restore_holding",
         Request::DeleteHolding { .. } => "delete_holding",
+        Request::EmptyHolding => "empty_holding",
         Request::ListSafetyHolds => "list_safety_holds",
         Request::ApproveSafetyHold { .. } => "approve_safety_hold",
         Request::RestoreSafetyHold { .. } => "restore_safety_hold",
@@ -772,6 +773,7 @@ fn is_mutating_request(req: &Request) -> bool {
             | Request::ApplyFolderSelections { .. }
             | Request::RestoreHolding { .. }
             | Request::DeleteHolding { .. }
+            | Request::EmptyHolding
             | Request::ApproveSafetyHold { .. }
             | Request::RestoreSafetyHold { .. }
             | Request::ResolveConflict { .. }
@@ -1258,6 +1260,24 @@ async fn dispatch_request(
             .await??;
             Ok(Response::Message {
                 text: format!("Deleted holding #{id} ({})", deleted.original_rel_path),
+            })
+        }
+        Request::EmptyHolding => {
+            let _preempt = PreemptGuard::acquire(state.clone(), false);
+            let _guard = state.sync_lock.lock().await;
+            let st = state.clone();
+            let (items, bytes) = tokio::task::spawn_blocking(move || -> Result<_> {
+                let cfg = load_cfg(&st)?;
+                let acct = cfg.account_id.as_ref().context("account_id missing")?;
+                let root = cfg.sync_root.as_ref().context("sync_root missing")?;
+                let fs = MacOsLocalFs::with_internal_dirs(root.clone())?;
+                Ok(empty_holding(acct, Utc::now(), &st.db, &fs)?)
+            })
+            .await??;
+            Ok(Response::Message {
+                text: format!(
+                    "Emptied holding: permanently deleted {items} item(s), {bytes} bytes"
+                ),
             })
         }
         Request::ListSafetyHolds => {

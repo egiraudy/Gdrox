@@ -579,3 +579,48 @@ async fn scenario_delete_held_item_purges_via_safety_gate_and_logs_audit() {
     // Keep unused import check happy across platforms.
     let _ = EntryKind::File;
 }
+
+/// "Empty Holding" deletes every held item of the account through the same gated, logged path.
+#[tokio::test]
+async fn scenario_empty_holding_deletes_every_held_item_and_logs_each() {
+    let acct = AccountId("acct-1".into());
+    let other = AccountId("acct-2".into());
+    let db = StateDb::open_in_memory().unwrap();
+    let fs = SimFs::new(VolumeRules::macos_apfs_default());
+    let now = base_time();
+
+    for (i, (owner, name)) in [(&acct, "a.txt"), (&acct, "b.txt"), (&other, "c.txt")]
+        .into_iter()
+        .enumerate()
+    {
+        let path = RelPath::new(vec![name.into()]);
+        fs.seed_file(path.clone(), b"12345".to_vec());
+        let held = fs.hold(&path, OpId(i as u64 + 1)).unwrap();
+        db.record_held_item(&gdrox_core::HeldItemRow {
+            id: 0,
+            account_id: owner.clone(),
+            file_id: None,
+            original_rel_path: path,
+            held_path: held.path.display().to_string(),
+            reason: "test".into(),
+            size_bytes: 5,
+            held_at: now,
+            expires_at: now + Duration::days(30),
+        })
+        .unwrap();
+    }
+
+    let (items, bytes) = gdrox_core::empty_holding(&acct, now, &db, &fs).unwrap();
+    assert_eq!((items, bytes), (2, 10));
+    assert!(db.list_held_items(&acct).unwrap().is_empty());
+    assert_eq!(
+        db.list_held_items(&other).unwrap().len(),
+        1,
+        "other accounts untouched"
+    );
+    assert_eq!(fs.held_count(), 1);
+    let logs = db
+        .query_activity(&acct, None, Some("holding_delete"), 10)
+        .unwrap();
+    assert_eq!(logs.len(), 2);
+}

@@ -114,7 +114,7 @@ public struct GdroxIPCClient: Sendable {
     /// Requests the agent serialises behind the running sync cycle (`sync_lock`): it first waits for
     /// the cycle to yield, then does the work (e.g. scanning large folders), so 10 s is far too short.
     static let syncLockedOps: Set<String> = [
-        "select_folder", "apply_folder_selections", "restore_holding", "delete_holding",
+        "select_folder", "apply_folder_selections", "restore_holding", "delete_holding", "empty_holding",
         "resolve_conflict", "rename_disambiguated", "enable_shared_drive", "poll_shared_drive_now",
     ]
 
@@ -331,6 +331,11 @@ public struct GdroxIPCClient: Sendable {
     public func deleteHolding(id: Int64) throws -> String {
         let payload = try sendRaw(requestObject: ["op": "delete_holding", "id": id])
         return payload.text ?? "Deleted from holding."
+    }
+
+    public func emptyHolding() throws -> String {
+        let payload = try sendRaw(requestObject: ["op": "empty_holding"])
+        return payload.text ?? "Emptied holding."
     }
 
     public func safetyHolds() throws -> [SafetyHoldDTO] {
