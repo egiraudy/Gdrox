@@ -1234,7 +1234,7 @@ async fn dispatch_request(
                         id: h.id,
                         original_path: h.original_rel_path.to_string(),
                         reason: h.reason,
-                        // Rows for held folders record the folder entry (~224 B), not its contents.
+                        // Folder rows held before #53 recorded only the folder entry (~224 B); measure.
                         size_bytes: disk_size(std::path::Path::new(&h.held_path))
                             .unwrap_or(h.size_bytes),
                         held_at_pst: format_pst(h.held_at),
