@@ -42,9 +42,9 @@ use crate::safety::{SafetyGate, SafetyPreconditions};
 use crate::stubs::StubPayload;
 use crate::traits::{FsError, Host, LocalFs, RemoteError, RemoteProvider, SessionJournal};
 use crate::types::{
-    AccountId, ActiveWorkerInfo, DurableItem, FeedId, FileId, Fingerprint, LocalFileId,
-    MetadataChange, OpId, ProfileId, QueueSnapshot, RelPath, RemoteItem, Replaced, RevisionId,
-    Staged, UploadRequest, UploadSession, UploadTarget, WorkerDirection,
+    AccountId, ActiveWorkerInfo, Depth, DurableItem, EntryKind, FeedId, FileId, Fingerprint,
+    LocalFileId, MetadataChange, OpId, ProfileId, QueueSnapshot, RelPath, RemoteItem, Replaced,
+    RevisionId, Staged, UploadRequest, UploadSession, UploadTarget, WorkerDirection,
 };
 
 pub const HOLDING_RETENTION_DAYS: i64 = 30;
@@ -1496,10 +1496,16 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                 file_id,
                 rel_path,
                 size,
-                is_dir: _,
+                is_dir,
                 reason,
             } => {
                 if fs.stat(rel_path)?.is_some() {
+                    // A folder's own entry size (~224 B) says nothing about its contents (#53).
+                    let size = &if *is_dir {
+                        local_tree_size(fs, rel_path)?
+                    } else {
+                        *size
+                    };
                     let op_id = OpId(db.next_op_id()? as u64);
                     let held = fs.hold(rel_path, op_id)?;
                     db.record_held_item(&HeldItemRow {
@@ -4661,6 +4667,17 @@ fn matches_expected_base(
         return expected.eq_ignore_ascii_case(actual_md5);
     }
     false
+}
+
+/// Total bytes of the non-folder entries under `path` (what holding a folder occupies).
+fn local_tree_size(fs: &dyn LocalFs, path: &RelPath) -> Result<u64, FsError> {
+    Ok(fs
+        .scan(path, Depth::Infinite)?
+        .entries
+        .iter()
+        .filter(|e| !matches!(e.kind, EntryKind::Directory))
+        .map(|e| e.fingerprint.size)
+        .sum())
 }
 
 #[cfg(test)]

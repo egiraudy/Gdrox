@@ -880,3 +880,40 @@ async fn scenario_recreated_local_dir_refreshes_inode_and_prunes_orphaned_synced
     assert!(db.list_synced_nodes(&acct).unwrap().is_empty());
     assert!(plan(&ctx, &build_state(&db, &acct, &fs)).ops.is_empty());
 }
+
+/// #53: holding a folder records the bytes inside it, not the folder entry's own size.
+#[tokio::test]
+async fn hold_local_folder_records_the_size_of_its_contents() {
+    let acct = AccountId("acct-1".into());
+    let db = StateDb::open_in_memory().unwrap();
+    let fs = SimFs::new(VolumeRules::macos_apfs_default());
+    let remote = SimRemote::new();
+    let ctrl = SyncController::new();
+    let ctx = make_ctx(ProfileSyncMode::ReadWrite);
+
+    let rel = |s: &[&str]| RelPath::new(s.iter().map(|x| x.to_string()).collect());
+    fs.seed_dir(rel(&["Work"]));
+    fs.seed_dir(rel(&["Work", "Sub"]));
+    fs.seed_dir(rel(&["Work", "Sub", "Deeper"]));
+    fs.seed_file(rel(&["Work", "Sub", "a.bin"]), vec![0; 300]);
+    fs.seed_file(rel(&["Work", "Sub", "Deeper", "b.bin"]), vec![0; 700]);
+
+    let plan = gdrox_core::SyncPlan {
+        ops: vec![PlannedOp::HoldLocal {
+            file_id: FileId("dir-sub".into()),
+            rel_path: rel(&["Work", "Sub"]),
+            size: 224,
+            is_dir: true,
+            reason: "remote_deleted_or_excluded".into(),
+        }],
+        report: Default::default(),
+        queue_preview: Default::default(),
+    };
+    execute_plan(&ctx, &acct, &plan, &db, &fs, &remote, &ctrl, None)
+        .await
+        .unwrap();
+
+    let held = db.list_held_items(&acct).unwrap();
+    assert_eq!(held.len(), 1, "{held:?}");
+    assert_eq!(held[0].size_bytes, 1000);
+}
