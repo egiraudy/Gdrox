@@ -156,7 +156,7 @@ pub const DEFAULT_ALLOWED_UPDATE_HOSTS: &[&str] = &[
     "releases.gdrox.app",
 ];
 
-const ALLOWED_GITHUB_REPO_PREFIXES: &[&str] = &["/egiraudy/gdrox/", "/gdrox/gdrox/"];
+const ALLOWED_GITHUB_REPO_PREFIXES: &[&str] = &["/egiraudy/gdrox/"];
 
 /// Validates that `url` uses HTTPS on one of the allowed release hosts, has no userinfo (`@`),
 /// uses only the default HTTPS port, and (for `github.com`) points to an official Gdrox repo path.
@@ -256,7 +256,7 @@ mod tests {
         let manifest = format!(
             r#"{{
               "version": "0.2.0",
-              "download_url": "https://github.com/gdrox/gdrox/releases/download/v0.2.0/Gdrox-0.2.0-arm64.zip",
+              "download_url": "https://github.com/egiraudy/Gdrox/releases/download/v0.2.0/Gdrox-0.2.0-arm64.zip",
               "sha256": "{good_sha}",
               "release_notes": "Shared Drives & notarized builds"
             }}"#
@@ -318,6 +318,14 @@ mod tests {
         assert!(matches!(
             validate_update_url(
                 "https://github.com/attacker/fake-gdrox/releases/download/v9.9.9/Gdrox.zip",
+                DEFAULT_ALLOWED_UPDATE_HOSTS
+            ),
+            Err(UpdateError::DisallowedUrl(_))
+        ));
+        // The unowned `gdrox/gdrox` account is not a release source (#73).
+        assert!(matches!(
+            validate_update_url(
+                "https://github.com/gdrox/gdrox/releases/latest/download/update-manifest.json",
                 DEFAULT_ALLOWED_UPDATE_HOSTS
             ),
             Err(UpdateError::DisallowedUrl(_))
