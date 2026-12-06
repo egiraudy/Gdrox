@@ -1327,6 +1327,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn hold_and_restore_move_a_symlink_itself_not_its_target() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fs = MacOsLocalFs::with_internal_dirs(tmp.path().to_path_buf()).unwrap();
+        std::fs::write(tmp.path().join("target.txt"), b"keep").unwrap();
+        std::os::unix::fs::symlink("target.txt", tmp.path().join("link")).unwrap();
+        let rel = RelPath::new(vec!["link".into()]);
+        assert_eq!(fs.stat(&rel).unwrap().unwrap().kind, EntryKind::Symlink);
+
+        let held = fs.hold(&rel, OpId(7)).unwrap();
+        assert!(fs.stat(&rel).unwrap().is_none());
+        assert!(
+            std::fs::symlink_metadata(&held.path)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            std::fs::read(tmp.path().join("target.txt")).unwrap(),
+            b"keep"
+        );
+
+        fs.restore(&held, &rel).unwrap();
+        assert_eq!(
+            std::fs::read_link(tmp.path().join("link")).unwrap(),
+            PathBuf::from("target.txt")
+        );
+    }
+
+    #[test]
     fn real_apfs_probe_create_swap_xattr_case_rename_and_cow_snapshot() {
         let tmp = tempfile::tempdir().unwrap();
         let fs = MacOsLocalFs::with_internal_dirs(tmp.path().to_path_buf()).unwrap();

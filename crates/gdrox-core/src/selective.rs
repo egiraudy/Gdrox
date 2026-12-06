@@ -869,7 +869,10 @@ pub fn apply_folder_selection_batch(
                 continue;
             };
             let held = fs.hold(temp, OpId(db.next_op_id()? as u64))?;
-            let reason = format!("temp/backup file from unchecked folder '{}'", target.owner_name);
+            let reason = format!(
+                "temp/backup file or symlink from unchecked folder '{}'",
+                target.owner_name
+            );
             db.record_held_item(&HeldItemRow {
                 id: 0,
                 account_id: account_id.clone(),
@@ -940,7 +943,7 @@ pub fn apply_folder_selection_batch(
 }
 
 /// Sorts one local entry of a folder being unchecked: synced and unchanged (`synced_ids`),
-/// a never-uploaded temp/backup file that can go to Holding (`temp_paths`), or blocking (`dirty_paths`).
+/// a never-uploaded temp/backup file or symlink that can go to Holding (`temp_paths`), or blocking (`dirty_paths`).
 fn check_entry_clean(
     entry: &crate::types::Entry,
     synced_by_local: &HashMap<crate::types::LocalFileId, &crate::db::SyncedNodeRow>,
@@ -962,7 +965,7 @@ fn check_entry_clean(
                 || name.starts_with(".~lock.")
                 || name.starts_with(".#")
                 || name.starts_with(".gdrox-");
-            if is_lock_or_internal || entry.kind != EntryKind::File {
+            if is_lock_or_internal || !matches!(entry.kind, EntryKind::File | EntryKind::Symlink) {
                 dirty_paths.push(entry.rel_path.clone());
             } else {
                 temp_paths.push(entry.rel_path.clone());
@@ -971,8 +974,9 @@ fn check_entry_clean(
         }
         IgnoreKind::NotIgnored => {}
     }
+    // Symlinks are never uploaded, so waiting can't clear them: hold them (restorable) instead.
     if entry.kind == EntryKind::Symlink {
-        dirty_paths.push(entry.rel_path.clone());
+        temp_paths.push(entry.rel_path.clone());
         return;
     }
     let Some(synced) = synced_by_local.get(&entry.fingerprint.local_file_id) else {
@@ -1163,5 +1167,35 @@ mod tests {
         assert_eq!(keep.total_bytes, 300);
         assert_eq!(keep.effective_rule, SelectionMode::Include);
         assert!(keep.has_explicit_rule);
+    }
+
+    #[test]
+    fn symlinks_go_to_holding_but_lock_files_still_block() {
+        let entry = |name: &str, kind: EntryKind| crate::types::Entry {
+            rel_path: RelPath::new(vec!["Dev".into(), name.into()]),
+            kind,
+            fingerprint: crate::types::Fingerprint {
+                local_file_id: crate::types::LocalFileId(name.as_bytes().to_vec()),
+                size: 1,
+                mtime_nanos: 0,
+            },
+            item_tag: None,
+        };
+        let (mut dirty, mut temp, mut ids) = (vec![], vec![], vec![]);
+        for e in [
+            entry("prebuild-install", EntryKind::Symlink),
+            entry("build.xml~", EntryKind::Symlink),
+            entry("~$report.docx", EntryKind::Symlink),
+        ] {
+            check_entry_clean(&e, &HashMap::new(), &mut dirty, &mut temp, &mut ids);
+        }
+        let names = |v: &[RelPath]| {
+            v.iter()
+                .map(|p| p.segments()[1].clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names(&temp), ["prebuild-install", "build.xml~"]);
+        assert_eq!(names(&dirty), ["~$report.docx"]);
+        assert!(ids.is_empty());
     }
 }
