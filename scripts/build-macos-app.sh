@@ -27,6 +27,11 @@ set -euo pipefail
 #   GDROX_OAUTH_CLIENT_SECRET - build-time OAuth Desktop Client Secret (if required)
 #   GDROX_CODESIGN_IDENTITY   - Developer ID Application identity for Hardened Runtime signing
 #   GDROX_TEAM_ID             - 10-char Apple Team ID (auto-extracted from identity if omitted)
+#   GDROX_LOCAL_SIGN_IDENTITY - self-signed code-signing identity for local builds (default:
+#                               "Gdrox Local Signing", used when present). A stable signature keeps
+#                               Keychain "Always Allow" across rebuilds; ad-hoc signing resets it.
+#                               Create once: Keychain Access > Certificate Assistant > Create a
+#                               Certificate, name "Gdrox Local Signing", type "Code Signing".
 #   GDROX_FINDERSYNC_APPEX    - optional path to a pre-built GdroxFinderSync.appex to embed & sign
 #   GDROX_NOTARY_PROFILE      - `xcrun notarytool` keychain profile name for Apple notarization
 #   GDROX_RELEASE_BASE_URL    - HTTPS base URL for `update-manifest.json` download_url
@@ -163,8 +168,23 @@ main() {
       --sign "${GDROX_CODESIGN_IDENTITY}" \
       "${APP_BUNDLE}"
     codesign --verify --deep --strict --verbose=2 "${APP_BUNDLE}"
+  elif local_id="${GDROX_LOCAL_SIGN_IDENTITY:-Gdrox Local Signing}" &&
+    security find-identity -p codesigning | grep -qF "\"${local_id}\""; then
+    echo "==> Signing ${APP_BUNDLE} inside-out with local identity '${local_id}' (stable across rebuilds)..."
+    # Fixed identifiers keep each binary's designated requirement, and so its Keychain access, stable.
+    local bin
+    for bin in gdrox-agent gdrox GdroxSupervisor; do
+      codesign --force --identifier "com.gdrox.${bin}" --sign "${local_id}" \
+        "${APP_BUNDLE}/Contents/MacOS/${bin}"
+    done
+    if [[ -n "${EMBEDDED_APPEX}" ]]; then
+      codesign --force --sign "${local_id}" "${EMBEDDED_APPEX}"
+    fi
+    codesign --force --sign "${local_id}" "${APP_BUNDLE}"
+    codesign --verify --deep --strict --verbose=2 "${APP_BUNDLE}"
   else
-    echo "==> Ad-hoc signing ${APP_BUNDLE} inside-out (set GDROX_CODESIGN_IDENTITY for Developer ID)..."
+    echo "==> Ad-hoc signing ${APP_BUNDLE} inside-out (set GDROX_CODESIGN_IDENTITY for Developer ID,"
+    echo "    or create a 'Gdrox Local Signing' identity so Keychain access survives rebuilds)..."
     codesign --force --sign - \
       "${APP_BUNDLE}/Contents/MacOS/gdrox-agent" \
       "${APP_BUNDLE}/Contents/MacOS/gdrox" \

@@ -663,6 +663,19 @@ async fn scenario_upload_transport_error_and_offline_recovery_keep_resumable_ses
                 .remove(&(profile.as_str().to_string(), key.to_string()));
             Ok(())
         }
+        fn list_secret_keys(
+            &self,
+            profile: &gdrox_core::ProfileId,
+        ) -> Result<Vec<String>, gdrox_core::HostError> {
+            Ok(self
+                .0
+                .lock()
+                .unwrap()
+                .keys()
+                .filter(|(p, _)| p == profile.as_str())
+                .map(|(_, k)| k.clone())
+                .collect())
+        }
         fn data_dir(&self) -> Result<PathBuf, gdrox_core::HostError> {
             Ok(PathBuf::from("/tmp"))
         }
@@ -724,6 +737,18 @@ async fn scenario_upload_transport_error_and_offline_recovery_keep_resumable_ses
             .is_some(),
         "Keychain resumable upload session URI must NOT be deleted on Transport drop"
     );
+
+    // #57: launch cleanup removes leaked session secrets but keeps the one this journal row needs.
+    for key in ["upload_session_op_999", "oauth_tokens_v1"] {
+        gdrox_core::Host::set_secret(&host, &pid, key, "x").unwrap();
+    }
+    assert_eq!(
+        gdrox_core::prune_orphan_upload_sessions(&host, &pid, &acct, &db).unwrap(),
+        1
+    );
+    let mut left = gdrox_core::Host::list_secret_keys(&host, &pid).unwrap();
+    left.sort();
+    assert_eq!(left, ["oauth_tokens_v1".to_string(), secret_key.clone()]);
 
     // Launch recovery while STILL offline (Transport error) MUST keep session URI & journal op intact!
     remote.inject_next_error(gdrox_sim::RemoteErrorKind::Transport(

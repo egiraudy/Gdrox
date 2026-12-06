@@ -183,6 +183,33 @@ impl SessionJournal for HostSessionJournal<'_> {
     }
 }
 
+/// Deletes `upload_session_op_*` secrets that no `op_journal` row points to (#57). Such leftovers
+/// are never read again; only names are listed, so the OS shows no access prompt.
+pub fn prune_orphan_upload_sessions(
+    host: &dyn Host,
+    profile_id: &ProfileId,
+    account_id: &AccountId,
+    db: &StateDb,
+) -> Result<usize, ExecError> {
+    let referenced: HashSet<String> = db
+        .list_pending_journal_ops(account_id)?
+        .into_iter()
+        .filter_map(|row| row.upload_session_key)
+        .collect();
+    let keys = host
+        .list_secret_keys(profile_id)
+        .map_err(|e| RemoteError::Transport(format!("listing secrets: {e}")))?;
+    let mut removed = 0;
+    for key in keys {
+        if key.starts_with("upload_session_op_") && !referenced.contains(&key) {
+            host.delete_secret(profile_id, &key)
+                .map_err(|e| RemoteError::Transport(format!("deleting secret: {e}")))?;
+            removed += 1;
+        }
+    }
+    Ok(removed)
+}
+
 /// Optional execution hooks for real runtime preconditions, echo suppression, secret-backed
 /// resumable upload session persistence, bounded concurrent transfers, time-sliced refresh
 /// yielding, and deterministic crash injection.
