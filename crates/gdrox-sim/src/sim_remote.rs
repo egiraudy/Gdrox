@@ -369,6 +369,14 @@ impl SimRemote {
         }
     }
 
+    /// Simulates an item shared with the user by someone else: not owned, `canTrash = false`.
+    pub fn mark_not_owned(&self, id: &str) {
+        if let Some(rec) = self.inner.lock().unwrap().files.get_mut(&FileId(id.into())) {
+            rec.item.owned_by_me = false;
+            rec.item.can_trash = false;
+        }
+    }
+
     /// Enqueues a raw Drive `ChangeEntry` to be returned on the next `changes()` poll for `feed`.
     pub fn push_change_entry(&self, feed: &FeedId, entry: ChangeEntry) {
         let key = match feed {
