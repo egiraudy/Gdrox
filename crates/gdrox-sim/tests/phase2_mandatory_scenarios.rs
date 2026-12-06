@@ -684,7 +684,14 @@ async fn scenario_apply_folder_selection_batch_holds_temp_files_and_reports_ever
 
     let items = vec![
         remote.put_folder("dir-dev", "root", "Dev", now),
-        remote.put_file("f-build", "dir-dev", "build.xml", "r1", b"xml".to_vec(), now),
+        remote.put_file(
+            "f-build",
+            "dir-dev",
+            "build.xml",
+            "r1",
+            b"xml".to_vec(),
+            now,
+        ),
         remote.put_folder("dir-a", "root", "A", now),
         remote.put_file("f-a", "dir-a", "a.txt", "r1", b"a-v1".to_vec(), now),
         remote.put_folder("dir-b", "root", "B", now),
@@ -767,4 +774,76 @@ async fn scenario_apply_folder_selection_batch_holds_temp_files_and_reports_ever
     // 3. Restoring from Holding brings the backup's bytes back.
     let restored = restore_held_item(&acct, held[0].id, now, 255, &db, &fs).unwrap();
     assert_eq!(fs.read_file(&restored), Some(b"editor-backup".to_vec()));
+}
+
+/// #32: checking a folder verifies free space first. Files already on disk (union merge) don't
+/// count, and a selection that doesn't fit changes nothing.
+#[test]
+fn scenario_folder_selection_refuses_downloads_that_do_not_fit() {
+    let acct = AccountId("acct-space".into());
+    let db = StateDb::open_in_memory().unwrap();
+    let fs = SimFs::new(VolumeRules::macos_apfs_default());
+    let remote = SimRemote::new();
+    let now = ts(1_800_000_000);
+    let gib = 1u64 << 30;
+
+    let items = vec![
+        remote.put_folder("dir-big", "root", "Big", now),
+        remote.put_file("f-1", "dir-big", "one.bin", "r1", vec![0; 4000], now),
+        remote.put_file("f-2", "dir-big", "two.bin", "r1", vec![0; 6000], now),
+    ];
+    for item in items {
+        db.upsert_remote_node(&acct, &FeedId::MyDrive, &item, Some(1))
+            .unwrap();
+    }
+    db.set_selection_rule(
+        &acct,
+        &FileId("dir-big".into()),
+        SelectionMode::Exclude,
+        None,
+    )
+    .unwrap();
+    let include = [gdrox_core::FolderSelectionChange {
+        folder_id: FileId("dir-big".into()),
+        mode: gdrox_core::FolderSelectionChangeMode::Include,
+    }];
+    let save = || {
+        gdrox_core::apply_folder_selection_batch(
+            &acct,
+            &FileId("root".into()),
+            &include,
+            now,
+            &db,
+            &fs,
+        )
+    };
+
+    // 10,000 bytes to download but only the 1 GiB margin + 5,000 bytes free: refused, nothing saved.
+    fs.set_max_disk_bytes(Some(gib + 5000));
+    let err = save().unwrap_err();
+    assert!(
+        matches!(
+            err,
+            gdrox_core::SelectiveError::InsufficientSpace { needed: 10_000, .. }
+        ),
+        "{err:?}"
+    );
+    assert_eq!(
+        db.list_selection_rules(&acct).unwrap()[&FileId("dir-big".into())],
+        SelectionMode::Exclude
+    );
+
+    // `two.bin` is already on disk at the same path and size, so only 4,000 bytes are needed.
+    let rel = |s: &[&str]| RelPath::new(s.iter().map(|x| x.to_string()).collect());
+    fs.seed_dir(rel(&["Big"]));
+    fs.seed_file(rel(&["Big", "two.bin"]), vec![0; 6000]);
+    fs.set_max_disk_bytes(Some(gib + 6000 + 4000));
+    assert!(matches!(
+        save().unwrap(),
+        gdrox_core::ApplySelectionBatchOutcome::Applied { .. }
+    ));
+    assert_eq!(
+        db.list_selection_rules(&acct).unwrap()[&FileId("dir-big".into())],
+        SelectionMode::Include
+    );
 }

@@ -688,11 +688,21 @@ pub async fn handle_select_action(
                 account_email: cfg.account_email.clone().unwrap_or_default(),
                 volume_rules: info.volume_rules,
                 sync_mode: ProfileSyncMode::DryRunPendingReview,
-                root_folder_id: root_id,
+                root_folder_id: root_id.clone(),
             };
             let preview = recheck_folder_preview(&ctx, acct, &folder.id, local_rows, &db)?;
             print_plan_report(&preview, 30);
             if apply_include {
+                gdrox_core::check_selection_fits(
+                    acct,
+                    &root_id,
+                    &[gdrox_core::FolderSelectionChange {
+                        folder_id: folder.id.clone(),
+                        mode: gdrox_core::FolderSelectionChangeMode::Include,
+                    }],
+                    &db,
+                    &fs,
+                )?;
                 db.set_selection_rule(acct, &folder.id, SelectionMode::Include, None)?;
                 db.record_activity(
                     acct,

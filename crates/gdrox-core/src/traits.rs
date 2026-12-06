@@ -143,6 +143,10 @@ pub trait RemoteProvider: Send + Sync {
 /// Platform filesystem abstraction written in terms of durability and atomicity guarantees.
 pub trait LocalFs: Send + Sync {
     fn probe(&self, root: &Path) -> Result<RootInfo, FsError>;
+    /// Bytes free for new files on the sync root's volume (unlimited unless the platform says).
+    fn available_bytes(&self) -> Result<u64, FsError> {
+        Ok(u64::MAX)
+    }
     fn scan(&self, dir: &RelPath, depth: Depth) -> Result<Scan, FsError>;
     fn stat(&self, path: &RelPath) -> Result<Option<Entry>, FsError>;
     fn open_staging(&self, op: OpId) -> Result<Staged, FsError>;

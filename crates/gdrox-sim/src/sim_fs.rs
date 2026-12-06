@@ -265,6 +265,12 @@ impl Inner {
 }
 
 impl LocalFs for SimFs {
+    fn available_bytes(&self) -> Result<u64, FsError> {
+        let g = self.inner.lock().unwrap();
+        Ok(g.max_disk_bytes
+            .map_or(u64::MAX, |limit| limit.saturating_sub(g.total_bytes())))
+    }
+
     fn probe(&self, _root: &Path) -> Result<RootInfo, FsError> {
         let g = self.inner.lock().unwrap();
         g.ensure_mounted()?;

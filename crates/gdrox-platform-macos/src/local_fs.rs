@@ -580,6 +580,16 @@ impl MacOsLocalFs {
 }
 
 impl LocalFs for MacOsLocalFs {
+    fn available_bytes(&self) -> Result<u64, FsError> {
+        let c_path = path_to_cstring(&self.root)?;
+        let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
+        if unsafe { libc::statfs(c_path.as_ptr(), &mut stat) } != 0 {
+            return Err(map_io_err(std::io::Error::last_os_error()));
+        }
+        // shortcut: f_bavail excludes APFS purgeable space, so this can under-report what Finder shows.
+        Ok(stat.f_bavail.saturating_mul(u64::from(stat.f_bsize)))
+    }
+
     fn probe(&self, root: &Path) -> Result<RootInfo, FsError> {
         let meta = fs::symlink_metadata(root).map_err(map_io_err)?;
         if !meta.is_dir() {
@@ -1325,6 +1335,14 @@ fn map_io_err(err: std::io::Error) -> FsError {
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn available_bytes_reports_the_volumes_free_space() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fs = MacOsLocalFs::with_internal_dirs(tmp.path().to_path_buf()).unwrap();
+        let free = fs.available_bytes().unwrap();
+        assert!(free > 0 && free < u64::MAX, "{free}");
+    }
 
     #[test]
     fn hold_and_restore_move_a_symlink_itself_not_its_target() {
