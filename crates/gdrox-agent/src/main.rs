@@ -29,12 +29,12 @@ use gdrox_core::{
     ProfileId, ProfileSyncMode, RelPath, RemoteProvider, SafetyGate, SafetyHoldManifest,
     SafetyPreconditions, SelectionMode, StateDb, StubKind, SyncController, TreeState,
     UncheckOutcome, append_google_url_hints, build_folder_tree, compute_pending_by_folder,
-    delete_held_item, detach_folder, detect_system_timezone, execute_plan_with_options,
-    local_name_to_drive_name, name_key, plan, poll_feed_changes, purge_expired_held_items,
-    rebuild_remote_index_no_deletes, recheck_folder_preview, recover_on_launch_with_host,
-    resolve_conflict, resolve_conflict_paths, resolve_folder_rel_path, resolve_timezone,
-    restore_held_item, should_poll_shared_drive, sync_shared_drives_discovery, uncheck_folder,
-    validate_timezone,
+    delete_held_item, detach_folder, detect_system_timezone, empty_holding,
+    execute_plan_with_options, local_name_to_drive_name, name_key, plan, poll_feed_changes,
+    purge_expired_held_items, rebuild_remote_index_no_deletes, recheck_folder_preview,
+    recover_on_launch_with_host, resolve_conflict, resolve_conflict_paths, resolve_folder_rel_path,
+    resolve_timezone, restore_held_item, should_poll_shared_drive, sync_shared_drives_discovery,
+    uncheck_folder, validate_timezone,
 };
 use gdrox_drive::oauth::load_credentials;
 use gdrox_drive::{DriveClient, DriveProvider, QuotaConfig, QuotaGovernor};
@@ -741,6 +741,7 @@ fn request_label(req: &Request) -> &'static str {
         Request::ListHolding => "list_holding",
         Request::RestoreHolding { .. } => "restore_holding",
         Request::DeleteHolding { .. } => "delete_holding",
+        Request::EmptyHolding => "empty_holding",
         Request::ListSafetyHolds => "list_safety_holds",
         Request::ApproveSafetyHold { .. } => "approve_safety_hold",
         Request::RestoreSafetyHold { .. } => "restore_safety_hold",
@@ -761,6 +762,19 @@ fn request_label(req: &Request) -> &'static str {
     }
 }
 
+/// Total bytes of the files at `path`, recursing into folders without following symlinks.
+fn disk_size(path: &std::path::Path) -> Option<u64> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.is_dir() {
+        return Some(meta.len());
+    }
+    let mut total = 0;
+    for entry in std::fs::read_dir(path).ok()?.flatten() {
+        total += disk_size(&entry.path()).unwrap_or(0);
+    }
+    Some(total)
+}
+
 fn is_mutating_request(req: &Request) -> bool {
     matches!(
         req,
@@ -772,6 +786,7 @@ fn is_mutating_request(req: &Request) -> bool {
             | Request::ApplyFolderSelections { .. }
             | Request::RestoreHolding { .. }
             | Request::DeleteHolding { .. }
+            | Request::EmptyHolding
             | Request::ApproveSafetyHold { .. }
             | Request::RestoreSafetyHold { .. }
             | Request::ResolveConflict { .. }
@@ -1219,7 +1234,9 @@ async fn dispatch_request(
                         id: h.id,
                         original_path: h.original_rel_path.to_string(),
                         reason: h.reason,
-                        size_bytes: h.size_bytes,
+                        // Rows for held folders record the folder entry (~224 B), not its contents.
+                        size_bytes: disk_size(std::path::Path::new(&h.held_path))
+                            .unwrap_or(h.size_bytes),
                         held_at_pst: format_pst(h.held_at),
                         expires_at_pst: format_pst(h.expires_at),
                     })
@@ -1258,6 +1275,22 @@ async fn dispatch_request(
             .await??;
             Ok(Response::Message {
                 text: format!("Deleted holding #{id} ({})", deleted.original_rel_path),
+            })
+        }
+        Request::EmptyHolding => {
+            let _preempt = PreemptGuard::acquire(state.clone(), false);
+            let _guard = state.sync_lock.lock().await;
+            let st = state.clone();
+            let items = tokio::task::spawn_blocking(move || -> Result<_> {
+                let cfg = load_cfg(&st)?;
+                let acct = cfg.account_id.as_ref().context("account_id missing")?;
+                let root = cfg.sync_root.as_ref().context("sync_root missing")?;
+                let fs = MacOsLocalFs::with_internal_dirs(root.clone())?;
+                Ok(empty_holding(acct, Utc::now(), &st.db, &fs)?)
+            })
+            .await??;
+            Ok(Response::Message {
+                text: format!("Emptied holding: permanently deleted {items} item(s)"),
             })
         }
         Request::ListSafetyHolds => {
@@ -2674,6 +2707,26 @@ mod tests {
         FolderTreeNode, HostConditions, LocalFileId, RemoteItem, RevisionId, VolumeRules,
     };
     use std::collections::HashMap;
+
+    #[test]
+    fn disk_size_sums_folder_contents_without_following_symlinks() {
+        let dir = std::env::temp_dir().join(format!("gdrox-disk-size-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("a.bin"), vec![0u8; 1000]).unwrap();
+        std::fs::write(dir.join("sub/b.bin"), vec![0u8; 500]).unwrap();
+        let big = std::env::temp_dir().join(format!("gdrox-disk-size-big-{}", std::process::id()));
+        std::fs::write(&big, vec![0u8; 100_000]).unwrap();
+        std::os::unix::fs::symlink(&big, dir.join("link")).unwrap();
+
+        let link_len = std::fs::symlink_metadata(dir.join("link")).unwrap().len();
+        assert_eq!(disk_size(&dir), Some(1500 + link_len));
+        assert_eq!(disk_size(&dir.join("a.bin")), Some(1000));
+        assert_eq!(disk_size(&dir.join("missing")), None);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_file(&big).unwrap();
+    }
 
     #[test]
     fn is_disk_full_recognises_every_layer_and_nothing_else() {

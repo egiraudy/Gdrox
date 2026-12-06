@@ -1366,6 +1366,7 @@ struct JournalTab: View {
 struct HoldingTab: View {
     @ObservedObject var vm: GdroxViewModel
     @State private var itemPendingDelete: HeldItemDTO?
+    @State private var confirmEmpty = false
 
     var body: some View {
         Group {
@@ -1376,6 +1377,16 @@ struct HoldingTab: View {
                     description: Text("Items removed remotely are kept safely here for 30 days so you can restore or permanently delete them.")
                 )
             } else {
+                VStack(spacing: 0) {
+                HStack {
+                    Label("Holding uses \(formatByteCount(heldTotalBytes)) on this Mac", systemImage: "internaldrive")
+                        .font(.headline)
+                    Text("\(vm.heldItems.count) item(s)")
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Empty Holding…", role: .destructive) { confirmEmpty = true }
+                }
+                .padding(8)
                 List(vm.heldItems) { item in
                     HStack {
                         VStack(alignment: .leading) {
@@ -1393,7 +1404,14 @@ struct HoldingTab: View {
                         }
                     }
                 }
+                }
             }
+        }
+        .alert("Empty the Holding Area?", isPresented: $confirmEmpty) {
+            Button("Cancel", role: .cancel) {}
+            Button("Delete All Permanently", role: .destructive) { vm.emptyHolding() }
+        } message: {
+            Text("This permanently deletes all \(vm.heldItems.count) held item(s) (\(formatByteCount(heldTotalBytes))) from this Mac. Some may exist nowhere else. This cannot be undone.")
         }
         .alert(
             "Permanently Delete Held Item?",
@@ -1413,6 +1431,8 @@ struct HoldingTab: View {
             Text("This will permanently remove \"\(item.original_path)\" (\(formatByteCount(item.size_bytes))) from the local holding area. This cannot be undone.")
         }
     }
+
+    private var heldTotalBytes: UInt64 { vm.heldItems.reduce(0) { $0 + $1.size_bytes } }
 }
 
 struct SafetyGateTab: View {

@@ -339,6 +339,14 @@ enum HoldingCommands {
         #[arg(long, default_value = "default")]
         profile: String,
     },
+    /// Permanently delete EVERY item in the 30-day holding area (requires --yes)
+    Empty {
+        #[arg(long, default_value = "default")]
+        profile: String,
+        /// Confirm the permanent deletion
+        #[arg(long)]
+        yes: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -876,6 +884,23 @@ async fn main() -> Result<()> {
                         .load(&profile_id)?
                         .with_context(|| format!("profile '{profile_id}' not found"))?;
                     sync_ops::handle_holding_delete(&profiles, &cfg, id)?;
+                }
+            }
+            HoldingCommands::Empty { profile, yes } => {
+                if !yes {
+                    bail!("this permanently deletes every held item; re-run with --yes to confirm");
+                }
+                let profile_id = ProfileId::new(profile)?;
+                if let Some(res) =
+                    try_agent_ipc(&host, &profile_id, gdrox_ipc::Request::EmptyHolding).await
+                {
+                    print_agent_response(res?)?;
+                } else {
+                    let _lock = acquire_cli_lock(&profiles, &profile_id)?;
+                    let cfg = profiles
+                        .load(&profile_id)?
+                        .with_context(|| format!("profile '{profile_id}' not found"))?;
+                    sync_ops::handle_holding_empty(&profiles, &cfg)?;
                 }
             }
         },

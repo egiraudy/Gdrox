@@ -133,6 +133,22 @@ pub fn delete_held_item(
     Ok(row)
 }
 
+/// Permanently deletes every item in the holding area (user "Empty Holding"), one
+/// [`delete_held_item`] each so every deletion is gated and logged. Returns the item count.
+pub fn empty_holding(
+    account_id: &AccountId,
+    now: DateTime<Utc>,
+    db: &StateDb,
+    fs: &dyn LocalFs,
+) -> Result<u64, HoldingError> {
+    let mut items = 0u64;
+    for row in db.list_held_items(account_id)? {
+        delete_held_item(account_id, row.id, now, db, fs)?;
+        items += 1;
+    }
+    Ok(items)
+}
+
 /// Purges holding-area items older than 30 days through [`SafetyGate`].
 ///
 /// Invariant: purges ZERO items while `paused == true` or while any pending `safety_hold` exists.

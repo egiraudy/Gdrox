@@ -44,7 +44,7 @@
 
 ### 30-Day Holding Area
 - As a user, when a synced file is deleted remotely or displaced locally, I want it moved to a local **30-day Holding Area** instead of being permanently unlinked.
-- As a user, I want to browse held items (original path, reason, size, held/expiration times in my configured timezone), **Restore** any held item back to my sync folder, or explicitly **Delete** an entry from Holding permanently after confirmation.
+- As a user, I want to browse held items (original path, reason, size, held/expiration times in my configured timezone), **Restore** any held item back to my sync folder, or explicitly **Delete** an entry from Holding permanently after confirmation. I also want to **Empty Holding** in one confirmed step, permanently deleting every held item.
 - As a user, I want automatic 30-day expiration purges suspended whenever sync is paused or a Safety Gate hold is pending review.
 
 

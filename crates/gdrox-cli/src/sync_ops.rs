@@ -24,7 +24,7 @@ use gdrox_core::{
     PlannedOp, ProfileConfig, ProfileId, ProfileSyncMode, RelPath, RemoteProvider, RootInfo,
     SafetyGate, SafetyHoldManifest, SelectionMode, StateDb, SyncController, SyncPlan,
     SyncPlanReport, TreeState, UncheckOutcome, build_folder_tree, compute_top_level_folder_sizes,
-    delete_held_item, detach_folder, execute_plan, plan, poll_feed_changes,
+    delete_held_item, detach_folder, empty_holding, execute_plan, plan, poll_feed_changes,
     purge_expired_held_items, recheck_folder_preview, recover_on_launch, resolve_conflict,
     resolve_conflict_paths, resolve_folder_rel_path, resolve_timezone, restore_held_item,
     uncheck_folder,
@@ -803,6 +803,22 @@ pub fn handle_holding_delete(
         "Permanently deleted held item #{held_id} ({}).",
         deleted.original_rel_path
     );
+    Ok(())
+}
+
+pub fn handle_holding_empty(profiles: &ProfileStore, cfg: &ProfileConfig) -> Result<()> {
+    let acct = cfg
+        .account_id
+        .as_ref()
+        .context("profile missing account_id")?;
+    let root = cfg
+        .sync_root
+        .as_ref()
+        .context("profile has no sync_root configured")?;
+    let db = open_profile_db(profiles, &cfg.profile_id)?;
+    let fs = MacOsLocalFs::with_internal_dirs(root.clone())?;
+    let items = empty_holding(acct, Utc::now(), &db, &fs)?;
+    println!("Emptied holding: permanently deleted {items} item(s).");
     Ok(())
 }
 

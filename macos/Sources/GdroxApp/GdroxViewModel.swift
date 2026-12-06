@@ -643,6 +643,19 @@ final class GdroxViewModel: ObservableObject {
         }
     }
 
+    func emptyHolding() {
+        let pid = selectedProfileID
+        runAgentAction(forProfile: pid) {
+            let client = GdroxIPCClient(profileID: pid)
+            let msg = try client.emptyHolding()
+            await MainActor.run {
+                guard self.selectedProfileID == pid else { return }
+                self.bannerMessage = msg
+                self.refreshAll()
+            }
+        }
+    }
+
     func resolveSafetyHold(id: Int64, approve: Bool) {
         let pid = selectedProfileID
         runAgentAction(forProfile: pid) {

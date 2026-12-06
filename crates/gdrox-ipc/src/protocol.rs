@@ -72,6 +72,7 @@ pub enum Request {
     DeleteHolding {
         id: i64,
     },
+    EmptyHolding,
     ListSafetyHolds,
     ApproveSafetyHold {
         id: i64,
