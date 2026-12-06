@@ -292,6 +292,16 @@ struct MenuBarPopoverView: View {
     @Environment(\.openWindow) private var openWindow
     private let appIcon = GdroxAppIcon.load()
 
+    /// Opens the Dashboard and closes this menu bar panel: a `.window`-style MenuBarExtra stays
+    /// open when another window comes forward, and `dismiss` does not close it.
+    private func openDashboard() {
+        let panel = NSApp.keyWindow  // the panel whose button was just clicked
+        bringDashboardToFront(openWindow: openWindow)
+        if let panel, panel.identifier?.rawValue != "dashboard", panel.title != "Gdrox Dashboard" {
+            panel.close()
+        }
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
@@ -328,7 +338,7 @@ struct MenuBarPopoverView: View {
                     ForEach(vm.attention) { item in
                         AttentionRow(item: item, showProfile: vm.profiles.count > 1) {
                             vm.review(item)
-                            bringDashboardToFront(openWindow: openWindow)
+                            openDashboard()
                         }
                     }
                 }
@@ -372,7 +382,7 @@ struct MenuBarPopoverView: View {
                     Button("Sync Now") { vm.syncNow() }.disabled(st.paused)
                     Spacer()
                     Button("Dashboard…") {
-                        bringDashboardToFront(openWindow: openWindow)
+                        openDashboard()
                     }
                 }
             } else if vm.isStartingAgent || vm.isLoading {
@@ -385,7 +395,7 @@ struct MenuBarPopoverView: View {
                 HStack {
                     Spacer()
                     Button("Dashboard…") {
-                        bringDashboardToFront(openWindow: openWindow)
+                        openDashboard()
                     }
                 }
             } else {
@@ -401,7 +411,7 @@ struct MenuBarPopoverView: View {
                     Button("Retry") { vm.refreshAll() }
                     Spacer()
                     Button("Dashboard…") {
-                        bringDashboardToFront(openWindow: openWindow)
+                        openDashboard()
                     }
                 }
             }
