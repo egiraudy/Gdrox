@@ -351,20 +351,15 @@ impl MacOsLocalFs {
         cached_hashes: &std::collections::HashMap<LocalFileId, CachedFileHash>,
     ) -> Result<(Vec<gdrox_core::db::LocalNodeRow>, bool, usize, usize), FsError> {
         let scan = self.scan(&RelPath::root(), Depth::Infinite)?;
-        let mut rows = Vec::with_capacity(scan.entries.len());
-        let mut counts = (0usize, 0usize);
-        for entry in scan.entries {
-            rows.push(self.entry_to_row(
-                entry,
-                account_id,
-                volume_id,
-                rules,
-                scan_gen,
-                cached_hashes,
-                &mut counts,
-            )?);
-        }
-        Ok((rows, scan.complete, counts.0, counts.1))
+        let (rows, hashed, cached) = self.entries_to_rows(
+            &scan.entries,
+            account_id,
+            volume_id,
+            rules,
+            scan_gen,
+            cached_hashes,
+        )?;
+        Ok((rows, scan.complete, hashed, cached))
     }
 
     /// Like [`Self::scan_local_rows_cached`], but starts from `baseline` and rescans only the
@@ -393,9 +388,8 @@ impl MacOsLocalFs {
             dirty.iter().map(|p| p.segments().to_vec()).collect();
         let under_root = |segs: &[String]| (1..=segs.len()).any(|n| roots.contains(&segs[..n]));
 
-        let mut fresh = Vec::new();
+        let mut entries = Vec::new();
         let mut complete = true;
-        let mut counts = (0usize, 0usize);
         for path in dirty {
             // A dirty path under another dirty folder is covered by that folder's rescan.
             let segs = path.segments();
@@ -406,31 +400,21 @@ impl MacOsLocalFs {
                 continue;
             };
             let is_dir = matches!(entry.kind, EntryKind::Directory | EntryKind::Package);
-            fresh.push(self.entry_to_row(
-                entry,
-                account_id,
-                volume_id,
-                rules,
-                scan_gen,
-                cached_hashes,
-                &mut counts,
-            )?);
+            entries.push(entry);
             if is_dir {
                 let sub = self.scan(path, Depth::Infinite)?;
                 complete &= sub.complete;
-                for e in sub.entries {
-                    fresh.push(self.entry_to_row(
-                        e,
-                        account_id,
-                        volume_id,
-                        rules,
-                        scan_gen,
-                        cached_hashes,
-                        &mut counts,
-                    )?);
-                }
+                entries.extend(sub.entries);
             }
         }
+        let (fresh, hashed, cached) = self.entries_to_rows(
+            &entries,
+            account_id,
+            volume_id,
+            rules,
+            scan_gen,
+            cached_hashes,
+        )?;
 
         // Fresh rows win over baseline rows for the same item (e.g. a path reported with a
         // different case than the baseline holds).
@@ -446,20 +430,75 @@ impl MacOsLocalFs {
             .cloned()
             .collect();
         rows.extend(fresh);
-        Ok((rows, complete, counts.0, counts.1))
+        Ok((rows, complete, hashed, cached))
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn entry_to_row(
+    /// Converts scanned entries to rows, hashing new or changed files on several threads: a
+    /// large new folder is otherwise read and hashed one file at a time before anything syncs.
+    /// Returns `(rows in entry order, hashed_count, cached_count)`.
+    fn entries_to_rows(
         &self,
-        entry: Entry,
+        entries: &[Entry],
         account_id: &gdrox_core::AccountId,
         volume_id: &VolumeId,
         rules: &VolumeRules,
         scan_gen: i64,
         cached_hashes: &std::collections::HashMap<LocalFileId, CachedFileHash>,
-        (hashed_count, cached_count): &mut (usize, usize),
-    ) -> Result<gdrox_core::db::LocalNodeRow, FsError> {
+    ) -> Result<(Vec<gdrox_core::db::LocalNodeRow>, usize, usize), FsError> {
+        use std::sync::OnceLock;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let workers = std::thread::available_parallelism()
+            .map_or(1, |n| n.get())
+            .clamp(1, 8);
+        let next = AtomicUsize::new(0);
+        let results: Vec<OnceLock<Result<(gdrox_core::db::LocalNodeRow, bool), FsError>>> =
+            entries.iter().map(|_| OnceLock::new()).collect();
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| {
+                    loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(entry) = entries.get(i) else { break };
+                        let _ = results[i].set(self.entry_to_row(
+                            entry,
+                            account_id,
+                            volume_id,
+                            rules,
+                            scan_gen,
+                            cached_hashes,
+                        ));
+                    }
+                });
+            }
+        });
+
+        let (mut hashed, mut cached) = (0usize, 0usize);
+        let mut rows = Vec::with_capacity(entries.len());
+        for (slot, entry) in results.into_iter().zip(entries) {
+            let (row, was_hashed) = slot
+                .into_inner()
+                .ok_or_else(|| FsError::Io("scan worker stopped early".into()))??;
+            if was_hashed {
+                hashed += 1;
+            } else if entry.kind == EntryKind::File {
+                cached += 1;
+            }
+            rows.push(row);
+        }
+        Ok((rows, hashed, cached))
+    }
+
+    /// Builds one row; the `bool` says whether the file had to be hashed (no cached hash).
+    fn entry_to_row(
+        &self,
+        entry: &Entry,
+        account_id: &gdrox_core::AccountId,
+        volume_id: &VolumeId,
+        rules: &VolumeRules,
+        scan_gen: i64,
+        cached_hashes: &std::collections::HashMap<LocalFileId, CachedFileHash>,
+    ) -> Result<(gdrox_core::db::LocalNodeRow, bool), FsError> {
         let disk_name = entry
             .rel_path
             .segments()
@@ -467,16 +506,16 @@ impl MacOsLocalFs {
             .cloned()
             .unwrap_or_default();
         let key = gdrox_core::name_key(&disk_name, rules);
+        let mut was_hashed = false;
         let (sha256, md5) = if entry.kind == EntryKind::File {
             if let Some(c) = cached_hashes.get(&entry.fingerprint.local_file_id)
                 && c.size == entry.fingerprint.size
                 && c.mtime_nanos == entry.fingerprint.mtime_nanos
                 && (c.sha256.is_some() || c.md5.is_some())
             {
-                *cached_count += 1;
                 (c.sha256.clone(), c.md5.clone())
             } else {
-                *hashed_count += 1;
+                was_hashed = true;
                 let abs = self.resolve(&entry.rel_path)?;
                 match hash_file_dual(&abs) {
                     Ok((_, s, m)) => (Some(s), Some(m)),
@@ -486,12 +525,12 @@ impl MacOsLocalFs {
         } else {
             (None, None)
         };
-        Ok(gdrox_core::db::LocalNodeRow {
+        let row = gdrox_core::db::LocalNodeRow {
             account_id: account_id.clone(),
-            local_file_id: entry.fingerprint.local_file_id,
+            local_file_id: entry.fingerprint.local_file_id.clone(),
             volume_id: volume_id.clone(),
             parent_local_id: None,
-            rel_path: entry.rel_path,
+            rel_path: entry.rel_path.clone(),
             disk_name,
             name_key: key,
             kind: entry.kind,
@@ -501,10 +540,12 @@ impl MacOsLocalFs {
             md5,
             item_tag: entry
                 .item_tag
+                .as_ref()
                 .map(|t| format!("{}={}", t.key, String::from_utf8_lossy(&t.value))),
             last_scan_gen: scan_gen,
             disappeared_at: None,
-        })
+        };
+        Ok((row, was_hashed))
     }
 
     fn resolve(&self, rel: &RelPath) -> Result<PathBuf, FsError> {
