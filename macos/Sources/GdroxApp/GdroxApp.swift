@@ -1379,8 +1379,9 @@ struct HoldingTab: View {
             } else {
                 VStack(spacing: 0) {
                 HStack {
-                    Text("\(vm.heldItems.count) item(s) • \(formatByteCount(heldTotalBytes))")
-                        .font(.caption)
+                    Label("Holding uses \(formatByteCount(heldTotalBytes)) on this Mac", systemImage: "internaldrive")
+                        .font(.headline)
+                    Text("\(vm.heldItems.count) item(s)")
                         .foregroundStyle(.secondary)
                     Spacer()
                     Button("Empty Holding…", role: .destructive) { confirmEmpty = true }

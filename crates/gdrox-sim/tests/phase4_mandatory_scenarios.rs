@@ -610,8 +610,8 @@ async fn scenario_empty_holding_deletes_every_held_item_and_logs_each() {
         .unwrap();
     }
 
-    let (items, bytes) = gdrox_core::empty_holding(&acct, now, &db, &fs).unwrap();
-    assert_eq!((items, bytes), (2, 10));
+    let items = gdrox_core::empty_holding(&acct, now, &db, &fs).unwrap();
+    assert_eq!(items, 2);
     assert!(db.list_held_items(&acct).unwrap().is_empty());
     assert_eq!(
         db.list_held_items(&other).unwrap().len(),

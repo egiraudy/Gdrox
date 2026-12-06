@@ -762,6 +762,19 @@ fn request_label(req: &Request) -> &'static str {
     }
 }
 
+/// Total bytes of the files at `path`, recursing into folders without following symlinks.
+fn disk_size(path: &std::path::Path) -> Option<u64> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.is_dir() {
+        return Some(meta.len());
+    }
+    let mut total = 0;
+    for entry in std::fs::read_dir(path).ok()?.flatten() {
+        total += disk_size(&entry.path()).unwrap_or(0);
+    }
+    Some(total)
+}
+
 fn is_mutating_request(req: &Request) -> bool {
     matches!(
         req,
@@ -1221,7 +1234,9 @@ async fn dispatch_request(
                         id: h.id,
                         original_path: h.original_rel_path.to_string(),
                         reason: h.reason,
-                        size_bytes: h.size_bytes,
+                        // Rows for held folders record the folder entry (~224 B), not its contents.
+                        size_bytes: disk_size(std::path::Path::new(&h.held_path))
+                            .unwrap_or(h.size_bytes),
                         held_at_pst: format_pst(h.held_at),
                         expires_at_pst: format_pst(h.expires_at),
                     })
@@ -1266,7 +1281,7 @@ async fn dispatch_request(
             let _preempt = PreemptGuard::acquire(state.clone(), false);
             let _guard = state.sync_lock.lock().await;
             let st = state.clone();
-            let (items, bytes) = tokio::task::spawn_blocking(move || -> Result<_> {
+            let items = tokio::task::spawn_blocking(move || -> Result<_> {
                 let cfg = load_cfg(&st)?;
                 let acct = cfg.account_id.as_ref().context("account_id missing")?;
                 let root = cfg.sync_root.as_ref().context("sync_root missing")?;
@@ -1275,9 +1290,7 @@ async fn dispatch_request(
             })
             .await??;
             Ok(Response::Message {
-                text: format!(
-                    "Emptied holding: permanently deleted {items} item(s), {bytes} bytes"
-                ),
+                text: format!("Emptied holding: permanently deleted {items} item(s)"),
             })
         }
         Request::ListSafetyHolds => {
@@ -2694,6 +2707,26 @@ mod tests {
         FolderTreeNode, HostConditions, LocalFileId, RemoteItem, RevisionId, VolumeRules,
     };
     use std::collections::HashMap;
+
+    #[test]
+    fn disk_size_sums_folder_contents_without_following_symlinks() {
+        let dir = std::env::temp_dir().join(format!("gdrox-disk-size-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("a.bin"), vec![0u8; 1000]).unwrap();
+        std::fs::write(dir.join("sub/b.bin"), vec![0u8; 500]).unwrap();
+        let big = std::env::temp_dir().join(format!("gdrox-disk-size-big-{}", std::process::id()));
+        std::fs::write(&big, vec![0u8; 100_000]).unwrap();
+        std::os::unix::fs::symlink(&big, dir.join("link")).unwrap();
+
+        let link_len = std::fs::symlink_metadata(dir.join("link")).unwrap().len();
+        assert_eq!(disk_size(&dir), Some(1500 + link_len));
+        assert_eq!(disk_size(&dir.join("a.bin")), Some(1000));
+        assert_eq!(disk_size(&dir.join("missing")), None);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_file(&big).unwrap();
+    }
 
     #[test]
     fn is_disk_full_recognises_every_layer_and_nothing_else() {

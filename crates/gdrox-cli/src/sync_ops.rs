@@ -817,8 +817,8 @@ pub fn handle_holding_empty(profiles: &ProfileStore, cfg: &ProfileConfig) -> Res
         .context("profile has no sync_root configured")?;
     let db = open_profile_db(profiles, &cfg.profile_id)?;
     let fs = MacOsLocalFs::with_internal_dirs(root.clone())?;
-    let (items, bytes) = empty_holding(acct, Utc::now(), &db, &fs)?;
-    println!("Emptied holding: permanently deleted {items} item(s), {bytes} bytes.");
+    let items = empty_holding(acct, Utc::now(), &db, &fs)?;
+    println!("Emptied holding: permanently deleted {items} item(s).");
     Ok(())
 }
 
