@@ -159,6 +159,21 @@ impl SafetyGate {
         ops: &[PlannedOp],
     ) -> Result<GateDecision, DbError> {
         let mut allowed_ops = Vec::new();
+        let mut held_delete_ops = Vec::new();
+        let mut first_hold_id = None;
+        let mut first_hold_reason = None;
+
+        // #81: a large upload into an excluded Drive folder (a merge, #79) waits for review.
+        let (merge_ops, ops) = self.hold_large_merges(
+            db,
+            account_id,
+            now,
+            ops,
+            &mut first_hold_id,
+            &mut first_hold_reason,
+        )?;
+        held_delete_ops.extend(merge_ops);
+
         let mut remote_to_local_deletes = Vec::new();
         let mut local_to_remote_deletes = Vec::new();
         let mut upload_ops = Vec::new();
@@ -166,7 +181,7 @@ impl SafetyGate {
         let mut ext_change_ids = BTreeSet::new();
         let mut ext_change_samples = Vec::new();
 
-        for op in ops {
+        for op in &ops {
             match op {
                 PlannedOp::HoldLocal { .. } => remote_to_local_deletes.push(op.clone()),
                 PlannedOp::TrashRemote { .. } => local_to_remote_deletes.push(op.clone()),
@@ -192,10 +207,6 @@ impl SafetyGate {
                 _ => allowed_ops.push(op.clone()),
             }
         }
-
-        let mut held_delete_ops = Vec::new();
-        let mut first_hold_id = None;
-        let mut first_hold_reason = None;
 
         // Ransomware burst heuristic: sudden mass rewrites/renames changing file extensions pause uploads.
         if self.thresholds.ransomware_ext_change_burst > 0
@@ -223,8 +234,10 @@ impl SafetyGate {
                     &manifest,
                     now,
                 )?;
-                first_hold_id = Some(hold_id);
-                first_hold_reason = Some(reason);
+                if first_hold_id.is_none() {
+                    first_hold_id = Some(hold_id);
+                    first_hold_reason = Some(reason);
+                }
                 held_delete_ops.extend(upload_ops);
             }
         } else {
@@ -258,6 +271,88 @@ impl SafetyGate {
             hold_id: first_hold_id,
             hold_reason: first_hold_reason,
         })
+    }
+
+    /// Splits off the uploads under `MergeIntoExcluded` markers when they exceed the 10-minute
+    /// item or byte limits and the user hasn't approved that exact set of folders yet.
+    /// Returns (held ops, ops left to evaluate).
+    fn hold_large_merges(
+        &self,
+        db: &StateDb,
+        account_id: &AccountId,
+        now: DateTime<Utc>,
+        ops: &[PlannedOp],
+        first_hold_id: &mut Option<i64>,
+        first_hold_reason: &mut Option<String>,
+    ) -> Result<(Vec<PlannedOp>, Vec<PlannedOp>), DbError> {
+        let mut merges = Vec::new();
+        let mut same_name = 0u64;
+        for op in ops {
+            if let PlannedOp::MergeIntoExcluded {
+                rel_path,
+                folder_id,
+                same_name_files,
+            } = op
+            {
+                merges.push((
+                    rel_path.segments(),
+                    folder_id.0.clone(),
+                    rel_path.to_string(),
+                ));
+                same_name += same_name_files;
+            }
+        }
+        if merges.is_empty() {
+            return Ok((Vec::new(), ops.to_vec()));
+        }
+        // The marker itself is held too, so a held merge logs nothing until it is approved.
+        let in_merge = |op: &PlannedOp| {
+            let path = match op {
+                PlannedOp::UploadNew { rel_path, .. }
+                | PlannedOp::CreateRemoteDir { rel_path, .. }
+                | PlannedOp::MergeIntoExcluded { rel_path, .. } => rel_path.segments(),
+                _ => return false,
+            };
+            merges.iter().any(|(m, _, _)| path.starts_with(m))
+        };
+        let (mut items, mut bytes) = (0u64, 0u64);
+        for op in ops.iter().filter(|op| in_merge(op)) {
+            match op {
+                PlannedOp::UploadNew { size, .. } => {
+                    items += 1;
+                    bytes += size;
+                }
+                PlannedOp::CreateRemoteDir { .. } => items += 1,
+                _ => {}
+            }
+        }
+        let t = self.thresholds;
+        if items <= t.window_10m_max_items && bytes <= t.window_10m_max_bytes {
+            return Ok((Vec::new(), ops.to_vec()));
+        }
+        let manifest = SafetyHoldManifest {
+            file_ids: merges.iter().map(|(_, id, _)| id.clone()).collect(),
+            sample_paths: merges.iter().take(10).map(|(_, _, p)| p.clone()).collect(),
+        };
+        let dir = "upload_merge_guard";
+        if let Some(approved_id) = find_approved_manifest(db, account_id, dir, &manifest)? {
+            db.update_safety_hold_status(approved_id, "executed")?;
+            return Ok((Vec::new(), ops.to_vec()));
+        }
+        let mut reason = format!(
+            "uploading {items} item(s) ({bytes} B) into excluded Drive folder(s): {}",
+            manifest.sample_paths.join(", ")
+        );
+        if same_name > 0 {
+            reason.push_str(&format!(
+                "; {same_name} file(s) share a name with a file already there (both would be kept)"
+            ));
+        }
+        let hold_id =
+            create_or_reuse_hold(db, account_id, dir, &reason, items, bytes, &manifest, now)?;
+        *first_hold_id = Some(hold_id);
+        *first_hold_reason = Some(reason);
+        Ok(ops.iter().cloned().partition(|op| in_merge(op)))
     }
 
     fn evaluate_direction(

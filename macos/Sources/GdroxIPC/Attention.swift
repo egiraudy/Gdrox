@@ -43,6 +43,7 @@ extension ProfileStatusDTO {
             case ["local_to_remote"]: what = "\(items) deletion\(items == 1 ? "" : "s") on Google Drive"
             case ["remote_to_local"]: what = "\(items) deletion\(items == 1 ? "" : "s") on this Mac"
             case ["upload_ransomware_guard"]: what = "a burst of \(items) changed file\(items == 1 ? "" : "s")"
+            case ["upload_merge_guard"]: what = "\(items) upload\(items == 1 ? "" : "s") into an excluded Drive folder"
             default:
                 what = "\(pending_safety_holds) Safety Gate hold\(pending_safety_holds == 1 ? "" : "s")"
             }

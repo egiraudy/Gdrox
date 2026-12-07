@@ -1476,7 +1476,7 @@ struct SafetyGateTab: View {
                             .clipShape(Capsule())
                         Spacer()
                         if hold.status == "pending" {
-                            Button(hold.direction == "upload_ransomware_guard" ? "Keep Paused" : "Restore / Keep Files") {
+                            Button(hold.direction.hasPrefix("upload_") ? "Keep Paused" : "Restore / Keep Files") {
                                 vm.resolveSafetyHold(id: hold.id, approve: false)
                             }
                             Button(approveButtonLabel(hold.direction)) {
@@ -1513,7 +1513,7 @@ struct SafetyGateTab: View {
     private func approveButtonLabel(_ dir: String) -> String {
         switch dir {
         case "local_to_remote": return "Move to Drive Trash"
-        case "upload_ransomware_guard": return "Allow Uploads"
+        case "upload_ransomware_guard", "upload_merge_guard": return "Allow Uploads"
         default: return "Delete as Shown"
         }
     }
@@ -1523,6 +1523,7 @@ struct SafetyGateTab: View {
         case "local_to_remote": return "Mac → Google Drive Trash"
         case "remote_to_local": return "Google Drive → Local Holding"
         case "upload_ransomware_guard": return "Upload Guard (Ransomware)"
+        case "upload_merge_guard": return "Upload into Excluded Folder"
         default: return dir
         }
     }
@@ -1531,6 +1532,7 @@ struct SafetyGateTab: View {
         switch dir {
         case "local_to_remote": return .red
         case "upload_ransomware_guard": return .purple
+        case "upload_merge_guard": return .blue
         default: return .orange
         }
     }

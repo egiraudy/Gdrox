@@ -598,6 +598,7 @@ pub fn compute_pending_by_folder(
                 }
             }
             PlannedOp::SkipSymlink { .. } | PlannedOp::PruneOrphanSynced { .. } => None,
+            PlannedOp::MergeIntoExcluded { folder_id, .. } => Some(folder_id.clone()),
         };
         if let Some(fid) = &folder_id {
             *counts.entry(fid.clone()).or_insert(0) += 1;
@@ -1178,8 +1179,8 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                 });
                 continue;
             }
-            // Skipping a symlink touches nothing, so it must not split transfer batches.
-            PlannedOp::SkipSymlink { .. } => {}
+            // Skipping a symlink or marking a merge touches nothing, so neither splits transfer batches.
+            PlannedOp::SkipSymlink { .. } | PlannedOp::MergeIntoExcluded { .. } => {}
             _ => {
                 flush_adoptions(
                     &mut pending_adoptions,
@@ -1967,6 +1968,30 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                 )?;
             }
             PlannedOp::SkipSymlink { .. } => {}
+            PlannedOp::MergeIntoExcluded {
+                rel_path,
+                folder_id,
+                same_name_files,
+            } => {
+                let mut detail =
+                    "uploading into the excluded Drive folder; its other contents stay in the cloud"
+                        .to_string();
+                if *same_name_files > 0 {
+                    detail.push_str(&format!(
+                        "; {same_name_files} file(s) share a name with a file already there (both kept)"
+                    ));
+                }
+                db.record_activity(
+                    account_id,
+                    ctx.now,
+                    "selective_merge",
+                    Some(folder_id),
+                    Some(rel_path),
+                    None,
+                    "ok",
+                    Some(&detail),
+                )?;
+            }
             PlannedOp::PruneOrphanSynced { file_id } => {
                 db.delete_synced_node(account_id, file_id)?;
                 summary.completed_ops += 1;
