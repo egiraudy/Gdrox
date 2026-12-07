@@ -144,6 +144,14 @@ enum GdroxAppIcon {
 
 @MainActor
 private func bringDashboardToFront(openWindow: OpenWindowAction) {
+    let isDashboard: (NSWindow) -> Bool = {
+        $0.identifier?.rawValue == "dashboard" || $0.title == "Gdrox Dashboard"
+    }
+    // A newly opened Dashboard goes to the screen the user is on (the one with the pointer, where
+    // the menu bar panel was clicked); an accessory app's new window otherwise lands on the main one.
+    let wasVisible = NSApp.windows.contains { isDashboard($0) && $0.isVisible }
+    let mouse = NSEvent.mouseLocation
+    let targetScreen = NSScreen.screens.first { NSMouseInRect(mouse, $0.frame, false) }
     openWindow(id: "dashboard")
     let focusWindow: @MainActor () -> Void = {
         if NSApp.activationPolicy() != .regular {
@@ -151,11 +159,17 @@ private func bringDashboardToFront(openWindow: OpenWindowAction) {
         }
         NSRunningApplication.current.activate(options: [.activateAllWindows])
         NSApp.activate()
-        if let win = NSApp.windows.first(where: {
-            $0.identifier?.rawValue == "dashboard" || $0.title == "Gdrox Dashboard"
-        }) {
+        if let win = NSApp.windows.first(where: isDashboard) {
             if win.isMiniaturized {
                 win.deminiaturize(nil)
+            }
+            if !wasVisible, let screen = targetScreen, win.screen != screen {
+                let area = screen.visibleFrame
+                var frame = win.frame
+                frame.size.width = min(frame.width, area.width)
+                frame.size.height = min(frame.height, area.height)
+                frame.origin = NSPoint(x: area.midX - frame.width / 2, y: area.midY - frame.height / 2)
+                win.setFrame(frame, display: true)
             }
             win.orderFrontRegardless()
             win.makeKeyAndOrderFront(nil)
