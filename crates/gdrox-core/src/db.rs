@@ -154,7 +154,8 @@ pub struct OpJournalRow {
     pub state: String,
     pub preconditions_json: String,
     pub reserved_file_id: Option<FileId>,
-    pub upload_session_key: Option<String>,
+    /// Resumable upload session URI (#82); the column keeps its pre-#82 name `upload_session_key`.
+    pub upload_session_uri: Option<String>,
     pub staging_path: Option<String>,
     pub updated_at: DateTime<Utc>,
 }
@@ -1005,7 +1006,7 @@ impl StateDb {
                 op.state,
                 op.preconditions_json,
                 op.reserved_file_id.as_ref().map(|f| f.0.as_str()),
-                op.upload_session_key,
+                op.upload_session_uri,
                 op.staging_path,
                 op.updated_at.to_rfc3339(),
             ],
@@ -1042,7 +1043,7 @@ impl StateDb {
                 state: row.get(4)?,
                 preconditions_json: row.get(5)?,
                 reserved_file_id: row.get::<_, Option<String>>(6)?.map(FileId),
-                upload_session_key: row.get(7)?,
+                upload_session_uri: row.get(7)?,
                 staging_path: row.get(8)?,
                 updated_at,
             })

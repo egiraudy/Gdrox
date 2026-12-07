@@ -136,45 +136,27 @@ impl SessionJournal for NoopSessionJournal {
     }
 }
 
-/// Persists resumable upload session URIs in the OS secret store (never in plaintext SQLite or
-/// logs) and stores only the secret-key pointer in `op_journal.upload_session_key`.
-struct HostSessionJournal<'a> {
-    host: &'a dyn Host,
-    profile_id: &'a ProfileId,
-    secret_key: String,
+/// Persists resumable upload session URIs in `op_journal.upload_session_uri` (#82). Keychain items
+/// re-prompted after every rebuild of a build without a Team ID; the profile directory is `0700`
+/// and a session URI only lets its holder finish that one upload, for about a week.
+struct DbSessionJournal<'a> {
     db: &'a StateDb,
     journal_row: Mutex<OpJournalRow>,
 }
 
-impl<'a> HostSessionJournal<'a> {
-    fn new(
-        host: &'a dyn Host,
-        profile_id: &'a ProfileId,
-        op_id: i64,
-        db: &'a StateDb,
-        journal_row: OpJournalRow,
-    ) -> Self {
+impl<'a> DbSessionJournal<'a> {
+    fn new(db: &'a StateDb, journal_row: OpJournalRow) -> Self {
         Self {
-            host,
-            profile_id,
-            secret_key: format!("upload_session_op_{op_id}"),
             db,
             journal_row: Mutex::new(journal_row),
         }
     }
-
-    fn clear_secret(&self) {
-        let _ = self.host.delete_secret(self.profile_id, &self.secret_key);
-    }
 }
 
-impl SessionJournal for HostSessionJournal<'_> {
+impl SessionJournal for DbSessionJournal<'_> {
     fn save_session(&self, session: &UploadSession) -> Result<(), RemoteError> {
-        self.host
-            .set_secret(self.profile_id, &self.secret_key, &session.session_uri)
-            .map_err(|e| RemoteError::Transport(format!("saving upload session secret: {e}")))?;
         if let Ok(mut row) = self.journal_row.lock() {
-            row.upload_session_key = Some(self.secret_key.clone());
+            row.upload_session_uri = Some(session.session_uri.clone());
             self.db
                 .insert_journal_op(&row)
                 .map_err(|e| RemoteError::Transport(format!("updating upload journal: {e}")))?;
@@ -183,31 +165,33 @@ impl SessionJournal for HostSessionJournal<'_> {
     }
 }
 
-/// Deletes `upload_session_op_*` secrets that no `op_journal` row points to (#57). Such leftovers
-/// are never read again; only names are listed, so the OS shows no access prompt.
-pub fn prune_orphan_upload_sessions(
+/// Deletes every legacy `upload_session_op_*` keychain item: session URIs now live in the state
+/// DB (#82). Only names are listed, so the OS shows no access prompt.
+pub fn remove_keychain_upload_sessions(
     host: &dyn Host,
     profile_id: &ProfileId,
-    account_id: &AccountId,
-    db: &StateDb,
 ) -> Result<usize, ExecError> {
-    let referenced: HashSet<String> = db
-        .list_pending_journal_ops(account_id)?
-        .into_iter()
-        .filter_map(|row| row.upload_session_key)
-        .collect();
     let keys = host
         .list_secret_keys(profile_id)
         .map_err(|e| RemoteError::Transport(format!("listing secrets: {e}")))?;
     let mut removed = 0;
     for key in keys {
-        if key.starts_with("upload_session_op_") && !referenced.contains(&key) {
+        if key.starts_with(LEGACY_SESSION_KEY_PREFIX) {
             host.delete_secret(profile_id, &key)
                 .map_err(|e| RemoteError::Transport(format!("deleting secret: {e}")))?;
             removed += 1;
         }
     }
     Ok(removed)
+}
+
+/// Journal rows written before #82 hold a keychain key name, not a URI: never resume from those.
+const LEGACY_SESSION_KEY_PREFIX: &str = "upload_session_op_";
+
+fn resumable_session_uri(row: &OpJournalRow) -> Option<String> {
+    row.upload_session_uri
+        .clone()
+        .filter(|u| !u.starts_with(LEGACY_SESSION_KEY_PREFIX))
 }
 
 /// Optional execution hooks for real runtime preconditions, echo suppression, secret-backed
@@ -2764,7 +2748,7 @@ async fn run_journaled_trash_remote<R: RemoteProvider>(
         state: "sending".into(),
         preconditions_json: serde_json::to_string(&pre).unwrap_or_default(),
         reserved_file_id: None,
-        upload_session_key: None,
+        upload_session_uri: None,
         staging_path: None,
         updated_at: ctx.now,
     })?;
@@ -2834,7 +2818,7 @@ async fn run_journaled_create_dir<R: RemoteProvider>(
         state: "sending".into(),
         preconditions_json: serde_json::to_string(&pre).unwrap_or_default(),
         reserved_file_id: Some(reserved_id.clone()),
-        upload_session_key: None,
+        upload_session_uri: None,
         staging_path: None,
         updated_at: ctx.now,
     };
@@ -2992,7 +2976,7 @@ async fn run_journaled_upload_new<R: RemoteProvider>(
         state: "sending".into(),
         preconditions_json: serde_json::to_string(&pre).unwrap_or_default(),
         reserved_file_id: Some(reserved_id.clone()),
-        upload_session_key: None,
+        upload_session_uri: None,
         staging_path: Some(snapshot.path.display().to_string()),
         updated_at: ctx.now,
     };
@@ -3015,7 +2999,7 @@ async fn run_journaled_upload_new<R: RemoteProvider>(
     };
     let host_journal = opts
         .host
-        .map(|(h, pid)| HostSessionJournal::new(h, pid, op_id_num, db, journal_row.clone()));
+        .map(|_| DbSessionJournal::new(db, journal_row.clone()));
     let session_journal: &dyn SessionJournal = match &host_journal {
         Some(hj) => hj,
         None => &NoopSessionJournal,
@@ -3026,9 +3010,6 @@ async fn run_journaled_upload_new<R: RemoteProvider>(
             // Idempotent retry: Drive returned 409 because reserved_id was already created!
             let existing = remote.metadata(&reserved_id).await?;
             if !meta_matches_hashes(&existing, &snap_sha256, &snap_md5) {
-                if let Some(hj) = &host_journal {
-                    hj.clear_secret();
-                }
                 let _ = fs.discard_snapshot(&snapshot);
                 db.remove_journal_op(op_id_num)?;
                 return Err(ExecError::ChecksumMismatch {
@@ -3041,11 +3022,8 @@ async fn run_journaled_upload_new<R: RemoteProvider>(
         }
         Err(e) => {
             if is_retryable_remote_err(&e) && host_journal.is_some() {
-                // Keep snapshot + Keychain resumable upload session URI + journal row for clean resume!
+                // Keep snapshot + journaled resumable upload session URI + journal row for clean resume!
                 return Err(e.into());
-            }
-            if let Some(hj) = &host_journal {
-                hj.clear_secret();
             }
             let _ = fs.discard_snapshot(&snapshot);
             if matches!(e, RemoteError::Interrupted) {
@@ -3054,9 +3032,6 @@ async fn run_journaled_upload_new<R: RemoteProvider>(
             return Err(e.into());
         }
     };
-    if let Some(hj) = &host_journal {
-        hj.clear_secret();
-    }
 
     if crash_at == Some(CrashPoint::AfterUploadReplyLost) {
         // Simulate network/process drop right after Drive committed the upload!
@@ -3284,7 +3259,7 @@ async fn run_journaled_upload_update<R: RemoteProvider>(
         state: "sending".into(),
         preconditions_json: serde_json::to_string(&pre).unwrap_or_default(),
         reserved_file_id: None,
-        upload_session_key: None,
+        upload_session_uri: None,
         staging_path: Some(snapshot.path.display().to_string()),
         updated_at: ctx.now,
     };
@@ -3300,7 +3275,7 @@ async fn run_journaled_upload_update<R: RemoteProvider>(
     };
     let host_journal = opts
         .host
-        .map(|(h, pid)| HostSessionJournal::new(h, pid, op_id_num, db, journal_row.clone()));
+        .map(|_| DbSessionJournal::new(db, journal_row.clone()));
     let session_journal: &dyn SessionJournal = match &host_journal {
         Some(hj) => hj,
         None => &NoopSessionJournal,
@@ -3309,11 +3284,8 @@ async fn run_journaled_upload_update<R: RemoteProvider>(
         Ok(item) => item,
         Err(e) => {
             if is_retryable_remote_err(&e) && host_journal.is_some() {
-                // Keep snapshot + Keychain resumable upload session URI + journal row for clean resume!
+                // Keep snapshot + journaled resumable upload session URI + journal row for clean resume!
                 return Err(e.into());
-            }
-            if let Some(hj) = &host_journal {
-                hj.clear_secret();
             }
             let _ = fs.discard_snapshot(&snapshot);
             if matches!(e, RemoteError::Interrupted) {
@@ -3322,9 +3294,6 @@ async fn run_journaled_upload_update<R: RemoteProvider>(
             return Err(e.into());
         }
     };
-    if let Some(hj) = &host_journal {
-        hj.clear_secret();
-    }
     if let (Some(echo), Some(rev)) = (opts.echo, &uploaded.head_revision_id) {
         echo.record_remote_upload(&uploaded.id, rev);
     }
@@ -3451,7 +3420,7 @@ async fn run_journaled_download<R: RemoteProvider>(
         state: "planned".into(),
         preconditions_json: serde_json::to_string(&pre).unwrap_or_default(),
         reserved_file_id: None,
-        upload_session_key: None,
+        upload_session_uri: None,
         staging_path: None,
         updated_at: ctx.now,
     };
@@ -3756,8 +3725,8 @@ pub async fn recover_on_launch<R: RemoteProvider>(
     recover_on_launch_with_host(ctx, account_id, db, fs, remote, None).await
 }
 
-/// Crash-recovery routine with optional OS secret store (`Host` + `ProfileId`) so interrupted
-/// resumable uploads resume from their persisted Keychain session URI before retrying.
+/// Crash-recovery routine; with a `Host`, interrupted resumable uploads resume from the session
+/// URI journaled in `op_journal` before retrying.
 pub async fn recover_on_launch_with_host<R: RemoteProvider>(
     ctx: &PlanContext,
     account_id: &AccountId,
@@ -3923,13 +3892,12 @@ pub async fn recover_on_launch_with_host<R: RemoteProvider>(
                     }
                     _ => {
                         // Not yet committed on Drive: if we have a persisted resumable session URI
-                        // in the OS secret store and the snapshot is still present, resume it!
-                        if let (Some((h, pid)), Some(secret_key), Some(sp)) = (
+                        // in the journal and the snapshot is still present, resume it!
+                        if let (Some(_), Some(uri), Some(sp)) = (
                             host,
-                            row.upload_session_key.as_deref(),
+                            resumable_session_uri(&row),
                             row.staging_path.as_deref(),
-                        ) && let Ok(Some(uri)) = h.get_secret(pid, secret_key)
-                        {
+                        ) {
                             let snap = crate::types::Snapshot {
                                 op: OpId(row.op_id as u64),
                                 path: PathBuf::from(sp),
@@ -4011,9 +3979,6 @@ pub async fn recover_on_launch_with_host<R: RemoteProvider>(
                     }
                 }
             }
-            if let (Some((h, pid)), Some(secret_key)) = (host, row.upload_session_key.as_deref()) {
-                let _ = h.delete_secret(pid, secret_key);
-            }
             if let Some(sp) = row.staging_path {
                 let _ = fs.discard_snapshot(&crate::types::Snapshot {
                     op: OpId(row.op_id as u64),
@@ -4075,13 +4040,12 @@ pub async fn recover_on_launch_with_host<R: RemoteProvider>(
                     }
                     _ => {
                         // Not yet committed on Drive: if we have a persisted resumable session URI
-                        // in the OS secret store and the snapshot is still present, resume it!
-                        if let (Some((h, pid)), Some(secret_key), Some(sp)) = (
+                        // in the journal and the snapshot is still present, resume it!
+                        if let (Some(_), Some(uri), Some(sp)) = (
                             host,
-                            row.upload_session_key.as_deref(),
+                            resumable_session_uri(&row),
                             row.staging_path.as_deref(),
-                        ) && let Ok(Some(uri)) = h.get_secret(pid, secret_key)
-                        {
+                        ) {
                             let snap = crate::types::Snapshot {
                                 op: OpId(row.op_id as u64),
                                 path: PathBuf::from(sp),
@@ -4153,9 +4117,6 @@ pub async fn recover_on_launch_with_host<R: RemoteProvider>(
                         }
                     }
                 }
-            }
-            if let (Some((h, pid)), Some(secret_key)) = (host, row.upload_session_key.as_deref()) {
-                let _ = h.delete_secret(pid, secret_key);
             }
             if let Some(sp) = row.staging_path {
                 let _ = fs.discard_snapshot(&crate::types::Snapshot {
