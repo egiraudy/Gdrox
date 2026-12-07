@@ -1,8 +1,17 @@
 # Gdrox
 
-**Gdrox keeps Google Drive folders in sync with a folder on your Mac, without ever losing a file.**
+**Sync only the Google Drive folders you choose, down to any subfolder, as real files on your Mac, without ever losing a file.**
 
-It lives in the macOS menu bar and mirrors the Drive folders you choose (down to any nested subfolder, Dropbox-style) as real local files, uploading your local edits back once you opt in to Write Mode. Every step is built around data safety: Gdrox never permanently deletes anything on Google Drive, holds files it removes from your Mac for 30 days, and pauses for your review before mass deletions, ransomware-like bursts of changes, or anything it isn't sure about.
+Google Drive for desktop offers two choices for My Drive: mirror all of it, or stream it on demand. Gdrox adds the option in between, the way Dropbox's Selective Sync works:
+
+- **Pick any folder or subfolder.** Tick a whole folder, or only the three subfolders you need from a 200 GB one. Everything else stays on Drive and never takes space on your Mac.
+- **Real local files.** Selected folders are fully downloaded, so they open offline, work with any app, and show up in Spotlight and backups. They're not placeholders.
+- **Safe to change your mind.** Changes are staged and only applied when you click **Save**. Excluding a folder removes the local copy only if every change in it has already uploaded; otherwise Gdrox lists what's blocking it. Including a folder is refused if it wouldn't fit on disk, keeping 1 GiB spare.
+- **Add to excluded folders without downloading them.** Create a local folder with the same name in the same place and drop files in: they upload into the Drive folder, and the rest of that folder stays in the cloud.
+
+![Gdrox Folders tab: selective sync down to any subfolder](docs/images/folders.png)
+
+Gdrox lives in the macOS menu bar and uploads your local edits once you opt in to Write Mode. Every step is built around data safety: Gdrox never permanently deletes anything on Google Drive, keeps files it removes from your Mac for 30 days, and pauses for your review before mass deletions, ransomware-like bursts of changes, or anything it isn't sure about.
 
 | Menu bar | Dashboard |
 | --- | --- |
@@ -18,9 +27,9 @@ The sync engine is written in Rust and runs as a background agent; the app is na
 
 ## Key Features
 
+- **Selective sync** down to any subdirectory with tri-state folder checkboxes, staged **Save / Cancel** apply, per-folder file counts and sizes, live upward-propagated pending-change indicators, disk-space checks, and merging of new local folders into excluded Drive folders (`Detach` / `Inherit` also available via CLI)
 - **Isolated multi-account profiles** supporting both one-click browser OAuth 2.0 (PKCE) and headless Google Cloud Service Account JSON keys (stored in macOS Keychain)
 - **Dry-run review & opt-in Write Mode** before any local or remote writes occur
-- **Selective sync** down to any subdirectory with tri-state folder checkboxes, staged **Save / Cancel** apply, and live upward-propagated pending-change indicators (`Detach` / `Inherit` also available via CLI)
 - **Bidirectional Safety Gate** (mass-delete thresholds, top-level folders, Workspace stubs, ransomware extension-burst guard) & **30-day Holding area** (restore or confirmation-gated permanent delete)
 - **Google Workspace stubs** (`.gdoc`, `.gsheet`, `.gslides`, `.gshortcut`, etc.) with browser opening, account hints, and on-demand offline export (PDF, DOCX, XLSX, PPTX)
 - **Google Shared Drives** with isolated per-drive change feeds and adaptive quiet-drive polling
