@@ -46,8 +46,8 @@ pub use executor::{
     CrashPoint, DEFAULT_CONCURRENT_DOWNLOADS, DEFAULT_CONCURRENT_UPLOADS, EchoTracker, ExecError,
     ExecOptions, ExecutionSummary, FolderPendingSnapshot, SyncController,
     compute_pending_by_folder, execute_plan, execute_plan_with_options, poll_feed_changes,
-    prune_orphan_upload_sessions, rebuild_remote_index_no_deletes, recover_on_launch,
-    recover_on_launch_with_host, should_poll_shared_drive, sync_shared_drives_discovery,
+    rebuild_remote_index_no_deletes, recover_on_launch, recover_on_launch_with_host,
+    remove_keychain_upload_sessions, should_poll_shared_drive, sync_shared_drives_discovery,
 };
 pub use hash::{DualHasher, hash_bytes};
 pub use holding::{

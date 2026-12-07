@@ -212,7 +212,7 @@ pub async fn resolve_conflict<R: RemoteProvider>(
             resolution.as_str()
         ),
         reserved_file_id: None,
-        upload_session_key: None,
+        upload_session_uri: None,
         staging_path: None,
         updated_at: now,
     })?;
