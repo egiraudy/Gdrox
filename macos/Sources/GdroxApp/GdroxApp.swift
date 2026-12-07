@@ -18,6 +18,10 @@ import GdroxIPC
 import SwiftUI
 import UniformTypeIdentifiers
 
+extension Notification.Name {
+    static let gdroxOpenDashboard = Notification.Name("com.gdrox.app.openDashboard")
+}
+
 @MainActor
 final class GdroxAppDelegate: NSObject, NSApplicationDelegate {
     var onWillTerminate: (@MainActor () -> Void)?
@@ -25,11 +29,34 @@ final class GdroxAppDelegate: NSObject, NSApplicationDelegate {
     func applicationWillFinishLaunching(_ notification: Notification) {
         // Before launch completes, so a click on a notification that launched the app is delivered.
         AttentionNotifier.shared.install()
+        // Menu bar app: the Dock/Cmd+Tab icon appears only while the Dashboard is open. SwiftUI
+        // doesn't call `onDisappear` when a `Window` scene closes, so watch the window itself.
+        NSApp.setActivationPolicy(.accessory)
+        let center = NotificationCenter.default
+        center.addObserver(forName: NSWindow.didBecomeKeyNotification, object: nil, queue: .main) { note in
+            guard Self.isDashboard(note.object) else { return }
+            MainActor.assumeIsolated { _ = NSApp.setActivationPolicy(.regular) }
+        }
+        center.addObserver(forName: NSWindow.willCloseNotification, object: nil, queue: .main) { note in
+            guard Self.isDashboard(note.object) else { return }
+            MainActor.assumeIsolated { _ = NSApp.setActivationPolicy(.accessory) }
+        }
+    }
+
+    private nonisolated static func isDashboard(_ object: Any?) -> Bool {
+        guard let window = object as? NSWindow else { return false }
+        return MainActor.assumeIsolated {
+            window.identifier?.rawValue.hasPrefix("dashboard") == true || window.title == "Gdrox Dashboard"
+        }
+    }
+
+    /// Launching Gdrox again (Finder, Spotlight) while it runs opens the Dashboard.
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        NotificationCenter.default.post(name: .gdroxOpenDashboard, object: nil)
+        return false
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        // Ensure normal macOS window focus & Dock/Cmd+Tab icon even when launched via `swift run`.
-        NSApp.setActivationPolicy(.regular)
         if let icon = GdroxAppIcon.load() {
             NSApp.applicationIconImage = icon
         }
@@ -263,6 +290,9 @@ private struct MenuBarLabel: View {
         }
         .accessibilityLabel(vm.attention.isEmpty ? "Gdrox" : "Gdrox needs your attention")
         .onChange(of: vm.dashboardOpenRequest) { _, _ in
+            bringDashboardToFront(openWindow: openWindow)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .gdroxOpenDashboard)) { _ in
             bringDashboardToFront(openWindow: openWindow)
         }
     }

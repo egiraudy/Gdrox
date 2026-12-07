@@ -40,7 +40,7 @@ Click **Add Account** in the top-right corner of the Dashboard to add your first
 
 ## 3. Menu Bar Popover
 
-Click the Gdrox icon in the macOS menu bar at any time for a compact view of your active profile:
+Click the Gdrox icon in the macOS menu bar at any time for a compact view of your active profile. Gdrox lives in the menu bar: it appears in the Dock and the ⌘-Tab switcher only while the Dashboard is open. Opening Gdrox again (from Finder, Spotlight or Launchpad) while it's running opens the Dashboard.
 
 ![Gdrox Menu Bar Popover](images/menu-bar.png)
 
