@@ -104,6 +104,8 @@ Checkbox changes are **not applied immediately**:
 - If the folder contains local edits that haven't uploaded yet, or lock files of documents that are still open, Gdrox refuses the Save and lists every blocking folder at once, so no work is ever lost.
 - Temporary and backup files (`*~`, `.swp`, `.tmp`, …) and symlinks, which Gdrox never uploads, don't block the Save: they are moved to the **Holding (30d)** area instead, where you can restore them.
 
+**Adding files to an excluded folder:** create (or move in) a local folder with the same name in the same place and put your files in it. Gdrox uploads them into the existing Drive folder and keeps the rest of that folder excluded, so nothing else downloads. The folder then shows as partially synced.
+
 **Including a folder** is refused if its download wouldn't fit on your Mac: Gdrox keeps 1 GiB spare and reports how much space the folders need versus how much is free.
 
 > **Shared Drives:** Google Shared Drives appear in a separate collapsible **Shared Drives** section at the top of the Folders tab (when available for your account) and default to excluded until you explicitly enable them.

@@ -1466,56 +1466,38 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                 name_key,
                 was_disambiguated,
             } => {
-                let is_local_selective_conflict = file_id.0.starts_with("local-conflict-");
-                if is_local_selective_conflict && ctx.sync_mode != ProfileSyncMode::ReadWrite {
-                    summary.deferred_ops += 1;
-                    continue;
-                }
                 if let Some(entry) = fs.stat(from)? {
                     fs.rename(from, to, &entry.fingerprint)?;
                     if let Some(echo) = opts.echo {
                         echo.record_local_write(to, &entry.fingerprint);
                     }
-                    if is_local_selective_conflict {
-                        db.record_activity(
-                            account_id,
-                            ctx.now,
-                            "selective_sync_conflict_rename",
-                            None,
-                            Some(to),
-                            None,
-                            "ok",
-                            Some(&format!("from {}", from)),
-                        )?;
-                    } else {
-                        let prev = db.get_synced_node(account_id, file_id)?;
-                        db.upsert_synced_node(&SyncedNodeRow {
-                            account_id: account_id.clone(),
-                            file_id: file_id.clone(),
-                            local_file_id: entry.fingerprint.local_file_id,
-                            agreed_parent_file_id: parent_file_id.clone(),
-                            agreed_drive_name: drive_name.clone(),
-                            agreed_local_name: local_name.clone(),
-                            name_key: name_key.clone(),
-                            is_stub: prev.as_ref().map(|p| p.is_stub).unwrap_or(false),
-                            was_disambiguated: *was_disambiguated,
-                            content_sha256: prev.as_ref().and_then(|p| p.content_sha256.clone()),
-                            content_md5: prev.as_ref().and_then(|p| p.content_md5.clone()),
-                            revision_id: prev.as_ref().and_then(|p| p.revision_id.clone()),
-                            size: entry.fingerprint.size,
-                            mtime_nanos: entry.fingerprint.mtime_nanos,
-                        })?;
-                        db.record_activity(
-                            account_id,
-                            ctx.now,
-                            "rename_local",
-                            Some(file_id),
-                            Some(to),
-                            None,
-                            "ok",
-                            Some(&format!("from {}", from)),
-                        )?;
-                    }
+                    let prev = db.get_synced_node(account_id, file_id)?;
+                    db.upsert_synced_node(&SyncedNodeRow {
+                        account_id: account_id.clone(),
+                        file_id: file_id.clone(),
+                        local_file_id: entry.fingerprint.local_file_id,
+                        agreed_parent_file_id: parent_file_id.clone(),
+                        agreed_drive_name: drive_name.clone(),
+                        agreed_local_name: local_name.clone(),
+                        name_key: name_key.clone(),
+                        is_stub: prev.as_ref().map(|p| p.is_stub).unwrap_or(false),
+                        was_disambiguated: *was_disambiguated,
+                        content_sha256: prev.as_ref().and_then(|p| p.content_sha256.clone()),
+                        content_md5: prev.as_ref().and_then(|p| p.content_md5.clone()),
+                        revision_id: prev.as_ref().and_then(|p| p.revision_id.clone()),
+                        size: entry.fingerprint.size,
+                        mtime_nanos: entry.fingerprint.mtime_nanos,
+                    })?;
+                    db.record_activity(
+                        account_id,
+                        ctx.now,
+                        "rename_local",
+                        Some(file_id),
+                        Some(to),
+                        None,
+                        "ok",
+                        Some(&format!("from {}", from)),
+                    )?;
                     summary.completed_ops += 1;
                 }
             }

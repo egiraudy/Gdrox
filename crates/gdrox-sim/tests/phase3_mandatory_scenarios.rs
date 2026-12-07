@@ -523,8 +523,8 @@ async fn scenario_rename_cycle_breaks_cleanly_without_clobber() {
 /// When selective sync excludes the Drive root (`root = Exclude`, specific folders = `Include`),
 /// creating a new top-level local folder + file (or loose root file) must still be detected,
 /// uploaded, and marked `SelectionMode::Include` so subsequent cycles keep them synced instead
-/// of moving them to holding — while collisions with excluded remote folders rename to
-/// `<name> (selective sync conflict)` before upload.
+/// of moving them to holding — while a new local folder colliding with an excluded remote folder
+/// merges into it: its contents upload into the excluded Drive folder, nothing else downloads (#79).
 #[tokio::test]
 async fn scenario_new_top_level_folder_and_file_upload_when_root_selectively_excluded() {
     let acct = AccountId("acct-1".into());
@@ -631,43 +631,55 @@ async fn scenario_new_top_level_folder_and_file_upload_when_root_selectively_exc
     );
     assert_eq!(fs.held_count(), 0);
 
-    // Selective sync conflict: creating local `Archive/child.txt` colliding with excluded remote
-    // `Archive` renames locally to `Archive (selective sync conflict)` BEFORE upload and uploads both.
+    // Selective sync merge (#79): creating local `Archive/child.txt` where the excluded remote
+    // `Archive` lives uploads `child.txt` INTO `Archive`, without renaming or downloading `old.txt`.
     fs.seed_dir(RelPath::new(vec!["Archive".into()]));
     fs.seed_file(
         RelPath::new(vec!["Archive".into(), "child.txt".into()]),
         b"conflict child".to_vec(),
     );
     let p3 = plan(&ctx, &build_state(&db, &acct, &fs));
+    assert_eq!(p3.report.upload_count, 1);
     execute_plan(&ctx, &acct, &p3, &db, &fs, &remote, &ctrl, None)
         .await
         .unwrap();
 
+    let archive_items = remote.all_items();
+    assert!(
+        !archive_items
+            .iter()
+            .any(|i| i.name.contains("selective sync conflict")),
+        "no conflict folder may be created"
+    );
+    let child = archive_items
+        .iter()
+        .find(|i| i.name == "child.txt" && i.parent_id == Some(FileId("dir-archive".into())))
+        .expect("`child.txt` must be uploaded into the existing excluded `Archive` folder");
+    let rules = db.list_selection_rules(&acct).unwrap();
+    assert_eq!(rules.get(&child.id), Some(&SelectionMode::Include));
+    assert_eq!(rules.get(&FileId("dir-archive".into())), None);
+
+    // Next pass adopts `Archive` as a bridge folder; `old.txt` stays excluded.
+    let p_adopt = plan(&ctx, &build_state(&db, &acct, &fs));
+    execute_plan(&ctx, &acct, &p_adopt, &db, &fs, &remote, &ctrl, None)
+        .await
+        .unwrap();
+    assert!(
+        fs.read_file(&RelPath::new(vec!["Archive".into(), "old.txt".into()]))
+            .is_none()
+    );
     assert_eq!(
-        fs.read_file(&RelPath::new(vec![
-            "Archive (selective sync conflict)".into(),
-            "child.txt".into(),
-        ]))
-        .as_deref(),
+        fs.read_file(&RelPath::new(vec!["Archive".into(), "child.txt".into()]))
+            .as_deref(),
         Some(b"conflict child".as_slice())
     );
-    let conflict_dir = remote
-        .all_items()
-        .into_iter()
-        .find(|i| i.name == "Archive (selective sync conflict)")
-        .expect("renamed selective-sync conflict folder must be created on Drive");
-    assert!(
-        remote
-            .all_items()
-            .iter()
-            .any(|i| i.name == "child.txt" && i.parent_id == Some(conflict_dir.id.clone()))
-    );
+    assert_eq!(fs.held_count(), 0);
 
     // Converges cleanly on the following pass.
     let p4 = plan(&ctx, &build_state(&db, &acct, &fs));
     assert!(
         p4.ops.is_empty(),
-        "expected clean convergence after selective-sync conflict upload, got {:?}",
+        "expected clean convergence after selective-sync merge upload, got {:?}",
         p4.ops
     );
 }

@@ -360,19 +360,21 @@ pub fn plan(ctx: &PlanContext, state: &TreeState) -> SyncPlan {
         }
     }
 
-    // Track excluded remote folder name keys per parent so a newly created local folder
-    // colliding with an excluded remote folder is renamed `<name> (selective sync conflict)`.
+    // Track excluded remote folders by (parent, name key) so a newly created local folder
+    // colliding with one merges into it (its contents upload into the excluded Drive folder).
     // Also track every remote folder that has ANY excluded or detached non-trashed descendant
     // so we NEVER trash a remote parent containing unseen descendants.
-    let mut excluded_folder_keys: HashSet<(FileId, String)> = HashSet::new();
+    let mut excluded_folder_keys: HashMap<(FileId, String), FileId> = HashMap::new();
     let mut folders_with_unseen_descendants: HashSet<FileId> = HashSet::new();
     for item in &state.remote {
         if !item.trashed && !projected_by_id.contains_key(&item.id) {
             if is_drive_folder(&item.mime_type)
                 && let Some(parent) = &item.parent_id
             {
-                excluded_folder_keys
-                    .insert((parent.clone(), name_key(&item.name, &ctx.volume_rules)));
+                excluded_folder_keys.insert(
+                    (parent.clone(), name_key(&item.name, &ctx.volume_rules)),
+                    item.id.clone(),
+                );
             }
             let mut cur_parent = item.parent_id.as_ref();
             let mut guard = 0usize;
@@ -1005,7 +1007,6 @@ pub fn plan(ctx: &PlanContext, state: &TreeState) -> SyncPlan {
     // parent, the executor persists `SelectionMode::Include` on the newly created Drive item so
     // subsequent sync cycles keep it synced.
     let mut pending_new_dir_keys: HashSet<Vec<String>> = HashSet::new();
-    let mut renamed_dir_paths: HashMap<Vec<String>, RelPath> = HashMap::new();
 
     let mut local_only: Vec<&LocalNodeRow> = state
         .local
@@ -1056,54 +1057,27 @@ pub fn plan(ctx: &PlanContext, state: &TreeState) -> SyncPlan {
         }
 
         let parent_file_id = dir_id_by_path_key.get(&orig_parent_key).cloned();
-        let parent_rel = renamed_dir_paths
-            .get(&orig_parent_key)
-            .cloned()
-            .unwrap_or(orig_parent_rel);
-        let mut local_name = loc.disk_name.clone();
-        let mut rel_path = if parent_rel.is_root() {
-            RelPath::new(vec![local_name.clone()])
-        } else {
-            parent_rel.join(&local_name)
-        };
+        let parent_rel = orig_parent_rel;
+        let local_name = loc.disk_name.clone();
+        let rel_path = loc.rel_path.clone();
 
-        // Selective sync conflict: a new local folder created where an excluded remote folder lives
-        // is renamed `<name> (selective sync conflict)` before upload.
+        // Selective sync merge: a new local folder created where an excluded Drive folder lives
+        // maps onto that folder, so its contents upload into it (each upload is granted an
+        // `Include` rule by the executor) without downloading the folder's excluded contents.
         if is_dir_like(loc.kind)
             && let Some(ref pid) = parent_file_id
-            && excluded_folder_keys
-                .contains(&(pid.clone(), name_key(&local_name, &ctx.volume_rules)))
+            && let Some(excluded_id) =
+                excluded_folder_keys.get(&(pid.clone(), name_key(&local_name, &ctx.volume_rules)))
         {
-            let renamed = truncate_with_suffix(
-                &local_name,
-                " (selective sync conflict)",
-                ctx.volume_rules.max_name_bytes,
-            );
-            let mut segs = parent_rel.segments().to_vec();
-            segs.push(renamed.clone());
-            let new_rel = RelPath::new(segs);
-            renames.push(PlannedOp::RenameLocal {
-                file_id: FileId(format!("local-conflict-{}", hex_id(&loc.local_file_id))),
-                parent_file_id: Some(pid.clone()),
-                from: rel_path.clone(),
-                to: new_rel.clone(),
-                drive_name: renamed.clone(),
-                local_name: renamed.clone(),
-                name_key: name_key(&renamed, &ctx.volume_rules),
-                was_disambiguated: true,
-            });
-            local_name = renamed;
-            rel_path = new_rel;
+            dir_id_by_path_key.insert(loc_path_key, excluded_id.clone());
+            continue;
         }
 
         let drive_name = local_name_to_drive_name(&local_name, None, &ctx.volume_rules);
         let nk = name_key(&local_name, &ctx.volume_rules);
 
         if is_dir_like(loc.kind) {
-            pending_new_dir_keys.insert(loc_path_key.clone());
-            if rel_path != loc.rel_path {
-                renamed_dir_paths.insert(loc_path_key, rel_path.clone());
-            }
+            pending_new_dir_keys.insert(loc_path_key);
             remote_dir_creates.push(PlannedOp::CreateRemoteDir {
                 rel_path,
                 local_file_id: loc.local_file_id.clone(),
@@ -1132,7 +1106,7 @@ pub fn plan(ctx: &PlanContext, state: &TreeState) -> SyncPlan {
     }
 
     // Dependency order: local parents first (top-down), adoptions, cycle-broken local renames
-    // (including selective-sync conflict renames before remote dir creates), new remote dirs,
+    // new remote dirs,
     // remote moves, downloads & conflicts, uploads, holds & remote trashes bottom-up.
     dir_creates.sort_by_key(op_depth);
     remote_dir_creates.sort_by_key(op_depth);
@@ -1417,15 +1391,6 @@ fn package_group_key(op: &PlannedOp) -> (String, String) {
         }
     }
     (String::new(), rel.to_string())
-}
-
-fn hex_id(id: &LocalFileId) -> String {
-    let mut s = String::with_capacity(id.0.len() * 2);
-    for b in &id.0 {
-        use std::fmt::Write;
-        let _ = write!(&mut s, "{b:02x}");
-    }
-    s
 }
 
 /// Breaks rename cycles (e.g. `a.txt -> b.txt` and `b.txt -> a.txt`) by routing one edge
