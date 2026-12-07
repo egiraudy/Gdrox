@@ -16,8 +16,10 @@ Rather than jumping straight into code, I started by designing the system throug
 2. **Cross-review and synthesis:** Shared all three proposals back with each model and asked them to critique the competing designs, point out failure modes, and borrow the strongest ideas from one another.
 3. **Selecting the winning architecture:** Across the reviews—including Gemini's and ChatGPT's own critiques—**Claude's architecture was the clear winner**. Its emphasis on strict data-safety invariants (never calling permanent delete, holding local removals, treating uncertainty as pause/merge), a portable Rust core separated from thin OS adapters, Drive `file_id` as canonical identity, and a deterministic failure-injection simulator became the foundation for [specs/Gdrox architecture.md](../specs/Gdrox%20architecture.md).
 
-## 100% Implementation via Antigravity
+## 100% Initial Implementation via Antigravity
 
 Once the architecture was locked in, I added a concise set of initial user stories in [specs/Gdrox user stories.md](../specs/Gdrox%20user%20stories.md) covering onboarding, selective sync, dry-run safety, visibility, and two-way sync.
 
 From that point on, **100% of the implementation was built through Antigravity**—from the initial workspace scaffolding through the portable Rust sync engine, Google Drive API v3 client (OAuth 2.0 PKCE + Service Account auth), deterministic simulator, CLI, macOS SwiftUI menu bar & dashboard app, Finder Sync controller, and packaging scripts—iterating directly through conversation while keeping the architecture and user-story specs continuously up to date.
+
+At some point the author felt like trying Claude Code and fully switched to using it as the integration with GitHub felt more natural and easier.
