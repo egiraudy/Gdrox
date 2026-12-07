@@ -269,6 +269,14 @@ pub enum PlannedOp {
     },
     /// Local symlink skipped (never followed).
     SkipSymlink { rel_path: RelPath },
+    /// A new local folder merges into the same-named excluded Drive folder `folder_id` (#79): its
+    /// contents upload into it. Marks the merge so the Safety Gate can hold large ones (#81).
+    /// `same_name_files` counts uploads sharing a name with an excluded file already there.
+    MergeIntoExcluded {
+        rel_path: RelPath,
+        folder_id: FileId,
+        same_name_files: u64,
+    },
     /// Both remote item (trashed/excluded) and local inode are already gone; remove the stale
     /// `synced_node` row so its `(parent, name_key)` slot never triggers UNIQUE constraint errors.
     PruneOrphanSynced { file_id: FileId },
@@ -365,6 +373,7 @@ pub fn plan(ctx: &PlanContext, state: &TreeState) -> SyncPlan {
     // Also track every remote folder that has ANY excluded or detached non-trashed descendant
     // so we NEVER trash a remote parent containing unseen descendants.
     let mut excluded_folder_keys: HashMap<(FileId, String), FileId> = HashMap::new();
+    let mut excluded_file_keys: HashSet<(FileId, String)> = HashSet::new();
     let mut folders_with_unseen_descendants: HashSet<FileId> = HashSet::new();
     for item in &state.remote {
         if !item.trashed && !projected_by_id.contains_key(&item.id) {
@@ -375,6 +384,9 @@ pub fn plan(ctx: &PlanContext, state: &TreeState) -> SyncPlan {
                     (parent.clone(), name_key(&item.name, &ctx.volume_rules)),
                     item.id.clone(),
                 );
+            } else if let Some(parent) = &item.parent_id {
+                excluded_file_keys
+                    .insert((parent.clone(), name_key(&item.name, &ctx.volume_rules)));
             }
             let mut cur_parent = item.parent_id.as_ref();
             let mut guard = 0usize;
@@ -1007,6 +1019,8 @@ pub fn plan(ctx: &PlanContext, state: &TreeState) -> SyncPlan {
     // parent, the executor persists `SelectionMode::Include` on the newly created Drive item so
     // subsequent sync cycles keep it synced.
     let mut pending_new_dir_keys: HashSet<Vec<String>> = HashSet::new();
+    // Excluded folder id -> index of its `MergeIntoExcluded` marker in `skips`.
+    let mut merge_markers: HashMap<FileId, usize> = HashMap::new();
 
     let mut local_only: Vec<&LocalNodeRow> = state
         .local
@@ -1070,6 +1084,12 @@ pub fn plan(ctx: &PlanContext, state: &TreeState) -> SyncPlan {
                 excluded_folder_keys.get(&(pid.clone(), name_key(&local_name, &ctx.volume_rules)))
         {
             dir_id_by_path_key.insert(loc_path_key, excluded_id.clone());
+            merge_markers.insert(excluded_id.clone(), skips.len());
+            skips.push(PlannedOp::MergeIntoExcluded {
+                rel_path: rel_path.clone(),
+                folder_id: excluded_id.clone(),
+                same_name_files: 0,
+            });
             continue;
         }
 
@@ -1089,6 +1109,16 @@ pub fn plan(ctx: &PlanContext, state: &TreeState) -> SyncPlan {
             });
             report.upload_count += 1;
         } else {
+            // Drive keeps both files; the excluded one stays in the cloud, so report it (#81).
+            if let Some(pid) = &parent_file_id
+                && let Some(&idx) = merge_markers.get(pid)
+                && excluded_file_keys.contains(&(pid.clone(), nk.clone()))
+                && let PlannedOp::MergeIntoExcluded {
+                    same_name_files, ..
+                } = &mut skips[idx]
+            {
+                *same_name_files += 1;
+            }
             uploads.push(PlannedOp::UploadNew {
                 rel_path,
                 local_file_id: loc.local_file_id.clone(),
@@ -1493,7 +1523,8 @@ fn op_depth(op: &PlannedOp) -> usize {
         | PlannedOp::UploadNew { rel_path, .. }
         | PlannedOp::UploadUpdate { rel_path, .. }
         | PlannedOp::MoveOrRenameRemote { rel_path, .. }
-        | PlannedOp::SkipSymlink { rel_path } => rel_path.segments().len(),
+        | PlannedOp::SkipSymlink { rel_path }
+        | PlannedOp::MergeIntoExcluded { rel_path, .. } => rel_path.segments().len(),
         PlannedOp::RenameLocal { to, .. } => to.segments().len(),
         PlannedOp::PruneOrphanSynced { .. } => 0,
     }

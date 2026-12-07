@@ -1023,6 +1023,13 @@ pub fn print_plan_report(plan: &SyncPlan, sample_limit: usize) {
                     println!("  [EDIT>DEL*]  {rel_path} (local edit wins over remote delete)")
                 }
                 PlannedOp::SkipSymlink { rel_path } => println!("  [SKIP LINK]  {rel_path}"),
+                PlannedOp::MergeIntoExcluded {
+                    rel_path,
+                    same_name_files,
+                    ..
+                } => println!(
+                    "  [MERGE]      {rel_path} (into excluded Drive folder; {same_name_files} same-name file(s))"
+                ),
                 PlannedOp::PruneOrphanSynced { file_id } => {
                     println!("  [PRUNE DB]   stale synced record {}", file_id.0)
                 }

@@ -929,3 +929,107 @@ async fn hold_local_folder_records_the_size_of_its_contents() {
     assert_eq!(held.len(), 1, "{held:?}");
     assert_eq!(held[0].size_bytes, 1000);
 }
+
+/// #81: merging a large local folder into a same-named excluded Drive folder waits in the Safety
+/// Gate (`upload_merge_guard`) and uploads nothing until approved. A file sharing a name with an
+/// excluded file already in that folder is reported, and both are kept on Drive.
+#[tokio::test]
+async fn scenario_large_merge_into_excluded_folder_waits_for_approval() {
+    let acct = AccountId("acct-1".into());
+    let db = StateDb::open_in_memory().unwrap();
+    let fs = SimFs::new(VolumeRules::macos_apfs_default());
+    let remote = SimRemote::new();
+    let ctrl = SyncController::new();
+    let ctx = make_ctx(ProfileSyncMode::ReadWrite);
+
+    remote.put_folder("dir-archive", "root", "Archive", base_time());
+    remote.put_file(
+        "f-old",
+        "dir-archive",
+        "old.txt",
+        "r1",
+        b"cloud copy".to_vec(),
+        base_time(),
+    );
+    sync_remote_into_db(&db, &acct, &remote);
+    db.set_selection_rule(&acct, &FileId("root".into()), SelectionMode::Exclude, None)
+        .unwrap();
+
+    // 100 new files plus one named like the excluded `old.txt`: 101 items, over the 100 limit.
+    fs.seed_dir(RelPath::new(vec!["Archive".into()]));
+    for i in 0..100u32 {
+        fs.seed_file(
+            RelPath::new(vec!["Archive".into(), format!("new-{i:03}.txt")]),
+            format!("new {i}").into_bytes(),
+        );
+    }
+    fs.seed_file(
+        RelPath::new(vec!["Archive".into(), "old.txt".into()]),
+        b"mac copy".to_vec(),
+    );
+
+    let writes_before = remote.write_calls();
+    let p1 = plan(&ctx, &build_state(&db, &acct, &fs));
+    assert!(p1.ops.iter().any(|op| matches!(
+        op,
+        PlannedOp::MergeIntoExcluded { same_name_files: 1, .. }
+    )));
+    execute_plan(&ctx, &acct, &p1, &db, &fs, &remote, &ctrl, None)
+        .await
+        .unwrap();
+    assert_eq!(remote.write_calls(), writes_before, "nothing uploads before approval");
+    let holds = db.list_safety_holds(&acct, Some("pending")).unwrap();
+    assert_eq!(holds.len(), 1);
+    assert_eq!(holds[0].direction, "upload_merge_guard");
+    assert_eq!(holds[0].item_count, 101);
+    assert!(holds[0].reason.contains("1 file(s) share a name"));
+
+    // Re-planning while held reuses the same hold.
+    let p2 = plan(&ctx, &build_state(&db, &acct, &fs));
+    execute_plan(&ctx, &acct, &p2, &db, &fs, &remote, &ctrl, None)
+        .await
+        .unwrap();
+    assert_eq!(db.list_safety_holds(&acct, Some("pending")).unwrap().len(), 1);
+
+    SafetyGate::approve_hold(&db, &acct, holds[0].id, base_time()).unwrap();
+    let p3 = plan(&ctx, &build_state(&db, &acct, &fs));
+    execute_plan(&ctx, &acct, &p3, &db, &fs, &remote, &ctrl, None)
+        .await
+        .unwrap();
+
+    let in_archive: Vec<_> = remote
+        .all_items()
+        .into_iter()
+        .filter(|i| i.parent_id == Some(FileId("dir-archive".into())) && !i.trashed)
+        .collect();
+    assert_eq!(in_archive.len(), 102, "100 new files plus both copies of old.txt");
+    assert_eq!(
+        in_archive.iter().filter(|i| i.name == "old.txt").count(),
+        2
+    );
+    let merges = db
+        .query_activity(&acct, None, Some("selective_merge"), 10)
+        .unwrap();
+    assert_eq!(merges.len(), 1);
+    assert!(
+        merges[0]
+            .detail
+            .as_deref()
+            .unwrap_or_default()
+            .contains("1 file(s) share a name")
+    );
+
+    // Converges: the next passes adopt `Archive` as a bridge and then change nothing.
+    let p4 = plan(&ctx, &build_state(&db, &acct, &fs));
+    execute_plan(&ctx, &acct, &p4, &db, &fs, &remote, &ctrl, None)
+        .await
+        .unwrap();
+    let p5 = plan(&ctx, &build_state(&db, &acct, &fs));
+    assert!(p5.ops.is_empty(), "expected convergence, got {:?}", p5.ops);
+    assert_eq!(
+        fs.read_file(&RelPath::new(vec!["Archive".into(), "old.txt".into()]))
+            .as_deref(),
+        Some(b"mac copy".as_slice()),
+        "the local file is never replaced by the excluded cloud copy"
+    );
+}

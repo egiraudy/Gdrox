@@ -104,7 +104,7 @@ Checkbox changes are **not applied immediately**:
 - If the folder contains local edits that haven't uploaded yet, or lock files of documents that are still open, Gdrox refuses the Save and lists every blocking folder at once, so no work is ever lost.
 - Temporary and backup files (`*~`, `.swp`, `.tmp`, …) and symlinks, which Gdrox never uploads, don't block the Save: they are moved to the **Holding (30d)** area instead, where you can restore them.
 
-**Adding files to an excluded folder:** create (or move in) a local folder with the same name in the same place and put your files in it. Gdrox uploads them into the existing Drive folder and keeps the rest of that folder excluded, so nothing else downloads. The folder then shows as partially synced.
+**Adding files to an excluded folder:** create (or move in) a local folder with the same name in the same place and put your files in it. Gdrox uploads them into the existing Drive folder and keeps the rest of that folder excluded, so nothing else downloads. The folder then shows as partially synced. If a file has the same name as one already in that Drive folder, both are kept on Drive and the Journal says so. A large batch (over 100 items or 5 GiB) waits in the **Safety Gate** for you to click **Allow Uploads**.
 
 **Including a folder** is refused if its download wouldn't fit on your Mac: Gdrox keeps 1 GiB spare and reports how much space the folders need versus how much is free.
 
@@ -123,14 +123,15 @@ A Safety Gate hold triggers automatically when:
 - A **mass deletion** exceeds the safety threshold (item count or percentage of synced files).
 - **Google Workspace stub files** (`.gdoc`, `.gsheet`, `.gslides`, etc.) are deleted locally.
 - Rapid file-extension mutations resemble **ransomware** activity (pausing uploads immediately).
+- A large batch of files (over 100 items or 5 GiB) would upload **into a folder you excluded**.
 
 For any **pending** hold:
 - Click **Review Full List** to inspect the affected file paths.
-- Click **Restore / Keep Files** to cancel the deletion and keep/restore your files.
+- Click **Restore / Keep Files** to cancel the deletion and keep/restore your files (for upload holds, **Keep Paused**).
 - Approve only if the deletion was intentional. The button depends on the direction:
   - **Move to Drive Trash** — files deleted on your Mac (`Mac → Google Drive Trash`).
   - **Delete as Shown** — files deleted on Google Drive (`Google Drive → Local Holding`); the local copies go to the 30-day Holding area.
-  - **Allow Uploads** — a ransomware-like burst of changed files.
+  - **Allow Uploads** — a ransomware-like burst of changed files (`Upload Guard (Ransomware)`), or a large upload into an excluded folder (`Upload into Excluded Folder`).
 
 If more deletions of the same files happen while a hold is pending, Gdrox adds them to that hold instead of creating a new one, so you review them once.
 
