@@ -142,6 +142,49 @@ enum GdroxAppIcon {
     }
 }
 
+/// Quits Gdrox even while a sheet (such as Add Account) is open. An attached SwiftUI sheet
+/// otherwise makes `NSApp.terminate` do nothing, so close every sheet first, then quit once
+/// it has gone.
+@MainActor
+func quitGdrox(vm: GdroxViewModel) {
+    vm.showOnboarding = false
+    var closedSheet = false
+    for win in NSApp.windows {
+        if let sheet = win.attachedSheet {
+            win.endSheet(sheet)
+            closedSheet = true
+        }
+    }
+    DispatchQueue.main.asyncAfter(deadline: .now() + (closedSheet ? 0.3 : 0)) {
+        NSApp.terminate(nil)
+    }
+}
+
+/// Activates Gdrox and makes the hosting window (a sheet, here) key once it is on screen. A menu
+/// bar app's sheet otherwise opens behind the app in front, with no keyboard focus.
+private struct KeyWindowAccessor: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView()
+        DispatchQueue.main.async { focus(view) }
+        // Again after the sheet's slide-in, which can hand key status back to the parent window.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { focus(view) }
+        return view
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {}
+
+    @MainActor
+    private func focus(_ view: NSView) {
+        guard let win = view.window, !win.isKeyWindow || !NSApp.isActive else { return }
+        if NSApp.activationPolicy() != .regular {
+            NSApp.setActivationPolicy(.regular)
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        win.sheetParent?.orderFrontRegardless()
+        win.makeKeyAndOrderFront(nil)
+    }
+}
+
 @MainActor
 private func bringDashboardToFront(openWindow: OpenWindowAction) {
     let isDashboard: (NSWindow) -> Bool = {
@@ -173,6 +216,8 @@ private func bringDashboardToFront(openWindow: OpenWindowAction) {
             }
             win.orderFrontRegardless()
             win.makeKeyAndOrderFront(nil)
+            // An open sheet (Add Account) takes the keyboard, not the window under it.
+            win.attachedSheet?.makeKeyAndOrderFront(nil)
         }
     }
     // Run immediately on the next tick and again briefly after the MenuBarExtra popover dismisses
@@ -264,6 +309,12 @@ struct GdroxApp: App {
                 .onDisappear {
                     vm.isDashboardVisible = false
                 }
+        }
+        .commands {
+            CommandGroup(replacing: .appTermination) {
+                Button("Quit Gdrox") { quitGdrox(vm: vm) }
+                    .keyboardShortcut("q")
+            }
         }
     }
 
@@ -482,7 +533,7 @@ struct MenuBarPopoverView: View {
 
             Divider()
             HStack {
-                Button("Quit Gdrox") { NSApp.terminate(nil) }
+                Button("Quit Gdrox") { quitGdrox(vm: vm) }
                 Spacer()
                 Button("Refresh") { vm.refreshAll() }
             }
@@ -2013,5 +2064,6 @@ struct OnboardingSheet: View {
         .padding(18)
         .frame(width: 560)
         .opaquePanelBackground()
+        .background(KeyWindowAccessor())
     }
 }
