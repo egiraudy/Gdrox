@@ -340,7 +340,7 @@ struct GdroxApp: App {
     private var menuBarIconImage: NSImage? {
         // Red means the user is needed: a profile wants attention (the popover's top rows say
         // what), or nothing is set up yet on this Mac (the popover offers "Set Up Gdrox…").
-        if !vm.attention.isEmpty || vm.needsSetup {
+        if !vm.attention.isEmpty || vm.needsSetup || vm.selectedProfileUnfinished {
             return GdroxAppIcon.menuBarImage(dimmed: false, badgeColor: .systemRed)
         }
         guard let st = vm.status else {
@@ -535,6 +535,21 @@ struct MenuBarPopoverView: View {
                         .foregroundStyle(.secondary)
                 }
                 HStack {
+                    Spacer()
+                    Button("Dashboard…") {
+                        openDashboard()
+                    }
+                }
+            } else if vm.selectedProfileUnfinished {
+                Text("Setup not finished for '\(vm.selectedProfileID)': choose a sync folder.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                HStack {
+                    Button("Finish Setup…") {
+                        vm.finishSetup()
+                        openDashboard()
+                    }
+                    .buttonStyle(.borderedProminent)
                     Spacer()
                     Button("Dashboard…") {
                         openDashboard()
@@ -786,6 +801,14 @@ struct StatusQueueTab: View {
                         ProgressView().controlSize(.small)
                         Text("Starting agent & refreshing status for '\(vm.selectedProfileID)'…")
                             .foregroundStyle(.secondary)
+                    }
+                    .padding(.vertical, 8)
+                } else if vm.selectedProfileUnfinished {
+                    HStack {
+                        Text("Choose a sync folder to start syncing this account.")
+                            .foregroundStyle(.secondary)
+                        Button("Finish Setup…") { vm.finishSetup() }
+                            .buttonStyle(.borderedProminent)
                     }
                     .padding(.vertical, 8)
                 } else {

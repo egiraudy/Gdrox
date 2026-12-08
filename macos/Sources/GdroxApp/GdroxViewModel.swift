@@ -37,6 +37,11 @@ final class GdroxViewModel: ObservableObject {
     /// True on a fresh install: no profile has been created on this Mac yet, so there is
     /// no agent to connect to and the UI should guide the user to sign in instead of erroring.
     var needsSetup: Bool { profiles.isEmpty && status == nil }
+    /// The selected profile has no sync folder yet and no agent is answering: the UI offers
+    /// Finish Setup instead of an agent error, read from the profile file since there is no status.
+    var selectedProfileUnfinished: Bool {
+        status == nil && profiles.contains { $0.profile_id == selectedProfileID && $0.sync_root == nil }
+    }
     @Published var selectedProfileID: String = "personal" {
         didSet {
             if oldValue != selectedProfileID {
@@ -465,7 +470,7 @@ final class GdroxViewModel: ObservableObject {
                     guard self.selectedProfileID == pid else { return }
                     self.status = nil
                     self.bannerMessage = nil
-                    self.lastError = self.isStartingAgent ? nil : error.localizedDescription
+                    self.lastError = self.isStartingAgent || self.selectedProfileUnfinished ? nil : error.localizedDescription
                     self.isLoading = false
                 }
             }
