@@ -925,7 +925,8 @@ final class GdroxViewModel: ObservableObject {
                 _ = try await Self.runGdroxCLIWithAgentStopped(
                     profileID: pid, args: ["config", "--profile", pid, "--root", root])
                 await MainActor.run { self.startAgentIfNotRunning(profileID: pid, showFeedback: false) }
-                for _ in 0..<25 where !GdroxIPCClient(profileID: pid).ping() {
+                for _ in 0..<25 {
+                    if GdroxIPCClient(profileID: pid).ping() { break }
                     try await Task.sleep(nanoseconds: 500_000_000)
                 }
                 await MainActor.run {
