@@ -765,7 +765,40 @@ async fn scenario_remote_trash_of_top_level_folder_never_reuploads_and_holds_aft
 
     // User approves the Safety Hold -> local `/test` and `/test/test.txt` move to 30-day holding!
     SafetyGate::approve_hold(&db, &acct, holds[0].id, base_time()).unwrap();
+    // A download arrives at the same time: approved holds must come before transfers, since the
+    // agent re-plans after each time slice and a long download backlog starved them, using up the
+    // approval and re-opening the same hold forever.
+    remote.put_folder("d-keep", "root", "keep", base_time());
+    remote.put_file(
+        "f-new",
+        "d-keep",
+        "new.txt",
+        "r1",
+        b"new".to_vec(),
+        base_time(),
+    );
+    db.set_selection_rule(
+        &acct,
+        &FileId("d-keep".into()),
+        SelectionMode::Include,
+        None,
+    )
+    .unwrap();
+    sync_remote_into_db(&db, &acct, &remote);
     let p2 = plan(&ctx, &build_state(&db, &acct, &fs));
+    let first_hold = p2
+        .ops
+        .iter()
+        .position(|op| matches!(op, PlannedOp::HoldLocal { .. }));
+    let first_download = p2
+        .ops
+        .iter()
+        .position(|op| matches!(op, PlannedOp::DownloadNew { .. }));
+    assert!(
+        matches!((first_hold, first_download), (Some(h), Some(d)) if h < d),
+        "holds must be planned before downloads, got {:?}",
+        p2.ops
+    );
     execute_plan(&ctx, &acct, &p2, &db, &fs, &remote, &ctrl, None)
         .await
         .unwrap();

@@ -173,7 +173,7 @@ Every cycle runs observe → plan → safety gate → execute → commit. Events
 
 Drive v3 exposes no ETag for a conditional overwrite ([one client falls back to v2 for it](https://github.com/openclaw/gogcli/pull/929)). So re-read metadata just before an update, then check the revision list afterwards. If an unknown revision landed between your base and your upload, download it as a conflicted copy.
 
-Order operations by dependency: create parents first, apply moves, then transfers, then deletes bottom-up. Break rename cycles through a temporary name.
+Order operations by dependency: create parents first, apply moves, then deletes bottom-up (local holds and remote trashes), then transfers. Deletes go before transfers so an approved Safety Gate hold runs in the next time slice instead of waiting behind a download backlog, and a freed name is free before a transfer reuses it. Break rename cycles through a temporary name.
 
 **Reviewing conflicts.** Each conflict is saved until resolved. Edit-versus-delete entries record that the edit won and offer to delete the file again, through the safety gate. The app lists them. For two competing versions it offers **Open both**, **Keep both**, **Keep remote** or **Keep local**. Keeping local uploads it as a new revision of the original file. The version not kept goes to the holding area, and its Drive copy to Drive trash through the safety gate. Each resolution is a journaled operation that stops if either version has changed since it was shown.
 

@@ -1136,8 +1136,11 @@ pub fn plan(ctx: &PlanContext, state: &TreeState) -> SyncPlan {
     }
 
     // Dependency order: local parents first (top-down), adoptions, cycle-broken local renames
-    // new remote dirs,
-    // remote moves, downloads & conflicts, uploads, holds & remote trashes bottom-up.
+    // new remote dirs, remote moves, holds & remote trashes bottom-up, downloads & conflicts,
+    // uploads. Deletions go before transfers so an approved Safety Gate hold runs in the next
+    // slice instead of waiting behind a long download backlog (the agent re-plans every slice,
+    // which used up the approval and re-opened the hold), and a name freed by a deletion is
+    // free before a transfer reuses it.
     dir_creates.sort_by_key(op_depth);
     remote_dir_creates.sort_by_key(op_depth);
     // Group macOS bundle/package child operations contiguously so a package's changes apply as one group.
@@ -1163,10 +1166,10 @@ pub fn plan(ctx: &PlanContext, state: &TreeState) -> SyncPlan {
     ops.extend(renames);
     ops.extend(remote_dir_creates);
     ops.extend(remote_moves);
-    ops.extend(transfers);
-    ops.extend(uploads);
     ops.extend(holds);
     ops.extend(remote_trashes);
+    ops.extend(transfers);
+    ops.extend(uploads);
     ops.extend(skips);
 
     let queue_preview = QueueSnapshot {
