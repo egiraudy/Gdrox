@@ -2,7 +2,7 @@
 
 **Effective date:** December 8, 2026
 
-These terms apply to your use of Gdrox, an open-source macOS app that syncs your Google Drive with a folder on your Mac. By installing or using Gdrox, you agree to them.
+These terms apply to your use of Gdrox, an open-source desktop app that syncs your Google Drive with a folder on your computer. By installing or using Gdrox, you agree to them.
 
 ## 1. The software and its license
 
@@ -21,7 +21,7 @@ You agree to use Gdrox only for lawful purposes and only with Google accounts an
 
 ## 4. Your files and backups
 
-Gdrox is designed to avoid data loss: it never permanently deletes files on Google Drive (it uses the Drive trash), keeps files it removes from your Mac in a 30-day Holding area, and asks for your review before large or unusual deletions. Even so, sync software works on your real files, and bugs, misconfiguration or interactions with other software can cause data loss.
+Gdrox is designed to avoid data loss: it never permanently deletes files on Google Drive (it uses the Drive trash), keeps files it removes from your computer in a 30-day Holding area, and asks for your review before large or unusual deletions. Even so, sync software works on your real files, and bugs, misconfiguration or interactions with other software can cause data loss.
 
 **You are responsible for keeping independent backups of important data.** Start with a test folder and Read-Only mode before enabling Write Mode on files that matter.
 
