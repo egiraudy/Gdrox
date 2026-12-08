@@ -268,8 +268,9 @@ struct GdroxApp: App {
     }
 
     private var menuBarIconImage: NSImage? {
-        // Red means some profile needs the user; the popover's top rows say what.
-        if !vm.attention.isEmpty {
+        // Red means the user is needed: a profile wants attention (the popover's top rows say
+        // what), or nothing is set up yet on this Mac (the popover offers "Set Up Gdrox…").
+        if !vm.attention.isEmpty || vm.needsSetup {
             return GdroxAppIcon.menuBarImage(dimmed: false, badgeColor: .systemRed)
         }
         guard let st = vm.status else {
@@ -302,7 +303,10 @@ private struct MenuBarLabel: View {
                 Image(systemName: "checkmark.icloud")
             }
         }
-        .accessibilityLabel(vm.attention.isEmpty ? "Gdrox" : "Gdrox needs your attention")
+        .accessibilityLabel(
+            vm.needsSetup ? "Gdrox needs to be set up"
+                : vm.attention.isEmpty ? "Gdrox" : "Gdrox needs your attention"
+        )
         .onChange(of: vm.dashboardOpenRequest) { _, _ in
             bringDashboardToFront(openWindow: openWindow)
         }
