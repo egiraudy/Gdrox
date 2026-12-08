@@ -195,13 +195,19 @@ private func bringDashboardToFront(openWindow: OpenWindowAction) {
     let wasVisible = NSApp.windows.contains { isDashboard($0) && $0.isVisible }
     let mouse = NSEvent.mouseLocation
     let targetScreen = NSScreen.screens.first { NSMouseInRect(mouse, $0.frame, false) }
+    // Become a regular app before the window opens: activating in the same tick as the policy
+    // change is often ignored, which leaves the Dashboard behind the app in front.
+    if NSApp.activationPolicy() != .regular {
+        NSApp.setActivationPolicy(.regular)
+    }
     openWindow(id: "dashboard")
     let focusWindow: @MainActor () -> Void = {
         if NSApp.activationPolicy() != .regular {
             NSApp.setActivationPolicy(.regular)
         }
-        NSRunningApplication.current.activate(options: [.activateAllWindows])
-        NSApp.activate()
+        // `NSApp.activate()` only asks the app in front to yield, and a menu bar app is usually
+        // refused; the forcing variant still brings Gdrox forward.
+        NSApp.activate(ignoringOtherApps: true)
         if let win = NSApp.windows.first(where: isDashboard) {
             if win.isMiniaturized {
                 win.deminiaturize(nil)
@@ -224,6 +230,8 @@ private func bringDashboardToFront(openWindow: OpenWindowAction) {
     // so popover teardown cannot steal key focus back from the dashboard window.
     DispatchQueue.main.async { focusWindow() }
     DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { focusWindow() }
+    // Once more after a first launch of the window, which can take longer to appear.
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { focusWindow() }
 }
 
 /// Removes macOS translucent/vibrant glass background from panels, popovers, and windows
@@ -260,6 +268,17 @@ private struct OpaqueWindowAccessor: NSViewRepresentable {
 }
 
 private extension View {
+    /// Keeps the tab bar above the Dashboard's content. On macOS 26 the default style moves the
+    /// tabs into the window's title bar, where eight of them overflow behind a "»" button.
+    @ViewBuilder
+    func dashboardTabBarAboveContent() -> some View {
+        if #available(macOS 15.0, *) {
+            self.tabViewStyle(.grouped)
+        } else {
+            self
+        }
+    }
+
     func opaquePanelBackground() -> some View {
         self
             .background(Color(nsColor: .windowBackgroundColor).ignoresSafeArea())
@@ -665,6 +684,7 @@ struct DashboardView: View {
                     .tabItem { Label("Settings", systemImage: "gearshape") }
                     .tag(DashboardTab.settings)
             }
+            .dashboardTabBarAboveContent()
             .padding()
         }
     }
