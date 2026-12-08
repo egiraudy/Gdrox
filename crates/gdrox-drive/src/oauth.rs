@@ -506,12 +506,11 @@ impl PendingOAuthLogin {
         &self.auth_url
     }
 
-    /// Waits for the browser callback, exchanges the code for tokens, and stores them in the OS secret store.
+    /// Waits for the browser callback and exchanges the code for tokens. The caller stores them
+    /// with [`save_tokens`] once it has checked which account they belong to.
     pub async fn finish(
         self,
         http: &reqwest::Client,
-        host: &dyn Host,
-        profile: &ProfileId,
         timeout: Duration,
     ) -> Result<OAuthTokens, OAuthError> {
         let code = tokio::time::timeout(
@@ -529,7 +528,6 @@ impl PendingOAuthLogin {
             &self.redirect_uri,
         )
         .await?;
-        save_tokens(host, profile, &tokens)?;
         Ok(tokens)
     }
 }

@@ -972,12 +972,19 @@ async fn scenario_large_merge_into_excluded_folder_waits_for_approval() {
     let p1 = plan(&ctx, &build_state(&db, &acct, &fs));
     assert!(p1.ops.iter().any(|op| matches!(
         op,
-        PlannedOp::MergeIntoExcluded { same_name_files: 1, .. }
+        PlannedOp::MergeIntoExcluded {
+            same_name_files: 1,
+            ..
+        }
     )));
     execute_plan(&ctx, &acct, &p1, &db, &fs, &remote, &ctrl, None)
         .await
         .unwrap();
-    assert_eq!(remote.write_calls(), writes_before, "nothing uploads before approval");
+    assert_eq!(
+        remote.write_calls(),
+        writes_before,
+        "nothing uploads before approval"
+    );
     let holds = db.list_safety_holds(&acct, Some("pending")).unwrap();
     assert_eq!(holds.len(), 1);
     assert_eq!(holds[0].direction, "upload_merge_guard");
@@ -989,7 +996,10 @@ async fn scenario_large_merge_into_excluded_folder_waits_for_approval() {
     execute_plan(&ctx, &acct, &p2, &db, &fs, &remote, &ctrl, None)
         .await
         .unwrap();
-    assert_eq!(db.list_safety_holds(&acct, Some("pending")).unwrap().len(), 1);
+    assert_eq!(
+        db.list_safety_holds(&acct, Some("pending")).unwrap().len(),
+        1
+    );
 
     SafetyGate::approve_hold(&db, &acct, holds[0].id, base_time()).unwrap();
     let p3 = plan(&ctx, &build_state(&db, &acct, &fs));
@@ -1002,11 +1012,12 @@ async fn scenario_large_merge_into_excluded_folder_waits_for_approval() {
         .into_iter()
         .filter(|i| i.parent_id == Some(FileId("dir-archive".into())) && !i.trashed)
         .collect();
-    assert_eq!(in_archive.len(), 102, "100 new files plus both copies of old.txt");
     assert_eq!(
-        in_archive.iter().filter(|i| i.name == "old.txt").count(),
-        2
+        in_archive.len(),
+        102,
+        "100 new files plus both copies of old.txt"
     );
+    assert_eq!(in_archive.iter().filter(|i| i.name == "old.txt").count(), 2);
     let merges = db
         .query_activity(&acct, None, Some("selective_merge"), 10)
         .unwrap();

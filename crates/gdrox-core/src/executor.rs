@@ -3686,6 +3686,77 @@ fn handle_displaced_after_swap(
     }
 }
 
+/// Finishes a download whose atomic swap ran but whose displaced old file never reached the
+/// holding area (crash or error between the two renames in `LocalFs::replace`). The destination
+/// then already holds the new content and the staged path holds the old version, which must be
+/// kept, not discarded as a failed download. Returns `Ok(true)` when it found and finished one.
+#[allow(clippy::too_many_arguments)]
+fn recover_interrupted_swap(
+    ctx: &PlanContext,
+    account_id: &AccountId,
+    pre: &DownloadPreconditions,
+    staged: &Staged,
+    op_id_num: i64,
+    db: &StateDb,
+    fs: &dyn LocalFs,
+) -> Result<bool, ExecError> {
+    if !pre.is_replace || fs.staged_len(staged).is_err() {
+        return Ok(false);
+    }
+    // Cheap size check first, so a resumable partial download never pays for a full hash.
+    let Some(dest) = fs.stat(&pre.rel_path)? else {
+        return Ok(false);
+    };
+    if dest.fingerprint.size != pre.size {
+        return Ok(false);
+    }
+    let Ok(snap) = fs.snapshot(&pre.rel_path, OpId(op_id_num as u64)) else {
+        return Ok(false);
+    };
+    let hashed = fs.hash_snapshot(&snap);
+    let _ = fs.discard_snapshot(&snap);
+    let (size, sha256, md5) = hashed?;
+    let dest_is_new = match (&pre.expected_sha256, &pre.expected_md5) {
+        (Some(expected), _) => expected.eq_ignore_ascii_case(&sha256),
+        (None, Some(expected)) => expected.eq_ignore_ascii_case(&md5),
+        (None, None) => false,
+    };
+    // A staged file that is itself the verified download was never swapped: normal recovery.
+    if !dest_is_new || verify_staged(pre, fs, staged).is_ok() {
+        return Ok(false);
+    }
+    // The old version stays where the swap left it (op ids are never reused, and nothing sweeps
+    // the staging folder): it is recorded as held, or restored as a conflicted copy.
+    let displaced = crate::types::Held {
+        op: staged.op,
+        path: staged.path.clone(),
+        original_path: pre.rel_path.clone(),
+    };
+    handle_displaced_after_swap(
+        ctx,
+        account_id,
+        pre,
+        &displaced,
+        "swap_race_conflict_recovered",
+        "replaced_version_recovered",
+        "old version preserved after an interrupted download swap",
+        db,
+        fs,
+    )?;
+    commit_download_synced(
+        ctx,
+        account_id,
+        pre,
+        dest.fingerprint,
+        size,
+        sha256,
+        md5,
+        op_id_num,
+        db,
+    )?;
+    Ok(true)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn commit_download_synced(
     ctx: &PlanContext,
@@ -4175,6 +4246,10 @@ pub async fn recover_on_launch_with_host<R: RemoteProvider>(
                     op: OpId(row.op_id as u64),
                     path: PathBuf::from(row.staging_path.clone().unwrap_or_default()),
                 };
+                if recover_interrupted_swap(ctx, account_id, &pre, &staged, row.op_id, db, fs)? {
+                    recovered += 1;
+                    continue;
+                }
                 // Check if remote revision still matches; keep partial staging if offline/transient.
                 let rev_still_matches = match remote.metadata(&pre.file_id).await {
                     Ok(meta) => meta.head_revision_id.as_ref() == Some(&pre.revision_id),
@@ -4247,6 +4322,10 @@ pub async fn recover_on_launch_with_host<R: RemoteProvider>(
                     op: OpId(row.op_id as u64),
                     path: PathBuf::from(row.staging_path.clone().unwrap_or_default()),
                 };
+                if recover_interrupted_swap(ctx, account_id, &pre, &staged, row.op_id, db, fs)? {
+                    recovered += 1;
+                    continue;
+                }
                 if let Ok((size, sha256, md5)) = verify_staged(&pre, fs, &staged) {
                     let mut pre_mut = pre;
                     let installed = if let Some(cur) = fs.stat(&pre_mut.rel_path)? {

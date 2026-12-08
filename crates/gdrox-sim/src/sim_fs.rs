@@ -49,6 +49,9 @@ struct Inner {
     /// Optional fault: right before `replace` swaps `rel_path`, overwrite its bytes to simulate
     /// an app saving to the file during the swap race!
     race_overwrite_on_replace: Option<(RelPath, Vec<u8>)>,
+    /// Optional fault: `replace` on this path swaps, then fails before the displaced file reaches
+    /// the holding area, leaving it at the staged path (a crash between the two renames).
+    crash_after_swap_on_replace: Option<RelPath>,
 }
 
 pub struct SimFs {
@@ -70,6 +73,7 @@ impl SimFs {
                 staged: HashMap::new(),
                 held: HashMap::new(),
                 race_overwrite_on_replace: None,
+                crash_after_swap_on_replace: None,
             }),
         }
     }
@@ -87,6 +91,12 @@ impl SimFs {
     /// the app's concurrent save.
     pub fn inject_app_save_during_replace(&self, path: RelPath, concurrent_app_bytes: Vec<u8>) {
         self.inner.lock().unwrap().race_overwrite_on_replace = Some((path, concurrent_app_bytes));
+    }
+
+    /// Arms a one-shot crash: the next `replace` on `path` swaps the new content in, leaves the
+    /// displaced version at the staged path, and returns an error instead of holding it.
+    pub fn inject_crash_after_swap(&self, path: RelPath) {
+        self.inner.lock().unwrap().crash_after_swap_on_replace = Some(path);
     }
 
     /// Pre-populates an existing file on disk (e.g., testing non-empty local directory).
@@ -379,7 +389,11 @@ impl LocalFs for SimFs {
     fn hash_held(&self, held: &Held) -> Result<(u64, String, String), FsError> {
         let g = self.inner.lock().unwrap();
         g.ensure_mounted()?;
-        let (_, buf) = g.held.get(&held.path).ok_or(FsError::NotFound)?;
+        // Like the real filesystem, a held file may still sit at its staged path.
+        let buf = match g.held.get(&held.path) {
+            Some((_, buf)) => buf,
+            None => g.staged.get(&held.path).ok_or(FsError::NotFound)?,
+        };
         Ok(hash_bytes(buf))
     }
 
@@ -545,6 +559,24 @@ impl LocalFs for SimFs {
         let new_inode = g.alloc_inode();
         let new_mtime = g.alloc_mtime();
 
+        if let Some(crash_path) = g.crash_after_swap_on_replace.take()
+            && norm_key(&crash_path, &g.rules) == key
+        {
+            g.staged.insert(staged.path.clone(), displaced_bytes);
+            g.entries.insert(
+                key,
+                SimEntry {
+                    rel_path: to.clone(),
+                    kind: EntryKind::File,
+                    local_file_id: new_inode,
+                    bytes: new_bytes,
+                    mtime_nanos: new_mtime,
+                    item_tag: existing.item_tag,
+                },
+            );
+            return Err(FsError::Io("simulated crash between swap and hold".into()));
+        }
+
         let held_path = PathBuf::from(format!("/sim/holding/displaced-op-{}", staged.op.0));
         g.held
             .insert(held_path.clone(), (to.clone(), displaced_bytes));
@@ -651,7 +683,10 @@ impl LocalFs for SimFs {
         if g.entries.contains_key(&key) {
             return Err(FsError::AlreadyExists);
         }
-        let (_, bytes) = g.held.remove(&held.path).ok_or(FsError::NotFound)?;
+        let bytes = match g.held.remove(&held.path) {
+            Some((_, bytes)) => bytes,
+            None => g.staged.remove(&held.path).ok_or(FsError::NotFound)?,
+        };
         let inode = g.alloc_inode();
         let mtime = g.alloc_mtime();
         g.entries.insert(
@@ -671,6 +706,7 @@ impl LocalFs for SimFs {
     fn purge(&self, held: &Held, _permit: PurgePermit) -> Result<(), FsError> {
         let mut g = self.inner.lock().unwrap();
         g.held.remove(&held.path);
+        g.staged.remove(&held.path);
         Ok(())
     }
 

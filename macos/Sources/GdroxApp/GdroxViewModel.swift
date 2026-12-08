@@ -26,6 +26,8 @@ enum DashboardTab: Hashable {
 final class GdroxViewModel: ObservableObject {
     @Published var dashboardTab: DashboardTab = .status
     @Published var showOnboarding = false
+    /// Profile the Add Account sheet opens with, when it is opened to sign a profile back in.
+    var onboardingProfileID: String?
     /// Bumped to ask the menu bar label (which has `openWindow`) to bring the Dashboard forward.
     @Published var dashboardOpenRequest = 0
     /// What every configured profile is waiting on the user for.
@@ -109,6 +111,7 @@ final class GdroxViewModel: ObservableObject {
         case .rootUnavailable, .diskFull: dashboardTab = .status
         case .authRevoked:
             dashboardTab = .status
+            onboardingProfileID = item.profileID
             showOnboarding = true
         }
         dashboardOpenRequest += 1
@@ -806,6 +809,12 @@ final class GdroxViewModel: ObservableObject {
         Task.detached { [pid] in
             do {
                 let output = try Self.runGdroxCLI(args: ["auth", "login", "--profile", pid])
+                // Signing a revoked profile back in: its agent is still running, paused. Resuming
+                // makes it load the new credentials from the Keychain and sync again.
+                let client = GdroxIPCClient(profileID: pid)
+                if let st = try? client.status(), st.pause_reason == "auth_revoked_paused" {
+                    _ = try? client.resume()
+                }
                 await MainActor.run {
                     self.onboardingBusy = false
                     self.onboardingLog = output.isEmpty ? "Signed in as profile '\(pid)'." : output
