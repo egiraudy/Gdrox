@@ -19,6 +19,15 @@ Because Google Drive API v3 requires an OAuth 2.0 `client_id` on every authoriza
    cargo run -p gdrox-cli -- auth login --profile personal
    ```
 
+## Consent Screen Branding (Google Auth Platform → Branding)
+
+- **App logo:** [`docs/branding/gdrox-logo-120.png`](branding/gdrox-logo-120.png) (120×120 PNG, made from the app icon). Uploading a logo means Google must verify the branding before it shows.
+- **App home page, privacy policy, terms of service:** must be public URLs on an **authorized domain** you have verified in Google Search Console. The simplest option is GitHub Pages for this repo (Settings → Pages → `main` branch, `/docs` folder), then verify `egiraudy.github.io` and add it under Authorized domains:
+  - Home page: `https://egiraudy.github.io/Gdrox/`
+  - Privacy policy: `https://egiraudy.github.io/Gdrox/privacy-policy`
+  - Terms of service: `https://egiraudy.github.io/Gdrox/terms-of-service`
+- The privacy policy must keep the Google API Services User Data Policy / Limited Use statement and describe exactly what the app does with Drive data; update it if the app's data handling changes.
+
 ## Notes for Public Release (> 100 Users)
 
 - **Testing mode:** Up to 100 listed test users; Google expires refresh tokens after **7 days**.

@@ -61,6 +61,7 @@ open /Applications/Gdrox.app
 - [How Gdrox Started](docs/origin.md) — motivation, multi-model architecture bake-off, and (initially) 100% Antigravity implementation story
 - [Development, CLI & Release Workflow](docs/development.md) — running from source, full CLI reference, testing, and Developer ID notarization
 - [OAuth Client Setup](docs/oauth-setup.md) — configuring Desktop OAuth credentials for self-builds & releases
+- [Privacy Policy](docs/privacy-policy.md) and [Terms of Service](docs/terms-of-service.md)
 - [Architecture Specification](specs/Gdrox%20architecture.md)
 - [User Stories](specs/Gdrox%20user%20stories.md)
 
