@@ -216,3 +216,18 @@ Use the **Window** dropdown (`24h`, `7 days`, `45 days`), **Action** filter, and
 - **Large new folders take a while to appear on Drive:** Gdrox scans new local folders before uploading. Scans run in parallel and skip hashing new files that can't match anything already on Drive, but very large trees still take some time.
 - **Sign-in expired / paused (`invalid_grant`):** Gdrox automatically pauses syncing with zero deletions if Google revokes your token. Re-authenticate the profile via **Add Account** (using the same Profile ID) or `gdrox auth login --profile <name>`, then click **Resume**.
 - **Multiple profiles overlap error:** Two profiles cannot share or nest inside the same local sync folder. Choose a separate top-level folder per Google account.
+
+---
+
+## 13. Where Gdrox Stores Data
+
+Everything stays on your computer. On macOS:
+
+| Data | Location |
+|---|---|
+| Google sign-in credentials | macOS Keychain, one entry per profile |
+| Profile settings and sync database | `~/Library/Application Support/Gdrox/profiles/<profile>/` |
+| Agent logs | `~/Library/Logs/Gdrox/` |
+| 30-day Holding area | `.gdrox-internal` inside each sync folder |
+
+To uninstall completely: remove each account (**Settings → Remove Account…**), quit Gdrox, delete the app, then delete `~/Library/Application Support/Gdrox/` and `~/Library/Logs/Gdrox/`. Revoke access in your Google account at [myaccount.google.com/permissions](https://myaccount.google.com/permissions).
