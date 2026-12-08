@@ -86,6 +86,18 @@ main() {
   WORK_TMP="$(mktemp -d)"
   trap 'rm -rf "${WORK_TMP:-}"' EXIT
 
+  # The OAuth client is compiled into the CLI; without it, in-app Google sign-in fails.
+  if [[ -z "${GDROX_OAUTH_CLIENT_ID:-}" && -f "${ROOT_DIR}/.env.local" ]]; then
+    echo "==> Loading OAuth client from .env.local"
+    set -a
+    # shellcheck disable=SC1091
+    source "${ROOT_DIR}/.env.local"
+    set +a
+  fi
+  if [[ -z "${GDROX_OAUTH_CLIENT_ID:-}" ]]; then
+    echo "warning: no GDROX_OAUTH_CLIENT_ID (env or .env.local); in-app Google sign-in will not work. See docs/oauth-setup.md." >&2
+  fi
+
   echo "==> Building Rust binaries (${BUILD_PROFILE})..."
   local CARGO_FLAGS=()
   if [[ "${BUILD_PROFILE}" == "release" ]]; then

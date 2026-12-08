@@ -44,8 +44,7 @@ The sync engine is written in Rust and runs as a background agent; the app is na
 `scripts/build-macos-app.sh` builds and bundles `GdroxApp`, `GdroxSupervisor`, `gdrox-agent`, and `gdrox` CLI into a self-contained `dist/Gdrox.app`. Launching `Gdrox.app` automatically starts the bundled `gdrox-agent` for configured profiles.
 
 ```zsh
-# Optional: embed your Desktop OAuth client ID from .env.local (see docs/oauth-setup.md)
-set -a && source .env.local && set +a
+# The build embeds your Desktop OAuth client from .env.local automatically (see docs/oauth-setup.md)
 
 # Build and launch locally
 ./scripts/build-macos-app.sh
