@@ -18,9 +18,10 @@ use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 use gdrox_core::{
-    AccountId, ConflictResolution, CrashPoint, ExecError, FeedId, FileId, PlanContext, PlannedOp,
-    ProfileSyncMode, RelPath, RemoteProvider, SafetyGate, SelectionMode, StateDb, SyncController,
-    TreeState, VolumeRules, execute_plan, plan, recover_on_launch, resolve_conflict,
+    AccountId, ConflictResolution, CrashPoint, ExecError, ExecOptions, FeedId, FileId, PlanContext,
+    PlannedOp, ProfileSyncMode, RelPath, RemoteProvider, SafetyGate, SelectionMode, StateDb,
+    SyncController, TreeState, VolumeRules, execute_plan, execute_plan_with_options, plan,
+    recover_on_launch, resolve_conflict,
 };
 use gdrox_sim::{SimFs, SimRemote};
 
@@ -799,9 +800,37 @@ async fn scenario_remote_trash_of_top_level_folder_never_reuploads_and_holds_aft
         "holds must be planned before downloads, got {:?}",
         p2.ops
     );
-    execute_plan(&ctx, &acct, &p2, &db, &fs, &remote, &ctrl, None)
+    // A slice that ends after the first op must still run every approved hold, before any
+    // download (the Safety Gate used to append allowed deletions after all transfers).
+    let downloads_before = remote.download_calls();
+    let opts = ExecOptions {
+        yield_after: Some(std::time::Duration::ZERO),
+        ..ExecOptions::default()
+    };
+    let summary = execute_plan_with_options(&ctx, &acct, &p2, &db, &fs, &remote, &ctrl, &opts)
         .await
         .unwrap();
+    assert!(summary.yielded_for_refresh);
+    assert_eq!(
+        fs.held_count(),
+        2,
+        "both approved holds run within the slice"
+    );
+    assert_eq!(
+        remote.download_calls(),
+        downloads_before,
+        "download waits for the next slice"
+    );
+    let p2_rest = plan(&ctx, &build_state(&db, &acct, &fs));
+    execute_plan(&ctx, &acct, &p2_rest, &db, &fs, &remote, &ctrl, None)
+        .await
+        .unwrap();
+    assert!(
+        db.list_safety_holds(&acct, Some("pending"))
+            .unwrap()
+            .is_empty(),
+        "no hold re-opened"
+    );
 
     assert!(
         fs.read_file(&RelPath::new(vec!["test".into(), "test.txt".into()]))
