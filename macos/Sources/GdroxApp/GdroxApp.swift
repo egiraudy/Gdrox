@@ -1961,11 +1961,26 @@ struct OnboardingSheet: View {
     @State private var serviceAccountKeyPath: String = ""
     @State private var serviceAccountSubject: String = ""
     @State private var syncRootPath: String = ""
+    /// The folder last sent to `gdrox config`, so a failed save is not retried in a loop.
+    @State private var attemptedSyncRoot: String?
 
     private var profileValid: Bool {
         let trimmed = profileName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !trimmed.isEmpty, trimmed.count <= 16 else { return false }
         return trimmed.allSatisfy { ($0 >= "a" && $0 <= "z") || ($0 >= "0" && $0 <= "9") || $0 == "-" || $0 == "_" }
+    }
+
+    /// Saves the chosen folder once the profile is signed in, so a folder picked before sign-in
+    /// or left without clicking Generate is not silently dropped. Returns true if a save started.
+    @discardableResult
+    private func saveFolderIfReady() -> Bool {
+        let pid = profileName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard profileValid, !syncRootPath.isEmpty, !vm.onboardingBusy, syncRootPath != attemptedSyncRoot,
+              vm.profiles.contains(where: { $0.profile_id == pid && $0.account_email != nil })
+        else { return false }
+        attemptedSyncRoot = syncRootPath
+        vm.runOnboardingConfigure(profileID: pid, syncRoot: syncRootPath)
+        return true
     }
 
     var body: some View {
@@ -2058,11 +2073,13 @@ struct OnboardingSheet: View {
                             panel.allowsMultipleSelection = false
                             if panel.runModal() == .OK, let url = panel.url {
                                 syncRootPath = url.path
+                                saveFolderIfReady()
                             }
                         }
                     }
                     HStack {
                         Button("Generate Dry-Run Report & Start Agent") {
+                            attemptedSyncRoot = syncRootPath
                             vm.runOnboardingConfigure(profileID: profileName, syncRoot: syncRootPath)
                         }
                         .disabled(!profileValid || syncRootPath.isEmpty || vm.onboardingBusy)
@@ -2093,6 +2110,8 @@ struct OnboardingSheet: View {
             HStack {
                 Spacer()
                 Button("Done") {
+                    // An unsaved folder is saved first; the sheet stays open to show the result.
+                    if saveFolderIfReady() { return }
                     vm.refreshAll()
                     dismiss()
                 }
@@ -2102,6 +2121,9 @@ struct OnboardingSheet: View {
         .frame(width: 560)
         .opaquePanelBackground()
         .background(KeyWindowAccessor())
+        .onChange(of: vm.onboardingBusy) { _, busy in
+            if !busy { saveFolderIfReady() }
+        }
         .onAppear {
             if let pid = vm.onboardingProfileID {
                 profileName = pid
