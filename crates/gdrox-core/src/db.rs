@@ -1199,6 +1199,23 @@ impl StateDb {
         Ok(out)
     }
 
+    /// Forgets what was synced and scanned for an account, so a new sync root is adopted like a
+    /// first setup: files missing from the new folder are not taken as local deletions.
+    pub fn reset_local_sync_state(&self, account_id: &AccountId) -> Result<(), DbError> {
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "DELETE FROM synced_node WHERE account_id = ?1",
+            params![account_id.0],
+        )?;
+        tx.execute(
+            "DELETE FROM local_node WHERE account_id = ?1",
+            params![account_id.0],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn delete_synced_node(
         &self,
         account_id: &AccountId,
@@ -2128,6 +2145,39 @@ mod tests {
             .query_row("PRAGMA journal_mode", [], |r| r.get(0))
             .unwrap();
         assert_eq!(mode.to_lowercase(), "wal");
+    }
+
+    #[test]
+    fn reset_local_sync_state_forgets_only_that_accounts_synced_nodes() {
+        let db = StateDb::open_in_memory().unwrap();
+        let row = |acct: &str| SyncedNodeRow {
+            account_id: AccountId(acct.into()),
+            file_id: FileId("f1".into()),
+            local_file_id: LocalFileId(vec![1]),
+            agreed_parent_file_id: Some(FileId("root".into())),
+            agreed_drive_name: "a.txt".into(),
+            agreed_local_name: "a.txt".into(),
+            name_key: "a.txt".into(),
+            is_stub: false,
+            was_disambiguated: false,
+            content_sha256: None,
+            content_md5: None,
+            revision_id: None,
+            size: 1,
+            mtime_nanos: 1,
+        };
+        db.upsert_synced_node(&row("a")).unwrap();
+        db.upsert_synced_node(&row("b")).unwrap();
+        db.reset_local_sync_state(&AccountId("a".into())).unwrap();
+        assert!(
+            db.list_synced_nodes(&AccountId("a".into()))
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            db.list_synced_nodes(&AccountId("b".into())).unwrap().len(),
+            1
+        );
     }
 
     #[test]

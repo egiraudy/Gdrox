@@ -132,6 +132,9 @@ enum Commands {
         /// Maximum number of planned actions to print
         #[arg(long, default_value_t = 40)]
         limit: usize,
+        /// Only save the folder (fast); generate the dry-run report later by running config again
+        #[arg(long)]
+        skip_report: bool,
     },
     /// Generate and display the dry-run synchronization diff report without making any writes
     Report {
@@ -296,6 +299,12 @@ enum AuthCommands {
 enum ProfileCommands {
     /// List configured Gdrox profiles
     List,
+    /// Remove a profile: its settings, sync database and Keychain credentials. Files in its sync
+    /// folder are kept. Stop its agent first.
+    Remove {
+        #[arg(long)]
+        profile: String,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -728,6 +737,22 @@ async fn main() -> Result<()> {
                     }
                 }
             }
+            ProfileCommands::Remove { profile } => {
+                let profile_id = ProfileId::new(profile)?;
+                let dir = profiles.profile_dir(&profile_id);
+                if !dir.exists() {
+                    bail!("profile '{profile_id}' not found");
+                }
+                let lock = acquire_cli_lock(&profiles, &profile_id)?;
+                delete_credentials(host.as_ref(), &profile_id)?;
+                // Removed while still locked, so no agent can start on it halfway through.
+                std::fs::remove_dir_all(&dir)
+                    .with_context(|| format!("removing {}", dir.display()))?;
+                drop(lock);
+                println!(
+                    "Removed profile '{profile_id}'. Files in its sync folder were left in place."
+                );
+            }
         },
         Commands::Folders {
             profile,
@@ -1028,6 +1053,7 @@ async fn main() -> Result<()> {
             upload_limit_kbps,
             timezone,
             limit,
+            skip_report,
         } => {
             let profile_id = ProfileId::new(profile)?;
             let _lock = acquire_cli_lock(&profiles, &profile_id)?;
@@ -1059,15 +1085,28 @@ async fn main() -> Result<()> {
             }
             let provider = sync_ops::build_drive_provider(&http, &host, &profile_id, None)?;
             let plan = sync_ops::configure_profile(
-                &provider, &profiles, &mut cfg, &root, &include, &exclude,
+                &provider,
+                &profiles,
+                &mut cfg,
+                &root,
+                &include,
+                &exclude,
+                !skip_report,
             )
             .await?;
-            sync_ops::print_plan_report(&plan, limit);
-            println!(
-                "\nConfiguration saved in DryRunPendingReview mode (zero writes executed).\n\
-                 Review the report above, then run:\n  gdrox approve --profile {}",
-                profile_id
-            );
+            if let Some(plan) = plan {
+                sync_ops::print_plan_report(&plan, limit);
+                println!(
+                    "\nConfiguration saved in DryRunPendingReview mode, sync paused (zero writes executed).\n\
+                     Review the report above, then run:\n  gdrox approve --profile {profile_id}\n  gdrox resume --profile {profile_id}"
+                );
+            } else {
+                println!(
+                    "Sync folder saved for '{profile_id}' (sync paused). Generate the dry-run report with:\n  \
+                     gdrox config --profile {profile_id} --root {}",
+                    root.display()
+                );
+            }
         }
         Commands::Report { profile, limit } => {
             let profile_id = ProfileId::new(profile)?;
@@ -1122,6 +1161,16 @@ async fn main() -> Result<()> {
                     .with_context(|| format!("profile '{profile_id}' not found"))?;
                 if cfg.sync_root.is_none() {
                     bail!("configure a local sync directory first with `gdrox config`");
+                }
+                let acct = cfg.account_id.as_ref().context("account_id missing")?;
+                let db = sync_ops::open_profile_db(&profiles, &profile_id)?;
+                if db
+                    .load_cursor(acct, &gdrox_core::FeedId::MyDrive)?
+                    .is_none()
+                {
+                    bail!(
+                        "generate the dry-run report first: gdrox config --profile {profile_id} --root <folder>"
+                    );
                 }
                 cfg.sync_mode = if enable_write {
                     ProfileSyncMode::ReadWrite

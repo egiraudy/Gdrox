@@ -246,7 +246,9 @@ pub async fn poll_remote_changes(
 }
 
 /// Configures a profile's local directory (may be non-empty) and Drive folder selection,
-/// forces `DryRunPendingReview` mode, and generates the initial diff report without writing.
+/// forces `DryRunPendingReview` mode with sync paused, and, when `index_drive` is set, indexes
+/// Drive and returns the initial diff report without writing. Without it only the folder is
+/// saved (fast); the report is generated later by running this again with `index_drive`.
 pub async fn configure_profile(
     provider: &DriveProvider,
     profiles: &ProfileStore,
@@ -254,7 +256,8 @@ pub async fn configure_profile(
     root_path: &Path,
     include_folder_ids: &[String],
     exclude_folder_ids: &[String],
-) -> Result<SyncPlan> {
+    index_drive: bool,
+) -> Result<Option<SyncPlan>> {
     let account_id = cfg
         .account_id
         .clone()
@@ -274,16 +277,36 @@ pub async fn configure_profile(
         let _ = std::fs::remove_file(staging_path);
     }
 
+    // A new folder starts from scratch: files of the old folder missing here are not deletions.
+    if cfg.sync_root.as_deref().is_some_and(|old| old != root_path) {
+        db.reset_local_sync_state(&account_id)?;
+    }
+
+    // A (re)configured account never starts syncing on its own: the user resumes it.
+    cfg.paused = true;
+    cfg.sync_root = Some(root_path.to_path_buf());
+    cfg.sync_mode = ProfileSyncMode::DryRunPendingReview;
+    cfg.updated_at = Utc::now();
+
+    if !index_drive {
+        profiles.save(cfg)?;
+        record_config_saved(cfg, &db, &account_id, &email, &root_info, root_path)?;
+        return Ok(None);
+    }
+
     // Pull full remote index & scan existing (possibly non-empty) local directory.
     let (root_folder_id, remote_count) = refresh_remote_index(provider, &db, &account_id).await?;
     cfg.root_folder_id = Some(root_folder_id.clone());
     println!("Indexed {remote_count} items from Google Drive.");
 
-    // Save selective sync rules cleanly:
+    // Save selective sync rules cleanly, only when the caller gives some, so regenerating the
+    // report keeps the folders picked in the app.
     // If `--include` is provided, exclude `root_folder_id` itself so loose root files and
     // unselected (including future) top-level folders are never synced; only included folders
     // and their descendants are synced.
-    db.clear_selection_rules(&account_id)?;
+    if !include_folder_ids.is_empty() || !exclude_folder_ids.is_empty() {
+        db.clear_selection_rules(&account_id)?;
+    }
     if !include_folder_ids.is_empty() {
         let top_folders = provider.list_top_level_folders().await?;
         db.set_selection_rule(&account_id, &root_folder_id, SelectionMode::Exclude, None)?;
@@ -309,21 +332,30 @@ pub async fn configure_profile(
     let local_rows = scan_local_with_cache(&account_id, &db, &fs, &root_info)?;
 
     // Persist profile in DryRunPendingReview so ZERO writes occur before user review.
-    cfg.sync_root = Some(root_path.to_path_buf());
-    cfg.sync_mode = ProfileSyncMode::DryRunPendingReview;
-    cfg.updated_at = Utc::now();
     profiles.save(cfg)?;
+    record_config_saved(cfg, &db, &account_id, &email, &root_info, root_path)?;
 
+    compute_plan_with_local(cfg, &db, root_folder_id, &root_info, local_rows).map(Some)
+}
+
+fn record_config_saved(
+    cfg: &ProfileConfig,
+    db: &StateDb,
+    account_id: &AccountId,
+    email: &str,
+    root_info: &RootInfo,
+    root_path: &Path,
+) -> Result<()> {
     db.set_profile_meta(
-        &account_id,
-        &email,
+        account_id,
+        email,
         cfg.sync_mode,
         cfg.paused,
         Some(&root_info.volume_id),
         Some(&root_info.root_file_id),
     )?;
     db.record_activity(
-        &account_id,
+        account_id,
         Utc::now(),
         "config_saved",
         None,
@@ -332,8 +364,7 @@ pub async fn configure_profile(
         "dry_run_pending_review",
         Some(&format!("root={}", root_path.display())),
     )?;
-
-    compute_plan_with_local(cfg, &db, root_folder_id, &root_info, local_rows)
+    Ok(())
 }
 
 fn scan_local_with_cache(

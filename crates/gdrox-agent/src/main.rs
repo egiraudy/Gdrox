@@ -914,6 +914,11 @@ async fn dispatch_request(
             let st = state.clone();
             tokio::task::spawn_blocking(move || -> Result<()> {
                 let mut cfg = load_cfg(&st)?;
+                // Setup may save only the folder; Drive is indexed when the report is generated.
+                let acct = cfg.account_id.as_ref().context("account_id missing")?;
+                if st.db.load_cursor(acct, &FeedId::MyDrive)?.is_none() {
+                    bail!("generate the dry-run report before approving");
+                }
                 cfg.sync_mode = if enable_write {
                     ProfileSyncMode::ReadWrite
                 } else {
