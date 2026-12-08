@@ -32,6 +32,9 @@ final class GdroxViewModel: ObservableObject {
     @Published var attention: [AttentionItem] = []
     private var attentionTracker = AttentionTracker()
     @Published var profiles: [ProfileMetadataFile] = []
+    /// True on a fresh install: no profile has been created on this Mac yet, so there is
+    /// no agent to connect to and the UI should guide the user to sign in instead of erroring.
+    var needsSetup: Bool { profiles.isEmpty && status == nil }
     @Published var selectedProfileID: String = "personal" {
         didSet {
             if oldValue != selectedProfileID {

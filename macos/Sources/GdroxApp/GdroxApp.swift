@@ -429,6 +429,22 @@ struct MenuBarPopoverView: View {
                         openDashboard()
                     }
                 }
+            } else if vm.needsSetup {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Welcome to Gdrox").font(.subheadline).bold()
+                    Text("No Google account is set up on this Mac yet. Sign in to pick a sync folder and start syncing.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                HStack {
+                    Button("Set Up Gdrox…") {
+                        vm.showOnboarding = true
+                        openDashboard()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    Spacer()
+                }
             } else if vm.isStartingAgent || vm.isLoading {
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small)
@@ -541,7 +557,7 @@ struct DashboardView: View {
                 OnboardingSheet(vm: vm)
             }
 
-            if let err = vm.lastError {
+            if let err = vm.lastError, !vm.needsSetup {
                 Text(err)
                     .font(.caption)
                     .foregroundStyle(.red)
@@ -657,6 +673,22 @@ struct StatusQueueTab: View {
                     }
 
                     SyncWorkersPanel(queue: st.queue, paused: st.paused)
+                } else if vm.needsSetup {
+                    GroupBox("Welcome to Gdrox") {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("No Google account is set up on this Mac yet. Add an account to sign in with Google, choose a sync folder, and start syncing.")
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Button {
+                                vm.showOnboarding = true
+                            } label: {
+                                Label("Add Account…", systemImage: "person.badge.plus")
+                            }
+                            .buttonStyle(.borderedProminent)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(6)
+                    }
                 } else if vm.isStartingAgent || vm.isLoading {
                     HStack(spacing: 8) {
                         ProgressView().controlSize(.small)
