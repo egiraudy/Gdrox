@@ -473,12 +473,16 @@ async fn main() -> Result<()> {
                 timeout_secs,
             } => {
                 let profile_id = ProfileId::new(profile)?;
-                let _lock = acquire_cli_lock(&profiles, &profile_id)?;
+                // No agent lock: sign-in only saves new credentials and account details, and must work
+                // while a paused agent holds the lock (it reloads credentials on Resume).
                 let mut cfg = profiles
                     .load(&profile_id)?
                     .unwrap_or_else(|| ProfileConfig::new(profile_id.clone()));
 
                 if let Some(key_path) = service_account_key {
+                    // Saving the key happens inside the token exchange, before the account is
+                    // known, so this path still requires the agent to be stopped.
+                    let _lock = acquire_cli_lock(&profiles, &profile_id)?;
                     let parsed = ServiceAccountCredentials::from_json_file(&key_path, subject)
                         .with_context(|| {
                             format!(
@@ -615,21 +619,24 @@ async fn main() -> Result<()> {
                 println!("Waiting for Google OAuth callback on 127.0.0.1...");
 
                 let tokens = pending
-                    .finish(
-                        &http,
-                        host.as_ref(),
-                        &profile_id,
-                        Duration::from_secs(timeout_secs),
-                    )
+                    .finish(&http, Duration::from_secs(timeout_secs))
                     .await
                     .context("interactive OAuth login failed")?;
 
-                let drive =
-                    DriveClient::new(http.clone(), host.clone(), profile_id.clone(), tokens);
+                let drive = DriveClient::new(
+                    http.clone(),
+                    host.clone(),
+                    profile_id.clone(),
+                    tokens.clone(),
+                );
                 let about = drive
                     .about_get()
                     .await
                     .context("verifying Drive identity via about.get")?;
+                let signed_in_account = about.user.permission_id.clone().map(AccountId);
+                check_same_account(&cfg, signed_in_account.as_ref(), &about.user.email_address)?;
+                gdrox_drive::save_tokens(host.as_ref(), &profile_id, &tokens)
+                    .context("storing OAuth tokens in the Keychain")?;
 
                 cfg.oauth_client_id = Some(resolved_client_id);
                 cfg.account_email = Some(about.user.email_address.clone());
@@ -1728,6 +1735,25 @@ fn print_agent_response(resp: gdrox_ipc::Response) -> Result<()> {
 
 /// Acquires the exclusive per-profile writer lock (`agent.lock`) before any offline CLI
 /// mutation so two processes can never write `state.db` or the sync root simultaneously.
+/// Refuses a sign-in to a different Google account than the one the profile already syncs:
+/// its database and sync folder belong to that account.
+fn check_same_account(
+    cfg: &ProfileConfig,
+    signed_in: Option<&AccountId>,
+    signed_in_email: &str,
+) -> Result<()> {
+    match (&cfg.account_id, signed_in) {
+        (Some(existing), Some(new)) if existing != new => bail!(
+            "profile '{}' syncs {}, but you signed in as {signed_in_email}; sign in with {} \
+             or add a new profile for this account",
+            cfg.profile_id,
+            cfg.account_email.as_deref().unwrap_or("another account"),
+            cfg.account_email.as_deref().unwrap_or("that account"),
+        ),
+        _ => Ok(()),
+    }
+}
+
 fn acquire_cli_lock(profiles: &ProfileStore, profile_id: &ProfileId) -> Result<ProfileLock> {
     let lock_path = profiles.profile_dir(profile_id).join("agent.lock");
     ProfileLock::acquire(&lock_path).with_context(|| {
@@ -1748,6 +1774,25 @@ mod tests {
         assert_eq!(first, second, "timezone must be cached in OnceLock");
         let rendered = cached_local_timezone().format_timestamp_millis(Utc::now());
         assert!(!rendered.is_empty());
+    }
+
+    #[test]
+    fn sign_in_refuses_a_different_account_than_the_profile_syncs() {
+        let mut cfg = ProfileConfig::new(ProfileId::new("personal").unwrap());
+        let first = AccountId("perm-a".into());
+        // A new profile, or a profile signing back in to its own account, is accepted.
+        assert!(check_same_account(&cfg, Some(&first), "a@example.com").is_ok());
+        cfg.account_id = Some(first.clone());
+        cfg.account_email = Some("a@example.com".into());
+        assert!(check_same_account(&cfg, Some(&first), "a@example.com").is_ok());
+
+        let err = check_same_account(&cfg, Some(&AccountId("perm-b".into())), "b@example.com")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("a@example.com") && err.contains("b@example.com"),
+            "{err}"
+        );
     }
 
     #[test]

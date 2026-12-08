@@ -2085,5 +2085,11 @@ struct OnboardingSheet: View {
         .frame(width: 560)
         .opaquePanelBackground()
         .background(KeyWindowAccessor())
+        .onAppear {
+            if let pid = vm.onboardingProfileID {
+                profileName = pid
+                vm.onboardingProfileID = nil
+            }
+        }
     }
 }

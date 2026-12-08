@@ -210,6 +210,11 @@ impl DriveClient {
         Ok(guard.access_token().to_string())
     }
 
+    /// Swaps in credentials saved by a new sign-in, so a running agent stops using revoked ones.
+    pub async fn replace_credentials(&self, credentials: impl Into<DriveCredentials>) {
+        *self.credentials.lock().await = credentials.into();
+    }
+
     /// Forces a refresh of the access token (useful for `auth status` verification).
     pub async fn force_refresh(&self) -> Result<(), RemoteError> {
         let mut guard = self.credentials.lock().await;

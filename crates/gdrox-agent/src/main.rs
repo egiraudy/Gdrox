@@ -837,6 +837,24 @@ async fn dispatch_request(
             Ok(Response::Status(build_status_dto(&state).await?))
         }
         Request::Resume => {
+            // After a revoked sign-in, `gdrox auth login` saved new credentials to the Keychain;
+            // this agent read the old ones at startup, so load the new ones before resuming.
+            let st = state.clone();
+            let fresh = tokio::task::spawn_blocking(move || -> Result<_> {
+                let revoked = st
+                    .profiles
+                    .load(&st.profile_id)?
+                    .is_some_and(|c| c.pause_reason.as_deref() == Some("auth_revoked_paused"));
+                if !revoked {
+                    return Ok(None);
+                }
+                Ok(load_credentials(st.host.as_ref(), &st.profile_id)?)
+            })
+            .await??;
+            if let Some(credentials) = fresh {
+                state.provider.replace_credentials(credentials).await;
+                info!(profile = %state.profile_id, "reloaded credentials after re-sign-in");
+            }
             state.controller.resume();
             let st = state.clone();
             tokio::task::spawn_blocking(move || -> Result<()> {

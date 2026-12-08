@@ -103,6 +103,11 @@ impl DriveProvider {
         Self { client, governor }
     }
 
+    /// See [`DriveClient::replace_credentials`].
+    pub async fn replace_credentials(&self, credentials: crate::oauth::DriveCredentials) {
+        self.client.replace_credentials(credentials).await;
+    }
+
     pub fn governor(&self) -> &QuotaGovernor {
         &self.governor
     }
