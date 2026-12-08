@@ -894,6 +894,10 @@ async fn dispatch_request(
                 let cfg = load_cfg(&st)?;
                 let root = cfg.sync_root.as_ref().context("sync_root not configured")?;
                 let acct = cfg.account_id.as_ref().context("account_id missing")?;
+                // Without a Drive index the plan would wrongly list every local file as new.
+                if st.db.load_cursor(acct, &FeedId::MyDrive)?.is_none() {
+                    bail!("Google Drive is not indexed yet: generate the dry-run report first");
+                }
                 let fs = MacOsLocalFs::with_internal_dirs(root.clone())?;
                 let info = fs.probe(root)?;
                 let root_id = st.root_folder_id();

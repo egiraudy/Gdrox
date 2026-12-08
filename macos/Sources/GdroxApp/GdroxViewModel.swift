@@ -70,8 +70,10 @@ final class GdroxViewModel: ObservableObject {
     @Published var journalActionFilter: String = ""
     @Published var journalPathFilter: String = ""
     @Published var onboardingBusy: Bool = false
-    /// `gdrox config` is indexing Drive for the dry-run report; the agent is stopped meanwhile.
-    @Published var isGeneratingReport: Bool = false
+    /// Profiles whose agent is stopped while `gdrox config` or `profile remove` runs (indexing
+    /// Drive can take minutes). Per profile, so other accounts stay usable meanwhile.
+    @Published var busyProfiles: Set<String> = []
+    var isGeneratingReport: Bool { busyProfiles.contains(selectedProfileID) }
     @Published var onboardingLog: String = ""
     @Published var lastError: String?
     /// Shown in the dashboard header's status row; clears itself after a few seconds so the row
@@ -440,8 +442,11 @@ final class GdroxViewModel: ObservableObject {
         let jPath = journalPathFilter.isEmpty ? nil : journalPathFilter
         isLoading = true
         lastError = nil
+        // A report is not kept across app launches or agent restarts: fetch it again so the
+        // dry-run can be reviewed and approved.
+        let needReport = report == nil
 
-        Task.detached { [pid, jDays, jAction, jPath] in
+        Task.detached { [pid, jDays, jAction, jPath, needReport] in
             let client = GdroxIPCClient(profileID: pid)
             do {
                 let st = try client.status()
@@ -453,10 +458,12 @@ final class GdroxViewModel: ObservableObject {
                 let disamb = (try? client.disambiguatedItems()) ?? []
                 let drives = (try? client.sharedDrives()) ?? []
                 let sets = try? client.getSettings()
+                let rep = needReport && st.sync_mode == "DryRunPendingReview" ? try? client.report() : nil
                 await MainActor.run {
                     guard self.selectedProfileID == pid else { return }
                     self.isStartingAgent = false
                     self.status = st
+                    if let rep { self.report = rep }
                     self.folderTree = tree
                     self.activityLog = logs
                     self.heldItems = held
@@ -918,25 +925,26 @@ final class GdroxViewModel: ObservableObject {
     func generateDryRunReport() {
         let pid = selectedProfileID
         guard let root = status?.sync_root ?? profiles.first(where: { $0.profile_id == pid })?.sync_root else { return }
-        isGeneratingReport = true
+        busyProfiles.insert(pid)
         lastError = nil
         Task.detached { [pid, root] in
             do {
                 _ = try await Self.runGdroxCLIWithAgentStopped(
                     profileID: pid, args: ["config", "--profile", pid, "--root", root])
                 await MainActor.run { self.startAgentIfNotRunning(profileID: pid, showFeedback: false) }
-                for _ in 0..<25 {
+                // Agent start can take a while (Keychain access); wait up to a minute.
+                for _ in 0..<120 {
                     if GdroxIPCClient(profileID: pid).ping() { break }
                     try await Task.sleep(nanoseconds: 500_000_000)
                 }
                 await MainActor.run {
-                    self.isGeneratingReport = false
+                    self.busyProfiles.remove(pid)
                     self.refreshAll()
                     self.loadDryRunReport()
                 }
             } catch {
                 await MainActor.run {
-                    self.isGeneratingReport = false
+                    self.busyProfiles.remove(pid)
                     self.lastError = "Dry-run report failed: \(error.localizedDescription)"
                     self.startAgentIfNotRunning(profileID: pid, showFeedback: false)
                 }
@@ -948,21 +956,21 @@ final class GdroxViewModel: ObservableObject {
     /// account goes back to dry-run review and is paused until the user resumes it.
     func changeSyncFolder(to root: String) {
         let pid = selectedProfileID
-        isGeneratingReport = true
+        busyProfiles.insert(pid)
         lastError = nil
         Task.detached { [pid, root] in
             do {
                 _ = try await Self.runGdroxCLIWithAgentStopped(
                     profileID: pid, args: ["config", "--profile", pid, "--root", root, "--skip-report"])
                 await MainActor.run {
-                    self.isGeneratingReport = false
+                    self.busyProfiles.remove(pid)
                     self.report = nil
                     self.bannerMessage = "Sync folder changed. Sync is paused: generate the dry-run report to continue."
                     self.startAgentIfNotRunning(profileID: pid, showFeedback: false)
                 }
             } catch {
                 await MainActor.run {
-                    self.isGeneratingReport = false
+                    self.busyProfiles.remove(pid)
                     self.lastError = "Changing the sync folder failed: \(error.localizedDescription)"
                     self.startAgentIfNotRunning(profileID: pid, showFeedback: false)
                 }
@@ -973,13 +981,13 @@ final class GdroxViewModel: ObservableObject {
     /// Stops the profile's agent and deletes its settings, database and Keychain credentials.
     /// Files in the sync folder stay.
     func removeAccount(profileID pid: String) {
-        isGeneratingReport = true
+        busyProfiles.insert(pid)
         lastError = nil
         Task.detached { [pid] in
             do {
                 _ = try await Self.runGdroxCLIWithAgentStopped(profileID: pid, args: ["profile", "remove", "--profile", pid])
                 await MainActor.run {
-                    self.isGeneratingReport = false
+                    self.busyProfiles.remove(pid)
                     self.managedAgents[pid] = nil
                     self.status = nil
                     self.report = nil
@@ -989,7 +997,7 @@ final class GdroxViewModel: ObservableObject {
                 }
             } catch {
                 await MainActor.run {
-                    self.isGeneratingReport = false
+                    self.busyProfiles.remove(pid)
                     self.lastError = "Removing the account failed: \(error.localizedDescription)"
                 }
             }
