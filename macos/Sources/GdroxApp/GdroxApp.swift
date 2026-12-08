@@ -467,7 +467,7 @@ struct MenuBarPopoverView: View {
                 VStack(alignment: .leading, spacing: 4) {
                     Text(st.account_email ?? "Authenticated").font(.subheadline).bold()
                     HStack(spacing: 6) {
-                        Text("Mode: \(st.sync_mode) • \(st.paused ? "Paused" : (vm.liveActivityPhase ?? "Up to date"))")
+                        Text("Mode: \(st.sync_mode) • \(st.paused ? "Paused" : (st.isSetupUnfinished ? "Setup not finished" : (vm.liveActivityPhase ?? "Up to date")))")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                         if !st.paused && vm.liveActivityPhase != nil {
@@ -496,8 +496,16 @@ struct MenuBarPopoverView: View {
                 }
 
                 HStack {
-                    Button(st.paused ? "Resume" : "Pause") { vm.togglePause() }
-                    Button("Sync Now") { vm.syncNow() }.disabled(st.paused)
+                    if st.isSetupUnfinished {
+                        Button("Finish Setup…") {
+                            vm.finishSetup()
+                            openDashboard()
+                        }
+                        .buttonStyle(.borderedProminent)
+                    } else {
+                        Button(st.paused ? "Resume" : "Pause") { vm.togglePause() }
+                        Button("Sync Now") { vm.syncNow() }.disabled(st.paused)
+                    }
                     Spacer()
                     Button("Dashboard…") {
                         openDashboard()
@@ -705,7 +713,7 @@ struct StatusQueueTab: View {
                             GridRow {
                                 Text("State:").bold()
                                 HStack(spacing: 6) {
-                                    Text(st.paused ? "Paused" : (vm.liveActivityPhase ?? "Up to date"))
+                                    Text(st.paused ? "Paused" : (st.isSetupUnfinished ? "Setup not finished" : (vm.liveActivityPhase ?? "Up to date")))
                                     if !st.paused && vm.liveActivityPhase != nil {
                                         ProgressView().controlSize(.small)
                                     }
@@ -713,7 +721,7 @@ struct StatusQueueTab: View {
                             }
                             GridRow {
                                 Text("Last Sync:").bold()
-                                Text(st.last_sync_pst ?? (st.paused ? "Not yet run" : "Refreshing initial status…"))
+                                Text(st.last_sync_pst ?? (st.paused || st.isSetupUnfinished ? "Not yet run" : "Refreshing initial status…"))
                             }
                             GridRow { Text("Active Transfers:").bold(); Text("\(st.queue.active_transfers)") }
                             GridRow {
@@ -732,22 +740,31 @@ struct StatusQueueTab: View {
                         .padding(6)
                     }
 
-                    HStack {
-                        Button(st.paused ? "Resume Sync" : "Pause Sync") { vm.togglePause() }
-                        Button("Sync Now") { vm.syncNow() }.disabled(st.paused)
-                        Button("Dry-Run Diff Report") { vm.loadDryRunReport() }
-                        if st.sync_mode == "DryRunPendingReview" {
-                            Button("Approve Read-Only") { vm.approveInitialReport(enableWrite: false) }
+                    if st.isSetupUnfinished {
+                        HStack {
+                            Text("Choose a sync folder to start syncing this account.")
+                                .foregroundStyle(.secondary)
+                            Button("Finish Setup…") { vm.finishSetup() }
                                 .buttonStyle(.borderedProminent)
-                        } else if st.sync_mode == "ReadOnly" {
-                            Button("Enable Write Mode") { vm.setWriteMode(enabled: true) }
-                                .help("Allow uploading new local files, edits, moves, and Safety-Gated Drive Trash")
-                        } else if st.sync_mode == "ReadWrite" {
-                            Button("Switch to Read-Only") { vm.setWriteMode(enabled: false) }
                         }
-                    }
+                    } else {
+                        HStack {
+                            Button(st.paused ? "Resume Sync" : "Pause Sync") { vm.togglePause() }
+                            Button("Sync Now") { vm.syncNow() }.disabled(st.paused)
+                            Button("Dry-Run Diff Report") { vm.loadDryRunReport() }
+                            if st.sync_mode == "DryRunPendingReview" {
+                                Button("Approve Read-Only") { vm.approveInitialReport(enableWrite: false) }
+                                    .buttonStyle(.borderedProminent)
+                            } else if st.sync_mode == "ReadOnly" {
+                                Button("Enable Write Mode") { vm.setWriteMode(enabled: true) }
+                                    .help("Allow uploading new local files, edits, moves, and Safety-Gated Drive Trash")
+                            } else if st.sync_mode == "ReadWrite" {
+                                Button("Switch to Read-Only") { vm.setWriteMode(enabled: false) }
+                            }
+                        }
 
-                    SyncWorkersPanel(queue: st.queue, paused: st.paused)
+                        SyncWorkersPanel(queue: st.queue, paused: st.paused)
+                    }
                 } else if vm.needsSetup {
                     GroupBox("Welcome to Gdrox") {
                         VStack(alignment: .leading, spacing: 8) {

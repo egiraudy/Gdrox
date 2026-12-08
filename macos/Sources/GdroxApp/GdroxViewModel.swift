@@ -863,13 +863,34 @@ final class GdroxViewModel: ObservableObject {
         }
     }
 
+    /// Opens the Add Account sheet on the selected profile, to choose its sync folder.
+    func finishSetup() {
+        onboardingProfileID = selectedProfileID
+        showOnboarding = true
+    }
+
     func runOnboardingConfigure(profileID: String, syncRoot: String) {
         let pid = profileID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         onboardingBusy = true
         onboardingLog = "Scanning local directory & Drive metadata to generate dry-run report…"
         Task.detached { [pid, syncRoot] in
             do {
-                let output = try Self.runGdroxCLI(args: ["config", "--profile", pid, "--root", syncRoot])
+                // `gdrox config` needs the profile lock, which a running agent holds (one started
+                // before setup finished). Ask it to exit, then retry while it releases the lock.
+                let client = GdroxIPCClient(profileID: pid)
+                if client.ping() {
+                    try? client.shutdown()
+                }
+                var output = ""
+                for attempt in 1...20 {
+                    do {
+                        output = try Self.runGdroxCLI(args: ["config", "--profile", pid, "--root", syncRoot])
+                        break
+                    } catch let error where attempt < 20
+                        && error.localizedDescription.contains("locked by a running gdrox-agent") {
+                        try await Task.sleep(nanoseconds: 250_000_000)
+                    }
+                }
                 await MainActor.run {
                     self.onboardingBusy = false
                     self.onboardingLog = output.isEmpty ? "Configured '\(pid)' in DryRunPendingReview mode." : output

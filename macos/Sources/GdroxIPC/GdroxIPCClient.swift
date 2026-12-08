@@ -232,6 +232,11 @@ public struct GdroxIPCClient: Sendable {
         return dto
     }
 
+    /// Asks the agent to exit, which releases the profile lock that offline CLI writes need.
+    public func shutdown() throws {
+        _ = try sendRaw(requestObject: ["op": "shutdown"])
+    }
+
     public func resume() throws -> ProfileStatusDTO {
         let payload = try sendRaw(requestObject: ["op": "resume"])
         guard let dto = payload.asStatus() else {
