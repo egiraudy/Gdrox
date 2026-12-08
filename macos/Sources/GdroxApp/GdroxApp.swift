@@ -142,6 +142,49 @@ enum GdroxAppIcon {
     }
 }
 
+/// Quits Gdrox even while a sheet (such as Add Account) is open. An attached SwiftUI sheet
+/// otherwise makes `NSApp.terminate` do nothing, so close every sheet first, then quit once
+/// it has gone.
+@MainActor
+func quitGdrox(vm: GdroxViewModel) {
+    vm.showOnboarding = false
+    var closedSheet = false
+    for win in NSApp.windows {
+        if let sheet = win.attachedSheet {
+            win.endSheet(sheet)
+            closedSheet = true
+        }
+    }
+    DispatchQueue.main.asyncAfter(deadline: .now() + (closedSheet ? 0.3 : 0)) {
+        NSApp.terminate(nil)
+    }
+}
+
+/// Activates Gdrox and makes the hosting window (a sheet, here) key once it is on screen. A menu
+/// bar app's sheet otherwise opens behind the app in front, with no keyboard focus.
+private struct KeyWindowAccessor: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView()
+        DispatchQueue.main.async { focus(view) }
+        // Again after the sheet's slide-in, which can hand key status back to the parent window.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { focus(view) }
+        return view
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {}
+
+    @MainActor
+    private func focus(_ view: NSView) {
+        guard let win = view.window, !win.isKeyWindow || !NSApp.isActive else { return }
+        if NSApp.activationPolicy() != .regular {
+            NSApp.setActivationPolicy(.regular)
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        win.sheetParent?.orderFrontRegardless()
+        win.makeKeyAndOrderFront(nil)
+    }
+}
+
 @MainActor
 private func bringDashboardToFront(openWindow: OpenWindowAction) {
     let isDashboard: (NSWindow) -> Bool = {
@@ -152,13 +195,19 @@ private func bringDashboardToFront(openWindow: OpenWindowAction) {
     let wasVisible = NSApp.windows.contains { isDashboard($0) && $0.isVisible }
     let mouse = NSEvent.mouseLocation
     let targetScreen = NSScreen.screens.first { NSMouseInRect(mouse, $0.frame, false) }
+    // Become a regular app before the window opens: activating in the same tick as the policy
+    // change is often ignored, which leaves the Dashboard behind the app in front.
+    if NSApp.activationPolicy() != .regular {
+        NSApp.setActivationPolicy(.regular)
+    }
     openWindow(id: "dashboard")
     let focusWindow: @MainActor () -> Void = {
         if NSApp.activationPolicy() != .regular {
             NSApp.setActivationPolicy(.regular)
         }
-        NSRunningApplication.current.activate(options: [.activateAllWindows])
-        NSApp.activate()
+        // `NSApp.activate()` only asks the app in front to yield, and a menu bar app is usually
+        // refused; the forcing variant still brings Gdrox forward.
+        NSApp.activate(ignoringOtherApps: true)
         if let win = NSApp.windows.first(where: isDashboard) {
             if win.isMiniaturized {
                 win.deminiaturize(nil)
@@ -173,12 +222,16 @@ private func bringDashboardToFront(openWindow: OpenWindowAction) {
             }
             win.orderFrontRegardless()
             win.makeKeyAndOrderFront(nil)
+            // An open sheet (Add Account) takes the keyboard, not the window under it.
+            win.attachedSheet?.makeKeyAndOrderFront(nil)
         }
     }
     // Run immediately on the next tick and again briefly after the MenuBarExtra popover dismisses
     // so popover teardown cannot steal key focus back from the dashboard window.
     DispatchQueue.main.async { focusWindow() }
     DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { focusWindow() }
+    // Once more after a first launch of the window, which can take longer to appear.
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { focusWindow() }
 }
 
 /// Removes macOS translucent/vibrant glass background from panels, popovers, and windows
@@ -215,6 +268,17 @@ private struct OpaqueWindowAccessor: NSViewRepresentable {
 }
 
 private extension View {
+    /// Keeps the tab bar above the Dashboard's content. On macOS 26 the default style moves the
+    /// tabs into the window's title bar, where eight of them overflow behind a "»" button.
+    @ViewBuilder
+    func dashboardTabBarAboveContent() -> some View {
+        if #available(macOS 15.0, *) {
+            self.tabViewStyle(.grouped)
+        } else {
+            self
+        }
+    }
+
     func opaquePanelBackground() -> some View {
         self
             .background(Color(nsColor: .windowBackgroundColor).ignoresSafeArea())
@@ -265,11 +329,18 @@ struct GdroxApp: App {
                     vm.isDashboardVisible = false
                 }
         }
+        .commands {
+            CommandGroup(replacing: .appTermination) {
+                Button("Quit Gdrox") { quitGdrox(vm: vm) }
+                    .keyboardShortcut("q")
+            }
+        }
     }
 
     private var menuBarIconImage: NSImage? {
-        // Red means some profile needs the user; the popover's top rows say what.
-        if !vm.attention.isEmpty {
+        // Red means the user is needed: a profile wants attention (the popover's top rows say
+        // what), or nothing is set up yet on this Mac (the popover offers "Set Up Gdrox…").
+        if !vm.attention.isEmpty || vm.needsSetup {
             return GdroxAppIcon.menuBarImage(dimmed: false, badgeColor: .systemRed)
         }
         guard let st = vm.status else {
@@ -302,7 +373,10 @@ private struct MenuBarLabel: View {
                 Image(systemName: "checkmark.icloud")
             }
         }
-        .accessibilityLabel(vm.attention.isEmpty ? "Gdrox" : "Gdrox needs your attention")
+        .accessibilityLabel(
+            vm.needsSetup ? "Gdrox needs to be set up"
+                : vm.attention.isEmpty ? "Gdrox" : "Gdrox needs your attention"
+        )
         .onChange(of: vm.dashboardOpenRequest) { _, _ in
             bringDashboardToFront(openWindow: openWindow)
         }
@@ -429,6 +503,22 @@ struct MenuBarPopoverView: View {
                         openDashboard()
                     }
                 }
+            } else if vm.needsSetup {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Welcome to Gdrox").font(.subheadline).bold()
+                    Text("No Google account is set up on this Mac yet. Sign in to pick a sync folder and start syncing.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                HStack {
+                    Button("Set Up Gdrox…") {
+                        vm.showOnboarding = true
+                        openDashboard()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    Spacer()
+                }
             } else if vm.isStartingAgent || vm.isLoading {
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small)
@@ -462,7 +552,7 @@ struct MenuBarPopoverView: View {
 
             Divider()
             HStack {
-                Button("Quit Gdrox") { NSApp.terminate(nil) }
+                Button("Quit Gdrox") { quitGdrox(vm: vm) }
                 Spacer()
                 Button("Refresh") { vm.refreshAll() }
             }
@@ -541,7 +631,7 @@ struct DashboardView: View {
                 OnboardingSheet(vm: vm)
             }
 
-            if let err = vm.lastError {
+            if let err = vm.lastError, !vm.needsSetup {
                 Text(err)
                     .font(.caption)
                     .foregroundStyle(.red)
@@ -594,6 +684,7 @@ struct DashboardView: View {
                     .tabItem { Label("Settings", systemImage: "gearshape") }
                     .tag(DashboardTab.settings)
             }
+            .dashboardTabBarAboveContent()
             .padding()
         }
     }
@@ -657,6 +748,22 @@ struct StatusQueueTab: View {
                     }
 
                     SyncWorkersPanel(queue: st.queue, paused: st.paused)
+                } else if vm.needsSetup {
+                    GroupBox("Welcome to Gdrox") {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("No Google account is set up on this Mac yet. Add an account to sign in with Google, choose a sync folder, and start syncing.")
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Button {
+                                vm.showOnboarding = true
+                            } label: {
+                                Label("Add Account…", systemImage: "person.badge.plus")
+                            }
+                            .buttonStyle(.borderedProminent)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(6)
+                    }
                 } else if vm.isStartingAgent || vm.isLoading {
                     HStack(spacing: 8) {
                         ProgressView().controlSize(.small)
@@ -1977,5 +2084,6 @@ struct OnboardingSheet: View {
         .padding(18)
         .frame(width: 560)
         .opaquePanelBackground()
+        .background(KeyWindowAccessor())
     }
 }
