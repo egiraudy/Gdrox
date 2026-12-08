@@ -492,6 +492,74 @@ fn scenario_corrupt_db_rebuilds_in_union_mode_with_zero_deletes() {
 }
 
 #[tokio::test]
+async fn scenario_crash_between_swap_and_hold_keeps_the_displaced_local_edit() {
+    let acct = AccountId("acct-swap-crash".into());
+    let db = StateDb::open_in_memory().unwrap();
+    let fs = SimFs::new(VolumeRules::macos_apfs_default());
+    let remote = SimRemote::new();
+    let ctrl = SyncController::new();
+    let ctx = make_ctx(ProfileSyncMode::ReadWrite);
+    let notes = RelPath::new(vec!["notes.txt".into()]);
+
+    remote.put_file(
+        "f-sc",
+        "root",
+        "notes.txt",
+        "r1",
+        b"v1-base".to_vec(),
+        base_time(),
+    );
+    sync_remote_into_db(&db, &acct, &remote);
+    let p0 = plan(&ctx, &build_state(&db, &acct, &fs));
+    execute_plan(&ctx, &acct, &p0, &db, &fs, &remote, &ctrl, None)
+        .await
+        .unwrap();
+
+    // Drive moves to r2. An app saves a local edit as the swap runs, then the agent dies after
+    // the swap but before the displaced edit reaches the holding area.
+    remote.put_file(
+        "f-sc",
+        "root",
+        "notes.txt",
+        "r2",
+        b"v2-remote".to_vec(),
+        base_time(),
+    );
+    sync_remote_into_db(&db, &acct, &remote);
+    fs.inject_app_save_during_replace(notes.clone(), b"LOCAL-EDIT-DURING-SWAP".to_vec());
+    fs.inject_crash_after_swap(notes.clone());
+    let p1 = plan(&ctx, &build_state(&db, &acct, &fs));
+    let crashed = execute_plan(&ctx, &acct, &p1, &db, &fs, &remote, &ctrl, None).await;
+    assert!(
+        crashed.is_err(),
+        "expected the simulated crash after the swap"
+    );
+    assert_eq!(fs.read_file(&notes), Some(b"v2-remote".to_vec()));
+
+    gdrox_core::recover_on_launch(&ctx, &acct, &db, &fs, &remote)
+        .await
+        .unwrap();
+
+    assert_eq!(fs.read_file(&notes), Some(b"v2-remote".to_vec()));
+    assert!(
+        fs.all_paths()
+            .iter()
+            .any(|p| fs.read_file(p) == Some(b"LOCAL-EDIT-DURING-SWAP".to_vec())),
+        "recovery must keep the displaced edit as a conflicted copy, not discard it; paths={:?}",
+        fs.all_paths()
+    );
+    let next = plan(&ctx, &build_state(&db, &acct, &fs));
+    assert!(
+        next.ops.iter().all(|op| !matches!(
+            op,
+            PlannedOp::DownloadNew { .. } | PlannedOp::DownloadReplace { .. }
+        )),
+        "the finished download must not be planned again: {:?}",
+        next.ops
+    );
+}
+
+#[tokio::test]
 async fn scenario_crash_recovery_preserves_displaced_local_edit_and_hashes_md5_only_files() {
     let acct = AccountId("acct-rec".into());
     let db = StateDb::open_in_memory().unwrap();
