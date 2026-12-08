@@ -1199,7 +1199,13 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
             controller.set_snapshot(queue);
             return Ok(summary);
         }
-        if should_yield_slice(summary.completed_ops) {
+        // Deletions that passed the Safety Gate run to the end: yielding midway would use up the
+        // user's approval and re-open a hold for the rest of the batch on the next plan.
+        let is_delete = matches!(
+            op,
+            PlannedOp::HoldLocal { .. } | PlannedOp::TrashRemote { .. }
+        );
+        if !is_delete && should_yield_slice(summary.completed_ops) {
             summary.yielded_for_refresh = true;
             queue.active_transfers = 0;
             queue.active_workers.clear();

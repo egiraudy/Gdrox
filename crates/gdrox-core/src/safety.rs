@@ -158,7 +158,6 @@ impl SafetyGate {
         preconditions: SafetyPreconditions,
         ops: &[PlannedOp],
     ) -> Result<GateDecision, DbError> {
-        let mut allowed_ops = Vec::new();
         let mut held_delete_ops = Vec::new();
         let mut first_hold_id = None;
         let mut first_hold_reason = None;
@@ -174,6 +173,9 @@ impl SafetyGate {
         )?;
         held_delete_ops.extend(merge_ops);
 
+        // Ops carry their plan position so the allowed ones keep the planner's dependency order
+        // (deletions before transfers); appending them at the end starved approved holds.
+        let mut allowed: Vec<(usize, PlannedOp)> = Vec::new();
         let mut remote_to_local_deletes = Vec::new();
         let mut local_to_remote_deletes = Vec::new();
         let mut upload_ops = Vec::new();
@@ -181,10 +183,10 @@ impl SafetyGate {
         let mut ext_change_ids = BTreeSet::new();
         let mut ext_change_samples = Vec::new();
 
-        for op in &ops {
+        for (idx, op) in ops.iter().enumerate() {
             match op {
-                PlannedOp::HoldLocal { .. } => remote_to_local_deletes.push(op.clone()),
-                PlannedOp::TrashRemote { .. } => local_to_remote_deletes.push(op.clone()),
+                PlannedOp::HoldLocal { .. } => remote_to_local_deletes.push((idx, op.clone())),
+                PlannedOp::TrashRemote { .. } => local_to_remote_deletes.push((idx, op.clone())),
                 PlannedOp::MoveOrRenameRemote {
                     file_id,
                     rel_path,
@@ -199,12 +201,12 @@ impl SafetyGate {
                             ext_change_samples.push(rel_path.to_string());
                         }
                     }
-                    upload_ops.push(op.clone());
+                    upload_ops.push((idx, op.clone()));
                 }
                 PlannedOp::UploadNew { .. } | PlannedOp::UploadUpdate { .. } => {
-                    upload_ops.push(op.clone());
+                    upload_ops.push((idx, op.clone()));
                 }
-                _ => allowed_ops.push(op.clone()),
+                _ => allowed.push((idx, op.clone())),
             }
         }
 
@@ -219,7 +221,7 @@ impl SafetyGate {
             let dir = "upload_ransomware_guard";
             if let Some(approved_id) = find_approved_manifest(db, account_id, dir, &manifest)? {
                 db.update_safety_hold_status(approved_id, "executed")?;
-                allowed_ops.extend(upload_ops);
+                allowed.extend(upload_ops);
             } else {
                 let reason = format!(
                     "burst of {ext_change_count} file extension changes detected (possible ransomware); uploads paused"
@@ -238,10 +240,10 @@ impl SafetyGate {
                     first_hold_id = Some(hold_id);
                     first_hold_reason = Some(reason);
                 }
-                held_delete_ops.extend(upload_ops);
+                held_delete_ops.extend(upload_ops.into_iter().map(|(_, op)| op));
             }
         } else {
-            allowed_ops.extend(upload_ops);
+            allowed.extend(upload_ops);
         }
 
         for (direction, batch) in [
@@ -251,20 +253,30 @@ impl SafetyGate {
             if batch.is_empty() {
                 continue;
             }
-            match self.evaluate_direction(db, account_id, now, preconditions, direction, &batch)? {
+            let batch_ops: Vec<PlannedOp> = batch.iter().map(|(_, op)| op.clone()).collect();
+            match self.evaluate_direction(
+                db,
+                account_id,
+                now,
+                preconditions,
+                direction,
+                &batch_ops,
+            )? {
                 DirectionOutcome::Allowed => {
-                    allowed_ops.extend(batch);
+                    allowed.extend(batch);
                 }
                 DirectionOutcome::Held { hold_id, reason } => {
                     if first_hold_id.is_none() {
                         first_hold_id = Some(hold_id);
                         first_hold_reason = Some(reason);
                     }
-                    held_delete_ops.extend(batch);
+                    held_delete_ops.extend(batch_ops);
                 }
             }
         }
 
+        allowed.sort_by_key(|(idx, _)| *idx);
+        let allowed_ops = allowed.into_iter().map(|(_, op)| op).collect();
         Ok(GateDecision {
             allowed_ops,
             held_delete_ops,
