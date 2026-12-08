@@ -633,6 +633,11 @@ async fn main() -> Result<()> {
                     .about_get()
                     .await
                     .context("verifying Drive identity via about.get")?;
+                // Reload: a running agent may have saved the profile (Write Mode, pause, settings)
+                // while the browser step ran, and saving the copy from the start would undo that.
+                let mut cfg = profiles
+                    .load(&profile_id)?
+                    .unwrap_or_else(|| ProfileConfig::new(profile_id.clone()));
                 let signed_in_account = about.user.permission_id.clone().map(AccountId);
                 check_same_account(&cfg, signed_in_account.as_ref(), &about.user.email_address)?;
                 gdrox_drive::save_tokens(host.as_ref(), &profile_id, &tokens)
@@ -1733,8 +1738,6 @@ fn print_agent_response(resp: gdrox_ipc::Response) -> Result<()> {
     Ok(())
 }
 
-/// Acquires the exclusive per-profile writer lock (`agent.lock`) before any offline CLI
-/// mutation so two processes can never write `state.db` or the sync root simultaneously.
 /// Refuses a sign-in to a different Google account than the one the profile already syncs:
 /// its database and sync folder belong to that account.
 fn check_same_account(
@@ -1754,6 +1757,8 @@ fn check_same_account(
     }
 }
 
+/// Acquires the exclusive per-profile writer lock (`agent.lock`) before any offline CLI
+/// mutation so two processes can never write `state.db` or the sync root simultaneously.
 fn acquire_cli_lock(profiles: &ProfileStore, profile_id: &ProfileId) -> Result<ProfileLock> {
     let lock_path = profiles.profile_dir(profile_id).join("agent.lock");
     ProfileLock::acquire(&lock_path).with_context(|| {
