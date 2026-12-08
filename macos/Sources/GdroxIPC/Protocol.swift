@@ -159,10 +159,16 @@ public struct ProfileStatusDTO: Codable, Sendable, Equatable {
     /// Why the agent paused itself, e.g. `auth_revoked_paused`; nil when user-paused or running.
     public var pause_reason: String? = nil
 
+    /// Signed in, but no sync folder chosen yet: the agent skips every cycle until setup finishes.
+    public var isSetupUnfinished: Bool { sync_mode == "Unconfigured" }
+
     /// Secondary status line shown below the mode/phase row in the Menu Bar popover.
     /// Avoids displaying "Initial comparison in progress…" once comparison has finished and
     /// transfers are actively queued or syncing.
     public var menuBarSubtitle: String? {
+        if isSetupUnfinished {
+            return "Setup not finished: choose a sync folder"
+        }
         if let last = last_sync_pst {
             return "Last sync: \(last)"
         }

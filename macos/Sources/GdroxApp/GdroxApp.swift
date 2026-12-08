@@ -340,7 +340,7 @@ struct GdroxApp: App {
     private var menuBarIconImage: NSImage? {
         // Red means the user is needed: a profile wants attention (the popover's top rows say
         // what), or nothing is set up yet on this Mac (the popover offers "Set Up Gdrox…").
-        if !vm.attention.isEmpty || vm.needsSetup {
+        if !vm.attention.isEmpty || vm.needsSetup || vm.selectedProfileUnfinished {
             return GdroxAppIcon.menuBarImage(dimmed: false, badgeColor: .systemRed)
         }
         guard let st = vm.status else {
@@ -467,7 +467,7 @@ struct MenuBarPopoverView: View {
                 VStack(alignment: .leading, spacing: 4) {
                     Text(st.account_email ?? "Authenticated").font(.subheadline).bold()
                     HStack(spacing: 6) {
-                        Text("Mode: \(st.sync_mode) • \(st.paused ? "Paused" : (vm.liveActivityPhase ?? "Up to date"))")
+                        Text("Mode: \(st.sync_mode) • \(st.paused ? "Paused" : (st.isSetupUnfinished ? "Setup not finished" : (vm.liveActivityPhase ?? "Up to date")))")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                         if !st.paused && vm.liveActivityPhase != nil {
@@ -496,8 +496,16 @@ struct MenuBarPopoverView: View {
                 }
 
                 HStack {
-                    Button(st.paused ? "Resume" : "Pause") { vm.togglePause() }
-                    Button("Sync Now") { vm.syncNow() }.disabled(st.paused)
+                    if st.isSetupUnfinished {
+                        Button("Finish Setup…") {
+                            vm.finishSetup()
+                            openDashboard()
+                        }
+                        .buttonStyle(.borderedProminent)
+                    } else {
+                        Button(st.paused ? "Resume" : "Pause") { vm.togglePause() }
+                        Button("Sync Now") { vm.syncNow() }.disabled(st.paused)
+                    }
                     Spacer()
                     Button("Dashboard…") {
                         openDashboard()
@@ -527,6 +535,21 @@ struct MenuBarPopoverView: View {
                         .foregroundStyle(.secondary)
                 }
                 HStack {
+                    Spacer()
+                    Button("Dashboard…") {
+                        openDashboard()
+                    }
+                }
+            } else if vm.selectedProfileUnfinished {
+                Text("Setup not finished for '\(vm.selectedProfileID)': choose a sync folder.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                HStack {
+                    Button("Finish Setup…") {
+                        vm.finishSetup()
+                        openDashboard()
+                    }
+                    .buttonStyle(.borderedProminent)
                     Spacer()
                     Button("Dashboard…") {
                         openDashboard()
@@ -705,7 +728,7 @@ struct StatusQueueTab: View {
                             GridRow {
                                 Text("State:").bold()
                                 HStack(spacing: 6) {
-                                    Text(st.paused ? "Paused" : (vm.liveActivityPhase ?? "Up to date"))
+                                    Text(st.paused ? "Paused" : (st.isSetupUnfinished ? "Setup not finished" : (vm.liveActivityPhase ?? "Up to date")))
                                     if !st.paused && vm.liveActivityPhase != nil {
                                         ProgressView().controlSize(.small)
                                     }
@@ -713,7 +736,7 @@ struct StatusQueueTab: View {
                             }
                             GridRow {
                                 Text("Last Sync:").bold()
-                                Text(st.last_sync_pst ?? (st.paused ? "Not yet run" : "Refreshing initial status…"))
+                                Text(st.last_sync_pst ?? (st.paused || st.isSetupUnfinished ? "Not yet run" : "Refreshing initial status…"))
                             }
                             GridRow { Text("Active Transfers:").bold(); Text("\(st.queue.active_transfers)") }
                             GridRow {
@@ -732,22 +755,31 @@ struct StatusQueueTab: View {
                         .padding(6)
                     }
 
-                    HStack {
-                        Button(st.paused ? "Resume Sync" : "Pause Sync") { vm.togglePause() }
-                        Button("Sync Now") { vm.syncNow() }.disabled(st.paused)
-                        Button("Dry-Run Diff Report") { vm.loadDryRunReport() }
-                        if st.sync_mode == "DryRunPendingReview" {
-                            Button("Approve Read-Only") { vm.approveInitialReport(enableWrite: false) }
+                    if st.isSetupUnfinished {
+                        HStack {
+                            Text("Choose a sync folder to start syncing this account.")
+                                .foregroundStyle(.secondary)
+                            Button("Finish Setup…") { vm.finishSetup() }
                                 .buttonStyle(.borderedProminent)
-                        } else if st.sync_mode == "ReadOnly" {
-                            Button("Enable Write Mode") { vm.setWriteMode(enabled: true) }
-                                .help("Allow uploading new local files, edits, moves, and Safety-Gated Drive Trash")
-                        } else if st.sync_mode == "ReadWrite" {
-                            Button("Switch to Read-Only") { vm.setWriteMode(enabled: false) }
                         }
-                    }
+                    } else {
+                        HStack {
+                            Button(st.paused ? "Resume Sync" : "Pause Sync") { vm.togglePause() }
+                            Button("Sync Now") { vm.syncNow() }.disabled(st.paused)
+                            Button("Dry-Run Diff Report") { vm.loadDryRunReport() }
+                            if st.sync_mode == "DryRunPendingReview" {
+                                Button("Approve Read-Only") { vm.approveInitialReport(enableWrite: false) }
+                                    .buttonStyle(.borderedProminent)
+                            } else if st.sync_mode == "ReadOnly" {
+                                Button("Enable Write Mode") { vm.setWriteMode(enabled: true) }
+                                    .help("Allow uploading new local files, edits, moves, and Safety-Gated Drive Trash")
+                            } else if st.sync_mode == "ReadWrite" {
+                                Button("Switch to Read-Only") { vm.setWriteMode(enabled: false) }
+                            }
+                        }
 
-                    SyncWorkersPanel(queue: st.queue, paused: st.paused)
+                        SyncWorkersPanel(queue: st.queue, paused: st.paused)
+                    }
                 } else if vm.needsSetup {
                     GroupBox("Welcome to Gdrox") {
                         VStack(alignment: .leading, spacing: 8) {
@@ -769,6 +801,14 @@ struct StatusQueueTab: View {
                         ProgressView().controlSize(.small)
                         Text("Starting agent & refreshing status for '\(vm.selectedProfileID)'…")
                             .foregroundStyle(.secondary)
+                    }
+                    .padding(.vertical, 8)
+                } else if vm.selectedProfileUnfinished {
+                    HStack {
+                        Text("Choose a sync folder to start syncing this account.")
+                            .foregroundStyle(.secondary)
+                        Button("Finish Setup…") { vm.finishSetup() }
+                            .buttonStyle(.borderedProminent)
                     }
                     .padding(.vertical, 8)
                 } else {
@@ -1944,11 +1984,26 @@ struct OnboardingSheet: View {
     @State private var serviceAccountKeyPath: String = ""
     @State private var serviceAccountSubject: String = ""
     @State private var syncRootPath: String = ""
+    /// The folder last sent to `gdrox config`, so a failed save is not retried in a loop.
+    @State private var attemptedSyncRoot: String?
 
     private var profileValid: Bool {
         let trimmed = profileName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !trimmed.isEmpty, trimmed.count <= 16 else { return false }
         return trimmed.allSatisfy { ($0 >= "a" && $0 <= "z") || ($0 >= "0" && $0 <= "9") || $0 == "-" || $0 == "_" }
+    }
+
+    /// Saves the chosen folder once the profile is signed in, so a folder picked before sign-in
+    /// or left without clicking Generate is not silently dropped. Returns true if a save started.
+    @discardableResult
+    private func saveFolderIfReady() -> Bool {
+        let pid = profileName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard profileValid, !syncRootPath.isEmpty, !vm.onboardingBusy, syncRootPath != attemptedSyncRoot,
+              vm.profiles.contains(where: { $0.profile_id == pid && $0.account_email != nil })
+        else { return false }
+        attemptedSyncRoot = syncRootPath
+        vm.runOnboardingConfigure(profileID: pid, syncRoot: syncRootPath)
+        return true
     }
 
     var body: some View {
@@ -2041,11 +2096,13 @@ struct OnboardingSheet: View {
                             panel.allowsMultipleSelection = false
                             if panel.runModal() == .OK, let url = panel.url {
                                 syncRootPath = url.path
+                                saveFolderIfReady()
                             }
                         }
                     }
                     HStack {
                         Button("Generate Dry-Run Report & Start Agent") {
+                            attemptedSyncRoot = syncRootPath
                             vm.runOnboardingConfigure(profileID: profileName, syncRoot: syncRootPath)
                         }
                         .disabled(!profileValid || syncRootPath.isEmpty || vm.onboardingBusy)
@@ -2076,6 +2133,8 @@ struct OnboardingSheet: View {
             HStack {
                 Spacer()
                 Button("Done") {
+                    // An unsaved folder is saved first; the sheet stays open to show the result.
+                    if saveFolderIfReady() { return }
                     vm.refreshAll()
                     dismiss()
                 }
@@ -2085,6 +2144,9 @@ struct OnboardingSheet: View {
         .frame(width: 560)
         .opaquePanelBackground()
         .background(KeyWindowAccessor())
+        .onChange(of: vm.onboardingBusy) { _, busy in
+            if !busy { saveFolderIfReady() }
+        }
         .onAppear {
             if let pid = vm.onboardingProfileID {
                 profileName = pid
