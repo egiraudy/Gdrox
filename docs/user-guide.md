@@ -33,8 +33,9 @@ Click **Add Account** in the top-right corner of the Dashboard to add your first
 ### Step 2: Choose a Local Sync Directory (Dry-Run First)
 
 1. Click **Choose…** to pick an APFS folder on your Mac. The folder **may already contain files**—Gdrox will adopt identical files without re-transferring them and flag differences safely.
-2. Click **Generate Dry-Run Report & Start Agent**.
-3. **No local or remote writes happen yet.** Review the dry-run summary on the **Status & Queue** tab and approve Read-Only mirroring (or opt in to Write Mode when ready).
+2. Gdrox saves the folder as soon as you choose it (or click **Save Folder & Start Agent**). This is quick: Drive is not scanned yet, and the account starts **paused**.
+3. On the **Status & Queue** tab, click **Generate Dry-Run Report**. This scans Google Drive and can take a while on a large Drive.
+4. **No local or remote writes happen yet.** Review the report, click **Approve Read-Only** (or opt in to Write Mode later), then **Resume Sync**.
 
 ---
 
@@ -63,7 +64,8 @@ The **Status & Queue** tab provides a complete overview of the selected profile:
 - **Controls:**
   - **Pause Sync / Resume Sync:** Immediately pauses transfers without discarding partial downloads or resumable upload sessions.
   - **Sync Now:** Triggers an immediate Drive check and comparison cycle.
-  - **Dry-Run Diff Report:** Computes a fresh read-only preview of pending changes without writing anything.
+  - **Generate Dry-Run Report** (before approval): scans Google Drive and the sync folder and shows the plan. **Approve Read-Only** appears once a report is shown.
+  - **Dry-Run Diff Report** (after approval): computes a fresh read-only preview of pending changes without writing anything.
 
 ---
 
@@ -98,6 +100,7 @@ Checkbox colors and right-side badges show live sync activity rolled up from sub
 Checkbox changes are **not applied immediately**:
 - Modified folders display a purple **`Unsaved`** badge and a summary bar at the bottom.
 - Click **Save** to apply all changes together as a single batch, or **Cancel** to discard your edits.
+- **Select All** / **Unselect All** stage every folder at once; they are applied on **Save** like any other edit.
 - Saving a large selection can take a moment while Gdrox checks the affected folders; the header shows progress and a green confirmation when it is done.
 
 **Excluding a folder** removes its local copy (the files stay on Google Drive):
@@ -193,6 +196,7 @@ Use the **Window** dropdown (`24h`, `7 days`, `45 days`), **Action** filter, and
 
 ![Settings tab](images/settings.png)
 
+- **Account:** shows the account and its sync folder. **Change Folder…** moves syncing to another folder: sync pauses and you generate and approve a new dry-run report (files stay in the old folder). **Remove Account…** stops syncing it and deletes its settings, history and sign-in; files in the sync folder and on Google Drive are kept.
 - **Network & Power Status:** Displays live macOS network connectivity (`Online`, `Metered`, `Offline`) and power source (`AC Power` vs `Battery`). On battery power, Gdrox automatically slows background polling to save energy.
 - **Pause on metered / Low Data Mode networks:** Automatically pauses sync on personal hotspots or Low Data Mode connections and resumes when back on an unmetered network.
 - **Download / Upload Speed Limits:** Turn on **Limit download speed** or **Limit upload speed** and enter a cap in `KiB/s`. Unchecked means unlimited.

@@ -70,6 +70,8 @@ final class GdroxViewModel: ObservableObject {
     @Published var journalActionFilter: String = ""
     @Published var journalPathFilter: String = ""
     @Published var onboardingBusy: Bool = false
+    /// `gdrox config` is indexing Drive for the dry-run report; the agent is stopped meanwhile.
+    @Published var isGeneratingReport: Bool = false
     @Published var onboardingLog: String = ""
     @Published var lastError: String?
     /// Shown in the dashboard header's status row; clears itself after a few seconds so the row
@@ -470,7 +472,8 @@ final class GdroxViewModel: ObservableObject {
                     guard self.selectedProfileID == pid else { return }
                     self.status = nil
                     self.bannerMessage = nil
-                    self.lastError = self.isStartingAgent || self.selectedProfileUnfinished ? nil : error.localizedDescription
+                    self.lastError = self.isStartingAgent || self.selectedProfileUnfinished || self.isGeneratingReport
+                        ? nil : error.localizedDescription
                     self.isLoading = false
                 }
             }
@@ -539,7 +542,9 @@ final class GdroxViewModel: ObservableObject {
             await MainActor.run {
                 guard self.selectedProfileID == pid else { return }
                 self.status = updated
-                self.bannerMessage = "Approved profile mode: \(updated.sync_mode)."
+                self.bannerMessage = updated.paused
+                    ? "Approved: \(updated.sync_mode). Sync is paused; click Resume Sync to start."
+                    : "Approved profile mode: \(updated.sync_mode)."
             }
         }
     }
@@ -593,6 +598,14 @@ final class GdroxViewModel: ObservableObject {
         } else {
             stagedFolderSelections = updated
         }
+    }
+
+    /// Stages every folder as included or excluded; applied on Save like single toggles.
+    func setAllFolders(included: Bool) {
+        let all = effectiveFolderSelections.mapValues { _ in included }
+        folderSaveError = nil
+        stagedFolderSelections =
+            FolderTreeNodeDTO.changedFolderIDs(roots: folderTree, desiredIncluded: all).isEmpty ? nil : all
     }
 
     func cancelFolderSelectionChanges() {
@@ -874,31 +887,19 @@ final class GdroxViewModel: ObservableObject {
         showOnboarding = true
     }
 
+    /// Saves the sync folder only (fast); the dry-run report is generated later from the dashboard,
+    /// since indexing a large Drive can take long. The account starts paused.
     func runOnboardingConfigure(profileID: String, syncRoot: String) {
         let pid = profileID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         onboardingBusy = true
-        onboardingLog = "Scanning local directory & Drive metadata to generate dry-run report…"
+        onboardingLog = "Saving sync folder…"
         Task.detached { [pid, syncRoot] in
             do {
-                // `gdrox config` needs the profile lock, which a running agent holds (one started
-                // before setup finished). Ask it to exit, then retry while it releases the lock.
-                let client = GdroxIPCClient(profileID: pid)
-                if client.ping() {
-                    try? client.shutdown()
-                }
-                var output = ""
-                for attempt in 1...20 {
-                    do {
-                        output = try Self.runGdroxCLI(args: ["config", "--profile", pid, "--root", syncRoot])
-                        break
-                    } catch let error where attempt < 20
-                        && error.localizedDescription.contains("locked by a running gdrox-agent") {
-                        try await Task.sleep(nanoseconds: 250_000_000)
-                    }
-                }
+                _ = try await Self.runGdroxCLIWithAgentStopped(
+                    profileID: pid, args: ["config", "--profile", pid, "--root", syncRoot, "--skip-report"])
                 await MainActor.run {
                     self.onboardingBusy = false
-                    self.onboardingLog = output.isEmpty ? "Configured '\(pid)' in DryRunPendingReview mode." : output
+                    self.onboardingLog = "Sync folder saved. Sync is paused: generate the dry-run report from the Status tab, review it, then approve and resume."
                     self.selectedProfileID = pid
                     self.startAgentIfNotRunning(profileID: pid, showFeedback: false)
                     self.refreshAll()
@@ -910,6 +911,107 @@ final class GdroxViewModel: ObservableObject {
                 }
             }
         }
+    }
+
+    /// Indexes Drive and builds the dry-run report for the selected profile's saved folder, then
+    /// shows it. Keeps folder selections made in the Folders tab.
+    func generateDryRunReport() {
+        let pid = selectedProfileID
+        guard let root = status?.sync_root ?? profiles.first(where: { $0.profile_id == pid })?.sync_root else { return }
+        isGeneratingReport = true
+        lastError = nil
+        Task.detached { [pid, root] in
+            do {
+                _ = try await Self.runGdroxCLIWithAgentStopped(
+                    profileID: pid, args: ["config", "--profile", pid, "--root", root])
+                await MainActor.run { self.startAgentIfNotRunning(profileID: pid, showFeedback: false) }
+                for _ in 0..<25 {
+                    if GdroxIPCClient(profileID: pid).ping() { break }
+                    try await Task.sleep(nanoseconds: 500_000_000)
+                }
+                await MainActor.run {
+                    self.isGeneratingReport = false
+                    self.refreshAll()
+                    self.loadDryRunReport()
+                }
+            } catch {
+                await MainActor.run {
+                    self.isGeneratingReport = false
+                    self.lastError = "Dry-run report failed: \(error.localizedDescription)"
+                    self.startAgentIfNotRunning(profileID: pid, showFeedback: false)
+                }
+            }
+        }
+    }
+
+    /// Moves the selected profile to another local folder. What was synced is forgotten, the
+    /// account goes back to dry-run review and is paused until the user resumes it.
+    func changeSyncFolder(to root: String) {
+        let pid = selectedProfileID
+        isGeneratingReport = true
+        lastError = nil
+        Task.detached { [pid, root] in
+            do {
+                _ = try await Self.runGdroxCLIWithAgentStopped(
+                    profileID: pid, args: ["config", "--profile", pid, "--root", root, "--skip-report"])
+                await MainActor.run {
+                    self.isGeneratingReport = false
+                    self.report = nil
+                    self.bannerMessage = "Sync folder changed. Sync is paused: generate the dry-run report to continue."
+                    self.startAgentIfNotRunning(profileID: pid, showFeedback: false)
+                }
+            } catch {
+                await MainActor.run {
+                    self.isGeneratingReport = false
+                    self.lastError = "Changing the sync folder failed: \(error.localizedDescription)"
+                    self.startAgentIfNotRunning(profileID: pid, showFeedback: false)
+                }
+            }
+        }
+    }
+
+    /// Stops the profile's agent and deletes its settings, database and Keychain credentials.
+    /// Files in the sync folder stay.
+    func removeAccount(profileID pid: String) {
+        isGeneratingReport = true
+        lastError = nil
+        Task.detached { [pid] in
+            do {
+                _ = try await Self.runGdroxCLIWithAgentStopped(profileID: pid, args: ["profile", "remove", "--profile", pid])
+                await MainActor.run {
+                    self.isGeneratingReport = false
+                    self.managedAgents[pid] = nil
+                    self.status = nil
+                    self.report = nil
+                    self.refreshProfiles()
+                    self.bannerMessage = "Removed account '\(pid)'. Files in its sync folder were kept."
+                    self.refreshAll()
+                }
+            } catch {
+                await MainActor.run {
+                    self.isGeneratingReport = false
+                    self.lastError = "Removing the account failed: \(error.localizedDescription)"
+                }
+            }
+        }
+    }
+
+    /// Runs a `gdrox` command that needs the profile lock, which a running agent holds: asks the
+    /// agent to exit, then retries while it releases the lock.
+    private nonisolated static func runGdroxCLIWithAgentStopped(profileID pid: String, args: [String]) async throws -> String {
+        let client = GdroxIPCClient(profileID: pid)
+        if client.ping() {
+            try? client.shutdown()
+        }
+        for attempt in 1...20 {
+            do {
+                return try runGdroxCLI(args: args)
+            } catch let error where attempt < 20
+                && error.localizedDescription.contains("locked by a running gdrox-agent") {
+                try await Task.sleep(nanoseconds: 250_000_000)
+            }
+        }
+        throw GdroxIPCError.ioFailed("profile '\(pid)' stayed locked by its agent")
     }
 
     private nonisolated static func findBinary(_ name: String) -> URL? {

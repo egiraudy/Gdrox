@@ -6,6 +6,7 @@
   - Selecting **Service Account Key (JSON)** in the Add Account sheet (or running `gdrox auth login --service-account-key <path> [--subject <email>]`) validates the RSA key, mints an RS256 JWT Bearer token, and connects without a browser flow.
   - Credentials (OAuth refresh tokens or Service Account JSON keys) are stored in the OS secret store (Keychain on macOS) scoped per profile, and switching a profile's auth method cleanly replaces the previous credential.
   - Supports multiple isolated profiles/accounts side by side.
+  - I can remove an account (Settings → **Remove Account…**, or `gdrox profile remove`): its agent stops and its settings, sync database and Keychain credentials are deleted; files in its sync folder and on Google Drive are kept.
   - *(Advanced / self-build optional)* Power users building from source may still supply their own OAuth Client ID via CLI flags/env vars.
 
 ### Configuration, Initial Dry-Run & Write Mode
@@ -15,7 +16,10 @@
   - Selection edits are staged locally (badged `Unsaved`) and applied atomically only when I click **Save** (or discarded via **Cancel**), pre-checking all newly excluded folders for dirty files before mutating disk/DB (listing every blocking folder at once, and moving never-uploaded temp/backup files such as `*~` to Holding instead of blocking) and preserving kept (`Include`) or CLI-`Detached` subfolders untouched.
   - Folders with pending or actively-syncing changes (directly or in any descendant subfolder) display a **live pending-changes indicator** (teal `Syncing (N)` with spinner while transferring, or orange `N pending` while queued) propagated up the folder hierarchy so I can see live activity even when parent folders are collapsed.
   - The local directory can be non-empty (existing matching files are adopted; differences are surfaced without deleting anything).
-  - Upon configuration save, Gdrox generates a dry-run report of the diffs and planned synchronization actions (downloads, uploads, adoptions, disambiguations, conflicts, item counts, and byte volumes).
+  - Saving the sync folder during setup is fast and does not scan Drive. The account starts **paused** and in dry-run review.
+  - I generate the dry-run report afterwards from the Status tab (**Generate Dry-Run Report**, or `gdrox config` without `--skip-report`), since indexing a large Drive can take long. It lists the diffs and planned synchronization actions (downloads, uploads, adoptions, disambiguations, conflicts, item counts, and byte volumes) and keeps the folders picked in the Folders tab. Approval is refused until Drive was indexed.
+  - I can change an account's sync folder later (Settings → **Change Folder…**). What was synced is forgotten so the new folder is adopted like a first setup (nothing missing there is taken as a deletion), and the account returns to paused dry-run review.
+  - The Folders tab has **Select All** and **Unselect All**, staged like single checkbox edits until **Save**.
   - No write sync events (local or remote) happen before I have reviewed and approved the initial report, and remote writes remain disabled until I explicitly enable write mode.
 
 ### Visibility, Logs & Control

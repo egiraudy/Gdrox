@@ -527,6 +527,13 @@ struct MenuBarPopoverView: View {
                     .buttonStyle(.borderedProminent)
                     Spacer()
                 }
+            } else if vm.isGeneratingReport {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text("Working on '\(vm.selectedProfileID)' (scanning Google Drive can take a while)…")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
             } else if vm.isStartingAgent || vm.isLoading {
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small)
@@ -766,11 +773,17 @@ struct StatusQueueTab: View {
                         HStack {
                             Button(st.paused ? "Resume Sync" : "Pause Sync") { vm.togglePause() }
                             Button("Sync Now") { vm.syncNow() }.disabled(st.paused)
-                            Button("Dry-Run Diff Report") { vm.loadDryRunReport() }
                             if st.sync_mode == "DryRunPendingReview" {
-                                Button("Approve Read-Only") { vm.approveInitialReport(enableWrite: false) }
-                                    .buttonStyle(.borderedProminent)
-                            } else if st.sync_mode == "ReadOnly" {
+                                Button("Generate Dry-Run Report") { vm.generateDryRunReport() }
+                                    .help("Scans Google Drive and the sync folder; can take a while on a large Drive")
+                                if vm.report != nil {
+                                    Button("Approve Read-Only") { vm.approveInitialReport(enableWrite: false) }
+                                        .buttonStyle(.borderedProminent)
+                                }
+                            } else {
+                                Button("Dry-Run Diff Report") { vm.loadDryRunReport() }
+                            }
+                            if st.sync_mode == "ReadOnly" {
                                 Button("Enable Write Mode") { vm.setWriteMode(enabled: true) }
                                     .help("Allow uploading new local files, edits, moves, and Safety-Gated Drive Trash")
                             } else if st.sync_mode == "ReadWrite" {
@@ -796,6 +809,13 @@ struct StatusQueueTab: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(6)
                     }
+                } else if vm.isGeneratingReport {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text("Working on '\(vm.selectedProfileID)' (scanning Google Drive can take a while)…")
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.vertical, 8)
                 } else if vm.isStartingAgent || vm.isLoading {
                     HStack(spacing: 8) {
                         ProgressView().controlSize(.small)
@@ -1175,6 +1195,11 @@ struct SelectiveSyncTab: View {
                     }
 
                     Spacer()
+
+                    Button("Select All") { vm.setAllFolders(included: true) }
+                        .disabled(vm.folderTree.isEmpty || vm.isSavingFolderSelections)
+                    Button("Unselect All") { vm.setAllFolders(included: false) }
+                        .disabled(vm.folderTree.isEmpty || vm.isSavingFolderSelections)
 
                     Button("Cancel") {
                         vm.cancelFolderSelectionChanges()
@@ -1811,6 +1836,8 @@ struct SettingsTab: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
+            AccountSettingsBox(vm: vm)
+
             GroupBox("Network & Power Status (Live macOS Sensing)") {
                 if let st = vm.status {
                     Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 6) {
@@ -1976,6 +2003,56 @@ private enum OnboardingAuthMethod: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+/// Sync folder and account removal for the selected profile; works without a running agent.
+private struct AccountSettingsBox: View {
+    @ObservedObject var vm: GdroxViewModel
+    @State private var confirmRemove = false
+
+    var body: some View {
+        let profile = vm.profiles.first { $0.profile_id == vm.selectedProfileID }
+        GroupBox("Account") {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("\(vm.selectedProfileID) • \(profile?.account_email ?? "not signed in")")
+                HStack {
+                    Text("Sync folder: \(profile?.sync_root ?? "not set")")
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                    Spacer()
+                    Button("Change Folder…") {
+                        let panel = NSOpenPanel()
+                        panel.canChooseDirectories = true
+                        panel.canChooseFiles = false
+                        panel.canCreateDirectories = true
+                        panel.allowsMultipleSelection = false
+                        if panel.runModal() == .OK, let url = panel.url, url.path != profile?.sync_root {
+                            vm.changeSyncFolder(to: url.path)
+                        }
+                    }
+                    .disabled(profile?.account_email == nil || vm.isGeneratingReport)
+                }
+                Text("Changing the folder pauses sync and asks for a new dry-run review. Files stay in the old folder.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                HStack {
+                    Spacer()
+                    Button("Remove Account…", role: .destructive) { confirmRemove = true }
+                        .disabled(profile == nil || vm.isGeneratingReport)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(6)
+        }
+        .confirmationDialog(
+            "Remove account '\(vm.selectedProfileID)'?",
+            isPresented: $confirmRemove
+        ) {
+            Button("Remove Account", role: .destructive) { vm.removeAccount(profileID: vm.selectedProfileID) }
+        } message: {
+            Text("Gdrox stops syncing it and forgets its settings, sync history and sign-in. Files in the sync folder and on Google Drive are not deleted.")
+        }
+    }
+}
+
 struct OnboardingSheet: View {
     @ObservedObject var vm: GdroxViewModel
     @Environment(\.dismiss) private var dismiss
@@ -2101,7 +2178,7 @@ struct OnboardingSheet: View {
                         }
                     }
                     HStack {
-                        Button("Generate Dry-Run Report & Start Agent") {
+                        Button("Save Folder & Start Agent") {
                             attemptedSyncRoot = syncRootPath
                             vm.runOnboardingConfigure(profileID: profileName, syncRoot: syncRootPath)
                         }
@@ -2110,7 +2187,7 @@ struct OnboardingSheet: View {
                             ProgressView().controlSize(.small)
                         }
                     }
-                    Text("Zero writes occur until you review and approve the dry-run report on the Status & Queue tab.")
+                    Text("Sync starts paused. Generate and approve the dry-run report on the Status tab, then resume. Zero writes happen before that.")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }
