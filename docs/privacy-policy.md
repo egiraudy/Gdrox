@@ -73,4 +73,4 @@ If this policy changes, the new version will be published at this address with a
 
 ## 8. Contact
 
-Questions about this policy: open an issue at [github.com/egiraudy/Gdrox/issues](https://github.com/egiraudy/Gdrox/issues) or email **[CONTACT EMAIL]**.
+Questions about this policy: open an issue at [github.com/egiraudy/Gdrox/issues](https://github.com/egiraudy/Gdrox/issues).

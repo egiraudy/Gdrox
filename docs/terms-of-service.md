@@ -45,10 +45,6 @@ Gdrox may offer updates, which you can choose to install. You can stop using Gdr
 
 If these terms change, the new version will be published at this address with a new effective date. Continuing to use Gdrox after a change means you accept the new terms.
 
-## 10. Governing law
+## 10. Contact
 
-These terms are governed by the laws of **[JURISDICTION]**, without regard to its conflict-of-law rules.
-
-## 11. Contact
-
-Questions about these terms: open an issue at [github.com/egiraudy/Gdrox/issues](https://github.com/egiraudy/Gdrox/issues) or email **[CONTACT EMAIL]**.
+Questions about these terms: open an issue at [github.com/egiraudy/Gdrox/issues](https://github.com/egiraudy/Gdrox/issues).
