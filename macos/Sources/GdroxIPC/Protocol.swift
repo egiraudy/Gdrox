@@ -161,6 +161,14 @@ public struct ProfileStatusDTO: Codable, Sendable, Equatable {
 
     /// Signed in, but no sync folder chosen yet: the agent skips every cycle until setup finishes.
     public var isSetupUnfinished: Bool { sync_mode == "Unconfigured" }
+    /// Why the agent is not syncing on purpose (it skips every cycle until setup and dry-run
+    /// review are done), or nil when it syncs normally.
+    public var idleReason: String? {
+        if paused { return "Paused" }
+        if isSetupUnfinished { return "Setup not finished" }
+        if sync_mode == "DryRunPendingReview" { return "Waiting for dry-run review" }
+        return nil
+    }
 
     /// Secondary status line shown below the mode/phase row in the Menu Bar popover.
     /// Avoids displaying "Initial comparison in progress…" once comparison has finished and
@@ -168,6 +176,9 @@ public struct ProfileStatusDTO: Codable, Sendable, Equatable {
     public var menuBarSubtitle: String? {
         if isSetupUnfinished {
             return "Setup not finished: choose a sync folder"
+        }
+        if sync_mode == "DryRunPendingReview" {
+            return "Waiting for dry-run review on the Status tab"
         }
         if let last = last_sync_pst {
             return "Last sync: \(last)"
