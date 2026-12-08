@@ -467,7 +467,7 @@ struct MenuBarPopoverView: View {
                 VStack(alignment: .leading, spacing: 4) {
                     Text(st.account_email ?? "Authenticated").font(.subheadline).bold()
                     HStack(spacing: 6) {
-                        Text("Mode: \(st.sync_mode) • \(st.paused ? "Paused" : (st.isSetupUnfinished ? "Setup not finished" : (vm.liveActivityPhase ?? "Up to date")))")
+                        Text("Mode: \(st.sync_mode) • \(st.idleReason ?? vm.liveActivityPhase ?? "Up to date")")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                         if !st.paused && vm.liveActivityPhase != nil {
@@ -735,7 +735,7 @@ struct StatusQueueTab: View {
                             GridRow {
                                 Text("State:").bold()
                                 HStack(spacing: 6) {
-                                    Text(st.paused ? "Paused" : (st.isSetupUnfinished ? "Setup not finished" : (vm.liveActivityPhase ?? "Up to date")))
+                                    Text(st.idleReason ?? vm.liveActivityPhase ?? "Up to date")
                                     if !st.paused && vm.liveActivityPhase != nil {
                                         ProgressView().controlSize(.small)
                                     }
@@ -743,7 +743,7 @@ struct StatusQueueTab: View {
                             }
                             GridRow {
                                 Text("Last Sync:").bold()
-                                Text(st.last_sync_pst ?? (st.paused || st.isSetupUnfinished ? "Not yet run" : "Refreshing initial status…"))
+                                Text(st.last_sync_pst ?? (st.idleReason != nil ? "Not yet run" : "Refreshing initial status…"))
                             }
                             GridRow { Text("Active Transfers:").bold(); Text("\(st.queue.active_transfers)") }
                             GridRow {
