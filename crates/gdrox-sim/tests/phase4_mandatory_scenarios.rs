@@ -538,6 +538,78 @@ async fn scenario_folder_trash_aborts_if_new_remote_child_appears_before_trash()
     assert_eq!(trashed_map.get("f-new"), Some(&false));
 }
 
+/// #119: the pull right before a folder trash must succeed. When it fails, the folder is not
+/// trashed (a file just added on Drive would be swept into Trash); once it succeeds, the new
+/// child is seen and the folder is kept.
+#[tokio::test]
+async fn scenario_folder_trash_waits_when_the_pre_trash_pull_fails() {
+    let acct = AccountId("acct-1".into());
+    let db = StateDb::open_in_memory().unwrap();
+    let fs = SimFs::new(VolumeRules::macos_apfs_default());
+    let remote = SimRemote::new();
+    let ctrl = SyncController::new();
+    let ctx = make_ctx(base_time(), ProfileSyncMode::ReadWrite);
+
+    remote.put_folder("dir-wrap", "root", "Wrap", base_time());
+    remote.put_folder("dir-sub", "dir-wrap", "Sub", base_time());
+    remote.put_file("f-a", "dir-sub", "a.txt", "ra1", b"a".to_vec(), base_time());
+    sync_remote_into_db(&db, &acct, &remote);
+    db.save_cursor(
+        &acct,
+        &FeedId::MyDrive,
+        &gdrox_core::PageToken("t0".into()),
+        None,
+    )
+    .unwrap();
+    let p0 = plan(&ctx, &build_state(&db, &acct, &fs));
+    execute_plan(&ctx, &acct, &p0, &db, &fs, &remote, &ctrl, None)
+        .await
+        .unwrap();
+
+    let _ = fs
+        .hold(&RelPath::new(vec!["Wrap".into(), "Sub".into()]), OpId(905))
+        .unwrap();
+    let p1 = plan(&ctx, &build_state(&db, &acct, &fs));
+
+    // A file lands in `Sub` on Drive. Only the change feed knows about it.
+    let fresh = remote.put_file(
+        "f-new",
+        "dir-sub",
+        "fresh.txt",
+        "rf1",
+        b"brand new".to_vec(),
+        base_time(),
+    );
+    remote.push_change(&FeedId::MyDrive, fresh);
+    let trashed = |id: &str| {
+        remote
+            .all_items()
+            .into_iter()
+            .find(|i| i.id.0 == id)
+            .unwrap()
+            .trashed
+    };
+
+    // 1. The pull fails: the folder op stops, nothing is trashed on stale data.
+    remote.inject_next_changes_error(gdrox_sim::RemoteErrorKind::Transport("offline".into()));
+    let res = execute_plan(&ctx, &acct, &p1, &db, &fs, &remote, &ctrl, None).await;
+    assert!(res.is_err(), "the folder trash must fail, got {res:?}");
+    assert!(!trashed("dir-sub"));
+    assert!(!trashed("f-new"));
+
+    // 2. The pull succeeds: the new child is seen and the folder is kept.
+    let _ = execute_plan(&ctx, &acct, &p1, &db, &fs, &remote, &ctrl, None).await;
+    assert!(!trashed("dir-sub"));
+    assert!(!trashed("f-new"));
+    assert!(
+        db.list_remote_nodes(&acct)
+            .unwrap()
+            .iter()
+            .any(|r| r.id.0 == "f-new"),
+        "the pre-trash pull applied the change"
+    );
+}
+
 /// Holding Area UI/CLI Delete:
 /// Permanently deleting a specific entry from the 30-day holding area purges via `PurgePermit`,
 /// removes the DB row, and logs to `activity_log`.

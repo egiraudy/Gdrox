@@ -40,6 +40,8 @@ struct Inner {
     token_seq: u64,
     rev_seq: u64,
     next_error: Option<RemoteErrorKind>,
+    /// Error returned by the next `changes()` call only, whatever calls come before it.
+    next_changes_error: Option<RemoteErrorKind>,
     next_upload_error: Option<RemoteErrorKind>,
     /// Optional partial download limit (bytes per download call before returning a transient error).
     max_chunk_before_disconnect: Option<usize>,
@@ -64,6 +66,7 @@ impl Default for Inner {
             token_seq: 0,
             rev_seq: 100,
             next_error: None,
+            next_changes_error: None,
             next_upload_error: None,
             max_chunk_before_disconnect: None,
             download_calls: 0,
@@ -97,6 +100,10 @@ impl SimRemote {
 
     pub fn inject_next_error(&self, err: RemoteErrorKind) {
         self.inner.lock().unwrap().next_error = Some(err);
+    }
+
+    pub fn inject_next_changes_error(&self, err: RemoteErrorKind) {
+        self.inner.lock().unwrap().next_changes_error = Some(err);
     }
 
     pub fn inject_next_upload_error(&self, err: RemoteErrorKind) {
@@ -396,18 +403,22 @@ impl SimRemote {
     }
 
     fn take_injected_error(g: &mut Inner) -> Result<(), RemoteError> {
-        if let Some(kind) = g.next_error.take() {
-            return Err(match kind {
-                RemoteErrorKind::AuthRevoked => RemoteError::AuthRevoked,
-                RemoteErrorKind::RateLimited(retry_after_secs) => RemoteError::RateLimited {
-                    retry_after_secs,
-                    message: "injected rate limit".into(),
-                },
-                RemoteErrorKind::InvalidChangeToken => RemoteError::InvalidChangeToken,
-                RemoteErrorKind::Transport(msg) => RemoteError::Transport(msg),
-            });
+        match g.next_error.take() {
+            Some(kind) => Err(Self::injected(kind)),
+            None => Ok(()),
         }
-        Ok(())
+    }
+
+    fn injected(kind: RemoteErrorKind) -> RemoteError {
+        match kind {
+            RemoteErrorKind::AuthRevoked => RemoteError::AuthRevoked,
+            RemoteErrorKind::RateLimited(retry_after_secs) => RemoteError::RateLimited {
+                retry_after_secs,
+                message: "injected rate limit".into(),
+            },
+            RemoteErrorKind::InvalidChangeToken => RemoteError::InvalidChangeToken,
+            RemoteErrorKind::Transport(msg) => RemoteError::Transport(msg),
+        }
     }
 }
 
@@ -440,6 +451,9 @@ impl RemoteProvider for SimRemote {
     async fn changes(&self, feed: &FeedId, after: &PageToken) -> Result<ChangePage, RemoteError> {
         let mut g = self.inner.lock().unwrap();
         Self::take_injected_error(&mut g)?;
+        if let Some(kind) = g.next_changes_error.take() {
+            return Err(Self::injected(kind));
+        }
         let key = match feed {
             FeedId::MyDrive => "mydrive".to_string(),
             FeedId::SharedDrive(id) => format!("sd-{id}"),
