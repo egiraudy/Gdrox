@@ -326,9 +326,10 @@ Probe each root at setup and require local storage with exclusive create; versio
 | Swapped, not committed | Identify both files by hash (hashing installed MD5-only files directly so `content_sha256` is never empty); finish commit or preserve the unexpected one |
 | Remote write sent, no reply | `files.get` by ID (copies: search by operation ID); compare hash, parent, name |
 | Move or trash pending | Compare current state; apply only if preconditions still hold |
-| Database corrupt or missing | Rebuild by matching paths and hashes in **union mode**: no deletes either way; mismatches become conflicts |
+| Database corrupt or missing | Rebuild by matching paths and hashes in **union mode**: no deletes either way; mismatches become conflicts. Only real corruption (`SQLITE_CORRUPT`, `SQLITE_NOTADB`, a failing `quick_check`) triggers it; the old file moves aside with its `-wal`/`-shm` files, never deleted (#118) |
+| Database busy, unreadable, disk full, or from a newer Gdrox | Keep the file untouched and fail to start the profile with the error; a newer schema version is refused, never downgraded (#118) |
 
-A replacement that stopped midway, possible on Windows, is resolved by examining the target, the backup and the staged file; nothing is removed until each is identified. One lock per profile, periodic `PRAGMA quick_check`, and a database backup before each schema migration. After any unclean shutdown, rescan the tree before planning.
+A replacement that stopped midway, possible on Windows, is resolved by examining the target, the backup and the staged file; nothing is removed until each is identified. One lock per profile, periodic `PRAGMA quick_check`, and a database backup before each schema migration (`VACUUM INTO`, so rows still in the WAL are included). After any unclean shutdown, rescan the tree before planning.
 
 ## Mass-delete protection
 
