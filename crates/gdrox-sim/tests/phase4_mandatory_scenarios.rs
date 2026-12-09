@@ -610,6 +610,55 @@ async fn scenario_folder_trash_waits_when_the_pre_trash_pull_fails() {
     );
 }
 
+/// #119: an expired cursor forces a re-listing; if Drive says that listing is incomplete, the
+/// folder is kept even though the old cursor is still saved.
+#[tokio::test]
+async fn scenario_folder_trash_keeps_folder_when_relisting_is_incomplete() {
+    let acct = AccountId("acct-1".into());
+    let db = StateDb::open_in_memory().unwrap();
+    let fs = SimFs::new(VolumeRules::macos_apfs_default());
+    let remote = SimRemote::new();
+    let ctrl = SyncController::new();
+    let ctx = make_ctx(base_time(), ProfileSyncMode::ReadWrite);
+
+    remote.put_folder("dir-wrap", "root", "Wrap", base_time());
+    remote.put_folder("dir-sub", "dir-wrap", "Sub", base_time());
+    remote.put_file("f-a", "dir-sub", "a.txt", "ra1", b"a".to_vec(), base_time());
+    sync_remote_into_db(&db, &acct, &remote);
+    db.save_cursor(
+        &acct,
+        &FeedId::MyDrive,
+        &gdrox_core::PageToken("t0".into()),
+        None,
+    )
+    .unwrap();
+    let p0 = plan(&ctx, &build_state(&db, &acct, &fs));
+    execute_plan(&ctx, &acct, &p0, &db, &fs, &remote, &ctrl, None)
+        .await
+        .unwrap();
+
+    let _ = fs
+        .hold(&RelPath::new(vec!["Wrap".into(), "Sub".into()]), OpId(906))
+        .unwrap();
+    let p1 = plan(&ctx, &build_state(&db, &acct, &fs));
+
+    remote.inject_next_changes_error(gdrox_sim::RemoteErrorKind::InvalidChangeToken);
+    remote.set_incomplete_listing(true);
+    execute_plan(&ctx, &acct, &p1, &db, &fs, &remote, &ctrl, None)
+        .await
+        .unwrap();
+
+    let sub = remote
+        .all_items()
+        .into_iter()
+        .find(|i| i.id.0 == "dir-sub")
+        .unwrap();
+    assert!(
+        !sub.trashed,
+        "folder must be kept when its contents can't be confirmed"
+    );
+}
+
 /// Holding Area UI/CLI Delete:
 /// Permanently deleting a specific entry from the 30-day holding area purges via `PurgePermit`,
 /// removes the DB row, and logs to `activity_log`.

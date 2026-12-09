@@ -4503,6 +4503,20 @@ pub async fn rebuild_remote_index_no_deletes<R: RemoteProvider>(
     db: &StateDb,
     remote: &R,
 ) -> Result<u64, ExecError> {
+    relist_feed(account_id, feed, watcher_token, now, db, remote)
+        .await
+        .map(|(total, _)| total)
+}
+
+/// [`rebuild_remote_index_no_deletes`], also returning whether the listing was complete.
+async fn relist_feed<R: RemoteProvider>(
+    account_id: &AccountId,
+    feed: &FeedId,
+    watcher_token: Option<&str>,
+    now: DateTime<Utc>,
+    db: &StateDb,
+    remote: &R,
+) -> Result<(u64, bool), ExecError> {
     let start_tok = remote.start_token(feed).await?;
     let mut page_tok = None;
     let mut total = 0u64;
@@ -4538,7 +4552,7 @@ pub async fn rebuild_remote_index_no_deletes<R: RemoteProvider>(
             "rebuilt remote index ({total} items, zero inferred deletes)"
         )),
     )?;
-    Ok(total)
+    Ok((total, !incomplete))
 }
 
 /// Pulls incremental Drive `changes.list` pages for `feed` from the saved cursor and applies
@@ -4582,11 +4596,9 @@ async fn pull_feed_changes<R: RemoteProvider>(
     remote: &R,
 ) -> Result<(usize, PullEnd), ExecError> {
     let rebuild = async || -> Result<(usize, PullEnd), ExecError> {
-        let count =
-            rebuild_remote_index_no_deletes(account_id, feed, watcher_token, now, db, remote)
-                .await?;
-        // The rebuild saves a cursor only when the listing was complete.
-        let end = if db.load_cursor(account_id, feed)?.is_some() {
+        let (count, complete) =
+            relist_feed(account_id, feed, watcher_token, now, db, remote).await?;
+        let end = if complete {
             PullEnd::Current
         } else {
             PullEnd::Incomplete
