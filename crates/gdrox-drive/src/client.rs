@@ -533,40 +533,17 @@ impl DriveClient {
         create_meta: Option<serde_json::Value>,
         update_file_id: Option<&str>,
         total_size: u64,
-        mime_type: &str,
+        mime_type: Option<&str>,
     ) -> Result<String, RemoteError> {
         let token = self.bearer_token().await?;
-        let builder = if let Some(fid) = update_file_id {
-            self.http
-                .patch(format!("{DRIVE_UPLOAD_BASE}/files/{fid}"))
-                .bearer_auth(token)
-                .header("X-Upload-Content-Type", mime_type)
-                .header("X-Upload-Content-Length", total_size.to_string())
-                .query(&[
-                    ("uploadType", "resumable"),
-                    ("supportsAllDrives", "true"),
-                    (
-                        "fields",
-                        "id,name,mimeType,parents,size,md5Checksum,sha256Checksum,headRevisionId,version,trashed,createdTime,modifiedTime",
-                    ),
-                ])
-        } else {
-            let meta = create_meta.unwrap_or_else(|| json!({}));
-            self.http
-                .post(format!("{DRIVE_UPLOAD_BASE}/files"))
-                .bearer_auth(token)
-                .header("X-Upload-Content-Type", mime_type)
-                .header("X-Upload-Content-Length", total_size.to_string())
-                .query(&[
-                    ("uploadType", "resumable"),
-                    ("supportsAllDrives", "true"),
-                    (
-                        "fields",
-                        "id,name,mimeType,parents,size,md5Checksum,sha256Checksum,headRevisionId,version,trashed,createdTime,modifiedTime",
-                    ),
-                ])
-                .json(&meta)
-        };
+        let builder = resumable_upload_request(
+            &self.http,
+            &token,
+            create_meta,
+            update_file_id,
+            total_size,
+            mime_type,
+        );
 
         let resp = self
             .send_logged("files.resumable.initiate", builder)
@@ -955,6 +932,43 @@ async fn parse_drive_error(resp: reqwest::Response) -> RemoteError {
     }
 }
 
+/// Builds the request that starts a resumable upload: an update of `update_file_id`, or a
+/// create with `create_meta`. An update with no known MIME type sends none, so Drive keeps the
+/// file's current type instead of turning it into `application/octet-stream` (#124).
+fn resumable_upload_request(
+    http: &reqwest::Client,
+    token: &str,
+    create_meta: Option<serde_json::Value>,
+    update_file_id: Option<&str>,
+    total_size: u64,
+    mime_type: Option<&str>,
+) -> reqwest::RequestBuilder {
+    const FIELDS: &str = "id,name,mimeType,parents,size,md5Checksum,sha256Checksum,headRevisionId,version,trashed,createdTime,modifiedTime";
+    let query = [
+        ("uploadType", "resumable"),
+        ("supportsAllDrives", "true"),
+        ("fields", FIELDS),
+    ];
+    let builder = match update_file_id {
+        Some(fid) => http.patch(format!("{DRIVE_UPLOAD_BASE}/files/{fid}")),
+        None => http
+            .post(format!("{DRIVE_UPLOAD_BASE}/files"))
+            .json(&create_meta.unwrap_or_else(|| json!({}))),
+    };
+    let mime_type = match update_file_id {
+        Some(_) => mime_type,
+        None => Some(mime_type.unwrap_or("application/octet-stream")),
+    };
+    let builder = match mime_type {
+        Some(m) => builder.header("X-Upload-Content-Type", m),
+        None => builder,
+    };
+    builder
+        .bearer_auth(token)
+        .header("X-Upload-Content-Length", total_size.to_string())
+        .query(&query)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -989,6 +1003,35 @@ mod tests {
                 on_battery: false,
             }
         }
+    }
+
+    /// #124: an update keeps the file's Drive type, or sends none; it never claims
+    /// `application/octet-stream`. A create without a type still falls back to it.
+    #[test]
+    fn update_upload_sends_the_known_type_or_none() {
+        let http = reqwest::Client::new();
+        let content_type = |update: Option<&str>, mime: Option<&str>| {
+            resumable_upload_request(&http, "t", None, update, 10, mime)
+                .build()
+                .unwrap()
+                .headers()
+                .get("X-Upload-Content-Type")
+                .map(|v| v.to_str().unwrap().to_string())
+        };
+        assert_eq!(
+            content_type(Some("f1"), Some("application/pdf")).as_deref(),
+            Some("application/pdf")
+        );
+        assert_eq!(content_type(Some("f1"), None), None);
+        assert_eq!(
+            content_type(None, None).as_deref(),
+            Some("application/octet-stream")
+        );
+        let req = resumable_upload_request(&http, "t", None, Some("f1"), 10, None)
+            .build()
+            .unwrap();
+        assert_eq!(req.method(), reqwest::Method::PATCH);
+        assert!(req.url().path().ends_with("/files/f1"));
     }
 
     #[tokio::test]

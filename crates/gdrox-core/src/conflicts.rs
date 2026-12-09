@@ -528,6 +528,9 @@ async fn resolve_conflict_inner<R: RemoteProvider>(
                     target: UploadTarget::Update {
                         file_id: conflict.file_id.clone(),
                         expected_head_rev: conflict.remote_revision.clone(),
+                        mime_type: db
+                            .get_remote_node(account_id, &conflict.file_id)?
+                            .map(|r| r.mime_type),
                     },
                     snapshot: snap.clone(),
                     size: snap_size,

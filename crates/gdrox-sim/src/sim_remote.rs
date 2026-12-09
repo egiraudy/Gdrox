@@ -56,6 +56,8 @@ struct Inner {
     queued_changes: HashMap<String, Vec<ChangeEntry>>,
     /// When set, `list()` reports `incompleteSearch = true` (Drive could not search everything).
     incomplete_listing: bool,
+    /// MIME type sent with the last `UploadTarget::Update` (`None` = no update yet).
+    last_update_mime: Option<Option<String>>,
 }
 
 impl Default for Inner {
@@ -75,6 +77,7 @@ impl Default for Inner {
             next_upload_race_rev: None,
             queued_changes: HashMap::new(),
             incomplete_listing: false,
+            last_update_mime: None,
         }
     }
 }
@@ -130,6 +133,11 @@ impl SimRemote {
 
     pub fn download_calls(&self) -> u64 {
         self.inner.lock().unwrap().download_calls
+    }
+
+    /// The MIME type the last update upload sent: `Some(None)` means it sent none.
+    pub fn last_update_mime_type(&self) -> Option<Option<String>> {
+        self.inner.lock().unwrap().last_update_mime.clone()
     }
 
     pub fn write_calls(&self) -> u64 {
@@ -724,7 +732,10 @@ impl RemoteProvider for SimRemote {
                 );
                 Ok(item)
             }
-            UploadTarget::Update { file_id, .. } => {
+            UploadTarget::Update {
+                file_id, mime_type, ..
+            } => {
+                g.last_update_mime = Some(mime_type.clone());
                 // Optional race injection: insert an intermediate concurrent revision right before our upload lands!
                 let race_rev = g.next_upload_race_rev.take();
                 g.rev_seq += 1;

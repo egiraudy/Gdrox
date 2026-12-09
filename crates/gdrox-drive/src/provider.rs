@@ -432,16 +432,11 @@ impl RemoteProvider for DriveProvider {
                     "parents": [parent_id.0],
                 })),
                 None,
-                mime_type
-                    .as_deref()
-                    .unwrap_or("application/octet-stream")
-                    .to_string(),
+                Some(mime_type.as_deref().unwrap_or("application/octet-stream")),
             ),
-            gdrox_core::UploadTarget::Update { file_id, .. } => (
-                None,
-                Some(file_id.0.as_str()),
-                "application/octet-stream".to_string(),
-            ),
+            gdrox_core::UploadTarget::Update {
+                file_id, mime_type, ..
+            } => (None, Some(file_id.0.as_str()), mime_type.as_deref()),
         };
 
         // 1. Try resuming an existing persisted session URI if supplied; fall back to new session
@@ -487,7 +482,7 @@ impl RemoteProvider for DriveProvider {
                             create_meta.clone(),
                             update_id,
                             req.size,
-                            &mime,
+                            mime,
                         )
                     })
                     .await?;
