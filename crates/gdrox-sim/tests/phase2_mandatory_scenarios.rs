@@ -1161,3 +1161,31 @@ async fn scenario_root_files_inheriting_an_excluded_root_purge_without_panic() {
         "inherited Exclude removes the local copy"
     );
 }
+
+/// #124: uploading a local edit sends the file's Drive MIME type, so a PDF stays a PDF.
+#[tokio::test]
+async fn scenario_edit_upload_keeps_the_drive_mime_type() {
+    let acct = AccountId("acct-mime".into());
+    let db = StateDb::open_in_memory().unwrap();
+    let fs = SimFs::new(VolumeRules::macos_apfs_default());
+    let remote = SimRemote::new();
+    let ctrl = SyncController::new();
+    let now = ts(1_800_000_000);
+    let mut pdf = remote.put_file("f-pdf", "root", "report.pdf", "r1", b"%PDF-1".to_vec(), now);
+    pdf.mime_type = "application/pdf".into();
+    db.upsert_remote_node(&acct, &FeedId::MyDrive, &pdf, Some(1))
+        .unwrap();
+    let ctx = base_ctx(now, ProfileSyncMode::ReadWrite);
+    sync_once(&ctx, &acct, &db, &fs, &remote, &ctrl).await;
+
+    fs.edit_file_in_place(
+        &RelPath::new(vec!["report.pdf".into()]),
+        b"%PDF-2 edited".to_vec(),
+    );
+    sync_once(&ctx, &acct, &db, &fs, &remote, &ctrl).await;
+
+    assert_eq!(
+        remote.last_update_mime_type(),
+        Some(Some("application/pdf".to_string()))
+    );
+}

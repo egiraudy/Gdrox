@@ -335,6 +335,10 @@ pub enum UploadTarget {
     Update {
         file_id: FileId,
         expected_head_rev: Option<RevisionId>,
+        /// The file's MIME type on Drive, sent with the new content so Drive keeps it
+        /// (#124). `None` leaves the type out instead of guessing.
+        #[serde(default)]
+        mime_type: Option<String>,
     },
 }
 

@@ -3305,6 +3305,9 @@ async fn run_journaled_upload_update<R: RemoteProvider>(
         target: UploadTarget::Update {
             file_id: file_id.clone(),
             expected_head_rev: base_revision_id.cloned(),
+            mime_type: db
+                .get_remote_node(account_id, file_id)?
+                .map(|r| r.mime_type),
         },
         snapshot: snapshot.clone(),
         size: snap_size,
@@ -4166,6 +4169,9 @@ pub async fn recover_on_launch_with_host<R: RemoteProvider>(
                                 target: UploadTarget::Update {
                                     file_id: pre.file_id.clone(),
                                     expected_head_rev: pre.base_revision_id.clone(),
+                                    mime_type: db
+                                        .get_remote_node(account_id, &pre.file_id)?
+                                        .map(|r| r.mime_type),
                                 },
                                 snapshot: snap,
                                 size: pre.snapshot_size,
