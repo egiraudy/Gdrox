@@ -32,7 +32,7 @@ use gdrox_core::{
     delete_held_item, detach_folder, detect_system_timezone, empty_holding,
     execute_plan_with_options, local_name_to_drive_name, name_key, plan, poll_feed_changes,
     purge_expired_held_items, rebuild_remote_index_no_deletes, recheck_folder_preview,
-    recover_on_launch_with_host, resolve_conflict, resolve_conflict_paths, resolve_folder_rel_path,
+    recover_on_launch, resolve_conflict, resolve_conflict_paths, resolve_folder_rel_path,
     resolve_timezone, restore_held_item, should_poll_shared_drive, sync_shared_drives_discovery,
     uncheck_folder, validate_timezone,
 };
@@ -2074,16 +2074,7 @@ async fn run_sync_cycle(
     };
 
     phase.set("Checking interrupted transfers…");
-    match recover_on_launch_with_host(
-        &ctx,
-        &acct,
-        &state.db,
-        &fs,
-        &remote,
-        Some((state.host.as_ref(), &state.profile_id)),
-    )
-    .await
-    {
+    match recover_on_launch(&ctx, &acct, &state.db, &fs, &remote).await {
         Ok(_) => {}
         Err(gdrox_core::ExecError::Remote(gdrox_core::RemoteError::Interrupted)) => {
             debug!("recovery interrupted cleanly (paused, preempted, or shutting down)");

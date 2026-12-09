@@ -129,13 +129,6 @@ impl EchoTracker {
     }
 }
 
-struct NoopSessionJournal;
-impl SessionJournal for NoopSessionJournal {
-    fn save_session(&self, _session: &UploadSession) -> Result<(), RemoteError> {
-        Ok(())
-    }
-}
-
 /// Persists resumable upload session URIs in `op_journal.upload_session_uri` (#82). Keychain items
 /// re-prompted after every rebuild of a build without a Team ID; the profile directory is `0700`
 /// and a session URI only lets its holder finish that one upload, for about a week.
@@ -3033,14 +3026,9 @@ async fn run_journaled_upload_new<R: RemoteProvider>(
         snapshot: snapshot.clone(),
         size: snap_size,
     };
-    let host_journal = opts
-        .host
-        .map(|_| DbSessionJournal::new(db, journal_row.clone()));
-    let session_journal: &dyn SessionJournal = match &host_journal {
-        Some(hj) => hj,
-        None => &NoopSessionJournal,
-    };
-    let uploaded = match remote.upload(&req, fs, None, session_journal).await {
+    // The session URI is kept in the journal row, so a crash or drop can resume it (#126).
+    let session_journal = DbSessionJournal::new(db, journal_row.clone());
+    let uploaded = match remote.upload(&req, fs, None, &session_journal).await {
         Ok(item) => item,
         Err(RemoteError::Conflict(_)) => {
             // Idempotent retry: Drive returned 409 because reserved_id was already created!
@@ -3057,7 +3045,7 @@ async fn run_journaled_upload_new<R: RemoteProvider>(
             existing
         }
         Err(e) => {
-            if is_retryable_remote_err(&e) && host_journal.is_some() {
+            if is_retryable_remote_err(&e) {
                 // Keep snapshot + journaled resumable upload session URI + journal row for clean resume!
                 return Err(e.into());
             }
@@ -3312,17 +3300,12 @@ async fn run_journaled_upload_update<R: RemoteProvider>(
         snapshot: snapshot.clone(),
         size: snap_size,
     };
-    let host_journal = opts
-        .host
-        .map(|_| DbSessionJournal::new(db, journal_row.clone()));
-    let session_journal: &dyn SessionJournal = match &host_journal {
-        Some(hj) => hj,
-        None => &NoopSessionJournal,
-    };
-    let uploaded = match remote.upload(&req, fs, None, session_journal).await {
+    // The session URI is kept in the journal row, so a crash or drop can resume it (#126).
+    let session_journal = DbSessionJournal::new(db, journal_row.clone());
+    let uploaded = match remote.upload(&req, fs, None, &session_journal).await {
         Ok(item) => item,
         Err(e) => {
-            if is_retryable_remote_err(&e) && host_journal.is_some() {
+            if is_retryable_remote_err(&e) {
                 // Keep snapshot + journaled resumable upload session URI + journal row for clean resume!
                 return Err(e.into());
             }
@@ -3783,22 +3766,25 @@ fn commit_download_synced(
     op_id_num: i64,
     db: &StateDb,
 ) -> Result<(), ExecError> {
-    db.upsert_synced_node(&SyncedNodeRow {
-        account_id: account_id.clone(),
-        file_id: pre.file_id.clone(),
-        local_file_id: fp.local_file_id,
-        agreed_parent_file_id: pre.parent_file_id.clone(),
-        agreed_drive_name: pre.drive_name.clone(),
-        agreed_local_name: pre.local_name.clone(),
-        name_key: pre.name_key.clone(),
-        is_stub: false,
-        was_disambiguated: pre.was_disambiguated,
-        content_sha256: (!sha256.is_empty()).then_some(sha256),
-        content_md5: (!md5.is_empty()).then_some(md5),
-        revision_id: Some(pre.revision_id.clone()),
-        size,
-        mtime_nanos: fp.mtime_nanos,
-    })?;
+    db.commit_synced_and_finish_op(
+        &SyncedNodeRow {
+            account_id: account_id.clone(),
+            file_id: pre.file_id.clone(),
+            local_file_id: fp.local_file_id,
+            agreed_parent_file_id: pre.parent_file_id.clone(),
+            agreed_drive_name: pre.drive_name.clone(),
+            agreed_local_name: pre.local_name.clone(),
+            name_key: pre.name_key.clone(),
+            is_stub: false,
+            was_disambiguated: pre.was_disambiguated,
+            content_sha256: (!sha256.is_empty()).then_some(sha256),
+            content_md5: (!md5.is_empty()).then_some(md5),
+            revision_id: Some(pre.revision_id.clone()),
+            size,
+            mtime_nanos: fp.mtime_nanos,
+        },
+        op_id_num,
+    )?;
     db.record_activity(
         account_id,
         ctx.now,
@@ -3813,7 +3799,6 @@ fn commit_download_synced(
         "ok",
         None,
     )?;
-    db.remove_journal_op(op_id_num)?;
     Ok(())
 }
 
@@ -3831,19 +3816,6 @@ pub async fn recover_on_launch<R: RemoteProvider>(
     db: &StateDb,
     fs: &dyn LocalFs,
     remote: &R,
-) -> Result<u64, ExecError> {
-    recover_on_launch_with_host(ctx, account_id, db, fs, remote, None).await
-}
-
-/// Crash-recovery routine; with a `Host`, interrupted resumable uploads resume from the session
-/// URI journaled in `op_journal` before retrying.
-pub async fn recover_on_launch_with_host<R: RemoteProvider>(
-    ctx: &PlanContext,
-    account_id: &AccountId,
-    db: &StateDb,
-    fs: &dyn LocalFs,
-    remote: &R,
-    host: Option<(&dyn Host, &ProfileId)>,
 ) -> Result<u64, ExecError> {
     let pending = db.list_pending_journal_ops(account_id)?;
     let mut recovered = 0u64;
@@ -4003,11 +3975,9 @@ pub async fn recover_on_launch_with_host<R: RemoteProvider>(
                     _ => {
                         // Not yet committed on Drive: if we have a persisted resumable session URI
                         // in the journal and the snapshot is still present, resume it!
-                        if let (Some(_), Some(uri), Some(sp)) = (
-                            host,
-                            resumable_session_uri(&row),
-                            row.staging_path.as_deref(),
-                        ) {
+                        if let (Some(uri), Some(sp)) =
+                            (resumable_session_uri(&row), row.staging_path.as_deref())
+                        {
                             let snap = crate::types::Snapshot {
                                 op: OpId(row.op_id as u64),
                                 path: PathBuf::from(sp),
@@ -4031,10 +4001,32 @@ pub async fn recover_on_launch_with_host<R: RemoteProvider>(
                                 session_uri: uri,
                                 uploaded_bytes: 0,
                             };
-                            match remote
-                                .upload(&req, fs, Some(&resume), &NoopSessionJournal)
-                                .await
-                            {
+                            // Keep the resumed session in the journal, so another crash resumes it.
+                            let journal = DbSessionJournal::new(db, row.clone());
+                            let uploaded =
+                                match remote.upload(&req, fs, Some(&resume), &journal).await {
+                                    // 409: the reserved ID already exists, so the upload landed
+                                    // before the crash. Commit it if it is our content (#126).
+                                    Err(RemoteError::Conflict(_)) => {
+                                        match remote.metadata(&pre.reserved_file_id).await {
+                                            Ok(item)
+                                                if meta_matches_hashes(
+                                                    &item,
+                                                    &pre.snapshot_sha256,
+                                                    &pre.snapshot_md5,
+                                                ) =>
+                                            {
+                                                Ok(item)
+                                            }
+                                            Ok(_) => Err(RemoteError::Conflict(
+                                                "reserved ID holds other content".into(),
+                                            )),
+                                            Err(e) => Err(e),
+                                        }
+                                    }
+                                    other => other,
+                                };
+                            match uploaded {
                                 Ok(item) => {
                                     let feed = db.resolve_remote_feed_id(
                                         account_id,
@@ -4151,11 +4143,9 @@ pub async fn recover_on_launch_with_host<R: RemoteProvider>(
                     _ => {
                         // Not yet committed on Drive: if we have a persisted resumable session URI
                         // in the journal and the snapshot is still present, resume it!
-                        if let (Some(_), Some(uri), Some(sp)) = (
-                            host,
-                            resumable_session_uri(&row),
-                            row.staging_path.as_deref(),
-                        ) {
+                        if let (Some(uri), Some(sp)) =
+                            (resumable_session_uri(&row), row.staging_path.as_deref())
+                        {
                             let snap = crate::types::Snapshot {
                                 op: OpId(row.op_id as u64),
                                 path: PathBuf::from(sp),
@@ -4180,10 +4170,8 @@ pub async fn recover_on_launch_with_host<R: RemoteProvider>(
                                 session_uri: uri,
                                 uploaded_bytes: 0,
                             };
-                            match remote
-                                .upload(&req, fs, Some(&resume), &NoopSessionJournal)
-                                .await
-                            {
+                            let journal = DbSessionJournal::new(db, row.clone());
+                            match remote.upload(&req, fs, Some(&resume), &journal).await {
                                 Ok(item) => {
                                     let feed = db.resolve_remote_feed_id(
                                         account_id,
@@ -4403,27 +4391,43 @@ pub async fn recover_on_launch_with_host<R: RemoteProvider>(
                         );
                     }
                     // Hash the installed file on disk so MD5-only Drive files get their real SHA-256
-                    // (never an empty string that causes endless re-sync loops).
-                    let (actual_size, sha, md5) =
-                        match fs.snapshot(&pre.rel_path, OpId(row.op_id as u64)) {
-                            Ok(snap) => {
+                    // (never an empty string that causes endless re-sync loops), and commit it
+                    // only if it is still the downloaded revision (#126). A file edited after the
+                    // swap, or one that can't be read, is left for the planner, which sees a
+                    // local edit against a Drive change and keeps both.
+                    let hashed =
+                        fs.snapshot(&pre.rel_path, OpId(row.op_id as u64))
+                            .and_then(|snap| {
                                 let hashed = fs.hash_snapshot(&snap);
                                 let _ = fs.discard_snapshot(&snap);
-                                match hashed {
-                                    Ok((sz, s, m)) => (sz, s, m),
-                                    Err(_) => (
-                                        entry.fingerprint.size,
-                                        pre.expected_sha256.clone().unwrap_or_default(),
-                                        pre.expected_md5.clone().unwrap_or_default(),
-                                    ),
-                                }
-                            }
-                            Err(_) => (
-                                entry.fingerprint.size,
-                                pre.expected_sha256.clone().unwrap_or_default(),
-                                pre.expected_md5.clone().unwrap_or_default(),
-                            ),
-                        };
+                                hashed
+                            });
+                    let verified = hashed.ok().filter(|(sz, sha, md5)| {
+                        let no_hash = pre.expected_sha256.is_none() && pre.expected_md5.is_none();
+                        *sz == pre.size
+                            && (no_hash
+                                || matches_expected_base(
+                                    sha,
+                                    md5,
+                                    pre.expected_sha256.as_deref(),
+                                    pre.expected_md5.as_deref(),
+                                ))
+                    });
+                    let Some((actual_size, sha, md5)) = verified else {
+                        db.remove_journal_op(row.op_id)?;
+                        db.record_activity(
+                            account_id,
+                            ctx.now,
+                            "download_recovery_mismatch",
+                            Some(&pre.file_id),
+                            Some(&pre.rel_path),
+                            None,
+                            "skipped",
+                            Some("file changed after the interrupted download; not recorded as the Drive version"),
+                        )?;
+                        recovered += 1;
+                        continue;
+                    };
                     commit_download_synced(
                         ctx,
                         account_id,
@@ -4759,6 +4763,13 @@ fn verify_staged(
     staged: &Staged,
 ) -> Result<(u64, String, String), ExecError> {
     let (size, sha256, md5) = fs.hash_staged(staged)?;
+    if size != pre.size {
+        return Err(ExecError::ChecksumMismatch {
+            file_id: pre.file_id.clone(),
+            expected: format!("{} bytes", pre.size),
+            actual: format!("{size} bytes"),
+        });
+    }
     if let Some(expected) = &pre.expected_sha256
         && !expected.eq_ignore_ascii_case(&sha256)
     {
