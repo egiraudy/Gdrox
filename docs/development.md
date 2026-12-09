@@ -2,6 +2,8 @@
 
 Developer reference for running Gdrox from source, exercising CLI/IPC commands across Phases 0–5, running tests/linters, and producing signed/notarized macOS release builds.
 
+To build and install `Gdrox.app` step by step, start with [Build and Run Gdrox on Your Mac](build-from-source.md); this page assumes that setup.
+
 See also: [oauth-setup.md](oauth-setup.md), [specs/Gdrox architecture.md](../specs/Gdrox%20architecture.md), and [specs/Gdrox user stories.md](../specs/Gdrox%20user%20stories.md).
 
 ---

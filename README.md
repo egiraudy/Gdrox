@@ -39,25 +39,14 @@ The sync engine is written in Rust and runs as a background agent; the app is na
 > **Early-stage software — test thoroughly before relying on it for important data.**
 > Many features (such as multiple accounts/profiles running concurrently, Shared Drives, conflict resolution, macOS document packages, Finder Sync, and notarized updates) have not yet been battle-tested end-to-end against real-world workloads. Start with a dedicated test folder and Read-Only mode, keep independent backups, and verify behavior thoroughly before enabling Write Mode on critical files.
 
-## Build & Install (`Gdrox.app`)
+## Build & Install
 
-`scripts/build-macos-app.sh` builds and bundles `GdroxApp`, `GdroxSupervisor`, `gdrox-agent`, and `gdrox` CLI into a self-contained `dist/Gdrox.app`. Launching `Gdrox.app` automatically starts the bundled `gdrox-agent` for configured profiles.
-
-```zsh
-# The build embeds your Desktop OAuth client from .env.local automatically (see docs/oauth-setup.md)
-
-# Build and launch locally
-./scripts/build-macos-app.sh
-open dist/Gdrox.app
-
-# Or install into /Applications
-rm -rf /Applications/Gdrox.app && cp -R dist/Gdrox.app /Applications/
-open /Applications/Gdrox.app
-```
+To build `Gdrox.app` yourself, follow [Build and Run Gdrox on Your Mac](docs/build-from-source.md). It covers everything step by step, from installing the tools to the code-signing certificate that keeps Keychain access across rebuilds.
 
 ## Documentation
 
 - [User Guide](docs/user-guide.md) — getting started, selective sync, Safety Gate, duplicates, journal, and settings (with screenshots)
+- [Build and Run Gdrox on Your Mac](docs/build-from-source.md) — step-by-step build, install and update, for non-developers too
 - [How Gdrox Started](docs/origin.md) — motivation, multi-model architecture bake-off, and (initially) 100% Antigravity implementation story
 - [Development, CLI & Release Workflow](docs/development.md) — running from source, full CLI reference, testing, and Developer ID notarization
 - [OAuth Client Setup](docs/oauth-setup.md) — configuring Desktop OAuth credentials for self-builds & releases

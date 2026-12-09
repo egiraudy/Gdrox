@@ -6,6 +6,8 @@ Because Google Drive API v3 requires an OAuth 2.0 `client_id` on every authoriza
 
 ## One-Time Setup for Maintainer / Local Builds
 
+Building for yourself? [Build and Run Gdrox on Your Mac](build-from-source.md#4-create-your-own-google-sign-in-client) walks through these steps screen by screen.
+
 1. Create a Google Cloud Project (e.g., `gdrox-app`) and enable **Google Drive API**.
 2. Configure **Google Auth Platform → Branding / Audience** with scope `https://www.googleapis.com/auth/drive`.
 3. Create **one** Desktop OAuth Client (**Clients → Create Client → Desktop app**).

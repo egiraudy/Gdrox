@@ -8,6 +8,7 @@ Gdrox runs entirely on your computer: no servers, no analytics, no ads. Your fil
 
 - [Download and source code](https://github.com/egiraudy/Gdrox)
 - [User Guide](user-guide.md)
+- [Build and Run Gdrox on Your Mac](build-from-source.md)
 - [Privacy Policy](privacy-policy.md)
 - [Terms of Service](terms-of-service.md)
 - [Trademark Policy](https://github.com/egiraudy/Gdrox/blob/main/TRADEMARKS.md)

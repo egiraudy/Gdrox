@@ -9,7 +9,7 @@ Gdrox is a macOS Google Drive sync client built around **Dropbox-style selective
 
 ## 1. Launching Gdrox
 
-Open `Gdrox.app` from `/Applications` (or `dist/Gdrox.app` if built from source).
+Open `Gdrox.app` from `/Applications` (or `dist/Gdrox.app` if you [built it yourself](build-from-source.md)).
 
 - Launching `Gdrox.app` automatically starts the bundled background sync agent (`gdrox-agent`) for all configured profiles and opens the **Gdrox Dashboard** alongside the **Menu Bar** icon.
 - On startup, Gdrox immediately compares your local folders with Google Drive and displays live refresh progress in both the Menu Bar popover and the Dashboard header, where the current status appears just under the app name. Short confirmations (for example, after saving your folder selection) appear in the same place in green for a few seconds.
