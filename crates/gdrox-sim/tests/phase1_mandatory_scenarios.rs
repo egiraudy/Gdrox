@@ -404,7 +404,16 @@ async fn scenario_disk_fills_during_download_leaves_existing_file_intact() {
     };
     let sync_plan = plan(&ctx, &state);
     let res = execute_plan(&ctx, &acct, &sync_plan, &db, &fs, &remote, &ctrl, None).await;
-    assert!(res.is_err());
+    // #122: typed, so the agent recognises it and pauses with `disk_full_paused`.
+    assert!(
+        matches!(
+            res,
+            Err(gdrox_core::ExecError::Remote(
+                gdrox_core::RemoteError::DiskFull
+            ))
+        ),
+        "got {res:?}"
+    );
     assert_eq!(
         fs.read_file(&RelPath::new(vec!["big.dat".into()])).unwrap(),
         v1

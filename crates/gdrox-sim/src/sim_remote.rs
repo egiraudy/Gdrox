@@ -623,10 +623,8 @@ impl RemoteProvider for SimRemote {
             });
         }
 
-        fs.write_staged(to, offset, &slice).map_err(|e| match e {
-            gdrox_core::FsError::DiskFull => RemoteError::Transport("disk full".into()),
-            other => RemoteError::Transport(other.to_string()),
-        })?;
+        fs.write_staged(to, offset, &slice)
+            .map_err(RemoteError::from_local_write)?;
         Ok(slice.len() as u64)
     }
 
