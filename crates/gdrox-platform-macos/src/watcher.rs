@@ -85,6 +85,8 @@ const K_FSEVENT_STREAM_EVENT_ID_SINCE_NOW: u64 = 0xFFFF_FFFF_FFFF_FFFF;
 const K_FSEVENT_STREAM_CREATE_FLAG_FILE_EVENTS: u32 = 0x0000_0010;
 #[cfg(target_os = "macos")]
 const K_FSEVENT_STREAM_CREATE_FLAG_NO_DEFER: u32 = 0x0000_0002;
+/// Report `RootChanged` when the root or any folder above it is moved, renamed or deleted.
+const K_FSEVENT_STREAM_CREATE_FLAG_WATCH_ROOT: u32 = 0x0000_0004;
 
 // Event flags indicating overflow, gap, or root/mount change.
 #[cfg(target_os = "macos")]
@@ -351,7 +353,9 @@ impl MacOsWatcher {
                 cf_paths,
                 since_when,
                 0.5,
-                K_FSEVENT_STREAM_CREATE_FLAG_FILE_EVENTS | K_FSEVENT_STREAM_CREATE_FLAG_NO_DEFER,
+                K_FSEVENT_STREAM_CREATE_FLAG_FILE_EVENTS
+                    | K_FSEVENT_STREAM_CREATE_FLAG_NO_DEFER
+                    | K_FSEVENT_STREAM_CREATE_FLAG_WATCH_ROOT,
             );
             CFRelease(cf_paths);
             CFRelease(cf_path);
@@ -525,6 +529,32 @@ mod tests {
         assert!(matches!(first, WatchEvent::Dirty { .. }));
         // The last event is on the root itself, which demands a full rescan.
         assert_eq!(dirty.lock().unwrap().take(), DirtyScan::Full);
+    }
+
+    /// #121, mandatory scenario #8: renaming a folder above the sync root (real APFS + FSEvents)
+    /// must report `RootChanged`.
+    #[test]
+    fn renaming_the_roots_parent_reports_root_changed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("parent/Gdrox");
+        std::fs::create_dir_all(&root).unwrap();
+        let watcher = MacOsWatcher::start(&root, None).expect("watcher start");
+        std::thread::sleep(std::time::Duration::from_millis(500));
+
+        std::fs::rename(tmp.path().join("parent"), tmp.path().join("moved")).unwrap();
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut seen = Vec::new();
+        while std::time::Instant::now() < deadline {
+            while let Some(ev) = watcher.try_next_event() {
+                if matches!(ev, WatchEvent::RootChanged) {
+                    return;
+                }
+                seen.push(format!("{ev:?}"));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        panic!("no RootChanged within 10 s; saw {seen:?}");
     }
 
     #[test]

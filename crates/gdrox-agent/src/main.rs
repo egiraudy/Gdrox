@@ -97,8 +97,6 @@ struct AgentState {
     sync_lock: Mutex<()>,
     last_sync: Mutex<Option<DateTime<Utc>>>,
     sync_phase: std::sync::Mutex<Option<String>>,
-    last_quick_check: Mutex<Instant>,
-    last_full_reconcile: Mutex<Instant>,
     last_shared_drive_discovery: Mutex<Option<Instant>>,
     sync_trigger: Notify,
     interrupt: Arc<Notify>,
@@ -464,8 +462,6 @@ async fn main() -> Result<()> {
         sync_lock: Mutex::new(()),
         last_sync: Mutex::new(None),
         sync_phase: std::sync::Mutex::new(Some("Refreshing initial status…".to_string())),
-        last_quick_check: Mutex::new(Instant::now()),
-        last_full_reconcile: Mutex::new(Instant::now()),
         last_shared_drive_discovery: Mutex::new(None),
         sync_trigger: Notify::new(),
         interrupt: Arc::new(Notify::new()),
@@ -497,8 +493,21 @@ async fn main() -> Result<()> {
                         match ev {
                             gdrox_core::WatchEvent::RootChanged => {
                                 warn!("FSEvents reported RootChanged; pausing profile");
-                                watch_state.controller.pause();
-                                watch_state.interrupt.notify_waiters();
+                                match load_cfg(&watch_state).ok().and_then(|c| c.account_id) {
+                                    // Saved so the pause survives a restart and is shown (#121).
+                                    Some(acct) => {
+                                        let _ = pause_profile_due_to_error(
+                                            &watch_state,
+                                            &acct,
+                                            "root_unmounted_paused",
+                                            "the sync folder or a folder above it was moved, renamed, deleted or unmounted",
+                                        );
+                                    }
+                                    None => {
+                                        watch_state.controller.pause();
+                                        watch_state.interrupt.notify_waiters();
+                                    }
+                                }
                             }
                             gdrox_core::WatchEvent::Lost => {
                                 debug!("FSEvents overflow/gap; scheduling full rescan");
@@ -2014,17 +2023,13 @@ async fn run_sync_cycle(
     }
 
     // Periodic PRAGMA quick_check (every 24h) to catch database corruption early.
-    const QUICK_CHECK_INTERVAL: Duration = Duration::from_secs(24 * 3600);
-    {
-        let mut last_qc = state.last_quick_check.lock().await;
-        if last_qc.elapsed() >= QUICK_CHECK_INTERVAL {
-            if let Err(e) = state.db.quick_check() {
-                warn!(error = %e, "periodic SQLite quick_check failed; pausing profile");
-                pause_profile_due_to_error(state, &acct, "db_corrupt_paused", &e.to_string())?;
-                return Ok(SyncCycleOutcome::IdleOrComplete);
-            }
-            *last_qc = Instant::now();
+    if timer_due(&state.db, "quick_check", chrono::Duration::hours(24))? {
+        if let Err(e) = state.db.quick_check() {
+            warn!(error = %e, "periodic SQLite quick_check failed; pausing profile");
+            pause_profile_due_to_error(state, &acct, "db_corrupt_paused", &e.to_string())?;
+            return Ok(SyncCycleOutcome::IdleOrComplete);
         }
+        state.db.set_timer_last_run("quick_check", Utc::now())?;
     }
 
     state.db.prune_expired_activity(Utc::now())?;
@@ -2078,47 +2083,53 @@ async fn run_sync_cycle(
         return Ok(SyncCycleOutcome::IdleOrComplete);
     }
 
-    // Weekly full listing reconciliation (no inferred deletes).
-    const WEEKLY_RECONCILE_INTERVAL: Duration = Duration::from_secs(7 * 24 * 3600);
-    let do_weekly_reconcile = {
-        let last_rec = state.last_full_reconcile.lock().await;
-        last_rec.elapsed() >= WEEKLY_RECONCILE_INTERVAL
-    };
-    if do_weekly_reconcile {
+    // Weekly full listing reconciliation of My Drive and enabled Shared Drives (no inferred
+    // deletes). A feed that fails is retried at the next weekly run.
+    if timer_due(&state.db, "full_reconcile", chrono::Duration::days(7))? {
         let watcher_tok = watcher.map(|w| w.latest_event_id().to_string());
-        match rebuild_remote_index_no_deletes(
-            &acct,
-            &FeedId::MyDrive,
-            watcher_tok.as_deref(),
-            Utc::now(),
-            &state.db,
-            &remote,
-        )
-        .await
-        {
-            Ok(n) => {
-                info!(
+        let mut feeds = vec![FeedId::MyDrive];
+        feeds.extend(
+            state
+                .db
+                .list_shared_drives(&acct)?
+                .into_iter()
+                .filter(|d| d.enabled)
+                .map(|d| FeedId::SharedDrive(d.drive_id.0)),
+        );
+        for feed in &feeds {
+            match rebuild_remote_index_no_deletes(
+                &acct,
+                feed,
+                watcher_tok.as_deref(),
+                Utc::now(),
+                &state.db,
+                &remote,
+            )
+            .await
+            {
+                Ok(n) => info!(
                     items = n,
+                    ?feed,
                     "weekly full remote index reconciliation complete"
-                );
-                *state.last_full_reconcile.lock().await = Instant::now();
-            }
-            Err(gdrox_core::ExecError::Remote(gdrox_core::RemoteError::AuthRevoked)) => {
-                pause_profile_due_to_error(
-                    state,
-                    &acct,
-                    "auth_revoked_paused",
-                    "OAuth token revoked during weekly reconciliation",
-                )?;
-                return Ok(SyncCycleOutcome::IdleOrComplete);
-            }
-            Err(gdrox_core::ExecError::Remote(gdrox_core::RemoteError::Interrupted)) => {
-                return Ok(SyncCycleOutcome::IdleOrComplete);
-            }
-            Err(e) => {
-                warn!(error = %e, "weekly reconciliation failed; continuing with changes feed")
+                ),
+                Err(gdrox_core::ExecError::Remote(gdrox_core::RemoteError::AuthRevoked)) => {
+                    pause_profile_due_to_error(
+                        state,
+                        &acct,
+                        "auth_revoked_paused",
+                        "OAuth token revoked during weekly reconciliation",
+                    )?;
+                    return Ok(SyncCycleOutcome::IdleOrComplete);
+                }
+                Err(gdrox_core::ExecError::Remote(gdrox_core::RemoteError::Interrupted)) => {
+                    return Ok(SyncCycleOutcome::IdleOrComplete);
+                }
+                Err(e) => {
+                    warn!(error = %e, ?feed, "weekly reconciliation failed; continuing with changes feed")
+                }
             }
         }
+        state.db.set_timer_last_run("full_reconcile", Utc::now())?;
     }
 
     phase.set("Checking Google Drive changes…");
@@ -2310,6 +2321,19 @@ async fn run_sync_cycle(
         *state.last_sync.lock().await = Some(Utc::now());
     }
     Ok(SyncCycleOutcome::IdleOrComplete)
+}
+
+/// True when the periodic job `name` last ran at least `every` ago. The first time, it records
+/// now and waits a full interval, as the agent always did at startup.
+fn timer_due(db: &StateDb, name: &str, every: chrono::Duration) -> Result<bool> {
+    let now = Utc::now();
+    match db.timer_last_run(name)? {
+        Some(last) => Ok(now - last >= every),
+        None => {
+            db.set_timer_last_run(name, now)?;
+            Ok(false)
+        }
+    }
 }
 
 fn pause_profile_due_to_error(

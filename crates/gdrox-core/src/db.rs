@@ -37,7 +37,8 @@ pub const CURRENT_SCHEMA_VERSION: i64 = 2;
 
 /// Idempotent additions applied on every open, so existing databases get them without a migration.
 const ENSURE_EXTRAS: &str = "CREATE TABLE IF NOT EXISTS op_seq (id INTEGER PRIMARY KEY AUTOINCREMENT);
-CREATE INDEX IF NOT EXISTS idx_synced_disambiguated ON synced_node(account_id) WHERE was_disambiguated != 0;";
+CREATE INDEX IF NOT EXISTS idx_synced_disambiguated ON synced_node(account_id) WHERE was_disambiguated != 0;
+CREATE TABLE IF NOT EXISTS agent_timer (name TEXT PRIMARY KEY, last_run_at INTEGER NOT NULL);";
 pub const ACTIVITY_LOG_RETENTION_DAYS: i64 = 45;
 
 #[derive(Debug, Error)]
@@ -395,6 +396,29 @@ impl StateDb {
                 root_volume_id.map(|v| v.0.as_slice()),
                 root_file_id.map(|v| v.0.as_slice()),
             ],
+        )?;
+        Ok(())
+    }
+
+    /// When a periodic job (`quick_check`, `full_reconcile`) last ran, so its schedule survives
+    /// agent restarts.
+    pub fn timer_last_run(&self, name: &str) -> Result<Option<DateTime<Utc>>, DbError> {
+        let secs: Option<i64> = self
+            .lock_conn()
+            .query_row(
+                "SELECT last_run_at FROM agent_timer WHERE name = ?1",
+                [name],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(secs.and_then(|s| DateTime::from_timestamp(s, 0)))
+    }
+
+    pub fn set_timer_last_run(&self, name: &str, at: DateTime<Utc>) -> Result<(), DbError> {
+        self.lock_conn().execute(
+            "INSERT INTO agent_timer (name, last_run_at) VALUES (?1, ?2)
+             ON CONFLICT(name) DO UPDATE SET last_run_at = excluded.last_run_at",
+            params![name, at.timestamp()],
         )?;
         Ok(())
     }
@@ -2199,6 +2223,24 @@ mod tests {
             None,
         )
         .unwrap();
+    }
+
+    /// #121: periodic job times survive closing and reopening the database (an agent restart).
+    #[test]
+    fn timer_last_run_survives_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.db");
+        let at = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        {
+            let db = StateDb::open(&path).unwrap();
+            assert_eq!(db.timer_last_run("full_reconcile").unwrap(), None);
+            db.set_timer_last_run("full_reconcile", at - chrono::Duration::days(1))
+                .unwrap();
+            db.set_timer_last_run("full_reconcile", at).unwrap();
+        }
+        let db = StateDb::open(&path).unwrap();
+        assert_eq!(db.timer_last_run("full_reconcile").unwrap(), Some(at));
+        assert_eq!(db.timer_last_run("quick_check").unwrap(), None);
     }
 
     /// #118: a database from a newer Gdrox is refused, never rebuilt or downgraded.
