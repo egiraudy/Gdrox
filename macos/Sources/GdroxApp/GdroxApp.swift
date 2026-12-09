@@ -1419,6 +1419,10 @@ struct FolderTreeRow: View {
     }
 
     private var folderIcon: String {
+        // The agent's row for files directly in My Drive (ROOT_FILES_RULE_ID in gdrox-core).
+        if node.folder_id == "gdrox:root-files" {
+            return syncStatus.hasSyncedContent ? "doc.on.doc.fill" : "doc.on.doc"
+        }
         switch syncStatus {
         case .synced, .partial: return "folder.fill"
         case .notSynced: return "folder"

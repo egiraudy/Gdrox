@@ -2578,6 +2578,17 @@ fn ensure_included_if_parent_excluded(
     if rules.is_empty() || rules.contains_key(new_item_id) {
         return Ok(());
     }
+    // A file uploaded to the top of the sync folder follows the root-files rule, not the root's.
+    if parent_id == root_folder_id
+        && db
+            .get_remote_node(account_id, new_item_id)?
+            .is_some_and(|r| !crate::stubs::is_drive_folder(&r.mime_type))
+    {
+        if crate::selective::root_file_mode(&rules, root_folder_id) == SelectionMode::Exclude {
+            db.set_selection_rule(account_id, new_item_id, SelectionMode::Include, None)?;
+        }
+        return Ok(());
+    }
 
     let mut cur = parent_id.clone();
     let mut effective_parent_mode: Option<SelectionMode> = None;
