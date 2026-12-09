@@ -464,9 +464,9 @@ pub fn uncheck_folder(
     db.delete_synced_nodes_batch(account_id, &synced_descendant_ids)?;
     remove_subtree_synced_rows(account_id, folder_id, db, fs)?;
 
-    let changed = changed_since_check(fs, &held, &synced_by_local)?;
+    let (changed, size) = changed_since_check(fs, &held, &synced_by_local)?;
     if !changed.is_empty() {
-        keep_held_after_change(account_id, &held, folder_id, &changed, now, db)?;
+        keep_held_after_change(account_id, &held, folder_id, &changed, size, now, db)?;
         return Ok(UncheckOutcome::ExcludedAndKeptInHolding {
             changed_paths: changed,
         });
@@ -1143,13 +1143,14 @@ pub fn apply_folder_selection_batch(
         let op_id = OpId(db.next_op_id()? as u64);
         let held = fs.hold(&target.path, op_id)?;
         db.delete_synced_nodes_batch(account_id, &target.synced_ids)?;
-        let changed = changed_since_check(fs, &held, &synced_by_local)?;
+        let (changed, size) = changed_since_check(fs, &held, &synced_by_local)?;
         if !changed.is_empty() {
             keep_held_after_change(
                 account_id,
                 &held,
                 &target.owner_folder_id,
                 &changed,
+                size,
                 now,
                 db,
             )?;
@@ -1197,13 +1198,19 @@ pub fn apply_folder_selection_batch(
 
 /// Re-checks a held item right before purging it (#120). Returns the paths created, saved or
 /// unreadable since the first check (empty when everything is still synced and unchanged), so
-/// a save racing the move to Holding is never purged.
+/// a save racing the move to Holding is never purged, and the held files' total size.
 fn changed_since_check(
     fs: &dyn LocalFs,
     held: &crate::types::Held,
     synced_by_local: &HashMap<crate::types::LocalFileId, &crate::db::SyncedNodeRow>,
-) -> Result<Vec<RelPath>, SelectiveError> {
+) -> Result<(Vec<RelPath>, u64), SelectiveError> {
     let scan = fs.scan_held(held)?;
+    let size = scan
+        .entries
+        .iter()
+        .filter(|e| e.kind == EntryKind::File)
+        .map(|e| e.fingerprint.size)
+        .sum();
     let (mut changed, mut temp, mut ids) = (Vec::new(), Vec::new(), Vec::new());
     for entry in &scan.entries {
         check_entry_clean(entry, synced_by_local, &mut changed, &mut temp, &mut ids);
@@ -1212,7 +1219,7 @@ fn changed_since_check(
     if !scan.complete && changed.is_empty() {
         changed.push(held.original_path.clone());
     }
-    Ok(changed)
+    Ok((changed, size))
 }
 
 /// Records a held item that changed during an uncheck, so it stays restorable in Holding.
@@ -1221,6 +1228,7 @@ fn keep_held_after_change(
     held: &crate::types::Held,
     folder_id: &FileId,
     changed: &[RelPath],
+    size_bytes: u64,
     now: DateTime<Utc>,
     db: &StateDb,
 ) -> Result<(), SelectiveError> {
@@ -1236,7 +1244,7 @@ fn keep_held_after_change(
         original_rel_path: held.original_path.clone(),
         held_path: held.path.display().to_string(),
         reason: reason.clone(),
-        size_bytes: 0,
+        size_bytes,
         held_at: now,
         expires_at: now + chrono::Duration::days(HOLDING_RETENTION_DAYS),
     })?;
@@ -1246,7 +1254,7 @@ fn keep_held_after_change(
         "selective_exclude_hold",
         Some(folder_id),
         Some(&held.original_path),
-        None,
+        Some(size_bytes),
         "held",
         Some(&reason),
     )?;

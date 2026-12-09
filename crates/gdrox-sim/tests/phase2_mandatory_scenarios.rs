@@ -1067,6 +1067,7 @@ async fn scenario_uncheck_keeps_folder_in_holding_when_a_file_changes_before_the
     let held = db.list_held_items(&acct).unwrap();
     assert_eq!(held.len(), 1);
     assert_eq!(held[0].original_rel_path, RelPath::new(vec!["Docs".into()]));
+    assert_eq!(held[0].size_bytes, b"unsaved new work".len() as u64);
 }
 
 /// #120: the same protection in the batch Save used by the app.
