@@ -359,7 +359,7 @@ The safety gate sits between planner and executor, covers both directions, and c
 | Upload into an excluded Drive folder over the 10-minute item or byte limit (default: 100 items or 5 GiB) | Pause those uploads (`upload_merge_guard`) |
 | Account loses access to a shared drive or folder | Quarantine local copies and explain |
 
-The dialog offers **Restore files**, **Delete as shown** and **Review list**, with counts, sample paths and the origin (this computer or Drive). Approval covers that exact set only. Non-destructive work keeps syncing. An unanswered prompt stays paused.
+The dialog offers **Restore files**, **Delete as shown** and **Review list**, with counts, sample paths and the origin (this computer or Drive). Approval covers that exact set only. Non-destructive work keeps syncing. An unanswered prompt stays paused. Only a pending hold can be approved or restored, and **Restore** ends the hold for good (#125): for a deletion from this computer, nothing is trashed on Drive and the files download again; for a deletion from Drive, the local copies stay and are no longer tracked (uploaded again in Write Mode); for an upload guard (shown as **Keep Paused**), that exact set of files stays paused without a new prompt, and a changed set prompts again. The button's tooltip says which.
 
 ### 4. Reversibility
 

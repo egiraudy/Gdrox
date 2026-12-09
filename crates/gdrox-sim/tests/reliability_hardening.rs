@@ -1686,3 +1686,175 @@ async fn scenario_incomplete_search_rebuild_keeps_cursor_and_infers_no_deletes()
     assert!(!tok.0.is_empty());
     assert_eq!(wtok.as_deref(), Some("8"));
 }
+
+// #125: Restore on each Safety Gate hold type ends the hold for good: two more cycles open no
+// new identical hold.
+
+async fn cycle(ctx: &PlanContext, acct: &AccountId, db: &StateDb, fs: &SimFs, remote: &SimRemote) {
+    let p = plan(ctx, &build_state(db, acct, fs));
+    execute_plan(ctx, acct, &p, db, fs, remote, &SyncController::new(), None)
+        .await
+        .unwrap();
+}
+
+/// Restores the one pending hold (which must be `direction`), runs two more cycles and checks
+/// no hold was opened again.
+async fn restore_and_run_two_cycles(
+    direction: &str,
+    ctx: &PlanContext,
+    acct: &AccountId,
+    db: &StateDb,
+    fs: &SimFs,
+    remote: &SimRemote,
+) {
+    let pending = db.list_safety_holds(acct, Some("pending")).unwrap();
+    assert_eq!(pending.len(), 1, "{pending:?}");
+    assert_eq!(pending[0].direction, direction);
+    gdrox_core::SafetyGate::restore_hold(db, acct, pending[0].id, base_time()).unwrap();
+    assert!(
+        gdrox_core::SafetyGate::restore_hold(db, acct, pending[0].id, base_time()).is_err(),
+        "a hold that isn't pending can't be restored again"
+    );
+    for _ in 0..2 {
+        cycle(ctx, acct, db, fs, remote).await;
+    }
+    let pending = db.list_safety_holds(acct, Some("pending")).unwrap();
+    assert!(pending.is_empty(), "hold opened again: {pending:?}");
+}
+
+/// Three files in the top-level `Work` folder, downloaded.
+async fn synced_work_folder(ctx: &PlanContext) -> (AccountId, StateDb, SimFs, SimRemote) {
+    let acct = AccountId("acct-restore".into());
+    let db = StateDb::open_in_memory().unwrap();
+    let fs = SimFs::new(VolumeRules::macos_apfs_default());
+    let remote = SimRemote::new();
+    remote.put_folder("dir-work", "root", "Work", base_time());
+    for i in 0..3 {
+        let name = format!("doc-{i}.txt");
+        remote.put_file(
+            &format!("f-{i}"),
+            "dir-work",
+            &name,
+            "r1",
+            name.clone().into_bytes(),
+            base_time(),
+        );
+    }
+    sync_remote_into_db(&db, &acct, &remote);
+    cycle(ctx, &acct, &db, &fs, &remote).await;
+    (acct, db, fs, remote)
+}
+
+#[tokio::test]
+async fn scenario_restore_local_delete_hold_downloads_again_and_stays_closed() {
+    let ctx = make_ctx(ProfileSyncMode::ReadWrite);
+    let (acct, db, fs, remote) = synced_work_folder(&ctx).await;
+    fs.user_delete(&RelPath::new(vec!["Work".into()]));
+    cycle(&ctx, &acct, &db, &fs, &remote).await;
+
+    restore_and_run_two_cycles("local_to_remote", &ctx, &acct, &db, &fs, &remote).await;
+    assert!(
+        fs.read_file(&RelPath::new(vec!["Work".into(), "doc-0.txt".into()]))
+            .is_some()
+    );
+    assert!(remote.all_items().iter().all(|i| !i.trashed));
+}
+
+#[tokio::test]
+async fn scenario_restore_remote_delete_hold_keeps_local_files_and_stays_closed() {
+    let ctx = make_ctx(ProfileSyncMode::ReadOnly);
+    let (acct, db, fs, remote) = synced_work_folder(&ctx).await;
+    remote
+        .set_trashed(&FileId("dir-work".into()), true)
+        .await
+        .unwrap();
+    sync_remote_into_db(&db, &acct, &remote);
+    cycle(&ctx, &acct, &db, &fs, &remote).await;
+
+    restore_and_run_two_cycles("remote_to_local", &ctx, &acct, &db, &fs, &remote).await;
+    assert!(
+        fs.read_file(&RelPath::new(vec!["Work".into(), "doc-0.txt".into()]))
+            .is_some()
+    );
+}
+
+#[tokio::test]
+async fn scenario_keep_paused_on_ransomware_hold_stays_paused_without_a_new_hold() {
+    let ctx = make_ctx(ProfileSyncMode::ReadWrite);
+    let acct = AccountId("acct-restore".into());
+    let db = StateDb::open_in_memory().unwrap();
+    let fs = SimFs::new(VolumeRules::macos_apfs_default());
+    let remote = SimRemote::new();
+    remote.put_folder("dir-work", "root", "Work", base_time());
+    for i in 0..25u32 {
+        let name = format!("doc-{i:02}.txt");
+        remote.put_file(
+            &format!("f-{i}"),
+            "dir-work",
+            &name,
+            "r1",
+            name.clone().into_bytes(),
+            base_time(),
+        );
+    }
+    sync_remote_into_db(&db, &acct, &remote);
+    cycle(&ctx, &acct, &db, &fs, &remote).await;
+    for i in 0..25u32 {
+        fs.user_rename(
+            &RelPath::new(vec!["Work".into(), format!("doc-{i:02}.txt")]),
+            &RelPath::new(vec!["Work".into(), format!("doc-{i:02}.locked")]),
+        );
+    }
+    let writes_before = remote.write_calls();
+    cycle(&ctx, &acct, &db, &fs, &remote).await;
+
+    restore_and_run_two_cycles("upload_ransomware_guard", &ctx, &acct, &db, &fs, &remote).await;
+    assert_eq!(
+        remote.write_calls(),
+        writes_before,
+        "still nothing uploaded"
+    );
+
+    // Changing their mind later: the kept-paused hold can still be allowed.
+    let kept = db.list_safety_holds(&acct, Some("restored")).unwrap();
+    gdrox_core::SafetyGate::approve_hold(&db, &acct, kept[0].id, base_time()).unwrap();
+    cycle(&ctx, &acct, &db, &fs, &remote).await;
+    assert!(
+        remote.write_calls() > writes_before,
+        "allowed uploads now go through"
+    );
+}
+
+#[tokio::test]
+async fn scenario_keep_paused_on_merge_hold_stays_paused_without_a_new_hold() {
+    let ctx = make_ctx(ProfileSyncMode::ReadWrite);
+    let acct = AccountId("acct-restore".into());
+    let db = StateDb::open_in_memory().unwrap();
+    let fs = SimFs::new(VolumeRules::macos_apfs_default());
+    let remote = SimRemote::new();
+    remote.put_folder("dir-archive", "root", "Archive", base_time());
+    sync_remote_into_db(&db, &acct, &remote);
+    db.set_selection_rule(
+        &acct,
+        &FileId("root".into()),
+        gdrox_core::SelectionMode::Exclude,
+        None,
+    )
+    .unwrap();
+    fs.seed_dir(RelPath::new(vec!["Archive".into()]));
+    for i in 0..101u32 {
+        fs.seed_file(
+            RelPath::new(vec!["Archive".into(), format!("new-{i:03}.txt")]),
+            format!("new {i}").into_bytes(),
+        );
+    }
+    let writes_before = remote.write_calls();
+    cycle(&ctx, &acct, &db, &fs, &remote).await;
+
+    restore_and_run_two_cycles("upload_merge_guard", &ctx, &acct, &db, &fs, &remote).await;
+    assert_eq!(
+        remote.write_calls(),
+        writes_before,
+        "still nothing uploaded"
+    );
+}
