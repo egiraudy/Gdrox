@@ -126,6 +126,7 @@ main() {
   cp "${SWIFT_BIN_DIR}/GdroxSupervisor" "${APP_BUNDLE}/Contents/MacOS/GdroxSupervisor"
   cp "${RUST_BIN_DIR}/gdrox-agent" "${APP_BUNDLE}/Contents/MacOS/gdrox-agent"
   cp "${RUST_BIN_DIR}/gdrox" "${APP_BUNDLE}/Contents/MacOS/gdrox"
+  cp "${ROOT_DIR}/LICENSE" "${ROOT_DIR}/NOTICE" "${APP_BUNDLE}/Contents/Resources/"
 
   if [[ -d "${SWIFT_BIN_DIR}/GdroxMacOS_GdroxApp.bundle" ]]; then
     cp -R "${SWIFT_BIN_DIR}/GdroxMacOS_GdroxApp.bundle" "${APP_BUNDLE}/Contents/Resources/"
