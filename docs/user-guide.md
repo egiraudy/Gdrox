@@ -107,6 +107,8 @@ Checkbox changes are **not applied immediately**:
 - If the folder contains local edits that haven't uploaded yet, or lock files of documents that are still open, Gdrox refuses the Save and lists every blocking folder at once, so no work is ever lost.
 - Temporary and backup files (`*~`, `.swp`, `.tmp`, …) and symlinks, which Gdrox never uploads, don't block the Save: they are moved to the **Holding (30d)** area instead, where you can restore them.
 
+**Files at the top of My Drive:** the first row of the tree stands for the files that sit directly in My Drive, outside any folder. Uncheck it to stop syncing them while your folders keep syncing; it is saved and checked for unsynced edits like a folder, and the files stay on Google Drive. Files you create at the top of your sync folder still upload and keep syncing.
+
 **Adding files to an excluded folder:** create (or move in) a local folder with the same name in the same place and put your files in it. Gdrox uploads them into the existing Drive folder and keeps the rest of that folder excluded, so nothing else downloads. The folder then shows as partially synced. If a file has the same name as one already in that Drive folder, both are kept on Drive and the Journal says so. A large batch (over 100 items or 5 GiB) waits in the **Safety Gate** for you to click **Allow Uploads**.
 
 **Including a folder** is refused if its download wouldn't fit on your Mac: Gdrox keeps 1 GiB spare and reports how much space the folders need versus how much is free.

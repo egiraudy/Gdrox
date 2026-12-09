@@ -776,6 +776,146 @@ async fn scenario_apply_folder_selection_batch_holds_temp_files_and_reports_ever
     assert_eq!(fs.read_file(&restored), Some(b"editor-backup".to_vec()));
 }
 
+async fn sync_once(
+    ctx: &PlanContext,
+    acct: &AccountId,
+    db: &StateDb,
+    fs: &SimFs,
+    remote: &SimRemote,
+    ctrl: &SyncController,
+) {
+    let p = plan(
+        ctx,
+        &TreeState {
+            remote: db.list_remote_nodes(acct).unwrap(),
+            local: fs.snapshot_local_rows(acct, 1),
+            synced: db.list_synced_nodes(acct).unwrap(),
+            selection_rules: db.list_selection_rules(acct).unwrap(),
+        },
+    );
+    execute_plan(ctx, acct, &p, db, fs, remote, ctrl, None)
+        .await
+        .unwrap();
+}
+
+/// #112: the files directly in My Drive can be unchecked alone. Folders keep syncing, Drive is
+/// never touched, a dirty file blocks, and a file created locally at the top still uploads.
+#[tokio::test]
+async fn scenario_root_files_can_be_excluded_without_touching_folders() {
+    let acct = AccountId("acct-root-files".into());
+    let db = StateDb::open_in_memory().unwrap();
+    let fs = SimFs::new(VolumeRules::macos_apfs_default());
+    let remote = SimRemote::new();
+    let ctrl = SyncController::new();
+    let now = ts(1_800_000_000);
+    let root = FileId("root".into());
+    let root_files = FileId(gdrox_core::ROOT_FILES_RULE_ID.into());
+
+    let items = vec![
+        remote.put_folder("dir-work", "root", "Work", now),
+        remote.put_file("f-a", "dir-work", "a.txt", "r1", b"a".to_vec(), now),
+        remote.put_file("f-notes", "root", "notes.txt", "r1", b"notes".to_vec(), now),
+        remote.put_file("f-draft", "root", "draft.txt", "r1", b"draft".to_vec(), now),
+    ];
+    for item in items {
+        db.upsert_remote_node(&acct, &FeedId::MyDrive, &item, Some(1))
+            .unwrap();
+    }
+    let ctx = base_ctx(now, ProfileSyncMode::ReadWrite);
+    sync_once(&ctx, &acct, &db, &fs, &remote, &ctrl).await;
+
+    let rel = |segs: &[&str]| RelPath::new(segs.iter().map(|s| s.to_string()).collect());
+    let change = |mode| gdrox_core::FolderSelectionChange {
+        folder_id: root_files.clone(),
+        mode,
+    };
+    let tree = gdrox_core::build_folder_tree(
+        &db.list_remote_nodes(&acct).unwrap(),
+        &root,
+        &db.list_selection_rules(&acct).unwrap(),
+    );
+    assert_eq!(tree[0].folder_id, root_files);
+    assert_eq!((tree[0].total_files, tree[0].total_bytes), (2, 10));
+    assert_eq!(tree[0].effective_rule, SelectionMode::Include);
+
+    // 1. An unsynced local edit blocks the uncheck; nothing changes.
+    fs.edit_file_in_place(&rel(&["draft.txt"]), b"draft-LOCAL".to_vec());
+    let blocked = gdrox_core::apply_folder_selection_batch(
+        &acct,
+        &root,
+        &[change(gdrox_core::FolderSelectionChangeMode::Exclude)],
+        now,
+        &db,
+        &fs,
+    )
+    .unwrap();
+    let gdrox_core::ApplySelectionBatchOutcome::BlockedDirty { blocked } = blocked else {
+        panic!("expected BlockedDirty, got {blocked:?}");
+    };
+    assert_eq!(blocked[0].folder_name, gdrox_core::ROOT_FILES_ROW_NAME);
+    assert_eq!(blocked[0].dirty_paths, vec![rel(&["draft.txt"])]);
+    assert!(db.list_selection_rules(&acct).unwrap().is_empty());
+    assert_eq!(fs.read_file(&rel(&["notes.txt"])), Some(b"notes".to_vec()));
+
+    // 2. Once the edit is uploaded, the uncheck purges both local copies and keeps Work.
+    sync_once(&ctx, &acct, &db, &fs, &remote, &ctrl).await;
+    let applied = gdrox_core::apply_folder_selection_batch(
+        &acct,
+        &root,
+        &[change(gdrox_core::FolderSelectionChangeMode::Exclude)],
+        now,
+        &db,
+        &fs,
+    )
+    .unwrap();
+    assert!(
+        matches!(
+            applied,
+            gdrox_core::ApplySelectionBatchOutcome::Applied {
+                purged_items: 2,
+                ..
+            }
+        ),
+        "got {applied:?}"
+    );
+    let writes = remote.write_calls();
+    sync_once(&ctx, &acct, &db, &fs, &remote, &ctrl).await;
+    assert_eq!(fs.read_file(&rel(&["notes.txt"])), None);
+    assert_eq!(fs.read_file(&rel(&["draft.txt"])), None);
+    assert_eq!(fs.read_file(&rel(&["Work", "a.txt"])), Some(b"a".to_vec()));
+    assert_eq!(remote.write_calls(), writes, "Drive must not be touched");
+    assert!(remote.all_items().iter().all(|i| !i.trashed));
+
+    // 3. A file created locally at the top uploads and stays synced.
+    fs.seed_file(rel(&["new.txt"]), b"new".to_vec());
+    sync_once(&ctx, &acct, &db, &fs, &remote, &ctrl).await;
+    let uploaded = remote
+        .all_items()
+        .into_iter()
+        .find(|i| i.name == "new.txt")
+        .expect("new.txt uploaded");
+    assert_eq!(
+        db.list_selection_rules(&acct).unwrap().get(&uploaded.id),
+        Some(&SelectionMode::Include)
+    );
+    sync_once(&ctx, &acct, &db, &fs, &remote, &ctrl).await;
+    assert_eq!(fs.read_file(&rel(&["new.txt"])), Some(b"new".to_vec()));
+    assert!(db.list_held_items(&acct).unwrap().is_empty());
+
+    // 4. Checking the row again downloads the root files back.
+    gdrox_core::apply_folder_selection_batch(
+        &acct,
+        &root,
+        &[change(gdrox_core::FolderSelectionChangeMode::Include)],
+        now,
+        &db,
+        &fs,
+    )
+    .unwrap();
+    sync_once(&ctx, &acct, &db, &fs, &remote, &ctrl).await;
+    assert_eq!(fs.read_file(&rel(&["notes.txt"])), Some(b"notes".to_vec()));
+}
+
 /// #32: checking a folder verifies free space first. Files already on disk (union merge) don't
 /// count, and a selection that doesn't fit changes nothing.
 #[test]

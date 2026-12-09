@@ -1265,13 +1265,15 @@ fn project_remote_tree(
         let mut candidates = Vec::new();
         let mut active_children: Vec<(&RemoteItem, SelectionMode)> = Vec::new();
         for child in children {
-            let effective_mode = state
-                .selection_rules
-                .get(&child.id)
-                .copied()
-                .unwrap_or(parent_mode);
-
             let is_dir = is_drive_folder(&child.mime_type);
+            let effective_mode = match state.selection_rules.get(&child.id) {
+                Some(mode) => *mode,
+                None if !is_dir && folder_id == ctx.root_folder_id => {
+                    crate::selective::root_file_mode(&state.selection_rules, &ctx.root_folder_id)
+                }
+                None => parent_mode,
+            };
+
             let needed_as_bridge = is_dir
                 && effective_mode == SelectionMode::Exclude
                 && ancestors_of_included.contains(&child.id);

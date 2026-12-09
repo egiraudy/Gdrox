@@ -52,6 +52,30 @@ pub enum SelectiveError {
     InsufficientSpace { needed: u64, available: u64 },
 }
 
+/// Selection-rule key for the files directly in My Drive (not in any folder). Stored with the
+/// folder rules so the DB, IPC and Save flow are shared; it never names a real Drive item.
+pub const ROOT_FILES_RULE_ID: &str = "gdrox:root-files";
+
+/// Name of the row that stands for [`ROOT_FILES_RULE_ID`] in the folder tree.
+pub const ROOT_FILES_ROW_NAME: &str = "Files at the top of My Drive";
+
+pub fn root_files_rule_id() -> FileId {
+    FileId(ROOT_FILES_RULE_ID.to_string())
+}
+
+/// Effective rule for a file directly under the root: its own rule, else the root-files rule,
+/// else the root's rule. Folders under the root never use the root-files rule.
+pub fn root_file_mode(
+    selection_rules: &HashMap<FileId, SelectionMode>,
+    root_folder_id: &FileId,
+) -> SelectionMode {
+    selection_rules
+        .get(&root_files_rule_id())
+        .or_else(|| selection_rules.get(root_folder_id))
+        .copied()
+        .unwrap_or(SelectionMode::Include)
+}
+
 /// Space left free on the sync volume after a newly selected folder downloads.
 pub const FREE_SPACE_MARGIN: u64 = 1 << 30;
 
@@ -238,14 +262,44 @@ pub fn build_folder_tree(
     let mut visited: HashSet<FileId> = HashSet::new();
     visited.insert(root_folder_id.clone());
 
-    build_subtree(
+    let mut nodes = build_subtree(
         root_folder_id,
         root_default,
         &children_by_parent,
         selection_rules,
         &mut visited,
     )
-    .0
+    .0;
+
+    // Files directly under the root get their own row, first, so they can be unchecked alone.
+    let root_files: Vec<&RemoteItem> = children_by_parent
+        .get(root_folder_id)
+        .map(|kids| {
+            kids.iter()
+                .filter(|i| !is_drive_folder(&i.mime_type))
+                .copied()
+                .collect()
+        })
+        .unwrap_or_default();
+    let rule_id = root_files_rule_id();
+    let explicit = selection_rules.contains_key(&rule_id);
+    if !root_files.is_empty() || explicit {
+        nodes.insert(
+            0,
+            FolderTreeNode {
+                folder_id: rule_id,
+                name: ROOT_FILES_ROW_NAME.to_string(),
+                total_files: root_files.len() as u64,
+                total_bytes: root_files
+                    .iter()
+                    .fold(0u64, |acc, i| acc.saturating_add(i.size.unwrap_or(0))),
+                effective_rule: root_file_mode(selection_rules, root_folder_id),
+                has_explicit_rule: explicit,
+                children: Vec::new(),
+            },
+        );
+    }
+    nodes
 }
 
 fn build_subtree(
@@ -644,6 +698,7 @@ pub fn selection_download_bytes(
     if newly_included.is_empty() {
         return Ok(0);
     }
+    let root_files_newly_included = newly_included.contains(&root_files_rule_id());
     let synced_ids: HashSet<&FileId> = synced.iter().map(|s| &s.file_id).collect();
     let paths = FolderPathResolver::new(&remote, &synced);
     let mut needed = 0u64;
@@ -651,9 +706,12 @@ pub fn selection_download_bytes(
         let Some(parent) = r.parent_id.as_ref() else {
             continue;
         };
+        let is_root_file = parent == root_folder_id && !new_rules.contains_key(&r.id);
+        let in_scope =
+            newly_included.contains(parent) || (root_files_newly_included && is_root_file);
         if r.trashed
             || r.mime_type.starts_with("application/vnd.google-apps.")
-            || !newly_included.contains(parent)
+            || !in_scope
             || synced_ids.contains(&r.id)
         {
             continue;
@@ -736,7 +794,7 @@ pub fn apply_folder_selection_batch(
     let remote_by_id: HashMap<&FileId, &RemoteItem> = remote.iter().map(|r| (&r.id, r)).collect();
 
     for ch in changes {
-        if !remote_by_id.contains_key(&ch.folder_id) {
+        if ch.folder_id.0 != ROOT_FILES_RULE_ID && !remote_by_id.contains_key(&ch.folder_id) {
             return Err(SelectiveError::FolderNotFound(ch.folder_id.clone()));
         }
     }
@@ -820,6 +878,8 @@ pub fn apply_folder_selection_batch(
         .iter()
         .map(|s| (s.local_file_id.clone(), s))
         .collect();
+    let synced_by_file: HashMap<&FileId, &crate::db::SyncedNodeRow> =
+        synced.iter().map(|s| (&s.file_id, s)).collect();
 
     struct VerifiedPurgeTarget {
         owner_folder_id: FileId,
@@ -833,60 +893,83 @@ pub fn apply_folder_selection_batch(
 
     let mut purge_targets: Vec<VerifiedPurgeTarget> = Vec::new();
     let mut folders_to_clean_synced: Vec<(FileId, bool)> = Vec::new();
+    let mut root_files_to_clean: HashSet<FileId> = HashSet::new();
 
     // Phase 1: Collect every candidate target (splitting around kept subtrees) and verify
     // dirtiness across the ENTIRE batch before mutating any DB row or touching disk.
     let mut blocked: Vec<BlockedFolder> = Vec::new();
     'folders: for fid in &top_transitioning {
-        let item = remote_by_id[fid];
-        let folder_rel = paths
-            .resolve(root_folder_id, fid)
-            .unwrap_or_else(|| RelPath::new(vec![item.name.clone()]));
-        let keep_folder_itself = has_kept_descendant(&folder_rel);
-        folders_to_clean_synced.push((fid.clone(), keep_folder_itself));
-
-        let Some(root_entry) = fs.stat(&folder_rel)? else {
-            continue;
-        };
-
         let mut candidate_paths: Vec<(RelPath, bool)> = Vec::new();
-        if !keep_folder_itself {
-            candidate_paths.push((folder_rel.clone(), root_entry.kind == EntryKind::Directory));
-        } else {
-            let mut stack = vec![folder_rel.clone()];
-            while let Some(dir) = stack.pop() {
-                let scan = fs.scan(&dir, Depth::One)?;
-                if !scan.complete {
-                    blocked.push(BlockedFolder {
-                        folder_name: item.name.clone(),
-                        dirty_paths: vec![dir],
-                    });
-                    continue 'folders;
-                }
-                for entry in scan.entries {
-                    if entry.rel_path.segments().len() != dir.segments().len() + 1 {
-                        continue;
-                    }
-                    if is_kept_path(&entry.rel_path) {
-                        continue;
-                    }
-                    if entry.kind == EntryKind::Directory && has_kept_descendant(&entry.rel_path) {
-                        stack.push(entry.rel_path);
-                        continue;
-                    }
-                    let name = entry
-                        .rel_path
-                        .segments()
-                        .last()
-                        .map(String::as_str)
-                        .unwrap_or("");
-                    if classify_ignore(name) == IgnoreKind::DisposableOsMetadata {
-                        continue;
-                    }
-                    candidate_paths.push((entry.rel_path, entry.kind == EntryKind::Directory));
+        let (item_name, folder_rel) = if fid.0 == ROOT_FILES_RULE_ID {
+            // Files directly under the root that follow the root-files rule (no rule of their own).
+            for r in remote.iter().filter(|r| {
+                !r.trashed
+                    && r.parent_id.as_ref() == Some(root_folder_id)
+                    && !is_drive_folder(&r.mime_type)
+                    && !simulated_rules.contains_key(&r.id)
+            }) {
+                root_files_to_clean.insert(r.id.clone());
+                let Some(s) = synced_by_file.get(&r.id) else {
+                    continue;
+                };
+                let path = RelPath::new(vec![s.agreed_local_name.clone()]);
+                if let Some(entry) = fs.stat(&path)? {
+                    candidate_paths.push((path, entry.kind == EntryKind::Directory));
                 }
             }
-        }
+            (ROOT_FILES_ROW_NAME.to_string(), RelPath::root())
+        } else {
+            let item = remote_by_id[fid];
+            let folder_rel = paths
+                .resolve(root_folder_id, fid)
+                .unwrap_or_else(|| RelPath::new(vec![item.name.clone()]));
+            let keep_folder_itself = has_kept_descendant(&folder_rel);
+            folders_to_clean_synced.push((fid.clone(), keep_folder_itself));
+
+            let Some(root_entry) = fs.stat(&folder_rel)? else {
+                continue;
+            };
+            if !keep_folder_itself {
+                candidate_paths.push((folder_rel.clone(), root_entry.kind == EntryKind::Directory));
+            } else {
+                let mut stack = vec![folder_rel.clone()];
+                while let Some(dir) = stack.pop() {
+                    let scan = fs.scan(&dir, Depth::One)?;
+                    if !scan.complete {
+                        blocked.push(BlockedFolder {
+                            folder_name: item.name.clone(),
+                            dirty_paths: vec![dir],
+                        });
+                        continue 'folders;
+                    }
+                    for entry in scan.entries {
+                        if entry.rel_path.segments().len() != dir.segments().len() + 1 {
+                            continue;
+                        }
+                        if is_kept_path(&entry.rel_path) {
+                            continue;
+                        }
+                        if entry.kind == EntryKind::Directory
+                            && has_kept_descendant(&entry.rel_path)
+                        {
+                            stack.push(entry.rel_path);
+                            continue;
+                        }
+                        let name = entry
+                            .rel_path
+                            .segments()
+                            .last()
+                            .map(String::as_str)
+                            .unwrap_or("");
+                        if classify_ignore(name) == IgnoreKind::DisposableOsMetadata {
+                            continue;
+                        }
+                        candidate_paths.push((entry.rel_path, entry.kind == EntryKind::Directory));
+                    }
+                }
+            }
+            (item.name.clone(), folder_rel)
+        };
 
         let mut dirty_paths = Vec::new();
         for (target_path, is_dir) in candidate_paths {
@@ -932,7 +1015,7 @@ pub fn apply_folder_selection_batch(
             if dirty_paths.len() == dirty_before {
                 purge_targets.push(VerifiedPurgeTarget {
                     owner_folder_id: fid.clone(),
-                    owner_name: item.name.clone(),
+                    owner_name: item_name.clone(),
                     path: target_path,
                     synced_ids,
                     item_count,
@@ -959,7 +1042,7 @@ pub fn apply_folder_selection_batch(
                 Some(&detail),
             );
             blocked.push(BlockedFolder {
-                folder_name: item.name.clone(),
+                folder_name: item_name.clone(),
                 dirty_paths,
             });
         }
@@ -974,11 +1057,15 @@ pub fn apply_folder_selection_batch(
         match ch.mode {
             FolderSelectionChangeMode::Include => {
                 db.set_selection_rule(account_id, &ch.folder_id, SelectionMode::Include, None)?;
-                let rel_path = paths
-                    .resolve(root_folder_id, &ch.folder_id)
-                    .unwrap_or_else(|| {
-                        RelPath::new(vec![remote_by_id[&ch.folder_id].name.clone()])
-                    });
+                let rel_path = if ch.folder_id.0 == ROOT_FILES_RULE_ID {
+                    RelPath::root()
+                } else {
+                    paths
+                        .resolve(root_folder_id, &ch.folder_id)
+                        .unwrap_or_else(|| {
+                            RelPath::new(vec![remote_by_id[&ch.folder_id].name.clone()])
+                        })
+                };
                 db.record_activity(
                     account_id,
                     now,
@@ -1074,6 +1161,7 @@ pub fn apply_folder_selection_batch(
             fs,
         )?;
     }
+    drop_synced_rows(account_id, &root_files_to_clean, db, fs)?;
 
     Ok(ApplySelectionBatchOutcome::Applied {
         changes_applied: changes.len(),
@@ -1190,6 +1278,20 @@ fn remove_subtree_synced_rows_preserving(
         }
     }
 
+    drop_synced_rows(account_id, &to_remove, db, fs)
+}
+
+/// Drops pending downloads and `synced_node` rows for items leaving the selection, so crash
+/// recovery never resurrects them and the planner never reads their absence as a deletion.
+fn drop_synced_rows(
+    account_id: &AccountId,
+    to_remove: &HashSet<FileId>,
+    db: &StateDb,
+    fs: &dyn LocalFs,
+) -> Result<u64, SelectiveError> {
+    if to_remove.is_empty() {
+        return Ok(0);
+    }
     if let Ok(pending) = db.list_pending_journal_ops(account_id) {
         for op in pending {
             if matches!(op.state.as_str(), "planned" | "staging" | "verified")

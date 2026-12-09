@@ -20,6 +20,7 @@
   - I generate the dry-run report afterwards from the Status tab (**Generate Dry-Run Report**, or `gdrox config` without `--skip-report`), since indexing a large Drive can take long. It lists the diffs and planned synchronization actions (downloads, uploads, adoptions, disambiguations, conflicts, item counts, and byte volumes) and keeps the folders picked in the Folders tab. Approval is refused until Drive was indexed.
   - I can change an account's sync folder later (Settings → **Change Folder…**). What was synced is forgotten so the new folder is adopted like a first setup (nothing missing there is taken as a deletion), and the account returns to paused dry-run review.
   - The Folders tab has **Select All** and **Unselect All**, staged like single checkbox edits until **Save**.
+  - A **Files at the top of My Drive** row, first in the tree, lets me uncheck the files that sit directly in My Drive (not in any folder) without changing any folder. It shows their count and size and is staged and saved like a folder (dirty-file check, nothing deleted on Drive). Files I create at the top of my sync folder still upload and keep syncing (#112).
   - No write sync events (local or remote) happen before I have reviewed and approved the initial report, and remote writes remain disabled until I explicitly enable write mode.
 
 ### Visibility, Logs & Control
