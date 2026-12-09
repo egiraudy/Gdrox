@@ -1935,31 +1935,54 @@ impl Drop for SyncPhaseGuard<'_> {
     }
 }
 
-/// Runs one cycle; a full disk hit by any layer (file writes, SQLite, Keychain) pauses the
-/// profile with `disk_full_paused` instead of failing every cycle until space is freed.
+/// Runs one cycle. A full disk hit by any layer (file writes, SQLite, Keychain) or a revoked
+/// Google sign-in, from any step of the cycle, pauses the profile with `disk_full_paused` or
+/// `auth_revoked_paused` instead of failing every cycle until the user acts (#122).
 async fn run_sync_cycle_checked(
     state: &Arc<AgentState>,
     watcher: Option<&MacOsWatcher>,
 ) -> Result<SyncCycleOutcome> {
     let err = match run_sync_cycle(state, watcher).await {
         Ok(outcome) => return Ok(outcome),
-        Err(e) if !is_disk_full(&e) => return Err(e),
         Err(e) => e,
     };
-    warn!(error = %err, "disk full; pausing profile");
+    let (reason, detail) = if is_disk_full(&err) {
+        warn!(error = %err, "disk full; pausing profile");
+        (
+            "disk_full_paused",
+            format!("Disk is full; free up space, then resume ({err})"),
+        )
+    } else if is_auth_revoked(&err) {
+        warn!("OAuth access revoked; pausing profile with zero deletes");
+        (
+            "auth_revoked_paused",
+            "OAuth token revoked (invalid_grant); sign in again to resume".to_string(),
+        )
+    } else {
+        return Err(err);
+    };
     let acct = load_cfg(state)?.account_id.context("account_id missing")?;
-    pause_profile_due_to_error(
-        state,
-        &acct,
-        "disk_full_paused",
-        &format!("Disk is full; free up space, then resume ({err})"),
-    )?;
+    pause_profile_due_to_error(state, &acct, reason, &detail)?;
     Ok(SyncCycleOutcome::IdleOrComplete)
+}
+
+/// True when any layer of `err` is a revoked Google sign-in, however it was wrapped.
+fn is_auth_revoked(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<gdrox_core::RemoteError>(),
+            Some(gdrox_core::RemoteError::AuthRevoked)
+        )
+    })
 }
 
 fn is_disk_full(err: &anyhow::Error) -> bool {
     err.chain().any(|cause| {
         matches!(cause.downcast_ref::<gdrox_core::FsError>(), Some(gdrox_core::FsError::DiskFull))
+            || matches!(
+                cause.downcast_ref::<gdrox_core::RemoteError>(),
+                Some(gdrox_core::RemoteError::DiskFull)
+            )
             // shortcut: Keychain/host and SQLite errors reach us as text; match ENOSPC's and
             // SQLITE_FULL's fixed messages. Upgrade if a layer starts translating these messages.
             || {
@@ -2134,21 +2157,8 @@ async fn run_sync_cycle(
 
     phase.set("Checking Google Drive changes…");
     let poll_started = Instant::now();
-    if let Err(e) = poll_changes_into_db(state, &remote, &acct, watcher).await {
-        if let Some(gdrox_core::RemoteError::AuthRevoked) =
-            e.downcast_ref::<gdrox_core::RemoteError>()
-        {
-            warn!("OAuth access revoked; pausing profile with zero deletes");
-            pause_profile_due_to_error(
-                state,
-                &acct,
-                "auth_revoked_paused",
-                "OAuth token revoked (invalid_grant); sign in again to resume",
-            )?;
-            return Ok(SyncCycleOutcome::IdleOrComplete);
-        }
-        return Err(e);
-    }
+    // A revoked sign-in is turned into a pause by `run_sync_cycle_checked`.
+    poll_changes_into_db(state, &remote, &acct, watcher).await?;
 
     if state.controller.should_stop() {
         return Ok(SyncCycleOutcome::IdleOrComplete);
@@ -2407,6 +2417,7 @@ async fn poll_changes_into_db<R: RemoteProvider>(
                         .db
                         .touch_shared_drive_poll(acct, &sd.drive_id, Utc::now(), had_changes);
             }
+            Err(e) if is_auth_revoked(&e) => return Err(e),
             Err(e) => {
                 debug!(drive_id = %sd.drive_id.0, error = %e, "shared drive poll error");
             }
@@ -2795,8 +2806,29 @@ mod tests {
         std::fs::remove_file(&big).unwrap();
     }
 
+    /// #122: a revoked sign-in is found however deep it is wrapped (polling returns it inside
+    /// `ExecError::Remote`, inside `anyhow` context).
+    #[test]
+    fn is_auth_revoked_sees_through_exec_error_and_context() {
+        let polled = anyhow::Error::from(gdrox_core::ExecError::Remote(
+            gdrox_core::RemoteError::AuthRevoked,
+        ))
+        .context("polling My Drive");
+        assert!(is_auth_revoked(&polled));
+        assert!(!is_disk_full(&polled));
+        let other = anyhow::Error::from(gdrox_core::ExecError::Remote(
+            gdrox_core::RemoteError::Transport("timeout".into()),
+        ));
+        assert!(!is_auth_revoked(&other));
+    }
+
     #[test]
     fn is_disk_full_recognises_every_layer_and_nothing_else() {
+        let download = anyhow::Error::from(gdrox_core::ExecError::Remote(
+            gdrox_core::RemoteError::DiskFull,
+        ));
+        assert!(is_disk_full(&download));
+        assert!(!is_auth_revoked(&download));
         let fs_err = anyhow::Error::from(gdrox_core::ExecError::Fs(gdrox_core::FsError::DiskFull));
         assert!(is_disk_full(&fs_err));
         let keychain = anyhow::Error::from(gdrox_core::RemoteError::Transport(

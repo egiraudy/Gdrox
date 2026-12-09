@@ -45,6 +45,19 @@ pub enum RemoteError {
     Transport(String),
     #[error("operation interrupted")]
     Interrupted,
+    #[error("local disk full")]
+    DiskFull,
+}
+
+impl RemoteError {
+    /// Maps a failed write of downloaded bytes to disk, keeping a full disk recognisable so the
+    /// agent pauses with `disk_full_paused` instead of retrying (#122).
+    pub fn from_local_write(e: FsError) -> Self {
+        match e {
+            FsError::DiskFull => Self::DiskFull,
+            other => Self::Transport(other.to_string()),
+        }
+    }
 }
 
 #[derive(Debug, Error)]

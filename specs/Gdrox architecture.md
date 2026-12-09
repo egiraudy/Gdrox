@@ -408,9 +408,9 @@ Each scenario is a release blocker for the build step that introduces the behavi
 | Crash during download | Resume or discard the staging file; destination untouched |
 | Crash after swap, before database commit | Identify both files by hash and finish or preserve |
 | Upload succeeds but the reply is lost | No duplicate file |
-| Disk fills during download | Existing file intact; pause and report |
+| Disk fills during download | Existing file intact; pause with `disk_full_paused` and report. A full disk while writing downloaded bytes is a typed `RemoteError::DiskFull`, never retried as a network error (#122) |
 | API returns 429 or a rate-limit 403 | Back off with no busy loop |
-| OAuth access revoked | Pause; local data intact; no deletes |
+| OAuth access revoked | Pause with `auth_revoked_paused`; local data intact; no deletes. Detected at any layer of any sync step (root resolution, My Drive and Shared Drive polling, transfers) (#122) |
 | Change token rejected | Rebuild the index with no inferred deletes |
 | Sync root disappears or volume unmounts | Pause; no remote deletes |
 | 5,000 files disappear locally | Safety gate holds every remote trash |

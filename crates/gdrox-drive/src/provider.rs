@@ -388,7 +388,7 @@ impl RemoteProvider for DriveProvider {
             let len = chunk.len() as u64;
             self.governor.throttle_download_bytes(len).await;
             fs.write_staged(to, cursor, &chunk)
-                .map_err(|e| RemoteError::Transport(e.to_string()))?;
+                .map_err(RemoteError::from_local_write)?;
             cursor += len;
             written += len;
         }
@@ -702,7 +702,7 @@ impl RemoteProvider for DriveProvider {
             let len = chunk.len() as u64;
             self.governor.throttle_download_bytes(len).await;
             fs.write_staged(to, cursor, &chunk)
-                .map_err(|e| RemoteError::Transport(e.to_string()))?;
+                .map_err(RemoteError::from_local_write)?;
             cursor += len;
         }
         Ok(cursor)
