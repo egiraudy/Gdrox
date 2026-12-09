@@ -222,6 +222,11 @@ impl SafetyGate {
             if let Some(approved_id) = find_approved_manifest(db, account_id, dir, &manifest)? {
                 db.update_safety_hold_status(approved_id, "executed")?;
                 allowed.extend(upload_ops);
+            } else if find_manifest_with_status(db, account_id, dir, &manifest, "restored")?
+                .is_some()
+            {
+                // The user chose "Keep Paused" for exactly these files: stay paused quietly (#125).
+                held_delete_ops.extend(upload_ops.into_iter().map(|(_, op)| op));
             } else {
                 let reason = format!(
                     "burst of {ext_change_count} file extension changes detected (possible ransomware); uploads paused"
@@ -350,6 +355,10 @@ impl SafetyGate {
         if let Some(approved_id) = find_approved_manifest(db, account_id, dir, &manifest)? {
             db.update_safety_hold_status(approved_id, "executed")?;
             return Ok((Vec::new(), ops.to_vec()));
+        }
+        if find_manifest_with_status(db, account_id, dir, &manifest, "restored")?.is_some() {
+            // The user chose "Keep Paused" for exactly these folders: stay paused quietly (#125).
+            return Ok(ops.iter().cloned().partition(|op| in_merge(op)));
         }
         let mut reason = format!(
             "uploading {items} item(s) ({bytes} B) into excluded Drive folder(s): {}",
@@ -528,7 +537,11 @@ impl SafetyGate {
         Ok(())
     }
 
-    /// Dismisses a pending safety hold in favor of keeping/restoring the items.
+    /// Dismisses a pending safety hold in favor of keeping the items (#125):
+    /// - delete holds, either direction: stop tracking the items, so the deletion is never
+    ///   planned again. A file deleted locally downloads again; a file deleted on Drive stays
+    ///   on this Mac (and is uploaded again in Write Mode).
+    /// - upload holds ("Keep Paused"): that exact set of files stays paused without a new hold.
     pub fn restore_hold(
         db: &StateDb,
         account_id: &AccountId,
@@ -543,10 +556,16 @@ impl SafetyGate {
                 "safety hold belongs to another account".into(),
             ));
         }
+        if hold.status != "pending" {
+            return Err(DbError::InvalidData(format!(
+                "safety hold #{hold_id} is {}, not pending",
+                hold.status
+            )));
+        }
         db.update_safety_hold_status(hold_id, "restored")?;
-        // For local-to-remote delete holds, restoring means re-downloading the missing local files
-        // from Google Drive on the next sync pass (so remove their old synced_node bindings).
-        if hold.direction == DeleteDirection::LocalToRemote.as_str()
+        let is_delete_hold = hold.direction == DeleteDirection::LocalToRemote.as_str()
+            || hold.direction == DeleteDirection::RemoteToLocal.as_str();
+        if is_delete_hold
             && let Ok(manifest) = serde_json::from_str::<SafetyHoldManifest>(&hold.manifest_json)
         {
             for fid in manifest.file_ids {
@@ -840,8 +859,19 @@ fn find_approved_manifest(
     direction: &str,
     manifest: &SafetyHoldManifest,
 ) -> Result<Option<i64>, DbError> {
+    find_manifest_with_status(db, account_id, direction, manifest, "approved")
+}
+
+/// Finds a hold of `direction` and `status` whose items are exactly `manifest`'s.
+fn find_manifest_with_status(
+    db: &StateDb,
+    account_id: &AccountId,
+    direction: &str,
+    manifest: &SafetyHoldManifest,
+    status: &str,
+) -> Result<Option<i64>, DbError> {
     let expected_ids: BTreeSet<&str> = manifest.file_ids.iter().map(String::as_str).collect();
-    for hold in db.list_safety_holds(account_id, Some("approved"))? {
+    for hold in db.list_safety_holds(account_id, Some(status))? {
         if hold.direction != direction {
             continue;
         }

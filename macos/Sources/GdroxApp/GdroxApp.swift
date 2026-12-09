@@ -1699,6 +1699,7 @@ struct SafetyGateTab: View {
                             Button(hold.direction.hasPrefix("upload_") ? "Keep Paused" : "Restore / Keep Files") {
                                 vm.resolveSafetyHold(id: hold.id, approve: false)
                             }
+                            .help(restoreHelp(hold.direction))
                             Button(approveButtonLabel(hold.direction)) {
                                 vm.resolveSafetyHold(id: hold.id, approve: true)
                             }
@@ -1727,6 +1728,20 @@ struct SafetyGateTab: View {
                 }
                 .padding(.vertical, 4)
             }
+        }
+    }
+
+    /// What the Restore / Keep Paused button does for each hold type (#125).
+    private func restoreHelp(_ dir: String) -> String {
+        switch dir {
+        case "local_to_remote":
+            return "Nothing is trashed on Google Drive; the files deleted on this Mac download again."
+        case "remote_to_local":
+            return "The files stay on this Mac and Gdrox stops tracking them; in Write Mode they are uploaded to Google Drive again."
+        case "upload_ransomware_guard", "upload_merge_guard":
+            return "These files are not uploaded and stay paused without asking again; a change to the set asks again."
+        default:
+            return "Keeps the files and dismisses this hold."
         }
     }
 
