@@ -761,6 +761,31 @@ impl LocalFs for MacOsLocalFs {
         hash_file_dual(&staged.path)
     }
 
+    fn scan_held(&self, held: &Held) -> Result<Scan, FsError> {
+        let meta = fs::symlink_metadata(&held.path).map_err(map_io_err)?;
+        let kind = classify_metadata(&held.path, &meta);
+        let mut entries = Vec::new();
+        let mut complete = true;
+        if matches!(kind, EntryKind::Directory | EntryKind::Package) {
+            let rel = &held.original_path;
+            self.scan_recursive(
+                &held.path,
+                rel,
+                Depth::Infinite,
+                &mut entries,
+                &mut complete,
+            );
+        } else {
+            entries.push(Entry {
+                rel_path: held.original_path.clone(),
+                kind,
+                fingerprint: metadata_to_fingerprint(&meta),
+                item_tag: None,
+            });
+        }
+        Ok(Scan { entries, complete })
+    }
+
     fn hash_held(&self, held: &Held) -> Result<(u64, String, String), FsError> {
         hash_file_dual(&held.path)
     }
@@ -1421,6 +1446,39 @@ mod tests {
             db.upsert_remote_node(acct, &gdrox_core::FeedId::MyDrive, &item, None)
                 .unwrap();
         }
+    }
+
+    /// #120: a held folder lists its contents under the original path, keeping each inode.
+    #[test]
+    fn scan_held_lists_folder_contents_under_the_original_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fs = MacOsLocalFs::with_internal_dirs(tmp.path().to_path_buf()).unwrap();
+        std::fs::create_dir_all(tmp.path().join("Docs/Sub")).unwrap();
+        std::fs::write(tmp.path().join("Docs/Sub/a.txt"), b"a").unwrap();
+        std::fs::write(tmp.path().join("top.txt"), b"top").unwrap();
+        let file = RelPath::new(vec!["Docs".into(), "Sub".into(), "a.txt".into()]);
+        let before = fs.stat(&file).unwrap().unwrap().fingerprint;
+
+        let held = fs
+            .hold(&RelPath::new(vec!["Docs".into()]), OpId(1))
+            .unwrap();
+        let scan = fs.scan_held(&held).unwrap();
+        assert!(scan.complete);
+        let mut paths: Vec<_> = scan
+            .entries
+            .iter()
+            .map(|e| e.rel_path.to_string())
+            .collect();
+        paths.sort();
+        assert_eq!(paths, ["Docs/Sub", "Docs/Sub/a.txt"]);
+        let a = scan.entries.iter().find(|e| e.rel_path == file).unwrap();
+        assert_eq!(a.fingerprint, before);
+
+        let top = RelPath::new(vec!["top.txt".into()]);
+        let held_file = fs.hold(&top, OpId(2)).unwrap();
+        let scan = fs.scan_held(&held_file).unwrap();
+        assert_eq!(scan.entries.len(), 1);
+        assert_eq!(scan.entries[0].rel_path, top);
     }
 
     #[test]

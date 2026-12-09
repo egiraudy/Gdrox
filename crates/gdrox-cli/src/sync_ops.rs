@@ -683,6 +683,15 @@ pub async fn handle_select_action(
                     folder.name, folder.id.0
                 );
             }
+            UncheckOutcome::ExcludedAndKeptInHolding { changed_paths } => {
+                println!(
+                    "Excluded '{}' ({}). These changed during the exclude, so the local folder was moved to Holding instead of being deleted:",
+                    folder.name, folder.id.0
+                );
+                for p in changed_paths {
+                    println!("  - {p}");
+                }
+            }
             UncheckOutcome::BlockedDirty { dirty_paths } => {
                 println!(
                     "Cannot exclude '{}': local dirty/unsynced files exist (kept safely on disk):",

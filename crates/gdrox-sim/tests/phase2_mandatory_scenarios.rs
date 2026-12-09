@@ -996,3 +996,109 @@ fn scenario_folder_selection_refuses_downloads_that_do_not_fit() {
         SelectionMode::Include
     );
 }
+
+/// Downloads `Docs/manual.pdf` so the folder is clean and synced, ready to be unchecked.
+async fn synced_docs_folder() -> (AccountId, StateDb, SimFs, RelPath) {
+    let acct = AccountId("acct1".into());
+    let db = StateDb::open_in_memory().unwrap();
+    let fs = SimFs::new(VolumeRules::macos_apfs_default());
+    let remote = SimRemote::new();
+    let ctx = base_ctx(ts(1_800_000_000), ProfileSyncMode::ReadOnly);
+    remote.put_folder("dir-docs", "root", "Docs", ts(10));
+    remote.put_file(
+        "f-clean",
+        "dir-docs",
+        "manual.pdf",
+        "r1",
+        b"pdf".to_vec(),
+        ts(20),
+    );
+    for item in remote.all_items() {
+        db.upsert_remote_node(&acct, &FeedId::MyDrive, &item, Some(1))
+            .unwrap();
+    }
+    let state = TreeState {
+        remote: remote.all_items(),
+        local: vec![],
+        synced: vec![],
+        selection_rules: HashMap::new(),
+    };
+    execute_plan(
+        &ctx,
+        &acct,
+        &plan(&ctx, &state),
+        &db,
+        &fs,
+        &remote,
+        &SyncController::new(),
+        None,
+    )
+    .await
+    .unwrap();
+    let file = RelPath::new(vec!["Docs".into(), "manual.pdf".into()]);
+    assert!(fs.read_file(&file).is_some());
+    (acct, db, fs, file)
+}
+
+/// #120: a file saved after the safety check but before the move to Holding is never purged.
+#[tokio::test]
+async fn scenario_uncheck_keeps_folder_in_holding_when_a_file_changes_before_the_hold() {
+    let (acct, db, fs, file) = synced_docs_folder().await;
+    fs.inject_edit_before_next_hold(file.clone(), b"unsaved new work".to_vec());
+
+    let out = uncheck_folder(
+        &acct,
+        &FileId("dir-docs".into()),
+        &RelPath::new(vec!["Docs".into()]),
+        ts(1_800_000_000),
+        &db,
+        &fs,
+        None,
+    )
+    .unwrap();
+
+    assert_eq!(
+        out,
+        UncheckOutcome::ExcludedAndKeptInHolding {
+            changed_paths: vec![file]
+        }
+    );
+    assert_eq!(fs.held_count(), 1, "held folder must not be purged");
+    let held = db.list_held_items(&acct).unwrap();
+    assert_eq!(held.len(), 1);
+    assert_eq!(held[0].original_rel_path, RelPath::new(vec!["Docs".into()]));
+}
+
+/// #120: the same protection in the batch Save used by the app.
+#[tokio::test]
+async fn scenario_batch_uncheck_keeps_folder_in_holding_when_a_file_changes_before_the_hold() {
+    let (acct, db, fs, file) = synced_docs_folder().await;
+    fs.inject_edit_before_next_hold(file, b"unsaved new work".to_vec());
+
+    let out = gdrox_core::apply_folder_selection_batch(
+        &acct,
+        &FileId("root".into()),
+        &[gdrox_core::FolderSelectionChange {
+            folder_id: FileId("dir-docs".into()),
+            mode: gdrox_core::FolderSelectionChangeMode::Exclude,
+        }],
+        ts(1_800_000_000),
+        &db,
+        &fs,
+    )
+    .unwrap();
+
+    assert!(
+        matches!(
+            out,
+            gdrox_core::ApplySelectionBatchOutcome::Applied {
+                purged_items: 0,
+                held_items: 1,
+                ..
+            }
+        ),
+        "got {out:?}"
+    );
+    assert_eq!(fs.held_count(), 1, "held folder must not be purged");
+    assert_eq!(db.list_held_items(&acct).unwrap().len(), 1);
+}

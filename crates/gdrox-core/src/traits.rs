@@ -153,6 +153,9 @@ pub trait LocalFs: Send + Sync {
     fn hash_staged(&self, staged: &Staged) -> Result<(u64, String, String), FsError>;
     /// Computes `(size, sha256_hex, md5_hex)` of a held file (used to detect swap races).
     fn hash_held(&self, held: &Held) -> Result<(u64, String, String), FsError>;
+    /// Lists what a held item contains, with paths under its original location: a held folder's
+    /// descendants, or the held file itself. `complete` is false if anything could not be read.
+    fn scan_held(&self, held: &Held) -> Result<Scan, FsError>;
     /// Carries over platform metadata (e.g. xattrs/Finder tags) from `copy_from` and sets mtime.
     fn prepare_staged_metadata(
         &self,

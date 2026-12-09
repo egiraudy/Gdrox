@@ -149,6 +149,9 @@ pub enum UncheckOutcome {
     /// Uncheck refused because dirty, unsynced, or user-ignored files exist locally;
     /// local data untouched and paths reported to the user.
     BlockedDirty { dirty_paths: Vec<RelPath> },
+    /// Folder excluded, but something in it changed between the safety check and the move to
+    /// Holding, so the whole folder stays in Holding (restorable) instead of being purged.
+    ExcludedAndKeptInHolding { changed_paths: Vec<RelPath> },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -456,9 +459,18 @@ pub fn uncheck_folder(
         ));
     }
 
-    // 4. Remove subtree from `synced_node`, mint `PurgePermit` via SafetyGate, and purge held copy.
+    // 4. Remove subtree from `synced_node`, re-verify the held copy, then purge it via a
+    //    SafetyGate `PurgePermit`.
     db.delete_synced_nodes_batch(account_id, &synced_descendant_ids)?;
     remove_subtree_synced_rows(account_id, folder_id, db, fs)?;
+
+    let changed = changed_since_check(fs, &held, &synced_by_local)?;
+    if !changed.is_empty() {
+        keep_held_after_change(account_id, &held, folder_id, &changed, now, db)?;
+        return Ok(UncheckOutcome::ExcludedAndKeptInHolding {
+            changed_paths: changed,
+        });
+    }
 
     let permit = SafetyGate::mint_for_verified_uncheck(db, account_id, folder_id, true)?
         .expect("folder was just excluded and verified clean");
@@ -1131,6 +1143,19 @@ pub fn apply_folder_selection_batch(
         let op_id = OpId(db.next_op_id()? as u64);
         let held = fs.hold(&target.path, op_id)?;
         db.delete_synced_nodes_batch(account_id, &target.synced_ids)?;
+        let changed = changed_since_check(fs, &held, &synced_by_local)?;
+        if !changed.is_empty() {
+            keep_held_after_change(
+                account_id,
+                &held,
+                &target.owner_folder_id,
+                &changed,
+                now,
+                db,
+            )?;
+            held_total += 1;
+            continue;
+        }
         let permit =
             SafetyGate::mint_for_verified_uncheck(db, account_id, &target.owner_folder_id, true)?
                 .expect("excluded folder verified clean must mint PurgePermit");
@@ -1168,6 +1193,64 @@ pub fn apply_folder_selection_batch(
         purged_items: purged_total,
         held_items: held_total,
     })
+}
+
+/// Re-checks a held item right before purging it (#120). Returns the paths created, saved or
+/// unreadable since the first check (empty when everything is still synced and unchanged), so
+/// a save racing the move to Holding is never purged.
+fn changed_since_check(
+    fs: &dyn LocalFs,
+    held: &crate::types::Held,
+    synced_by_local: &HashMap<crate::types::LocalFileId, &crate::db::SyncedNodeRow>,
+) -> Result<Vec<RelPath>, SelectiveError> {
+    let scan = fs.scan_held(held)?;
+    let (mut changed, mut temp, mut ids) = (Vec::new(), Vec::new(), Vec::new());
+    for entry in &scan.entries {
+        check_entry_clean(entry, synced_by_local, &mut changed, &mut temp, &mut ids);
+    }
+    changed.extend(temp);
+    if !scan.complete && changed.is_empty() {
+        changed.push(held.original_path.clone());
+    }
+    Ok(changed)
+}
+
+/// Records a held item that changed during an uncheck, so it stays restorable in Holding.
+fn keep_held_after_change(
+    account_id: &AccountId,
+    held: &crate::types::Held,
+    folder_id: &FileId,
+    changed: &[RelPath],
+    now: DateTime<Utc>,
+    db: &StateDb,
+) -> Result<(), SelectiveError> {
+    let preview: Vec<String> = changed.iter().take(5).map(|p| p.to_string()).collect();
+    let reason = format!(
+        "changed while being unchecked, kept in Holding instead of deleting: {}",
+        preview.join(", ")
+    );
+    db.record_held_item(&HeldItemRow {
+        id: 0,
+        account_id: account_id.clone(),
+        file_id: None,
+        original_rel_path: held.original_path.clone(),
+        held_path: held.path.display().to_string(),
+        reason: reason.clone(),
+        size_bytes: 0,
+        held_at: now,
+        expires_at: now + chrono::Duration::days(HOLDING_RETENTION_DAYS),
+    })?;
+    db.record_activity(
+        account_id,
+        now,
+        "selective_exclude_hold",
+        Some(folder_id),
+        Some(&held.original_path),
+        None,
+        "held",
+        Some(&reason),
+    )?;
+    Ok(())
 }
 
 /// Sorts one local entry of a folder being unchecked: synced and unchanged (`synced_ids`),
