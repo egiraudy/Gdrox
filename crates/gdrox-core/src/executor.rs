@@ -2719,39 +2719,33 @@ async fn run_journaled_trash_remote<R: RemoteProvider>(
 
     if is_dir {
         // Pull latest Drive changes immediately before trashing a folder so newly added remote
-        // files inside it are never swept up.
-        if let Some((mut tok, watcher_tok)) = db.load_cursor(account_id, &item_feed)? {
-            loop {
-                match remote.changes(&item_feed, &tok).await {
-                    Ok(page) => {
-                        for ch in page.changes {
-                            if let Some(mut item) = ch.item {
-                                if ch.removed {
-                                    item.trashed = true;
-                                }
-                                db.upsert_remote_node(account_id, &item_feed, &item, None)?;
-                            }
-                        }
-                        if let Some(next) = page.next_page_token {
-                            db.save_cursor(account_id, &item_feed, &next, watcher_tok.as_deref())?;
-                            tok = next;
-                        } else {
-                            if let Some(new_start) = page.new_start_page_token {
-                                db.save_cursor(
-                                    account_id,
-                                    &item_feed,
-                                    &new_start,
-                                    watcher_tok.as_deref(),
-                                )?;
-                            }
-                            break;
-                        }
-                    }
-                    Err(RemoteError::Interrupted) => {
-                        return Err(ExecError::Remote(RemoteError::Interrupted));
-                    }
-                    Err(_) => break,
-                }
+        // files inside it are never swept up. Fail closed: trash only on a current index (#119).
+        let watcher_tok = db.load_cursor(account_id, &item_feed)?.and_then(|(_, w)| w);
+        let (_, end) = pull_feed_changes(
+            account_id,
+            &item_feed,
+            watcher_tok.as_deref(),
+            None,
+            ctx.now,
+            db,
+            remote,
+        )
+        .await?;
+        match end {
+            PullEnd::Current => {}
+            PullEnd::Interrupted => return Err(ExecError::Remote(RemoteError::Interrupted)),
+            PullEnd::Incomplete => {
+                db.record_activity(
+                    account_id,
+                    ctx.now,
+                    "trash_remote_folder_kept",
+                    Some(file_id),
+                    Some(rel_path),
+                    None,
+                    "skipped",
+                    Some("kept Drive folder: could not confirm its current contents on Drive"),
+                )?;
+                return Ok(false);
             }
         }
 
@@ -4509,6 +4503,20 @@ pub async fn rebuild_remote_index_no_deletes<R: RemoteProvider>(
     db: &StateDb,
     remote: &R,
 ) -> Result<u64, ExecError> {
+    relist_feed(account_id, feed, watcher_token, now, db, remote)
+        .await
+        .map(|(total, _)| total)
+}
+
+/// [`rebuild_remote_index_no_deletes`], also returning whether the listing was complete.
+async fn relist_feed<R: RemoteProvider>(
+    account_id: &AccountId,
+    feed: &FeedId,
+    watcher_token: Option<&str>,
+    now: DateTime<Utc>,
+    db: &StateDb,
+    remote: &R,
+) -> Result<(u64, bool), ExecError> {
     let start_tok = remote.start_token(feed).await?;
     let mut page_tok = None;
     let mut total = 0u64;
@@ -4544,7 +4552,7 @@ pub async fn rebuild_remote_index_no_deletes<R: RemoteProvider>(
             "rebuilt remote index ({total} items, zero inferred deletes)"
         )),
     )?;
-    Ok(total)
+    Ok((total, !incomplete))
 }
 
 /// Pulls incremental Drive `changes.list` pages for `feed` from the saved cursor and applies
@@ -4561,30 +4569,52 @@ pub async fn poll_feed_changes<R: RemoteProvider>(
     db: &StateDb,
     remote: &R,
 ) -> Result<usize, ExecError> {
+    pull_feed_changes(account_id, feed, watcher_token, echo, now, db, remote)
+        .await
+        .map(|(applied, _)| applied)
+}
+
+/// How far [`pull_feed_changes`] got.
+#[derive(Debug, PartialEq, Eq)]
+enum PullEnd {
+    /// The local index matches Drive as of now.
+    Current,
+    /// Stopped early because the user paused or a transfer was preempted.
+    Interrupted,
+    /// A full re-listing came back incomplete, so no cursor was saved.
+    Incomplete,
+}
+
+/// [`poll_feed_changes`], also reporting whether the local index is now current with Drive.
+async fn pull_feed_changes<R: RemoteProvider>(
+    account_id: &AccountId,
+    feed: &FeedId,
+    watcher_token: Option<&str>,
+    echo: Option<&EchoTracker>,
+    now: DateTime<Utc>,
+    db: &StateDb,
+    remote: &R,
+) -> Result<(usize, PullEnd), ExecError> {
+    let rebuild = async || -> Result<(usize, PullEnd), ExecError> {
+        let (count, complete) =
+            relist_feed(account_id, feed, watcher_token, now, db, remote).await?;
+        let end = if complete {
+            PullEnd::Current
+        } else {
+            PullEnd::Incomplete
+        };
+        Ok((count as usize, end))
+    };
     let Some((mut token, _)) = db.load_cursor(account_id, feed)? else {
-        let count =
-            rebuild_remote_index_no_deletes(account_id, feed, watcher_token, now, db, remote)
-                .await?;
-        return Ok(count as usize);
+        return rebuild().await;
     };
 
     let mut applied = 0usize;
     loop {
         let page = match remote.changes(feed, &token).await {
             Ok(p) => p,
-            Err(RemoteError::InvalidChangeToken) => {
-                let count = rebuild_remote_index_no_deletes(
-                    account_id,
-                    feed,
-                    watcher_token,
-                    now,
-                    db,
-                    remote,
-                )
-                .await?;
-                return Ok(count as usize);
-            }
-            Err(RemoteError::Interrupted) => return Ok(applied),
+            Err(RemoteError::InvalidChangeToken) => return rebuild().await,
+            Err(RemoteError::Interrupted) => return Ok((applied, PullEnd::Interrupted)),
             Err(e) => return Err(e.into()),
         };
 
@@ -4611,7 +4641,7 @@ pub async fn poll_feed_changes<R: RemoteProvider>(
             break;
         }
     }
-    Ok(applied)
+    Ok((applied, PullEnd::Current))
 }
 
 /// Adaptive polling cadence for Shared Drives:
