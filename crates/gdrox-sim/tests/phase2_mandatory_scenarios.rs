@@ -902,7 +902,16 @@ async fn scenario_root_files_can_be_excluded_without_touching_folders() {
     assert_eq!(fs.read_file(&rel(&["new.txt"])), Some(b"new".to_vec()));
     assert!(db.list_held_items(&acct).unwrap().is_empty());
 
-    // 4. Checking the row again downloads the root files back.
+    // 4. Checking the row again counts the root files in the free-space check, then downloads them.
+    let needed = gdrox_core::selection_download_bytes(
+        &acct,
+        &root,
+        &[change(gdrox_core::FolderSelectionChangeMode::Include)],
+        &db,
+        &fs,
+    )
+    .unwrap();
+    assert_eq!(needed, ("notes".len() + "draft-LOCAL".len()) as u64);
     gdrox_core::apply_folder_selection_batch(
         &acct,
         &root,
