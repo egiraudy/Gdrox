@@ -20,7 +20,7 @@
 //! inventory, 45-day user-facing `activity_log`, append-only `audit_log`, and persisted
 //! safety-gate holds / delete ledgers.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
 use chrono::{DateTime, Duration, Utc};
@@ -50,6 +50,25 @@ pub enum DbError {
     BackupFailed(String),
     #[error("invalid stored value: {0}")]
     InvalidData(String),
+    #[error(
+        "database schema version {0} is newer than this Gdrox understands ({CURRENT_SCHEMA_VERSION}); install the newer Gdrox again"
+    )]
+    NewerSchema(i64),
+}
+
+impl DbError {
+    /// True only when the file itself is damaged. Busy, permission, disk-full or version errors
+    /// must never trigger a rebuild: a fresh database loses selection rules, holds and conflicts.
+    pub fn is_corruption(&self) -> bool {
+        match self {
+            Self::Corrupt(_) => true,
+            Self::Sqlite(rusqlite::Error::SqliteFailure(e, _)) => matches!(
+                e.code,
+                rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase
+            ),
+            _ => false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -215,6 +234,20 @@ pub struct StateDb {
     conn: Mutex<Connection>,
 }
 
+/// Renames a database and its `-wal`/`-shm` sidecars to `backup` (same suffixes), so a WAL
+/// that SQLite didn't checkpoint stays readable with its database instead of being deleted.
+fn move_db_aside(path: &Path, backup: &Path) -> Result<(), DbError> {
+    for suffix in ["", "-wal", "-shm"] {
+        let from = PathBuf::from(format!("{}{suffix}", path.display()));
+        if from.exists() {
+            let to = PathBuf::from(format!("{}{suffix}", backup.display()));
+            std::fs::rename(&from, &to)
+                .map_err(|e| DbError::BackupFailed(format!("{}: {e}", to.display())))?;
+        }
+    }
+    Ok(())
+}
+
 impl StateDb {
     fn lock_conn(&self) -> MutexGuard<'_, Connection> {
         self.conn.lock().expect("StateDb mutex poisoned")
@@ -237,23 +270,18 @@ impl StateDb {
         Ok(db)
     }
 
-    /// Opens an existing database and verifies it with `PRAGMA quick_check`. If the database
-    /// is corrupt, renames it aside (`<path>.corrupt.<ts>`) and opens a fresh database, returning
-    /// `(db, true)` so the caller runs a union-mode rebuild with zero deletes.
+    /// Opens an existing database and verifies it with `PRAGMA quick_check`. Only if the file is
+    /// corrupt does it move the database and its `-wal`/`-shm` sidecars aside together
+    /// (`<path>.corrupt.<ts>`, kept for recovery) and open a fresh database, returning
+    /// `(db, true)` so the caller runs a union-mode rebuild with zero deletes. Every other error
+    /// (busy, permissions, disk full, newer schema) is returned with the database untouched.
     pub fn open_or_rebuild_union(path: &Path) -> Result<(Self, bool), DbError> {
         let existed = path.exists();
         match Self::open(path).and_then(|db| db.quick_check().map(|()| db)) {
             Ok(db) => Ok((db, false)),
-            Err(_) if existed => {
+            Err(e) if existed && e.is_corruption() => {
                 let ts = Utc::now().timestamp();
-                let backup = path.with_extension(format!("db.corrupt.{ts}"));
-                let _ = std::fs::rename(path, &backup);
-                for suffix in ["-wal", "-shm"] {
-                    let sidecar = std::path::PathBuf::from(format!("{}{}", path.display(), suffix));
-                    if sidecar.exists() {
-                        let _ = std::fs::remove_file(&sidecar);
-                    }
-                }
+                move_db_aside(path, &path.with_extension(format!("db.corrupt.{ts}")))?;
                 let fresh = Self::open(path)?;
                 Ok((fresh, true))
             }
@@ -301,13 +329,28 @@ impl StateDb {
             conn.execute_batch(ENSURE_EXTRAS)?;
             return Ok(());
         }
+        if current_ver > CURRENT_SCHEMA_VERSION {
+            return Err(DbError::NewerSchema(current_ver));
+        }
 
         if current_ver > 0
             && let Some(path) = disk_path
         {
+            // VACUUM INTO writes a consistent copy that includes pages still in the WAL file.
             let backup_path = path.with_extension(format!("v{current_ver}.bak"));
-            std::fs::copy(path, &backup_path)
-                .map_err(|e| DbError::BackupFailed(format!("{}: {e}", backup_path.display())))?;
+            let backup_err = |e: &dyn std::fmt::Display| {
+                DbError::BackupFailed(format!("{}: {e}", backup_path.display()))
+            };
+            if backup_path.exists() {
+                std::fs::remove_file(&backup_path).map_err(|e| backup_err(&e))?;
+            }
+            conn.execute(
+                "VACUUM INTO ?1",
+                [backup_path
+                    .to_str()
+                    .ok_or_else(|| backup_err(&"non-UTF-8 path"))?],
+            )
+            .map_err(|e| backup_err(&e))?;
         }
 
         let tx = conn.transaction()?;
@@ -2133,6 +2176,110 @@ CREATE TABLE IF NOT EXISTS shared_drive (
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn rule_count(path: &Path) -> i64 {
+        Connection::open(path)
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM selection_rule", [], |r| r.get(0))
+            .unwrap()
+    }
+
+    fn has_corrupt_copy(dir: &Path) -> bool {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .any(|e| e.unwrap().file_name().to_string_lossy().contains("corrupt"))
+    }
+
+    fn db_with_one_rule(path: &Path) {
+        let db = StateDb::open(path).unwrap();
+        db.set_selection_rule(
+            &AccountId("a".into()),
+            &FileId("f".into()),
+            SelectionMode::Exclude,
+            None,
+        )
+        .unwrap();
+    }
+
+    /// #118: a database from a newer Gdrox is refused, never rebuilt or downgraded.
+    #[test]
+    fn newer_schema_is_refused_and_left_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.db");
+        db_with_one_rule(&path);
+        Connection::open(&path)
+            .unwrap()
+            .pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION + 1)
+            .unwrap();
+
+        let err = StateDb::open_or_rebuild_union(&path)
+            .err()
+            .expect("must refuse");
+        assert!(matches!(err, DbError::NewerSchema(v) if v == CURRENT_SCHEMA_VERSION + 1));
+        assert!(!has_corrupt_copy(dir.path()));
+        assert_eq!(rule_count(&path), 1);
+    }
+
+    /// #118: an error that isn't corruption (here: no permission) returns the error and keeps
+    /// the database, instead of replacing it with an empty one.
+    #[test]
+    fn unreadable_database_is_not_rebuilt() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.db");
+        db_with_one_rule(&path);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        let res = StateDb::open_or_rebuild_union(&path);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let err = res.err().expect("must return the error");
+        assert!(!err.is_corruption(), "got {err:?}");
+        assert!(!has_corrupt_copy(dir.path()));
+        assert_eq!(rule_count(&path), 1);
+    }
+
+    /// #118: a corrupt database is moved aside together with its WAL file, never deleting it.
+    #[test]
+    fn corrupt_database_moves_its_wal_beside_the_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.db");
+        std::fs::write(&path, b"db").unwrap();
+        std::fs::write(dir.path().join("state.db-wal"), b"wal").unwrap();
+        let backup = dir.path().join("state.db.corrupt.1");
+
+        move_db_aside(&path, &backup).unwrap();
+        assert!(!path.exists());
+        assert_eq!(std::fs::read(&backup).unwrap(), b"db");
+        assert_eq!(
+            std::fs::read(dir.path().join("state.db.corrupt.1-wal")).unwrap(),
+            b"wal"
+        );
+        assert!(!dir.path().join("state.db.corrupt.1-shm").exists());
+    }
+
+    /// #118: the pre-migration backup includes rows still in the WAL file.
+    #[test]
+    fn migration_backup_includes_uncheckpointed_wal_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.db");
+        let writer = Connection::open(&path).unwrap();
+        writer
+            .execute_batch("PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0;")
+            .unwrap();
+        writer.execute_batch(SCHEMA_V1).unwrap();
+        writer.pragma_update(None, "user_version", 1).unwrap();
+        writer
+            .execute(
+                "INSERT INTO selection_rule (account_id, folder_id, mode) VALUES ('a', 'f', 'exclude')",
+                [],
+            )
+            .unwrap();
+
+        // `writer` stays open, so the row is only in the WAL file when the migration backs up.
+        StateDb::open(&path).unwrap();
+        assert_eq!(rule_count(&path.with_extension("v1.bak")), 1);
+        drop(writer);
+    }
 
     #[test]
     fn opens_on_disk_with_wal_full_sync_and_passes_quick_check() {
