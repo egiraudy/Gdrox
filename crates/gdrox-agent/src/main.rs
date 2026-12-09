@@ -1069,6 +1069,13 @@ async fn dispatch_request(
                             UncheckOutcome::ExcludedAlreadyAbsent => {
                                 format!("Excluded '{}' (no local copy present).", item.name)
                             }
+                            UncheckOutcome::ExcludedAndKeptInHolding { changed_paths } => {
+                                format!(
+                                    "Excluded '{}'. {} item(s) changed during the exclude, so the local folder was moved to Holding instead of being deleted.",
+                                    item.name,
+                                    changed_paths.len()
+                                )
+                            }
                             UncheckOutcome::BlockedDirty { dirty_paths } => {
                                 let all_paths: Vec<String> =
                                     dirty_paths.iter().map(|p| p.to_string()).collect();

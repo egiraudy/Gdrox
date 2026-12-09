@@ -46,6 +46,11 @@ struct Inner {
     entries: HashMap<Vec<String>, SimEntry>,
     staged: HashMap<PathBuf, Vec<u8>>,
     held: HashMap<PathBuf, (RelPath, Vec<u8>)>,
+    /// Entries moved by each `hold()`, the held item first, so `scan_held` can list them.
+    held_entries: HashMap<PathBuf, Vec<SimEntry>>,
+    /// Optional fault: right before the next `hold()`, overwrite this file's bytes, as if the
+    /// user saved it between a safety scan and the move to Holding.
+    edit_before_hold: Option<(RelPath, Vec<u8>)>,
     /// Optional fault: right before `replace` swaps `rel_path`, overwrite its bytes to simulate
     /// an app saving to the file during the swap race!
     race_overwrite_on_replace: Option<(RelPath, Vec<u8>)>,
@@ -72,6 +77,8 @@ impl SimFs {
                 entries: HashMap::new(),
                 staged: HashMap::new(),
                 held: HashMap::new(),
+                held_entries: HashMap::new(),
+                edit_before_hold: None,
                 race_overwrite_on_replace: None,
                 crash_after_swap_on_replace: None,
             }),
@@ -95,6 +102,10 @@ impl SimFs {
 
     /// Arms a one-shot crash: the next `replace` on `path` swaps the new content in, leaves the
     /// displaced version at the staged path, and returns an error instead of holding it.
+    pub fn inject_edit_before_next_hold(&self, path: RelPath, bytes: Vec<u8>) {
+        self.inner.lock().unwrap().edit_before_hold = Some((path, bytes));
+    }
+
     pub fn inject_crash_after_swap(&self, path: RelPath) {
         self.inner.lock().unwrap().crash_after_swap_on_replace = Some(path);
     }
@@ -653,8 +664,19 @@ impl LocalFs for SimFs {
     fn hold(&self, path: &RelPath, op: OpId) -> Result<Held, FsError> {
         let mut g = self.inner.lock().unwrap();
         g.ensure_mounted()?;
+        if let Some((edit_path, bytes)) = g.edit_before_hold.take() {
+            let mtime = g.alloc_mtime();
+            let edit_key = norm_key(&edit_path, &g.rules);
+            let e = g
+                .entries
+                .get_mut(&edit_key)
+                .expect("file to edit before hold");
+            e.bytes = bytes;
+            e.mtime_nanos = mtime;
+        }
         let key = norm_key(path, &g.rules);
         let entry = g.entries.remove(&key).ok_or(FsError::NotFound)?;
+        let mut moved = Vec::new();
         if matches!(entry.kind, EntryKind::Directory | EntryKind::Package) {
             let desc_keys: Vec<Vec<String>> = g
                 .entries
@@ -663,10 +685,12 @@ impl LocalFs for SimFs {
                 .cloned()
                 .collect();
             for dk in desc_keys {
-                g.entries.remove(&dk);
+                moved.extend(g.entries.remove(&dk));
             }
         }
         let held_path = PathBuf::from(format!("/sim/holding/hold-op-{}", op.0));
+        moved.insert(0, entry.clone());
+        g.held_entries.insert(held_path.clone(), moved);
         g.held
             .insert(held_path.clone(), (path.clone(), entry.bytes));
         Ok(Held {
@@ -683,6 +707,7 @@ impl LocalFs for SimFs {
         if g.entries.contains_key(&key) {
             return Err(FsError::AlreadyExists);
         }
+        g.held_entries.remove(&held.path);
         let bytes = match g.held.remove(&held.path) {
             Some((_, bytes)) => bytes,
             None => g.staged.remove(&held.path).ok_or(FsError::NotFound)?,
@@ -703,9 +728,34 @@ impl LocalFs for SimFs {
         Ok(())
     }
 
+    fn scan_held(&self, held: &Held) -> Result<Scan, FsError> {
+        let g = self.inner.lock().unwrap();
+        let moved = g.held_entries.get(&held.path).ok_or(FsError::NotFound)?;
+        let is_dir = matches!(moved[0].kind, EntryKind::Directory | EntryKind::Package);
+        let entries = moved
+            .iter()
+            .skip(usize::from(is_dir))
+            .map(|e| Entry {
+                rel_path: e.rel_path.clone(),
+                kind: e.kind,
+                fingerprint: Fingerprint {
+                    local_file_id: e.local_file_id.clone(),
+                    size: e.bytes.len() as u64,
+                    mtime_nanos: e.mtime_nanos,
+                },
+                item_tag: e.item_tag.clone(),
+            })
+            .collect();
+        Ok(Scan {
+            entries,
+            complete: true,
+        })
+    }
+
     fn purge(&self, held: &Held, _permit: PurgePermit) -> Result<(), FsError> {
         let mut g = self.inner.lock().unwrap();
         g.held.remove(&held.path);
+        g.held_entries.remove(&held.path);
         g.staged.remove(&held.path);
         Ok(())
     }

@@ -671,6 +671,9 @@ mod tests {
         fn hash_staged(&self, _staged: &Staged) -> Result<(u64, String, String), FsError> {
             unimplemented!()
         }
+        fn scan_held(&self, _held: &Held) -> Result<Scan, FsError> {
+            unimplemented!()
+        }
         fn hash_held(&self, _held: &Held) -> Result<(u64, String, String), FsError> {
             unimplemented!()
         }
