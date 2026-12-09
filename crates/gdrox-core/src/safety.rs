@@ -506,7 +506,9 @@ impl SafetyGate {
                 "safety hold belongs to another account".into(),
             ));
         }
-        if hold.status != "pending" {
+        // An upload guard kept paused can still be allowed later; nothing else asks again (#125).
+        let kept_paused_upload = hold.status == "restored" && hold.direction.starts_with("upload_");
+        if hold.status != "pending" && !kept_paused_upload {
             return Err(DbError::InvalidData(format!(
                 "safety hold #{hold_id} is not pending (status={})",
                 hold.status

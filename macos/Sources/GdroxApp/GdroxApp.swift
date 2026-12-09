@@ -1700,6 +1700,9 @@ struct SafetyGateTab: View {
                                 vm.resolveSafetyHold(id: hold.id, approve: false)
                             }
                             .help(restoreHelp(hold.direction))
+                        }
+                        // An upload guard kept paused can still be allowed later (#125).
+                        if hold.status == "pending" || (hold.status == "restored" && hold.direction.hasPrefix("upload_")) {
                             Button(approveButtonLabel(hold.direction)) {
                                 vm.resolveSafetyHold(id: hold.id, approve: true)
                             }
@@ -1739,7 +1742,7 @@ struct SafetyGateTab: View {
         case "remote_to_local":
             return "The files stay on this Mac and Gdrox stops tracking them; in Write Mode they are uploaded to Google Drive again."
         case "upload_ransomware_guard", "upload_merge_guard":
-            return "These files are not uploaded and stay paused without asking again; a change to the set asks again."
+            return "These files are not uploaded and stay paused without asking again (a change to the set asks again). You can still choose Allow Uploads later."
         default:
             return "Keeps the files and dismisses this hold."
         }

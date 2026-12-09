@@ -1814,6 +1814,15 @@ async fn scenario_keep_paused_on_ransomware_hold_stays_paused_without_a_new_hold
         writes_before,
         "still nothing uploaded"
     );
+
+    // Changing their mind later: the kept-paused hold can still be allowed.
+    let kept = db.list_safety_holds(&acct, Some("restored")).unwrap();
+    gdrox_core::SafetyGate::approve_hold(&db, &acct, kept[0].id, base_time()).unwrap();
+    cycle(&ctx, &acct, &db, &fs, &remote).await;
+    assert!(
+        remote.write_calls() > writes_before,
+        "allowed uploads now go through"
+    );
 }
 
 #[tokio::test]
