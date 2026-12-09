@@ -4404,7 +4404,7 @@ pub async fn recover_on_launch<R: RemoteProvider>(
                             });
                     let verified = hashed.ok().filter(|(sz, sha, md5)| {
                         let no_hash = pre.expected_sha256.is_none() && pre.expected_md5.is_none();
-                        *sz == pre.size
+                        (pre.size == 0 || *sz == pre.size)
                             && (no_hash
                                 || matches_expected_base(
                                     sha,
@@ -4763,7 +4763,8 @@ fn verify_staged(
     staged: &Staged,
 ) -> Result<(u64, String, String), ExecError> {
     let (size, sha256, md5) = fs.hash_staged(staged)?;
-    if size != pre.size {
+    // 0 means Drive reported no size; the hash checks below still apply.
+    if pre.size != 0 && size != pre.size {
         return Err(ExecError::ChecksumMismatch {
             file_id: pre.file_id.clone(),
             expected: format!("{} bytes", pre.size),
