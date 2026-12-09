@@ -576,17 +576,23 @@ impl SafetyGate {
 
     /// Mints a [`PurgePermit`] ONLY for a selective-sync folder uncheck that has already
     /// committed its `Exclude` rule in SQLite and verified zero dirty descendants.
+    /// `root_folder_id` resolves the root-files row, which inherits from the root (#123).
     pub(crate) fn mint_for_verified_uncheck(
         db: &StateDb,
         account_id: &AccountId,
         folder_id: &FileId,
+        root_folder_id: Option<&FileId>,
         all_descendants_verified_clean: bool,
     ) -> Result<Option<PurgePermit>, DbError> {
         if !all_descendants_verified_clean {
             return Ok(None);
         }
         let rules = db.list_selection_rules(account_id)?;
-        let effective = if let Some(explicit) = rules.get(folder_id).copied() {
+        let effective = if folder_id.0 == crate::selective::ROOT_FILES_RULE_ID
+            && let Some(root) = root_folder_id
+        {
+            Some(crate::selective::root_file_mode(&rules, root))
+        } else if let Some(explicit) = rules.get(folder_id).copied() {
             Some(explicit)
         } else {
             // Walk up `remote_node.parent_id` to resolve an inherited Exclude rule
@@ -853,6 +859,28 @@ fn find_approved_manifest(
 mod tests {
     use super::*;
     use crate::types::{FileId, RelPath};
+
+    /// #123: the root-files row with no rule of its own inherits the root's Exclude.
+    #[test]
+    fn root_files_permit_follows_an_excluded_root() {
+        use crate::db::SelectionMode;
+        let db = StateDb::open_in_memory().unwrap();
+        let acct = AccountId("acct-1".into());
+        let root = FileId("root".into());
+        let root_files = crate::selective::root_files_rule_id();
+        let mint = |db: &StateDb| {
+            SafetyGate::mint_for_verified_uncheck(db, &acct, &root_files, Some(&root), true)
+                .unwrap()
+                .is_some()
+        };
+        assert!(!mint(&db), "nothing excluded yet");
+        db.set_selection_rule(&acct, &root, SelectionMode::Exclude, None)
+            .unwrap();
+        assert!(mint(&db), "inherits the root's Exclude");
+        db.set_selection_rule(&acct, &root_files, SelectionMode::Include, None)
+            .unwrap();
+        assert!(!mint(&db), "its own Include wins");
+    }
 
     #[test]
     fn growing_batch_reuses_the_pending_hold() {

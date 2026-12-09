@@ -1103,3 +1103,61 @@ async fn scenario_batch_uncheck_keeps_folder_in_holding_when_a_file_changes_befo
     assert_eq!(fs.held_count(), 1, "held folder must not be purged");
     assert_eq!(db.list_held_items(&acct).unwrap().len(), 1);
 }
+
+/// #123: the root-files row going from its own Include to inheriting an excluded root is
+/// purged cleanly through the Safety Gate (it used to panic after holding the files and
+/// deleting their rows). A Save naming the root itself is refused before anything moves.
+#[tokio::test]
+async fn scenario_root_files_inheriting_an_excluded_root_purge_without_panic() {
+    let acct = AccountId("acct-root-rule".into());
+    let db = StateDb::open_in_memory().unwrap();
+    let fs = SimFs::new(VolumeRules::macos_apfs_default());
+    let remote = SimRemote::new();
+    let now = ts(1_800_000_000);
+    let root = FileId("root".into());
+    let root_files = FileId(gdrox_core::ROOT_FILES_RULE_ID.into());
+    for item in [
+        remote.put_folder("dir-work", "root", "Work", now),
+        remote.put_file("f-notes", "root", "notes.txt", "r1", b"notes".to_vec(), now),
+    ] {
+        db.upsert_remote_node(&acct, &FeedId::MyDrive, &item, Some(1))
+            .unwrap();
+    }
+    db.set_selection_rule(&acct, &root_files, SelectionMode::Include, None)
+        .unwrap();
+    let ctx = base_ctx(now, ProfileSyncMode::ReadWrite);
+    sync_once(&ctx, &acct, &db, &fs, &remote, &SyncController::new()).await;
+    let notes = RelPath::new(vec!["notes.txt".into()]);
+    assert!(fs.read_file(&notes).is_some());
+    let batch = |folder_id: &FileId, mode| {
+        gdrox_core::apply_folder_selection_batch(
+            &acct,
+            &root,
+            &[gdrox_core::FolderSelectionChange {
+                folder_id: folder_id.clone(),
+                mode,
+            }],
+            now,
+            &db,
+            &fs,
+        )
+    };
+
+    // The root itself can't be changed through a Save.
+    let res = batch(&root, gdrox_core::FolderSelectionChangeMode::Exclude);
+    assert!(
+        matches!(res, Err(gdrox_core::SelectiveError::FolderNotFound(_))),
+        "{res:?}"
+    );
+    assert!(fs.read_file(&notes).is_some());
+
+    // The root is excluded some other way; the row then drops its own Include.
+    db.set_selection_rule(&acct, &root, SelectionMode::Exclude, None)
+        .unwrap();
+    let res = batch(&root_files, gdrox_core::FolderSelectionChangeMode::Inherit);
+    assert!(res.is_ok(), "{res:?}");
+    assert!(
+        fs.read_file(&notes).is_none(),
+        "inherited Exclude removes the local copy"
+    );
+}

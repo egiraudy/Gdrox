@@ -50,6 +50,8 @@ pub enum SelectiveError {
         fmt_gb(*.needed), fmt_gb(*.available), fmt_gb(FREE_SPACE_MARGIN)
     )]
     InsufficientSpace { needed: u64, available: u64 },
+    #[error("'{}' is not excluded, so its local copy was kept", .0.0)]
+    NotExcluded(FileId),
 }
 
 /// Selection-rule key for the files directly in My Drive (not in any folder). Stored with the
@@ -450,7 +452,10 @@ pub fn uncheck_folder(
         ));
     }
 
-    // 3. Move folder atomically to the holding area.
+    // 3. Get the purge permit while nothing has moved yet, then move the folder atomically to
+    //    the holding area.
+    let permit = SafetyGate::mint_for_verified_uncheck(db, account_id, folder_id, None, true)?
+        .ok_or_else(|| SelectiveError::NotExcluded(folder_id.clone()))?;
     let op_id = OpId(db.next_op_id()? as u64);
     let held = fs.hold(folder_rel_path, op_id)?;
     if crash_at == Some(SelectiveCrashPoint::AfterFolderHeldBeforePurge) {
@@ -472,8 +477,6 @@ pub fn uncheck_folder(
         });
     }
 
-    let permit = SafetyGate::mint_for_verified_uncheck(db, account_id, folder_id, true)?
-        .expect("folder was just excluded and verified clean");
     fs.purge(&held, permit)?;
 
     let purged_items = scan.entries.len() as u64 + 1;
@@ -1140,6 +1143,15 @@ pub fn apply_folder_selection_batch(
         if fs.stat(&target.path)?.is_none() {
             continue;
         }
+        // Get the permit before anything moves or any row is deleted (#123).
+        let permit = SafetyGate::mint_for_verified_uncheck(
+            db,
+            account_id,
+            &target.owner_folder_id,
+            Some(root_folder_id),
+            true,
+        )?
+        .ok_or_else(|| SelectiveError::NotExcluded(target.owner_folder_id.clone()))?;
         let op_id = OpId(db.next_op_id()? as u64);
         let held = fs.hold(&target.path, op_id)?;
         db.delete_synced_nodes_batch(account_id, &target.synced_ids)?;
@@ -1157,9 +1169,6 @@ pub fn apply_folder_selection_batch(
             held_total += 1;
             continue;
         }
-        let permit =
-            SafetyGate::mint_for_verified_uncheck(db, account_id, &target.owner_folder_id, true)?
-                .expect("excluded folder verified clean must mint PurgePermit");
         fs.purge(&held, permit)?;
         purged_total += item_count;
         db.append_audit_log(
