@@ -8,6 +8,8 @@ These terms apply to your use of Gdrox, an open-source desktop app that syncs yo
 
 Gdrox is free, open-source software distributed under the [Apache License 2.0](https://github.com/egiraudy/Gdrox/blob/main/LICENSE). The license governs your rights to use, copy, modify and distribute the software. If these terms and the license conflict, the license wins for anything about the source code.
 
+The license does not cover the Gdrox name or logo. The [Trademark Policy](https://github.com/egiraudy/Gdrox/blob/main/TRADEMARKS.md) says how you may use them.
+
 ## 2. Your Google account
 
 - You sign in with your own Google account and are responsible for it.

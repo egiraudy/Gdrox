@@ -10,5 +10,6 @@ Gdrox runs entirely on your computer: no servers, no analytics, no ads. Your fil
 - [User Guide](user-guide.md)
 - [Privacy Policy](privacy-policy.md)
 - [Terms of Service](terms-of-service.md)
+- [Trademark Policy](https://github.com/egiraudy/Gdrox/blob/main/TRADEMARKS.md)
 
 Gdrox is not affiliated with Google LLC. Google Drive is a trademark of Google LLC.

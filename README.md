@@ -62,6 +62,7 @@ open /Applications/Gdrox.app
 - [Development, CLI & Release Workflow](docs/development.md) — running from source, full CLI reference, testing, and Developer ID notarization
 - [OAuth Client Setup](docs/oauth-setup.md) — configuring Desktop OAuth credentials for self-builds & releases
 - [Privacy Policy](docs/privacy-policy.md) and [Terms of Service](docs/terms-of-service.md)
+- [Trademark Policy](TRADEMARKS.md) — how the Gdrox name and logo may be used
 - [Architecture Specification](specs/Gdrox%20architecture.md)
 - [User Stories](specs/Gdrox%20user%20stories.md)
 
@@ -72,3 +73,9 @@ Copyright 2026 The Gdrox Contributors
 Licensed under the Apache License, Version 2.0 (the "License"); you may not use this project except in compliance with the License. You may obtain a copy of the License in [LICENSE](LICENSE) or at http://www.apache.org/licenses/LICENSE-2.0.
 
 Unless required by applicable law or agreed to in writing, software distributed under the License is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the License for the specific language governing permissions and limitations under the License.
+
+## Trademarks
+
+The Apache License covers the code, not the Gdrox name or logo. You may fork and change the code, but a fork you distribute must use another name and icon. See [TRADEMARKS.md](TRADEMARKS.md).
+
+Gdrox is not affiliated with Google LLC. Google and Google Drive are trademarks of Google LLC.
