@@ -1957,14 +1957,12 @@ struct SettingsTab: View {
                         Text(msg).font(.caption2).foregroundStyle(.secondary)
                     }
                     if let upd = vm.availableUpdate,
-                       let url = try? UpdateManifestValidator.validateDownloadURL(upd.download_url) {
+                       (try? UpdateManifestValidator.validateDownloadURL(upd.download_url)) != nil {
                         HStack {
                             Text("SHA-256: \(upd.sha256.prefix(16))…").font(.system(.caption2, design: .monospaced))
                             Spacer()
-                            Button("Download Release") {
-                                NSWorkspace.shared.open(url)
-                            }
-                            .controlSize(.small)
+                            Button("Download and Verify") { vm.downloadUpdate(upd) }
+                                .controlSize(.small)
                         }
                     }
                 }

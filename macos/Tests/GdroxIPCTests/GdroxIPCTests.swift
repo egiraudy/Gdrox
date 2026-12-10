@@ -1171,3 +1171,45 @@ import Testing
     // The other profile is untouched: an unchanged item is not posted again.
     #expect(t.update(profileID: "other", current: [item("other", .conflicts)]).post.isEmpty)
 }
+
+/// #196: versions order by SemVer 2.0 precedence, and malformed ones are refused.
+@Test func semverOrdersPreReleasesAndRefusesMalformedVersions() throws {
+    typealias V = UpdateManifestValidator.SemVer
+    let ordered = [
+        "1.0.0-alpha", "1.0.0-alpha.1", "1.0.0-alpha.2", "1.0.0-alpha.10", "1.0.0-alpha.beta",
+        "1.0.0-beta", "1.0.0-beta.2", "1.0.0-beta.11", "1.0.0-rc.1", "1.0.0", "1.0.1", "1.10.0",
+    ]
+    for (a, b) in zip(ordered, ordered.dropFirst()) {
+        let va = try #require(V(a)), vb = try #require(V(b))
+        #expect(va < vb, "\(a) < \(b)")
+        #expect(!(vb < va), "\(b) !< \(a)")
+    }
+    for bad in ["1.2.foo.3", "1.2", "1.2.3.4", "1.2.+3", "1..3", "1.2.3-", "1.2.3-a..b", "1.2.3-a_b", "١.2.3"] {
+        #expect(V(bad) == nil, "\(bad)")
+    }
+    #expect(V("v1.2.3+build.5") != nil)
+}
+
+/// #196: an update download follows redirects only to allowed release hosts.
+@Test func updateRedirectsStayOnAllowedHosts() throws {
+    let allowed = URLRequest(url: try #require(URL(string:
+        "https://release-assets.githubusercontent.com/github-production-release-asset/1/Gdrox.zip")))
+    #expect(UpdateRedirectGuard.allow(allowed))
+    for raw in [
+        "https://evil.example.com/Gdrox.zip",
+        "http://objects.githubusercontent.com/Gdrox.zip",
+        "https://github.com/someone-else/gdrox/releases/download/v1/Gdrox.zip",
+    ] {
+        #expect(!UpdateRedirectGuard.allow(URLRequest(url: try #require(URL(string: raw)))), "\(raw)")
+    }
+}
+
+/// #196: a downloaded release must match the signed checksum.
+@Test func downloadedUpdateMustMatchTheSignedChecksum() throws {
+    let data = Data("signed-dmg-payload".utf8)
+    let sha = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    try UpdateManifestValidator.verifyArtifact(data, sha256: sha.uppercased())
+    #expect(throws: GdroxIPCError.self) {
+        try UpdateManifestValidator.verifyArtifact(Data("tampered".utf8), sha256: sha)
+    }
+}

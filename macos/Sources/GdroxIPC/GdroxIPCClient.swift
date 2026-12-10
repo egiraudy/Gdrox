@@ -618,7 +618,13 @@ public enum UpdateManifestValidator {
             } else {
                 pre = nil
             }
-            let parts = core.split(separator: ".").compactMap { Int($0) }
+            // Exactly three plain non-negative integers: `1.2.foo.3` or `1.2.+3` is not a version (#196).
+            let fields = core.split(separator: ".", omittingEmptySubsequences: false)
+            guard fields.count == 3,
+                  fields.allSatisfy({ !$0.isEmpty && $0.allSatisfy(\.isASCII) && $0.allSatisfy(\.isNumber) })
+            else { return nil }
+            if let pre, !Self.validPreRelease(pre) { return nil }
+            let parts = fields.compactMap { Int($0) }
             guard parts.count == 3 else { return nil }
             self.major = parts[0]
             self.minor = parts[1]
@@ -634,8 +640,48 @@ public enum UpdateManifestValidator {
             case (nil, nil): return false
             case (.some, nil): return true
             case (nil, .some): return false
-            case let (.some(a), .some(b)): return a < b
+            case let (.some(a), .some(b)): return preReleaseLess(a, b)
             }
+        }
+
+        /// Dot-separated identifiers of letters, digits and hyphens, none empty.
+        static func validPreRelease(_ s: String) -> Bool {
+            s.split(separator: ".", omittingEmptySubsequences: false).allSatisfy { id in
+                !id.isEmpty && id.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-") }
+            }
+        }
+
+        /// SemVer 2.0 precedence: identifier by identifier, numbers compared as numbers and below
+        /// words, and a shorter list first when one is a prefix of the other (`alpha.2 < alpha.10`).
+        static func preReleaseLess(_ a: String, _ b: String) -> Bool {
+            let x = a.split(separator: "."), y = b.split(separator: ".")
+            for (l, r) in zip(x, y) where l != r {
+                switch (Int(l), Int(r)) {
+                case let (.some(m), .some(n)): return m < n
+                case (.some, nil): return true
+                case (nil, .some): return false
+                case (nil, nil): return l < r
+                }
+            }
+            return x.count < y.count
+        }
+    }
+
+    /// Fetches an update file, following redirects only to allowed hosts (`UpdateRedirectGuard`)
+    /// and refusing a non-2xx answer (#196).
+    public static func fetch(_ url: URL) async throws -> Data {
+        let (data, response) = try await URLSession.shared.data(from: url, delegate: UpdateRedirectGuard())
+        if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+            throw GdroxIPCError.ioFailed("release server returned HTTP \(http.statusCode)")
+        }
+        return data
+    }
+
+    /// Checks a downloaded release against the signed manifest's SHA-256 (#196).
+    public static func verifyArtifact(_ data: Data, sha256 expected: String) throws {
+        let actual = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        guard actual == expected.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() else {
+            throw GdroxIPCError.invalidResponse("downloaded update does not match the signed checksum")
         }
     }
 
@@ -698,5 +744,24 @@ public enum UpdateManifestValidator {
             return nil
         }
         return next > cur ? manifest : nil
+    }
+}
+
+/// Follows an update download's redirects only to hosts `UpdateManifestValidator` allows
+/// (GitHub sends release assets through its asset CDN), so a redirect can't swap the host (#196).
+public final class UpdateRedirectGuard: NSObject, URLSessionTaskDelegate, Sendable {
+    public func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping @Sendable (URLRequest?) -> Void
+    ) {
+        completionHandler(Self.allow(request) ? request : nil)
+    }
+
+    static func allow(_ request: URLRequest) -> Bool {
+        guard let raw = request.url?.absoluteString else { return false }
+        return (try? UpdateManifestValidator.validateDownloadURL(raw)) != nil
     }
 }
