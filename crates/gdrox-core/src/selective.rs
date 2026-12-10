@@ -77,7 +77,12 @@ pub fn find_selectable_folder(
     if target == ROOT_FILES_RULE_ID || target == ROOT_FILES_ROW_NAME {
         return Ok((root_files_rule_id(), ROOT_FILES_ROW_NAME.to_string()));
     }
-    let folders = || remote.iter().filter(|r| is_drive_folder(&r.mime_type));
+    // Like the folder tree, trashed folders aren't selectable.
+    let folders = || {
+        remote
+            .iter()
+            .filter(|r| is_drive_folder(&r.mime_type) && !r.trashed)
+    };
     if let Some(f) = folders().find(|r| r.id.0 == target) {
         return Ok((f.id.clone(), f.name.clone()));
     }

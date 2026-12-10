@@ -1352,6 +1352,10 @@ async fn scenario_one_folder_select_uses_the_checked_batch_path() {
         remote.put_file("f-work", "root", "Work", "r1", b"file".to_vec(), now),
         remote.put_folder("dir-notes-1", "root", "Notes", now),
         remote.put_folder("dir-notes-2", "dir-work", "Notes", now),
+        gdrox_core::RemoteItem {
+            trashed: true,
+            ..remote.put_folder("dir-work-trashed", "dir-notes-1", "Work", now)
+        },
     ] {
         db.upsert_remote_node(&acct, &FeedId::MyDrive, &item, Some(1))
             .unwrap();
