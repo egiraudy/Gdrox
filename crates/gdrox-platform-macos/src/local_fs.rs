@@ -621,6 +621,11 @@ impl MacOsLocalFs {
                     continue;
                 }
             };
+            // Named pipes, sockets and devices aren't synced: reading a pipe blocks forever (#146).
+            let ft = meta.file_type();
+            if !(ft.is_file() || ft.is_dir() || ft.is_symlink()) {
+                continue;
+            }
 
             let kind = classify_metadata(&abs_path, &meta);
             let fp = metadata_to_fingerprint(&meta);
@@ -1098,7 +1103,11 @@ fn classify_metadata(path: &Path, meta: &fs::Metadata) -> EntryKind {
         let is_pkg = path
             .extension()
             .and_then(OsStr::to_str)
-            .map(|e| matches!(e, "pages" | "key" | "numbers" | "app" | "rtfd" | "bundle"))
+            .map(|e| {
+                ["pages", "key", "numbers", "app", "rtfd", "bundle"]
+                    .iter()
+                    .any(|p| e.eq_ignore_ascii_case(p))
+            })
             .unwrap_or(false);
         if is_pkg {
             EntryKind::Package
@@ -1111,7 +1120,17 @@ fn classify_metadata(path: &Path, meta: &fs::Metadata) -> EntryKind {
 }
 
 fn hash_file_dual(path: &Path) -> Result<(u64, String, String), FsError> {
-    let mut file = File::open(path).map_err(map_io_err)?;
+    // O_NONBLOCK so opening a named pipe returns at once; then refuse anything not regular (#146).
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .map_err(map_io_err)?;
+    if !file.metadata().map_err(map_io_err)?.is_file() {
+        return Err(FsError::Unsupported(
+            "only regular files can be hashed".into(),
+        ));
+    }
     let mut hasher = DualHasher::new();
     let mut buf = [0u8; 64 * 1024];
     loop {
@@ -1647,6 +1666,48 @@ mod tests {
         assert!(complete2);
         assert_eq!(hashed2, 0);
         assert_eq!(cached2, 1);
+    }
+
+    /// #146: a named pipe in the sync folder is skipped by the scan and refused by hashing,
+    /// instead of blocking forever.
+    #[test]
+    fn named_pipe_is_skipped_and_never_blocks() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("note.txt"), b"hi").unwrap();
+        let fifo = tmp.path().join("pipe");
+        let c = path_to_cstring(&fifo).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        let root = tmp.path().to_path_buf();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let fs = MacOsLocalFs::with_internal_dirs(root.clone()).unwrap();
+            let scan = fs.scan(&RelPath::root(), Depth::Infinite).unwrap();
+            let hashed = hash_file_dual(&root.join("pipe"));
+            let _ = tx.send((scan, hashed.is_err()));
+        });
+        let (scan, hash_refused) = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("scanning or hashing a named pipe must not block");
+        let names: Vec<String> = scan
+            .entries
+            .iter()
+            .map(|e| e.rel_path.to_string())
+            .collect();
+        assert!(names.contains(&"note.txt".to_string()));
+        assert!(!names.iter().any(|n| n == "pipe"), "{names:?}");
+        assert!(scan.complete);
+        assert!(hash_refused);
+    }
+
+    /// #146: package extensions match regardless of case.
+    #[test]
+    fn package_extension_is_case_insensitive() {
+        let tmp = tempfile::tempdir().unwrap();
+        let deck = tmp.path().join("Deck.KEY");
+        std::fs::create_dir(&deck).unwrap();
+        let meta = std::fs::symlink_metadata(&deck).unwrap();
+        assert_eq!(classify_metadata(&deck, &meta), EntryKind::Package);
     }
 
     #[test]
