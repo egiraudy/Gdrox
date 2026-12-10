@@ -16,6 +16,7 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
+use chrono::{DateTime, Utc};
 use gdrox_core::{Host, ProfileId, RemoteError};
 use reqwest::header::{AUTHORIZATION, RANGE, RETRY_AFTER};
 use serde::Deserialize;
@@ -847,7 +848,7 @@ async fn parse_drive_error(resp: reqwest::Response) -> RemoteError {
         .headers()
         .get(RETRY_AFTER)
         .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.parse::<u64>().ok());
+        .and_then(|s| parse_retry_after(s, Utc::now()));
 
     let raw = resp.text().await.unwrap_or_default();
     let (reason, message) = serde_json::from_str::<GoogleApiErrorEnvelope>(&raw)
@@ -866,9 +867,29 @@ async fn parse_drive_error(resp: reqwest::Response) -> RemoteError {
             (reason, message)
         })
         .unwrap_or_else(|| (String::new(), raw));
+    let message = redact_upload_id_in_text(&message);
 
     debug!(status, reason = %reason, message = %message, retry_after_secs, "gdrive api error");
+    classify_drive_error(status, &reason, message, retry_after_secs)
+}
 
+/// `Retry-After` as seconds: either a number of seconds or an HTTP date (#176).
+fn parse_retry_after(value: &str, now: DateTime<Utc>) -> Option<u64> {
+    let value = value.trim();
+    if let Ok(secs) = value.parse::<u64>() {
+        return Some(secs);
+    }
+    let at = DateTime::parse_from_rfc2822(value).ok()?;
+    Some((at.with_timezone(&Utc) - now).num_seconds().max(0) as u64)
+}
+
+/// Maps a Drive error answer to what the retry and sync logic act on.
+fn classify_drive_error(
+    status: u16,
+    reason: &str,
+    message: String,
+    retry_after_secs: Option<u64>,
+) -> RemoteError {
     match status {
         401 => RemoteError::AuthRevoked,
         404 => RemoteError::NotFound(message),
@@ -878,10 +899,12 @@ async fn parse_drive_error(resp: reqwest::Response) -> RemoteError {
             retry_after_secs,
             message,
         },
-        403 => match reason.as_str() {
+        403 => match reason {
+            // `quotaExceeded`: the project's per-minute quota; it refills, so wait and retry.
             "rateLimitExceeded"
             | "userRateLimitExceeded"
             | "sharingRateLimitExceeded"
+            | "quotaExceeded"
             | "backendError" => RemoteError::RateLimited {
                 retry_after_secs,
                 message,
@@ -889,7 +912,12 @@ async fn parse_drive_error(resp: reqwest::Response) -> RemoteError {
             "storageQuotaExceeded" => RemoteError::StorageQuotaExceeded,
             _ => RemoteError::PermissionDenied(format!("{reason}: {message}")),
         },
-        500..=599 => RemoteError::Transient { status, message },
+        408 | 500..=599 => RemoteError::Transient { status, message },
+        // Other 4xx answers fail the same way on every retry: stop at the first (#176).
+        400..=499 => RemoteError::Rejected {
+            status,
+            message: format!("{reason}: {message}"),
+        },
         _ => RemoteError::Transport(format!("HTTP {status} ({reason}): {message}")),
     }
 }
@@ -933,6 +961,62 @@ fn resumable_upload_request(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// #176: which Drive answers are retried, and how long to wait.
+    #[test]
+    fn drive_errors_are_classified_for_retry() {
+        let c = |status, reason| classify_drive_error(status, reason, "m".into(), Some(7));
+        assert!(matches!(
+            c(403, "quotaExceeded"),
+            RemoteError::RateLimited {
+                retry_after_secs: Some(7),
+                ..
+            }
+        ));
+        assert!(matches!(
+            c(403, "storageQuotaExceeded"),
+            RemoteError::StorageQuotaExceeded
+        ));
+        assert!(matches!(
+            c(403, "insufficientFilePermissions"),
+            RemoteError::PermissionDenied(_)
+        ));
+        assert!(matches!(c(429, ""), RemoteError::RateLimited { .. }));
+        assert!(matches!(
+            c(408, ""),
+            RemoteError::Transient { status: 408, .. }
+        ));
+        assert!(matches!(
+            c(503, ""),
+            RemoteError::Transient { status: 503, .. }
+        ));
+        for status in [400, 405, 411, 413, 416] {
+            assert!(
+                matches!(c(status, "badRequest"), RemoteError::Rejected { .. }),
+                "{status}"
+            );
+        }
+        assert!(matches!(c(404, ""), RemoteError::NotFound(_)));
+        assert!(matches!(c(410, ""), RemoteError::InvalidChangeToken));
+    }
+
+    #[test]
+    fn retry_after_reads_seconds_and_http_dates() {
+        let now = DateTime::parse_from_rfc3339("2026-12-09T10:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        assert_eq!(parse_retry_after("120", now), Some(120));
+        assert_eq!(
+            parse_retry_after("Wed, 09 Dec 2026 10:01:30 GMT", now),
+            Some(90)
+        );
+        assert_eq!(
+            parse_retry_after("Wed, 09 Dec 2026 09:00:00 GMT", now),
+            Some(0),
+            "past"
+        );
+        assert_eq!(parse_retry_after("soon", now), None);
+    }
     use crate::oauth::OAuthTokens;
     use gdrox_core::{HostConditions, HostError};
     use std::path::PathBuf;
