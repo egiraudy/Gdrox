@@ -60,6 +60,8 @@ final class GdroxViewModel: ObservableObject {
     @Published var activityLog: [ActivityItemDTO] = []
     @Published var heldItems: [HeldItemDTO] = []
     @Published var safetyHolds: [SafetyHoldDTO] = []
+    /// Review Full List: every path of a hold, fetched on demand (#196).
+    @Published var fullHoldPaths: [Int64: [String]] = [:]
     @Published var conflicts: [ConflictDTO] = []
     @Published var disambiguatedItems: [DisambiguatedItemDTO] = []
     @Published var sharedDrives: [SharedDriveDTO] = []
@@ -433,6 +435,7 @@ final class GdroxViewModel: ObservableObject {
         activityLog = []
         heldItems = []
         safetyHolds = []
+        fullHoldPaths = [:]
         conflicts = []
         disambiguatedItems = []
         sharedDrives = []
@@ -837,7 +840,8 @@ final class GdroxViewModel: ObservableObject {
         pauseOnMetered: Bool,
         maxDownloadKBps: UInt64?,
         maxUploadKBps: UInt64?,
-        timezone: String?
+        timezone: String?,
+        debugAPILogging: Bool
     ) {
         let pid = selectedProfileID
         let dlBytes = maxDownloadKBps.flatMap { $0 > 0 ? $0 * 1024 : nil }
@@ -849,7 +853,8 @@ final class GdroxViewModel: ObservableObject {
                 pauseOnMetered: pauseOnMetered,
                 maxDownloadBytesPerSec: dlBytes,
                 maxUploadBytesPerSec: ulBytes,
-                timezone: (trimmedTZ?.isEmpty == false) ? trimmedTZ : nil
+                timezone: (trimmedTZ?.isEmpty == false) ? trimmedTZ : nil,
+                debugAPILogging: debugAPILogging
             )
             await MainActor.run {
                 guard self.selectedProfileID == pid else { return }
@@ -1147,6 +1152,17 @@ final class GdroxViewModel: ObservableObject {
                 self.bannerMessage = enabled
                     ? "Write Mode enabled (local uploads, edits, moves, and Safety-Gated Drive Trash active)."
                     : "Switched back to Read-Only mode."
+            }
+        }
+    }
+
+    func loadFullHoldPaths(id: Int64) {
+        let pid = selectedProfileID
+        runAgentAction(forProfile: pid) {
+            let paths = try GdroxIPCClient(profileID: pid).safetyHoldPaths(id: id)
+            await MainActor.run {
+                guard self.selectedProfileID == pid else { return }
+                self.fullHoldPaths[id] = paths
             }
         }
     }

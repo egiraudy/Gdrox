@@ -74,6 +74,10 @@ pub enum Request {
     },
     EmptyHolding,
     ListSafetyHolds,
+    /// One hold with every held path (a listing shows only the first few), #196.
+    SafetyHoldPaths {
+        id: i64,
+    },
     ApproveSafetyHold {
         id: i64,
     },
@@ -105,6 +109,9 @@ pub enum Request {
         max_upload_bytes_per_sec: Option<u64>,
         #[serde(default)]
         timezone: Option<String>,
+        /// `None` leaves the setting as it is.
+        #[serde(default)]
+        debug_api_logging: Option<bool>,
     },
     SetWriteMode {
         enabled: bool,
@@ -194,6 +201,8 @@ pub struct ProfileSettingsDto {
     pub max_upload_bytes_per_sec: Option<u64>,
     #[serde(default)]
     pub timezone: Option<String>,
+    #[serde(default)]
+    pub debug_api_logging: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -395,7 +395,16 @@ pub struct SyncPlanReport {
     pub conflict_count: u64,
     pub disambiguation_count: u64,
     pub skipped_count: u64,
+    /// Every planned action; `actions` holds the first [`REPORT_ACTIONS`] as report lines
+    /// (`PlannedOp::describe`), for the app's detailed report (#196).
+    #[serde(default)]
+    pub action_count: u64,
+    #[serde(default)]
+    pub actions: Vec<String>,
 }
+
+/// How many action lines a report sent to the app carries.
+pub const REPORT_ACTIONS: usize = 1000;
 
 /// Direction of an in-flight worker transfer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

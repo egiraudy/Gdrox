@@ -57,12 +57,12 @@ pub use naming::{
     AssignedName, IgnoreKind, SiblingCandidate, classify_ignore, local_name_to_drive_name, name_key,
 };
 pub use planner::{
-    LOCAL_DISAPPEARANCE_HOLD_SECS, PlanContext, PlannedOp, SyncPlan, TreeState, plan,
+    LOCAL_DISAPPEARANCE_HOLD_SECS, PlanContext, PlannedOp, SyncPlan, TreeState, format_bytes, plan,
 };
 pub use profile::{ProfileConfig, ProfileSyncMode};
 pub use safety::{
-    AllowedDeletes, ApprovedUploads, DeleteDirection, GateDecision, PurgePermit, SafetyGate,
-    SafetyHoldManifest, SafetyPreconditions, SafetyThresholds, looks_scrambled,
+    AllowedDeletes, ApprovedUploads, DeleteDirection, GateDecision, PurgePermit, SAMPLE_PATHS,
+    SafetyGate, SafetyHoldManifest, SafetyPreconditions, SafetyThresholds, looks_scrambled,
 };
 pub use selective::{
     ApplySelectionBatchOutcome, BlockedFolder, DetachOutcome, FolderSelectionChange,

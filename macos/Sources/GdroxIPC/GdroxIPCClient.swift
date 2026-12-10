@@ -363,6 +363,15 @@ public struct GdroxIPCClient: Sendable {
         return payload.holds ?? []
     }
 
+    /// Every path of one hold; `safetyHolds()` lists only the first few (#196).
+    public func safetyHoldPaths(id: Int64) throws -> [String] {
+        let payload = try sendRaw(requestObject: ["op": "safety_hold_paths", "id": id])
+        guard let hold = payload.holds?.first(where: { $0.id == id }) else {
+            throw GdroxIPCError.invalidResponse("expected safety hold \(id)")
+        }
+        return hold.sample_paths
+    }
+
     public func approveSafetyHold(id: Int64) throws -> String {
         let payload = try sendRaw(requestObject: ["op": "approve_safety_hold", "id": id])
         return payload.text ?? "Approved."
@@ -435,12 +444,14 @@ public struct GdroxIPCClient: Sendable {
         pauseOnMetered: Bool,
         maxDownloadBytesPerSec: UInt64?,
         maxUploadBytesPerSec: UInt64?,
-        timezone: String? = nil
+        timezone: String? = nil,
+        debugAPILogging: Bool? = nil
     ) throws -> ProfileSettingsDTO {
         var req: [String: Any] = [
             "op": "update_settings",
             "pause_on_metered": pauseOnMetered,
         ]
+        if let debugAPILogging { req["debug_api_logging"] = debugAPILogging }
         req["max_download_bytes_per_sec"] = maxDownloadBytesPerSec ?? NSNull()
         req["max_upload_bytes_per_sec"] = maxUploadBytesPerSec ?? NSNull()
         if let timezone, !timezone.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {

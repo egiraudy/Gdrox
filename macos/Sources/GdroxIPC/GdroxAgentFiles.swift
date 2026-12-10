@@ -73,11 +73,14 @@ public enum GdroxAgentFiles {
         return errno == EWOULDBLOCK
     }
 
+    public static func agentLogURL(profileID: String) -> URL {
+        URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Logs/Gdrox/agent-\(profileID).log")
+    }
+
     /// Appends to `~/Library/Logs/Gdrox/agent-<id>.log`, or nil if it can't be opened.
     public static func openAgentLog(profileID: String) -> FileHandle? {
-        let logsDir = URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Logs/Gdrox")
-        try? FileManager.default.createDirectory(at: logsDir, withIntermediateDirectories: true)
-        let logFile = logsDir.appendingPathComponent("agent-\(profileID).log")
+        let logFile = agentLogURL(profileID: profileID)
+        try? FileManager.default.createDirectory(at: logFile.deletingLastPathComponent(), withIntermediateDirectories: true)
         if !FileManager.default.fileExists(atPath: logFile.path) {
             FileManager.default.createFile(atPath: logFile.path, contents: nil)
         }

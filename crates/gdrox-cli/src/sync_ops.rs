@@ -19,12 +19,13 @@ use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Duration, Utc};
+pub use gdrox_core::format_bytes;
 use gdrox_core::{
     AccountId, ConflictResolution, ExportType, FeedId, FileId, LocalFs, OpId, PlanContext,
-    PlannedOp, ProfileConfig, ProfileId, ProfileSyncMode, RelPath, RemoteProvider, RootInfo,
-    SafetyGate, SafetyHoldManifest, SelectionMode, StateDb, SyncController, SyncPlan,
-    SyncPlanReport, TreeState, build_folder_tree, compute_top_level_folder_sizes, delete_held_item,
-    detach_folder, empty_holding, execute_plan, plan, poll_feed_changes, purge_expired_held_items,
+    ProfileConfig, ProfileId, ProfileSyncMode, RelPath, RemoteProvider, RootInfo, SafetyGate,
+    SafetyHoldManifest, SelectionMode, StateDb, SyncController, SyncPlan, SyncPlanReport,
+    TreeState, build_folder_tree, compute_top_level_folder_sizes, delete_held_item, detach_folder,
+    empty_holding, execute_plan, plan, poll_feed_changes, purge_expired_held_items,
     recheck_folder_preview, recover_on_launch, resolve_conflict, resolve_conflict_paths,
     resolve_folder_rel_path, resolve_timezone, restore_held_item,
 };
@@ -985,72 +986,7 @@ pub fn print_plan_report(plan: &SyncPlan, sample_limit: usize) {
     if !plan.ops.is_empty() && sample_limit > 0 {
         println!("\nPlanned actions (showing up to {sample_limit}):");
         for op in plan.ops.iter().take(sample_limit) {
-            match op {
-                PlannedOp::AdoptDir { rel_path, .. } => println!("  [ADOPT DIR]  {rel_path}"),
-                PlannedOp::AdoptFile { rel_path, size, .. } => {
-                    println!("  [ADOPT]      {rel_path} ({})", format_bytes(*size))
-                }
-                PlannedOp::CreateLocalDir { rel_path, .. } => println!("  [MKDIR]      {rel_path}"),
-                PlannedOp::WriteLocalStub { rel_path, .. } => println!("  [STUB]       {rel_path}"),
-                PlannedOp::DownloadNew { rel_path, size, .. } => {
-                    println!("  [DOWNLOAD]   {rel_path} ({})", format_bytes(*size))
-                }
-                PlannedOp::DownloadReplace { rel_path, size, .. } => {
-                    println!("  [UPDATE]     {rel_path} ({})", format_bytes(*size))
-                }
-                PlannedOp::ResolveInitialConflict {
-                    rel_path,
-                    conflicted_copy_path,
-                    ..
-                } => println!("  [CONFLICT]   {rel_path} (local kept as {conflicted_copy_path})"),
-                PlannedOp::RenameLocal { from, to, .. } => {
-                    println!("  [RENAME]     {from} -> {to}")
-                }
-                PlannedOp::HoldLocal { rel_path, .. } => {
-                    println!("  [HOLD 30d]   {rel_path}")
-                }
-                PlannedOp::TrashRemote { rel_path, .. } => {
-                    println!("  [TRASH REM*] {rel_path} (move to Google Drive Trash)")
-                }
-                PlannedOp::CreateRemoteDir { rel_path, .. } => {
-                    println!("  [MKDIR REM*] {rel_path}")
-                }
-                PlannedOp::UploadNew { rel_path, size, .. } => {
-                    println!("  [UPLOAD*]    {rel_path} ({})", format_bytes(*size))
-                }
-                PlannedOp::UploadUpdate { rel_path, size, .. } => {
-                    println!("  [UP-EDIT*]   {rel_path} ({})", format_bytes(*size))
-                }
-                PlannedOp::MoveOrRenameRemote {
-                    rel_path,
-                    old_drive_name,
-                    new_drive_name,
-                    ..
-                } => {
-                    println!("  [MV REM*]    {rel_path} ({old_drive_name} -> {new_drive_name})")
-                }
-                PlannedOp::ResolveEditConflict {
-                    rel_path,
-                    conflicted_copy_path,
-                    ..
-                } => println!(
-                    "  [CONFLICT]   {rel_path} (both edited; local kept as {conflicted_copy_path})"
-                ),
-                PlannedOp::ResolveEditVsDelete { rel_path, .. } => {
-                    println!("  [EDIT>DEL*]  {rel_path} (local edit wins over remote delete)")
-                }
-                PlannedOp::SkipSymlink { rel_path } => println!("  [SKIP LINK]  {rel_path}"),
-                PlannedOp::MergeIntoExcluded {
-                    rel_path,
-                    same_name_files,
-                    ..
-                } => println!(
-                    "  [MERGE]      {rel_path} (into excluded Drive folder; {same_name_files} same-name file(s))"
-                ),
-                PlannedOp::PruneOrphanSynced { file_id } => {
-                    println!("  [PRUNE DB]   stale synced record {}", file_id.0)
-                }
-            }
+            println!("  {}", op.describe());
         }
         if plan.ops.len() > sample_limit {
             println!(
@@ -1100,20 +1036,4 @@ pub fn print_activity_log(
 
 pub fn format_ts(ts: DateTime<Utc>, timezone: Option<&str>) -> String {
     resolve_timezone(timezone).format_timestamp(ts)
-}
-
-pub fn format_bytes(bytes: u64) -> String {
-    const KIB: f64 = 1024.0;
-    const MIB: f64 = KIB * 1024.0;
-    const GIB: f64 = MIB * 1024.0;
-    let b = bytes as f64;
-    if b >= GIB {
-        format!("{:.2} GiB", b / GIB)
-    } else if b >= MIB {
-        format!("{:.2} MiB", b / MIB)
-    } else if b >= KIB {
-        format!("{:.1} KiB", b / KIB)
-    } else {
-        format!("{bytes} B")
-    }
 }

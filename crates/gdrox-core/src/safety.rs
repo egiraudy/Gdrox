@@ -120,10 +120,15 @@ impl Default for SafetyThresholds {
     }
 }
 
+/// How many paths a hold listing shows before Review Full List.
+pub const SAMPLE_PATHS: usize = 10;
+
 /// Exact set of items covered by a safety-gate hold/approval.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SafetyHoldManifest {
     pub file_ids: Vec<String>,
+    /// Every held path, despite the name (holds from before #196 kept only 10). Listings show
+    /// the first [`SAMPLE_PATHS`]; the app's Review Full List asks for all of them.
     pub sample_paths: Vec<String>,
 }
 
@@ -278,9 +283,7 @@ impl SafetyGate {
         let mut suspicious = |id: String, rel_path: &crate::types::RelPath| {
             ext_change_count += 1;
             ext_change_ids.insert(id);
-            if ext_change_samples.len() < 10 {
-                ext_change_samples.push(rel_path.to_string());
-            }
+            ext_change_samples.push(rel_path.to_string());
         };
 
         for (idx, op) in ops.iter().enumerate() {
@@ -476,7 +479,7 @@ impl SafetyGate {
         }
         let manifest = SafetyHoldManifest {
             file_ids: merges.iter().map(|(_, id, _)| id.clone()).collect(),
-            sample_paths: merges.iter().take(10).map(|(_, _, p)| p.clone()).collect(),
+            sample_paths: merges.iter().map(|(_, _, p)| p.clone()).collect(),
         };
         let dir = "upload_merge_guard";
         if let Some(approved_id) = find_approved_manifest(db, account_id, dir, &manifest)? {
@@ -492,7 +495,7 @@ impl SafetyGate {
         }
         let mut reason = format!(
             "uploading {items} item(s) ({bytes} B) into excluded Drive folder(s): {}",
-            manifest.sample_paths.join(", ")
+            manifest.sample_paths[..manifest.sample_paths.len().min(SAMPLE_PATHS)].join(", ")
         );
         if same_name > 0 {
             reason.push_str(&format!(
@@ -959,9 +962,7 @@ fn summarize_delete_ops(ops: &[PlannedOp]) -> (u64, u64, bool, u64, SafetyHoldMa
             } => {
                 ids.insert(file_id.0.clone());
                 total_bytes = total_bytes.saturating_add(*size);
-                if sample_paths.len() < 10 {
-                    sample_paths.push(rel_path.to_string());
-                }
+                sample_paths.push(rel_path.to_string());
                 if *is_dir && rel_path.segments().len() == 1 {
                     top_level_folder = true;
                 }
@@ -975,9 +976,7 @@ fn summarize_delete_ops(ops: &[PlannedOp]) -> (u64, u64, bool, u64, SafetyHoldMa
             } => {
                 ids.insert(file_id.0.clone());
                 total_bytes = total_bytes.saturating_add(*size);
-                if sample_paths.len() < 10 {
-                    sample_paths.push(rel_path.to_string());
-                }
+                sample_paths.push(rel_path.to_string());
                 if *is_dir && rel_path.segments().len() == 1 {
                     top_level_folder = true;
                 }
@@ -1157,6 +1156,42 @@ mod tests {
         db.set_selection_rule(&acct, &root_files, SelectionMode::Include, None)
             .unwrap();
         assert!(!mint(&db), "its own Include wins");
+    }
+
+    /// #196: a hold keeps every path, so the app's Review Full List can show all of them.
+    #[test]
+    fn a_hold_keeps_every_path() {
+        let db = StateDb::open_in_memory().unwrap();
+        let acct = AccountId("acct-1".into());
+        let pre = SafetyPreconditions {
+            root_verified: true,
+            scan_complete: true,
+            account_matches: true,
+            rebuild_in_progress: false,
+        };
+        let mut ops = vec![PlannedOp::HoldLocal {
+            file_id: FileId("dir".into()),
+            rel_path: RelPath::new(vec!["Work".into()]),
+            size: 0,
+            is_dir: true,
+            reason: "remote_deleted_or_excluded".into(),
+        }];
+        ops.extend((0..24).map(|i| PlannedOp::HoldLocal {
+            file_id: FileId(format!("f-{i}")),
+            rel_path: RelPath::new(vec!["Work".into(), format!("f{i}.txt")]),
+            size: 10,
+            is_dir: false,
+            reason: "remote_deleted_or_excluded".into(),
+        }));
+        let id = SafetyGate::default()
+            .evaluate_plan(&db, &acct, Utc::now(), pre, &ops)
+            .unwrap()
+            .hold_id
+            .expect("a top-level folder delete is held");
+        let hold = db.get_safety_hold(id).unwrap().unwrap();
+        let m: SafetyHoldManifest = serde_json::from_str(&hold.manifest_json).unwrap();
+        assert_eq!(m.sample_paths.len(), 25);
+        assert!(m.sample_paths.contains(&"Work/f23.txt".to_string()));
     }
 
     #[test]

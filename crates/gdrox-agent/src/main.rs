@@ -323,6 +323,9 @@ async fn main() -> Result<()> {
         let _ = profiles.save(&cfg);
     }
     set_current_timezone(resolve_timezone(cfg.timezone.as_deref()));
+    if cfg.debug_api_logging {
+        apply_debug_api_logging(true);
+    }
 
     // Acquire exclusive single-writer profile lock (`agent.lock`).
     let lock_path = profiles.profile_dir(&profile_id).join("agent.lock");
@@ -750,6 +753,7 @@ fn request_label(req: &Request) -> &'static str {
         Request::DeleteHolding { .. } => "delete_holding",
         Request::EmptyHolding => "empty_holding",
         Request::ListSafetyHolds => "list_safety_holds",
+        Request::SafetyHoldPaths { .. } => "safety_hold_paths",
         Request::ApproveSafetyHold { .. } => "approve_safety_hold",
         Request::RestoreSafetyHold { .. } => "restore_safety_hold",
         Request::ListConflicts => "list_conflicts",
@@ -766,6 +770,26 @@ fn request_label(req: &Request) -> &'static str {
         Request::DriveLink { .. } => "drive_link",
         Request::ExportOfflineCopy { .. } => "export_offline_copy",
         Request::Shutdown => "shutdown",
+    }
+}
+
+/// A hold for the app, with at most `max_paths` of its paths (`None`: all of them).
+fn safety_hold_dto(h: gdrox_core::SafetyHoldRow, max_paths: Option<usize>) -> SafetyHoldDto {
+    let mut sample_paths = serde_json::from_str::<SafetyHoldManifest>(&h.manifest_json)
+        .map(|m| m.sample_paths)
+        .unwrap_or_default();
+    if let Some(max) = max_paths {
+        sample_paths.truncate(max);
+    }
+    SafetyHoldDto {
+        id: h.id,
+        status: h.status,
+        direction: h.direction,
+        reason: h.reason,
+        item_count: h.item_count,
+        total_bytes: h.total_bytes,
+        created_at_pst: format_pst(h.created_at),
+        sample_paths,
     }
 }
 
@@ -932,7 +956,15 @@ async fn dispatch_request(
                     compute_pending_by_folder(&p.ops, &remote, &synced, &root_id);
                 let active = st.controller.pending_folders_snapshot().active_folder_id;
                 st.controller.set_pending_folders(pending_map, active);
-                Ok(p.report)
+                let mut report = p.report;
+                report.action_count = p.ops.len() as u64;
+                report.actions = p
+                    .ops
+                    .iter()
+                    .take(gdrox_core::REPORT_ACTIONS)
+                    .map(gdrox_core::PlannedOp::describe)
+                    .collect();
+                Ok(report)
             })
             .await??;
             Ok(Response::Report(report))
@@ -1242,26 +1274,26 @@ async fn dispatch_request(
                     .db
                     .list_safety_holds(acct, None)?
                     .into_iter()
-                    .map(|h| {
-                        let sample_paths =
-                            serde_json::from_str::<SafetyHoldManifest>(&h.manifest_json)
-                                .map(|m| m.sample_paths)
-                                .unwrap_or_default();
-                        SafetyHoldDto {
-                            id: h.id,
-                            status: h.status,
-                            direction: h.direction,
-                            reason: h.reason,
-                            item_count: h.item_count,
-                            total_bytes: h.total_bytes,
-                            created_at_pst: format_pst(h.created_at),
-                            sample_paths,
-                        }
-                    })
+                    .map(|h| safety_hold_dto(h, Some(gdrox_core::SAMPLE_PATHS)))
                     .collect())
             })
             .await??;
             Ok(Response::SafetyHolds { holds })
+        }
+        Request::SafetyHoldPaths { id } => {
+            let st = state.clone();
+            let hold = tokio::task::spawn_blocking(move || -> Result<_> {
+                let cfg = load_cfg(&st)?;
+                let acct = cfg.account_id.as_ref().context("account_id missing")?;
+                let hold = st
+                    .db
+                    .get_safety_hold(id)?
+                    .filter(|h| &h.account_id == acct)
+                    .with_context(|| format!("safety hold {id} not found"))?;
+                Ok(safety_hold_dto(hold, None))
+            })
+            .await??;
+            Ok(Response::SafetyHolds { holds: vec![hold] })
         }
         Request::ApproveSafetyHold { id } => {
             let st = state.clone();
@@ -1587,6 +1619,7 @@ async fn dispatch_request(
                 max_download_bytes_per_sec: cfg.max_download_bytes_per_sec,
                 max_upload_bytes_per_sec: cfg.max_upload_bytes_per_sec,
                 timezone: Some(tz),
+                debug_api_logging: cfg.debug_api_logging,
             }))
         }
         Request::UpdateSettings {
@@ -1594,6 +1627,7 @@ async fn dispatch_request(
             max_download_bytes_per_sec,
             max_upload_bytes_per_sec,
             timezone,
+            debug_api_logging,
         } => {
             let dl = max_download_bytes_per_sec.filter(|&v| v > 0);
             let ul = max_upload_bytes_per_sec.filter(|&v| v > 0);
@@ -1603,9 +1637,12 @@ async fn dispatch_request(
             };
             let st = state.clone();
             let tz_for_save = validated_tz.clone();
-            let effective_tz = tokio::task::spawn_blocking(move || -> Result<String> {
+            let (effective_tz, debug_on) = tokio::task::spawn_blocking(move || -> Result<(String, bool)> {
                 let mut cfg = load_cfg(&st)?;
                 cfg.pause_on_metered = pause_on_metered;
+                if let Some(on) = debug_api_logging {
+                    cfg.debug_api_logging = on;
+                }
                 cfg.max_download_bytes_per_sec = dl;
                 cfg.max_upload_bytes_per_sec = ul;
                 if let Some(tz_name) = tz_for_save {
@@ -1629,21 +1666,24 @@ async fn dispatch_request(
                         None,
                         "ok",
                         Some(&format!(
-                            "pause_on_metered={pause_on_metered}, dl={dl:?}, ul={ul:?}, timezone={saved_tz}"
+                            "pause_on_metered={pause_on_metered}, dl={dl:?}, ul={ul:?}, timezone={saved_tz}, debug_api_logging={}",
+                            cfg.debug_api_logging
                         )),
                     )?;
                 }
-                Ok(saved_tz)
+                Ok((saved_tz, cfg.debug_api_logging))
             })
             .await??;
             // Apply live bandwidth caps and display timezone to the running agent immediately!
             state.provider.governor().set_bandwidth_limits(dl, ul);
             set_current_timezone(resolve_timezone(Some(&effective_tz)));
+            apply_debug_api_logging(debug_on);
             Ok(Response::Settings(ProfileSettingsDto {
                 pause_on_metered,
                 max_download_bytes_per_sec: dl,
                 max_upload_bytes_per_sec: ul,
                 timezone: Some(effective_tz),
+                debug_api_logging: debug_on,
             }))
         }
         Request::SetWriteMode { enabled } => {
@@ -2652,20 +2692,43 @@ impl tracing_subscriber::fmt::time::FormatTime for ConfiguredTzTimer {
     }
 }
 
+type LogReload =
+    tracing_subscriber::reload::Handle<tracing_subscriber::EnvFilter, tracing_subscriber::Registry>;
+
+/// Swaps the log filter at runtime, so the app's Debug API Logging switch needs no restart (#196).
+static LOG_RELOAD: std::sync::OnceLock<(LogReload, bool)> = std::sync::OnceLock::new();
+
+fn log_filter(debug: bool) -> tracing_subscriber::EnvFilter {
+    let lvl = if debug { "debug" } else { "info" };
+    tracing_subscriber::EnvFilter::new(format!(
+        "gdrox_agent={lvl},gdrox_drive={lvl},gdrox_core={lvl},gdrox_ipc={lvl}"
+    ))
+}
+
 fn init_logging(debug_flag: bool) {
-    let lvl = if debug_flag { "debug" } else { "info" };
-    let filter = format!("gdrox_agent={lvl},gdrox_drive={lvl},gdrox_core={lvl},gdrox_ipc={lvl}");
+    use tracing_subscriber::prelude::*;
     let env_filter = if debug_flag {
-        tracing_subscriber::EnvFilter::new(filter)
+        log_filter(true)
     } else {
-        tracing_subscriber::EnvFilter::try_from_default_env()
-            .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(filter))
+        tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| log_filter(false))
     };
-    tracing_subscriber::fmt()
-        .with_env_filter(env_filter)
-        .with_timer(ConfiguredTzTimer)
-        .with_writer(std::io::stderr)
+    let (filter, handle) = tracing_subscriber::reload::Layer::new(env_filter);
+    tracing_subscriber::registry()
+        .with(filter)
+        .with(
+            tracing_subscriber::fmt::layer()
+                .with_timer(ConfiguredTzTimer)
+                .with_writer(std::io::stderr),
+        )
         .init();
+    let _ = LOG_RELOAD.set((handle, debug_flag));
+}
+
+/// Applies the profile's Debug API Logging setting. `--debug` on the command line always wins.
+fn apply_debug_api_logging(enabled: bool) {
+    if let Some((handle, forced)) = LOG_RELOAD.get() {
+        let _ = handle.reload(log_filter(enabled || *forced));
+    }
 }
 
 #[cfg(test)]

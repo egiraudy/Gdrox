@@ -58,6 +58,10 @@ pub struct ProfileConfig {
     pub max_upload_bytes_per_sec: Option<u64>,
     #[serde(default)]
     pub timezone: Option<String>,
+    /// Logs every Drive API call (endpoint, method, query, status, latency, errors; tokens and
+    /// upload session URIs redacted) at debug level (#196).
+    #[serde(default)]
+    pub debug_api_logging: bool,
     /// Cached Google Drive "My Drive" root folder ID so `gdrox-agent` can start offline
     /// without making a blocking HTTPS call before binding its IPC socket.
     #[serde(default)]
@@ -82,6 +86,7 @@ impl ProfileConfig {
             max_download_bytes_per_sec: None,
             max_upload_bytes_per_sec: None,
             timezone: Some(crate::timezone::detect_system_timezone()),
+            debug_api_logging: false,
             root_folder_id: None,
             created_at: now,
             updated_at: now,

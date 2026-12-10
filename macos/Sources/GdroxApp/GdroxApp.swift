@@ -841,6 +841,25 @@ struct StatusQueueTab: View {
                             Text("Local-only (Write Mode): \(rep.upload_count) items (\(formatByteCount(rep.upload_bytes)))")
                             Text("Conflicts (both preserved): \(rep.conflict_count)")
                             Text("Name disambiguations: \(rep.disambiguation_count)")
+                            Text("Ignored / skipped: \(rep.skipped_count)")
+                            if !rep.actions.isEmpty {
+                                DisclosureGroup("Planned actions (\(rep.action_count))") {
+                                    ScrollView {
+                                        LazyVStack(alignment: .leading, spacing: 1) {
+                                            ForEach(Array(rep.actions.enumerated()), id: \.offset) { _, line in
+                                                Text(line).font(.system(.caption2, design: .monospaced))
+                                                    .textSelection(.enabled)
+                                            }
+                                            if rep.action_count > UInt64(rep.actions.count) {
+                                                Text("… and \(rep.action_count - UInt64(rep.actions.count)) more (gdrox report --limit N shows all)")
+                                                    .font(.caption2).foregroundStyle(.secondary)
+                                            }
+                                        }
+                                    }
+                                    .frame(maxHeight: 280)
+                                }
+                                .font(.caption)
+                            }
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(6)
@@ -1712,16 +1731,29 @@ struct SafetyGateTab: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     let isExpanded = expandedHoldIDs.contains(hold.id)
-                    let visiblePaths = isExpanded ? hold.sample_paths : Array(hold.sample_paths.prefix(5))
-                    ForEach(visiblePaths, id: \.self) { path in
-                        Text("• \(path)").font(.caption2).foregroundStyle(.secondary)
+                    if isExpanded, let all = vm.fullHoldPaths[hold.id] {
+                        // Can be thousands of paths: lazy and scrollable (#196).
+                        ScrollView {
+                            LazyVStack(alignment: .leading, spacing: 1) {
+                                ForEach(Array(all.enumerated()), id: \.offset) { _, path in
+                                    Text("• \(path)").font(.caption2).foregroundStyle(.secondary)
+                                        .textSelection(.enabled)
+                                }
+                            }
+                        }
+                        .frame(maxHeight: 240)
+                    } else {
+                        ForEach(Array(hold.sample_paths.prefix(5)), id: \.self) { path in
+                            Text("• \(path)").font(.caption2).foregroundStyle(.secondary)
+                        }
                     }
-                    if hold.sample_paths.count > 5 {
-                        Button(isExpanded ? "Hide Full List" : "Review Full List (\(hold.sample_paths.count) sample paths)") {
+                    if hold.item_count > 5 || hold.sample_paths.count > 5 {
+                        Button(isExpanded ? "Hide Full List" : "Review Full List (\(hold.item_count) items)") {
                             if isExpanded {
                                 expandedHoldIDs.remove(hold.id)
                             } else {
                                 expandedHoldIDs.insert(hold.id)
+                                vm.loadFullHoldPaths(id: hold.id)
                             }
                         }
                         .buttonStyle(.link)
@@ -1844,6 +1876,7 @@ struct SettingsTab: View {
     @State private var uploadLimitEnabled: Bool = false
     @State private var uploadKBpsText: String = "1024"
     @State private var selectedTimezone: String = TimeZone.current.identifier
+    @State private var debugAPILogging: Bool = false
     @State private var loadedFromAgent: Bool = false
 
     private var availableTimezones: [String] {
@@ -1921,6 +1954,21 @@ struct SettingsTab: View {
                     }
 
                     HStack {
+                        Toggle("Debug API logging (every Drive call; tokens redacted)", isOn: $debugAPILogging)
+                        Spacer()
+                        Button("Show Agent Log") {
+                            let log = GdroxAgentFiles.agentLogURL(profileID: vm.selectedProfileID)
+                            if FileManager.default.fileExists(atPath: log.path) {
+                                NSWorkspace.shared.open(log)
+                            } else {
+                                vm.bannerMessage = "No agent log yet for '\(vm.selectedProfileID)'."
+                            }
+                        }
+                        .controlSize(.small)
+                        .help("Opens ~/Library/Logs/Gdrox/agent-<profile>.log in Console.")
+                    }
+
+                    HStack {
                         Button("Apply Settings") {
                             let dl = downloadLimitEnabled ? UInt64(downloadKBpsText.trimmingCharacters(in: .whitespaces)) : nil
                             let ul = uploadLimitEnabled ? UInt64(uploadKBpsText.trimmingCharacters(in: .whitespaces)) : nil
@@ -1928,7 +1976,8 @@ struct SettingsTab: View {
                                 pauseOnMetered: pauseOnMetered,
                                 maxDownloadKBps: dl,
                                 maxUploadKBps: ul,
-                                timezone: selectedTimezone
+                                timezone: selectedTimezone,
+                                debugAPILogging: debugAPILogging
                             )
                         }
                         .buttonStyle(.borderedProminent)
@@ -1991,10 +2040,12 @@ struct SettingsTab: View {
             downloadLimitEnabled = false
             uploadLimitEnabled = false
             selectedTimezone = TimeZone.current.identifier
+            debugAPILogging = false
             loadedFromAgent = false
             return
         }
         pauseOnMetered = s.pause_on_metered
+        debugAPILogging = s.debug_api_logging ?? false
         if let dl = s.max_download_bytes_per_sec, dl > 0 {
             downloadLimitEnabled = true
             downloadKBpsText = "\(max(1, dl / 1024))"
