@@ -434,6 +434,7 @@ async fn scenario_concurrent_edits_revision_race_and_keep_local_resolution() {
         conflict_id,
         ConflictResolution::KeepLocal,
         ProfileSyncMode::ReadWrite,
+        gdrox_core::SafetyPreconditions::default(),
         base_time(),
         &db,
         &fs,

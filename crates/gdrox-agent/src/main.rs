@@ -1455,6 +1455,10 @@ async fn dispatch_request(
                 id,
                 res,
                 cfg.sync_mode,
+                SafetyPreconditions {
+                    rebuild_in_progress: state.rebuild_in_progress.load(Ordering::SeqCst),
+                    ..SafetyPreconditions::default()
+                },
                 Utc::now(),
                 &state.db,
                 &fs,

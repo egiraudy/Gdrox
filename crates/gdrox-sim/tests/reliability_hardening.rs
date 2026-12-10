@@ -403,6 +403,7 @@ async fn scenario_conflict_delete_again_and_stale_modification_guard() {
         cid,
         ConflictResolution::DeleteAgain,
         ProfileSyncMode::ReadWrite,
+        gdrox_core::SafetyPreconditions::default(),
         base_time(),
         &db,
         &fs,
@@ -467,6 +468,7 @@ async fn scenario_conflict_delete_again_and_stale_modification_guard() {
         open[0].id,
         ConflictResolution::KeepRemote,
         ProfileSyncMode::ReadWrite,
+        gdrox_core::SafetyPreconditions::default(),
         base_time(),
         &db,
         &fs,
@@ -2044,4 +2046,233 @@ async fn scenario_resumed_update_upload_detects_a_concurrent_drive_edit() {
     assert_eq!(open.len(), 1, "their edit is kept as a conflicted copy");
     assert_eq!(open[0].kind, "revision_race_conflict");
     assert!(db.list_pending_journal_ops(&acct).unwrap().is_empty());
+}
+
+/// #144 setup: `shared.txt` edited on both sides, so an edit/edit conflict is open.
+async fn open_edit_conflict(
+    acct: &AccountId,
+) -> (
+    StateDb,
+    SimFs,
+    SimRemote,
+    PlanContext,
+    gdrox_core::db::ConflictRow,
+) {
+    let db = StateDb::open_in_memory().unwrap();
+    let fs = SimFs::new(VolumeRules::macos_apfs_default());
+    let remote = SimRemote::new();
+    let ctrl = SyncController::new();
+    let ctx = make_ctx(ProfileSyncMode::ReadWrite);
+    remote.put_file(
+        "f-s",
+        "root",
+        "shared.txt",
+        "r1",
+        b"base".to_vec(),
+        base_time(),
+    );
+    sync_remote_into_db(&db, acct, &remote);
+    let p0 = plan(&ctx, &build_state(&db, acct, &fs));
+    execute_plan(&ctx, acct, &p0, &db, &fs, &remote, &ctrl, None)
+        .await
+        .unwrap();
+    fs.edit_file_in_place(&RelPath::new(vec!["shared.txt".into()]), b"mine".to_vec());
+    remote.put_file(
+        "f-s",
+        "root",
+        "shared.txt",
+        "r2",
+        b"theirs".to_vec(),
+        base_time(),
+    );
+    sync_remote_into_db(&db, acct, &remote);
+    let p1 = plan(&ctx, &build_state(&db, acct, &fs));
+    execute_plan(&ctx, acct, &p1, &db, &fs, &remote, &ctrl, None)
+        .await
+        .unwrap();
+    let conflict = db.list_conflicts(acct, Some("open")).unwrap().remove(0);
+    (db, fs, remote, ctx, conflict)
+}
+
+/// #144: Drive moved on after the conflict was shown. Keep local refuses and changes nothing,
+/// instead of overwriting that newer Drive edit.
+#[tokio::test]
+async fn scenario_keep_local_refuses_when_drive_changed_since_shown() {
+    let acct = AccountId("acct-144a".into());
+    let (db, fs, remote, _ctx, conflict) = open_edit_conflict(&acct).await;
+    remote.put_file(
+        "f-s",
+        "root",
+        "shared.txt",
+        "r3",
+        b"newer on drive".to_vec(),
+        base_time(),
+    );
+
+    let err = resolve_conflict(
+        &acct,
+        conflict.id,
+        ConflictResolution::KeepLocal,
+        ProfileSyncMode::ReadWrite,
+        gdrox_core::SafetyPreconditions::default(),
+        base_time(),
+        &db,
+        &fs,
+        &remote,
+    )
+    .await
+    .unwrap_err();
+
+    assert!(
+        matches!(err, ConflictError::RemoteChangedSinceShown),
+        "{err}"
+    );
+    assert_eq!(
+        remote.read_head_bytes("f-s").as_deref(),
+        Some(b"newer on drive".as_slice())
+    );
+    assert_eq!(db.list_conflicts(&acct, Some("open")).unwrap().len(), 1);
+    assert_eq!(fs.held_count(), 0, "nothing moved on disk");
+}
+
+/// #144: the Safety Gate pauses moving the Drive copy to Trash (here: the Drive index is being
+/// rebuilt). The conflict stays open and nothing changes, instead of "resolved" with the copy
+/// left on Drive.
+#[tokio::test]
+async fn scenario_safety_gate_pause_leaves_the_conflict_open() {
+    let acct = AccountId("acct-144b".into());
+    let (db, fs, remote, _ctx, conflict) = open_edit_conflict(&acct).await;
+    let copy_id = conflict
+        .conflicted_copy_file_id
+        .clone()
+        .expect("copy on Drive");
+
+    let err = resolve_conflict(
+        &acct,
+        conflict.id,
+        ConflictResolution::KeepRemote,
+        ProfileSyncMode::ReadWrite,
+        gdrox_core::SafetyPreconditions {
+            rebuild_in_progress: true,
+            ..Default::default()
+        },
+        base_time(),
+        &db,
+        &fs,
+        &remote,
+    )
+    .await
+    .unwrap_err();
+
+    assert!(
+        matches!(err, ConflictError::HeldBySafetyGate { .. }),
+        "{err}"
+    );
+    assert_eq!(db.list_conflicts(&acct, Some("open")).unwrap().len(), 1);
+    assert_eq!(fs.held_count(), 0, "the local copy stays in place");
+    let copy = remote
+        .all_items()
+        .into_iter()
+        .find(|i| i.id == copy_id)
+        .unwrap();
+    assert!(!copy.trashed);
+}
+
+/// #144: a conflicted copy that was never synced (here a revision-race copy) is still checked
+/// against what the user was shown, the last scan, before Keep remote moves it away.
+#[tokio::test]
+async fn scenario_edited_unsynced_conflict_copy_is_not_discarded() {
+    let acct = AccountId("acct-144c".into());
+    let db = StateDb::open_in_memory().unwrap();
+    let fs = SimFs::new(VolumeRules::macos_apfs_default());
+    let remote = SimRemote::new();
+    let ctrl = SyncController::new();
+    let ctx = make_ctx(ProfileSyncMode::ReadWrite);
+    remote.put_file("f-r", "root", "race.txt", "r1", b"v1".to_vec(), base_time());
+    sync_remote_into_db(&db, &acct, &remote);
+    let p0 = plan(&ctx, &build_state(&db, &acct, &fs));
+    execute_plan(&ctx, &acct, &p0, &db, &fs, &remote, &ctrl, None)
+        .await
+        .unwrap();
+    fs.edit_file_in_place(&RelPath::new(vec!["race.txt".into()]), b"mine".to_vec());
+    remote.inject_concurrent_revision_on_next_upload("f-r", "r-theirs", b"theirs".to_vec());
+    let p1 = plan(&ctx, &build_state(&db, &acct, &fs));
+    execute_plan(&ctx, &acct, &p1, &db, &fs, &remote, &ctrl, None)
+        .await
+        .unwrap();
+    let conflict = db.list_conflicts(&acct, Some("open")).unwrap().remove(0);
+    assert!(conflict.conflicted_copy_file_id.is_none());
+
+    // The agent saves each scan; the user then keeps editing the copy.
+    db.upsert_local_nodes_batch(&fs.snapshot_local_rows(&acct, 3))
+        .unwrap();
+    let copy_path = gdrox_core::resolve_conflict_paths(&acct, &conflict, &db, &fs)
+        .unwrap()
+        .conflicted_copy_path
+        .unwrap();
+    fs.edit_file_in_place(&copy_path, b"theirs, plus my notes".to_vec());
+
+    let err = resolve_conflict(
+        &acct,
+        conflict.id,
+        ConflictResolution::KeepRemote,
+        ProfileSyncMode::ReadWrite,
+        gdrox_core::SafetyPreconditions::default(),
+        base_time(),
+        &db,
+        &fs,
+        &remote,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, ConflictError::ModifiedSinceShown), "{err}");
+    assert_eq!(fs.read_file(&copy_path).unwrap(), b"theirs, plus my notes");
+}
+
+/// #144: on a revision-race conflict the recorded remote revision is the missed one, while
+/// Drive's head is our own upload. Keep local must still work there.
+#[tokio::test]
+async fn scenario_keep_local_works_on_a_revision_race_conflict() {
+    let acct = AccountId("acct-144d".into());
+    let db = StateDb::open_in_memory().unwrap();
+    let fs = SimFs::new(VolumeRules::macos_apfs_default());
+    let remote = SimRemote::new();
+    let ctrl = SyncController::new();
+    let ctx = make_ctx(ProfileSyncMode::ReadWrite);
+    remote.put_file("f-r", "root", "race.txt", "r1", b"v1".to_vec(), base_time());
+    sync_remote_into_db(&db, &acct, &remote);
+    let p0 = plan(&ctx, &build_state(&db, &acct, &fs));
+    execute_plan(&ctx, &acct, &p0, &db, &fs, &remote, &ctrl, None)
+        .await
+        .unwrap();
+    fs.edit_file_in_place(&RelPath::new(vec!["race.txt".into()]), b"mine".to_vec());
+    remote.inject_concurrent_revision_on_next_upload("f-r", "r-theirs", b"theirs".to_vec());
+    let p1 = plan(&ctx, &build_state(&db, &acct, &fs));
+    execute_plan(&ctx, &acct, &p1, &db, &fs, &remote, &ctrl, None)
+        .await
+        .unwrap();
+    let conflict = db.list_conflicts(&acct, Some("open")).unwrap().remove(0);
+
+    resolve_conflict(
+        &acct,
+        conflict.id,
+        ConflictResolution::KeepLocal,
+        ProfileSyncMode::ReadWrite,
+        gdrox_core::SafetyPreconditions::default(),
+        base_time(),
+        &db,
+        &fs,
+        &remote,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        remote.read_head_bytes("f-r").as_deref(),
+        Some(b"theirs".as_slice())
+    );
+    assert_eq!(
+        fs.read_file(&RelPath::new(vec!["race.txt".into()]))
+            .unwrap(),
+        b"theirs"
+    );
 }

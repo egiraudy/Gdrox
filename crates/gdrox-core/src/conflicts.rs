@@ -24,13 +24,14 @@ use thiserror::Error;
 
 use crate::db::{ConflictRow, DbError, HeldItemRow, OpJournalRow, StateDb, SyncedNodeRow};
 use crate::executor::HOLDING_RETENTION_DAYS;
+use crate::naming::name_key;
 use crate::planner::PlannedOp;
 use crate::profile::ProfileSyncMode;
 use crate::safety::{SafetyGate, SafetyPreconditions};
 use crate::traits::{FsError, LocalFs, RemoteError, RemoteProvider, SessionJournal};
 use crate::types::{
-    AccountId, DurableItem, FileId, LocalFileId, OpId, RelPath, Replaced, UploadRequest,
-    UploadSession, UploadTarget,
+    AccountId, DurableItem, Entry, FileId, LocalFileId, OpId, RelPath, Replaced, UploadRequest,
+    UploadSession, UploadTarget, VolumeRules,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,6 +82,15 @@ pub enum ConflictError {
     ModifiedSinceShown,
     #[error("conflicted local copy not found on disk")]
     CopyMissing,
+    #[error("the file changed on Google Drive since the conflict was shown; refresh and retry")]
+    RemoteChangedSinceShown,
+    #[error(
+        "the Safety Gate paused moving the Drive copy to Trash ({reason}); review the pause, then retry"
+    )]
+    HeldBySafetyGate {
+        hold_id: Option<i64>,
+        reason: String,
+    },
     #[error("database error: {0}")]
     Db(#[from] DbError),
     #[error("filesystem error: {0}")]
@@ -172,13 +182,16 @@ pub fn resolve_conflict_paths(
     })
 }
 
-/// Resolves an open conflict using the user's chosen resolution.
+/// Resolves an open conflict using the user's chosen resolution. `preconditions` are the caller's
+/// Safety Gate checks (the agent passes the same ones as a sync cycle), applied before any Drive
+/// copy is moved to Trash.
 #[allow(clippy::too_many_arguments)]
 pub async fn resolve_conflict<R: RemoteProvider>(
     account_id: &AccountId,
     conflict_id: i64,
     resolution: ConflictResolution,
     sync_mode: ProfileSyncMode,
+    preconditions: SafetyPreconditions,
     now: DateTime<Utc>,
     db: &StateDb,
     fs: &dyn LocalFs,
@@ -224,6 +237,7 @@ pub async fn resolve_conflict<R: RemoteProvider>(
         &paths,
         resolution,
         sync_mode,
+        preconditions,
         now,
         db,
         fs,
@@ -234,17 +248,19 @@ pub async fn resolve_conflict<R: RemoteProvider>(
     result
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn trash_discarded_remote_copy<R: RemoteProvider>(
+/// Asks the Safety Gate, before anything changes, whether the discarded Drive copy may go to
+/// Trash. A pause leaves the conflict open (#144).
+fn gate_remote_trash(
     account_id: &AccountId,
-    file_id: &FileId,
-    rel_path: &RelPath,
-    size: u64,
+    copy: Option<(&FileId, &RelPath, u64)>,
     sync_mode: ProfileSyncMode,
+    preconditions: SafetyPreconditions,
     now: DateTime<Utc>,
     db: &StateDb,
-    remote: &R,
 ) -> Result<(), ConflictError> {
+    let Some((file_id, rel_path, size)) = copy else {
+        return Ok(());
+    };
     if sync_mode != ProfileSyncMode::ReadWrite {
         return Ok(());
     }
@@ -255,26 +271,71 @@ async fn trash_discarded_remote_copy<R: RemoteProvider>(
         is_dir: false,
         is_stub: false,
     };
-    let decision = SafetyGate::default().evaluate_plan(
-        db,
+    let decision =
+        SafetyGate::default().evaluate_plan(db, account_id, now, preconditions, &[op])?;
+    if decision.held_delete_ops.is_empty() {
+        Ok(())
+    } else {
+        Err(ConflictError::HeldBySafetyGate {
+            hold_id: decision.hold_id,
+            reason: decision.hold_reason.unwrap_or_default(),
+        })
+    }
+}
+
+/// Moves the discarded Drive copy to Trash; the Safety Gate already allowed it.
+async fn trash_remote_copy<R: RemoteProvider>(
+    account_id: &AccountId,
+    file_id: &FileId,
+    rel_path: &RelPath,
+    sync_mode: ProfileSyncMode,
+    now: DateTime<Utc>,
+    db: &StateDb,
+    remote: &R,
+) -> Result<(), ConflictError> {
+    if sync_mode != ProfileSyncMode::ReadWrite {
+        return Ok(());
+    }
+    remote.set_trashed(file_id, true).await?;
+    let _ = db.delete_synced_node(account_id, file_id);
+    db.append_audit_log(
         account_id,
         now,
-        SafetyPreconditions::default(),
-        &[op],
+        "conflict_trash_remote_copy",
+        Some(file_id),
+        Some(rel_path),
+        "trashed discarded conflict copy on Google Drive via SafetyGate",
     )?;
-    if !decision.allowed_ops.is_empty() {
-        remote.set_trashed(file_id, true).await?;
-        let _ = db.delete_synced_node(account_id, file_id);
-        db.append_audit_log(
-            account_id,
-            now,
-            "conflict_trash_remote_copy",
-            Some(file_id),
-            Some(rel_path),
-            "trashed discarded conflict copy on Google Drive via SafetyGate",
-        )?;
-    }
     Ok(())
+}
+
+/// Refuses if a file changed on disk since it was last synced or, for a copy that was never
+/// synced, since it was last scanned (what the user was shown).
+fn ensure_unchanged(
+    account_id: &AccountId,
+    synced_file_id: Option<&FileId>,
+    local_id: Option<&LocalFileId>,
+    entry: &Entry,
+    db: &StateDb,
+) -> Result<(), ConflictError> {
+    let baseline = match synced_file_id.map(|f| db.get_synced_node(account_id, f)) {
+        Some(Ok(Some(s))) => Some((s.size, s.mtime_nanos)),
+        Some(Err(e)) => return Err(e.into()),
+        _ => match local_id {
+            Some(lid) => db
+                .get_local_node_by_id(account_id, lid)?
+                .map(|l| (l.size, l.mtime_nanos)),
+            None => None,
+        },
+    };
+    match baseline {
+        Some((size, mtime))
+            if size != entry.fingerprint.size || mtime != entry.fingerprint.mtime_nanos =>
+        {
+            Err(ConflictError::ModifiedSinceShown)
+        }
+        _ => Ok(()),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -285,11 +346,13 @@ async fn resolve_conflict_inner<R: RemoteProvider>(
     paths: &ConflictPaths,
     resolution: ConflictResolution,
     sync_mode: ProfileSyncMode,
+    preconditions: SafetyPreconditions,
     now: DateTime<Utc>,
     db: &StateDb,
     fs: &dyn LocalFs,
     remote: &R,
 ) -> Result<String, ConflictError> {
+    let copy_fid = conflict.conflicted_copy_file_id.as_ref();
     match resolution {
         ConflictResolution::KeepBoth => {
             db.update_conflict_status(conflict_id, "resolved_keep_both")?;
@@ -308,22 +371,32 @@ async fn resolve_conflict_inner<R: RemoteProvider>(
             ))
         }
         ConflictResolution::DeleteAgain => {
-            let target_path = paths
-                .conflicted_copy_path
-                .as_ref()
-                .or(paths.original_path.as_ref());
+            let (target_path, target_fid, target_lid) = match &paths.conflicted_copy_path {
+                Some(p) => (
+                    Some(p),
+                    copy_fid,
+                    conflict.conflicted_copy_local_id.as_ref(),
+                ),
+                None => (paths.original_path.as_ref(), Some(&conflict.file_id), None),
+            };
             if let Some(p) = target_path
                 && let Some(entry) = fs.stat(p)?
             {
+                ensure_unchanged(account_id, target_fid, target_lid, &entry, db)?;
+                gate_remote_trash(
+                    account_id,
+                    copy_fid.map(|f| (f, p, entry.fingerprint.size)),
+                    sync_mode,
+                    preconditions,
+                    now,
+                    db,
+                )?;
                 let op_id = OpId(db.next_op_id()? as u64);
                 let held = fs.hold(p, op_id)?;
                 db.record_held_item(&HeldItemRow {
                     id: 0,
                     account_id: account_id.clone(),
-                    file_id: conflict
-                        .conflicted_copy_file_id
-                        .clone()
-                        .or_else(|| Some(conflict.file_id.clone())),
+                    file_id: copy_fid.cloned().or_else(|| Some(conflict.file_id.clone())),
                     original_rel_path: p.clone(),
                     held_path: held.path.display().to_string(),
                     reason: "conflict_resolved_delete_again".into(),
@@ -331,18 +404,8 @@ async fn resolve_conflict_inner<R: RemoteProvider>(
                     held_at: now,
                     expires_at: now + Duration::days(HOLDING_RETENTION_DAYS),
                 })?;
-                if let Some(ref copy_fid) = conflict.conflicted_copy_file_id {
-                    trash_discarded_remote_copy(
-                        account_id,
-                        copy_fid,
-                        p,
-                        entry.fingerprint.size,
-                        sync_mode,
-                        now,
-                        db,
-                        remote,
-                    )
-                    .await?;
+                if let Some(fid) = copy_fid {
+                    trash_remote_copy(account_id, fid, p, sync_mode, now, db, remote).await?;
                 }
                 db.append_audit_log(
                     account_id,
@@ -373,22 +436,27 @@ async fn resolve_conflict_inner<R: RemoteProvider>(
                 let entry = fs
                     .stat(copy_path)?
                     .ok_or(ConflictError::ModifiedSinceShown)?;
-                if let Some(ref copy_fid) = conflict.conflicted_copy_file_id
-                    && let Some(synced_copy) = db
-                        .list_synced_nodes(account_id)?
-                        .into_iter()
-                        .find(|s| s.file_id == *copy_fid)
-                    && (synced_copy.size != entry.fingerprint.size
-                        || synced_copy.mtime_nanos != entry.fingerprint.mtime_nanos)
-                {
-                    return Err(ConflictError::ModifiedSinceShown);
-                }
+                ensure_unchanged(
+                    account_id,
+                    copy_fid,
+                    conflict.conflicted_copy_local_id.as_ref(),
+                    &entry,
+                    db,
+                )?;
+                gate_remote_trash(
+                    account_id,
+                    copy_fid.map(|f| (f, copy_path, entry.fingerprint.size)),
+                    sync_mode,
+                    preconditions,
+                    now,
+                    db,
+                )?;
                 let op_id = OpId(db.next_op_id()? as u64);
                 let held = fs.hold(copy_path, op_id)?;
                 db.record_held_item(&HeldItemRow {
                     id: 0,
                     account_id: account_id.clone(),
-                    file_id: conflict.conflicted_copy_file_id.clone(),
+                    file_id: copy_fid.cloned(),
                     original_rel_path: copy_path.clone(),
                     held_path: held.path.display().to_string(),
                     reason: "conflict_resolved_keep_remote".into(),
@@ -396,19 +464,10 @@ async fn resolve_conflict_inner<R: RemoteProvider>(
                     held_at: now,
                     expires_at: now + Duration::days(HOLDING_RETENTION_DAYS),
                 })?;
-                if let Some(ref copy_fid) = conflict.conflicted_copy_file_id {
-                    trash_discarded_remote_copy(
-                        account_id,
-                        copy_fid,
-                        copy_path,
-                        entry.fingerprint.size,
-                        sync_mode,
-                        now,
-                        db,
-                        remote,
-                    )
-                    .await?;
-                    let _ = db.delete_synced_node(account_id, copy_fid);
+                if let Some(fid) = copy_fid {
+                    trash_remote_copy(account_id, fid, copy_path, sync_mode, now, db, remote)
+                        .await?;
+                    let _ = db.delete_synced_node(account_id, fid);
                 }
                 db.append_audit_log(
                     account_id,
@@ -452,26 +511,103 @@ async fn resolve_conflict_inner<R: RemoteProvider>(
                 .ok_or(ConflictError::ModifiedSinceShown)?;
 
             // Stop if either version changed on disk since it was last synced/shown.
-            let synced_rows = db.list_synced_nodes(account_id)?;
-            if let Some(orig_synced) = synced_rows.iter().find(|s| s.file_id == conflict.file_id)
-                && (orig_synced.size != orig_entry.fingerprint.size
-                    || orig_synced.mtime_nanos != orig_entry.fingerprint.mtime_nanos)
-            {
-                return Err(ConflictError::ModifiedSinceShown);
+            ensure_unchanged(account_id, Some(&conflict.file_id), None, &orig_entry, db)?;
+            ensure_unchanged(
+                account_id,
+                copy_fid,
+                conflict.conflicted_copy_local_id.as_ref(),
+                &copy_entry,
+                db,
+            )?;
+            let read_write = sync_mode == ProfileSyncMode::ReadWrite;
+            // ... or if Drive moved on from the revision the original was last synced at (#144).
+            // Not `conflict.remote_revision`: for a revision race that's the missed revision.
+            let base_rev = db
+                .get_synced_node(account_id, &conflict.file_id)?
+                .and_then(|s| s.revision_id)
+                .or_else(|| conflict.remote_revision.clone());
+            if read_write && let Some(base) = &base_rev {
+                let meta = remote.metadata(&conflict.file_id).await?;
+                if meta.head_revision_id.as_ref() != Some(base) {
+                    return Err(ConflictError::RemoteChangedSinceShown);
+                }
             }
-            if let Some(ref copy_fid) = conflict.conflicted_copy_file_id
-                && let Some(copy_synced) = synced_rows.iter().find(|s| s.file_id == *copy_fid)
-                && (copy_synced.size != copy_entry.fingerprint.size
-                    || copy_synced.mtime_nanos != copy_entry.fingerprint.mtime_nanos)
-            {
-                return Err(ConflictError::ModifiedSinceShown);
-            }
+            gate_remote_trash(
+                account_id,
+                copy_fid.map(|f| (f, copy_path, copy_entry.fingerprint.size)),
+                sync_mode,
+                preconditions,
+                now,
+                db,
+            )?;
 
-            // Stage a copy of the conflicted local file to swap cleanly onto the original path.
             let op_id = OpId(db.next_op_id()? as u64);
             let snap = fs.snapshot(copy_path, op_id)?;
-            let (snap_size, snap_sha256, snap_md5) = fs.hash_snapshot(&snap)?;
+            let (snap_size, snap_sha256, snap_md5) = match fs.hash_snapshot(&snap) {
+                Ok(h) => h,
+                Err(e) => {
+                    let _ = fs.discard_snapshot(&snap);
+                    return Err(e.into());
+                }
+            };
+            // shortcut: macOS name rules; take the profile's rules once another platform ships.
+            let rules = VolumeRules::macos_apfs_default();
 
+            // Upload BEFORE touching the disk: a crash or failure in between leaves Drive one
+            // revision ahead with the local file unchanged, which the next sync downloads (#144).
+            // The upload isn't resumable after a crash (launch recovery drops this op), so its
+            // session isn't journaled.
+            let uploaded = if read_write {
+                let req = UploadRequest {
+                    target: UploadTarget::Update {
+                        file_id: conflict.file_id.clone(),
+                        expected_head_rev: base_rev.clone(),
+                        mime_type: db
+                            .get_remote_node(account_id, &conflict.file_id)?
+                            .map(|r| r.mime_type),
+                    },
+                    snapshot: snap.clone(),
+                    size: snap_size,
+                };
+                let uploaded = match remote.upload(&req, fs, None, &NoopSessionJournal).await {
+                    Ok(u) => u,
+                    Err(e) => {
+                        let _ = fs.discard_snapshot(&snap);
+                        return Err(e.into());
+                    }
+                };
+                // A Drive edit that landed between the check above and the upload is kept.
+                crate::executor::recover_missed_revisions(
+                    now,
+                    rules.max_name_bytes,
+                    account_id,
+                    &conflict.file_id,
+                    orig_path,
+                    base_rev.as_ref(),
+                    uploaded.head_revision_id.as_ref(),
+                    db,
+                    fs,
+                    remote,
+                )
+                .await
+                .map_err(|e| match e {
+                    crate::executor::ExecError::Db(e) => ConflictError::Db(e),
+                    crate::executor::ExecError::Fs(e) => ConflictError::Fs(e),
+                    crate::executor::ExecError::Remote(e) => ConflictError::Remote(e),
+                    other => ConflictError::Remote(RemoteError::Transport(other.to_string())),
+                })?;
+                let feed = db.resolve_remote_feed_id(
+                    account_id,
+                    Some(&uploaded.id),
+                    uploaded.parent_id.as_ref(),
+                )?;
+                db.upsert_remote_node(account_id, &feed, &uploaded, None)?;
+                Some(uploaded)
+            } else {
+                None
+            };
+
+            // Stage a copy of the conflicted local file to swap cleanly onto the original path.
             let staged = fs.open_staging(op_id)?;
             let mut offset = 0u64;
             while offset < snap_size {
@@ -501,6 +637,8 @@ async fn resolve_conflict_inner<R: RemoteProvider>(
                     new
                 }
                 _ => {
+                    // The original changed on disk just now. If the upload already happened, the
+                    // next sync sees that edit against Drive and keeps both.
                     let _ = fs.discard_staged(&staged);
                     let _ = fs.discard_snapshot(&snap);
                     return Err(ConflictError::ModifiedSinceShown);
@@ -513,7 +651,7 @@ async fn resolve_conflict_inner<R: RemoteProvider>(
             db.record_held_item(&HeldItemRow {
                 id: 0,
                 account_id: account_id.clone(),
-                file_id: conflict.conflicted_copy_file_id.clone(),
+                file_id: copy_fid.cloned(),
                 original_rel_path: copy_path.clone(),
                 held_path: held_copy.path.display().to_string(),
                 reason: "conflict_resolved_keep_local_source".into(),
@@ -522,26 +660,7 @@ async fn resolve_conflict_inner<R: RemoteProvider>(
                 expires_at: now + Duration::days(HOLDING_RETENTION_DAYS),
             })?;
 
-            // In ReadWrite mode, upload local version immediately as a new revision of original fileId.
-            if sync_mode == ProfileSyncMode::ReadWrite {
-                let req = UploadRequest {
-                    target: UploadTarget::Update {
-                        file_id: conflict.file_id.clone(),
-                        expected_head_rev: conflict.remote_revision.clone(),
-                        mime_type: db
-                            .get_remote_node(account_id, &conflict.file_id)?
-                            .map(|r| r.mime_type),
-                    },
-                    snapshot: snap.clone(),
-                    size: snap_size,
-                };
-                let uploaded = remote.upload(&req, fs, None, &NoopSessionJournal).await?;
-                let feed = db.resolve_remote_feed_id(
-                    account_id,
-                    Some(&uploaded.id),
-                    uploaded.parent_id.as_ref(),
-                )?;
-                db.upsert_remote_node(account_id, &feed, &uploaded, None)?;
+            if let Some(uploaded) = uploaded {
                 if let Some(mut synced) = db.get_synced_node(account_id, &conflict.file_id)? {
                     synced.local_file_id = installed_fp.local_file_id;
                     synced.content_sha256 = Some(snap_sha256);
@@ -563,7 +682,7 @@ async fn resolve_conflict_inner<R: RemoteProvider>(
                         agreed_parent_file_id: uploaded.parent_id,
                         agreed_drive_name: uploaded.name,
                         agreed_local_name: local_name.clone(),
-                        name_key: local_name.to_lowercase(),
+                        name_key: name_key(&local_name, &rules),
                         is_stub: false,
                         was_disambiguated: false,
                         content_sha256: Some(snap_sha256),
@@ -574,19 +693,9 @@ async fn resolve_conflict_inner<R: RemoteProvider>(
                     })?;
                 }
             }
-            // Move any duplicate conflicted copy uploaded to Drive to Drive Trash via SafetyGate.
-            if let Some(ref copy_fid) = conflict.conflicted_copy_file_id {
-                trash_discarded_remote_copy(
-                    account_id,
-                    copy_fid,
-                    copy_path,
-                    copy_entry.fingerprint.size,
-                    sync_mode,
-                    now,
-                    db,
-                    remote,
-                )
-                .await?;
+            // Move any duplicate conflicted copy uploaded to Drive to Drive Trash (already allowed).
+            if let Some(fid) = copy_fid {
+                trash_remote_copy(account_id, fid, copy_path, sync_mode, now, db, remote).await?;
             }
             let _ = fs.discard_snapshot(&snap);
 
