@@ -247,7 +247,7 @@ Every sync operation—downloads, uploads, folder selection updates, conflicts, 
 
 ## 13. Command Line (`gdrox`)
 
-The app bundles a `gdrox` command at `Gdrox.app/Contents/MacOS/gdrox`. Most commands take `--profile <name>`. Run `gdrox --help` or `gdrox <command> --help` for every option.
+The app bundles a `gdrox` command at `Gdrox.app/Contents/MacOS/gdrox`. Most commands take `--profile <name>`; without it, Gdrox uses the profile named `default`. Run `gdrox --help` or `gdrox <command> --help` for every option.
 
 | Task | Command |
 |---|---|
