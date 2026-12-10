@@ -3259,9 +3259,8 @@ async fn run_journaled_upload_new<R: RemoteProvider>(
         && let Ok(stub_payload) = serde_json::from_slice::<StubPayload>(&bytes)
         && !stub_payload.doc_id.is_empty()
         && db
-            .list_remote_nodes(account_id)?
-            .iter()
-            .any(|r| r.id.0 == stub_payload.doc_id)
+            .get_remote_node(account_id, &FileId(stub_payload.doc_id.clone()))?
+            .is_some()
     {
         let _ = fs.discard_snapshot(&snapshot);
         db.record_activity(

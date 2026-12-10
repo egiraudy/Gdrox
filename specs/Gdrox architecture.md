@@ -267,7 +267,7 @@ Identity comes from the database and the item tag, never from JSON a user can ed
 
 ### On-demand offline export
 
-A file-manager action, **Save offline copy** (DOCX, XLSX, PPTX or PDF), exports once to a destination the user picks, outside the sync root by default. A copy saved inside the root uploads as an ordinary new file and never updates the original. Nothing refreshes automatically, so each export spends 200 units only when asked. `files.export` [caps output at 10 MB](https://developers.google.com/drive/api/guides/manage-downloads?hl=pt); larger files may need `exportLinks` or the [long-running download method](https://developers.google.com/drive/api/guides/long-running-operations), which Vids requires. Report failures explicitly. Exports are not backups: comments, history and some features are lost.
+A file-manager action, **Save offline copy** (DOCX, XLSX, PPTX or PDF), exports once to a destination the user picks, outside the sync root by default. A copy saved inside the root uploads as an ordinary new file and never updates the original. Nothing refreshes automatically, so each export spends 200 units only when asked. `files.export` [caps output at 10 MB](https://developers.google.com/drive/api/guides/manage-downloads?hl=pt); larger files may need `exportLinks` or the [long-running download method](https://developers.google.com/drive/api/guides/long-running-operations), which Vids requires. Report failures explicitly: Drive's `exportSizeLimitExceeded` is its own error (`RemoteError::ExportTooLarge`), and the message offers the document's Drive link to download it from the browser (#194). Exports are not backups: comments, history and some features are lost.
 
 ## Naming: duplicates, special characters, case
 
@@ -282,7 +282,7 @@ Drive names are labels, not paths: siblings may share a name and names may conta
 | Literal `:` in a Drive name | Substitute the look-alike `꞉` (U+A789) | Reverse only through the stored mapping |
 | NUL, control characters, `.`, `..`, empty | Replace with `_` | Unchanged |
 | Over 255 UTF-8 bytes | Truncate at a character boundary, add short ID hash, keep extension | Unchanged |
-| Stub names | Append extension, then resolve collisions | Strip the added extension on rename |
+| Stub names | Append extension, then resolve collisions | Strip the added extension on rename, case-insensitively (`Notes.GDOC`, #194) |
 | A real Notes.gdoc file beside a Google Doc named Notes | Only items recorded as stubs behave as stubs; whichever arrives second gets the ID suffix | The real file uploads its bytes and keeps .gdoc; only a stub has the extension stripped |
 | `.DS_Store`, `._*`, `Icon\r`, editor lock and temp files | Ignore | Never upload |
 | Symlinks | Do not follow | Skip and report |

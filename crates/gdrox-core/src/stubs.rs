@@ -219,9 +219,16 @@ impl StubPayload {
 /// Strips the stub extension when projecting a local stub rename back to Drive.
 /// Callers must ONLY invoke this when `synced_node.is_stub == true`.
 pub fn strip_stub_extension(local_name: &str, kind: StubKind) -> &str {
-    local_name
-        .strip_suffix(kind.extension())
-        .unwrap_or(local_name)
+    // Case-insensitive, like `from_filename`: `Notes.GDOC` is still a Doc named `Notes` (#194).
+    let ext = kind.extension();
+    match local_name.len().checked_sub(ext.len()) {
+        Some(cut)
+            if local_name.is_char_boundary(cut) && local_name[cut..].eq_ignore_ascii_case(ext) =>
+        {
+            &local_name[..cut]
+        }
+        _ => local_name,
+    }
 }
 
 #[cfg(test)]
@@ -274,5 +281,11 @@ mod tests {
             strip_stub_extension("Notes.gdoc.gdoc", StubKind::Document),
             "Notes.gdoc"
         );
+        assert_eq!(
+            strip_stub_extension("Notes.GDOC", StubKind::Document),
+            "Notes"
+        );
+        assert_eq!(strip_stub_extension("é.gDoc", StubKind::Document), "é");
+        assert_eq!(strip_stub_extension("doc", StubKind::Document), "doc");
     }
 }

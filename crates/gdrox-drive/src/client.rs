@@ -910,6 +910,7 @@ fn classify_drive_error(
                 message,
             },
             "storageQuotaExceeded" => RemoteError::StorageQuotaExceeded,
+            "exportSizeLimitExceeded" => RemoteError::ExportTooLarge(message),
             _ => RemoteError::PermissionDenied(format!("{reason}: {message}")),
         },
         408 | 500..=599 => RemoteError::Transient { status, message },
@@ -976,6 +977,10 @@ pub(crate) mod tests {
         assert!(matches!(
             c(403, "storageQuotaExceeded"),
             RemoteError::StorageQuotaExceeded
+        ));
+        assert!(matches!(
+            c(403, "exportSizeLimitExceeded"),
+            RemoteError::ExportTooLarge(_)
         ));
         assert!(matches!(
             c(403, "insufficientFilePermissions"),
