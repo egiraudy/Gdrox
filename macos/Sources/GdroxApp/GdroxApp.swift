@@ -1134,13 +1134,17 @@ struct SelectiveSyncTab: View {
                     .foregroundStyle(.secondary)
             }
 
-            if visibleRows.isEmpty {
+            if vm.folderTree.isEmpty {
                 ContentUnavailableView(
                     "No Folders Cached",
                     systemImage: "folder",
                     description: Text("Run `gdrox config` to index Drive folders, then refresh.")
                 )
             } else {
+                // A search with no match keeps Save and Cancel visible for staged changes (#197).
+                if visibleRows.isEmpty {
+                    ContentUnavailableView.search(text: searchText)
+                } else {
                 let effectiveMap = vm.effectiveFolderSelections
                 let statusMap = FolderTreeNodeDTO.computeSyncStatusMap(
                     vm.folderTree,
@@ -1174,6 +1178,7 @@ struct SelectiveSyncTab: View {
                     )
                 }
                 .listStyle(.inset(alternatesRowBackgrounds: true))
+                }
 
                 HStack(spacing: 10) {
                     if vm.isSavingFolderSelections {
@@ -1889,6 +1894,8 @@ struct SettingsTab: View {
     }
 
     var body: some View {
+        // Scrolls instead of clipping when the window is shorter than the settings (#197).
+        ScrollView {
         VStack(alignment: .leading, spacing: 14) {
             AccountSettingsBox(vm: vm)
 
@@ -1968,23 +1975,30 @@ struct SettingsTab: View {
                         .help("Opens ~/Library/Logs/Gdrox/agent-<profile>.log in Console.")
                     }
 
+                    let dl = BandwidthCapInput(enabled: downloadLimitEnabled, text: downloadKBpsText)
+                    let ul = BandwidthCapInput(enabled: uploadLimitEnabled, text: uploadKBpsText)
+                    let capsValid = dl != .invalid && ul != .invalid
                     HStack {
                         Button("Apply Settings") {
-                            let dl = downloadLimitEnabled ? UInt64(downloadKBpsText.trimmingCharacters(in: .whitespaces)) : nil
-                            let ul = uploadLimitEnabled ? UInt64(uploadKBpsText.trimmingCharacters(in: .whitespaces)) : nil
                             vm.saveSettings(
                                 pauseOnMetered: pauseOnMetered,
-                                maxDownloadKBps: dl,
-                                maxUploadKBps: ul,
+                                maxDownloadKBps: dl.kbps,
+                                maxUploadKBps: ul.kbps,
                                 timezone: selectedTimezone,
                                 debugAPILogging: debugAPILogging
                             )
                         }
                         .buttonStyle(.borderedProminent)
-                        .disabled(vm.status == nil)
-                        Text("Changes apply immediately to the running agent without restarting.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                        .disabled(vm.status == nil || !capsValid)
+                        if capsValid {
+                            Text("Changes apply immediately to the running agent without restarting.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        } else {
+                            Text("Enter a speed limit as a whole number of KiB/s above 0, or turn the limit off.")
+                                .font(.caption)
+                                .foregroundStyle(.red)
+                        }
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -2024,7 +2038,8 @@ struct SettingsTab: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(6)
             }
-            Spacer()
+        }
+        .padding(.trailing, 4)
         }
         .onAppear { syncFieldsFromSettings() }
         .onChange(of: vm.selectedProfileID) { _, _ in
