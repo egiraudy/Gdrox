@@ -126,9 +126,10 @@ pub struct RawRevision {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct RawRevisionList {
+pub struct RawRevisionList {
     #[serde(default)]
-    revisions: Vec<RawRevision>,
+    pub revisions: Vec<RawRevision>,
+    pub next_page_token: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -448,19 +449,31 @@ impl DriveClient {
         parse_json_response(resp).await
     }
 
-    pub async fn list_revisions(&self, file_id: &str) -> Result<Vec<RawRevision>, RemoteError> {
+    /// One page of `revisions.list`. Drive returns revisions oldest first, so a caller that
+    /// needs the newest must read every page (#129).
+    pub async fn list_revisions(
+        &self,
+        file_id: &str,
+        page_token: Option<&str>,
+    ) -> Result<RawRevisionList, RemoteError> {
         let token = self.bearer_token().await?;
+        let mut query = vec![
+            ("pageSize", "1000"),
+            (
+                "fields",
+                "nextPageToken,revisions(id,modifiedTime,size,md5Checksum,keepForever)",
+            ),
+        ];
+        if let Some(pt) = page_token {
+            query.push(("pageToken", pt));
+        }
         let req = self
             .http
             .get(format!("{DRIVE_API_BASE}/files/{file_id}/revisions"))
             .bearer_auth(token)
-            .query(&[(
-                "fields",
-                "revisions(id,modifiedTime,size,md5Checksum,keepForever)",
-            )]);
+            .query(&query);
         let resp = self.send_logged("revisions.list", req).await?;
-        let parsed: RawRevisionList = parse_json_response(resp).await?;
-        Ok(parsed.revisions)
+        parse_json_response(resp).await
     }
 
     pub async fn download_revision_range(

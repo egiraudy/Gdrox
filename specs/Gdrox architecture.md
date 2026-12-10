@@ -75,7 +75,7 @@ pub trait RemoteProvider {
 }
 ```
 
-The interface has no permanent delete. In the implementation, `download`, `upload`, and `export` also take `fs: &dyn LocalFs` so staging writes and snapshot reads flow strictly through the filesystem abstraction. `journal` (`DbSessionJournal`) persists the bearer upload session URI in `op_journal` before bytes are sent (#82).
+The interface has no permanent delete. In the implementation, `download`, `upload`, and `export` also take `fs: &dyn LocalFs` so staging writes and snapshot reads flow strictly through the filesystem abstraction. `journal` (`DbSessionJournal`) persists the bearer upload session URI in `op_journal` before bytes are sent (#82). `revisions` reads every page of `revisions.list` (1000 per page): Drive lists revisions oldest first, so the newest, which the post-upload race check needs, is on the last page (#129).
 
 ## Portable core and platform interfaces
 
