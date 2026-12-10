@@ -326,6 +326,27 @@ pub fn plan(ctx: &PlanContext, state: &TreeState) -> SyncPlan {
         .filter(|l| l.disappeared_at.is_none())
         .map(|l| (normalized_path_key(&l.rel_path, &ctx.volume_rules), l))
         .collect();
+    // Content match for moves that change the inode (copy then delete, another volume): new
+    // unsynced files, and synced files whose inode is gone, by (SHA-256, size). Only a pair that
+    // is unique on both sides counts as a move (#192).
+    let mut new_by_content: HashMap<(&str, u64), Vec<&LocalNodeRow>> = HashMap::new();
+    for l in local_by_id.values() {
+        if l.kind == EntryKind::File
+            && !synced_by_local.contains_key(&l.local_file_id)
+            && let Some(sha) = l.sha256.as_deref()
+        {
+            new_by_content.entry((sha, l.size)).or_default().push(l);
+        }
+    }
+    let mut gone_by_content: HashMap<(&str, u64), usize> = HashMap::new();
+    for s in &state.synced {
+        if !s.is_stub
+            && !local_by_id.contains_key(&s.local_file_id)
+            && let Some(sha) = s.content_sha256.as_deref()
+        {
+            *gone_by_content.entry((sha, s.size)).or_default() += 1;
+        }
+    }
     let disappeared_by_id: HashMap<&LocalFileId, DateTime<Utc>> = state
         .local
         .iter()
@@ -447,6 +468,18 @@ pub fn plan(ctx: &PlanContext, state: &TreeState) -> SyncPlan {
                         matched_local_ids.insert(candidate.local_file_id.clone());
                         inode_replaced = true;
                         Some(candidate)
+                    } else if let Some(key) = synced
+                        .content_sha256
+                        .as_deref()
+                        .map(|sha| (sha, synced.size))
+                        .filter(|_| !node.is_dir && node.stub_kind.is_none() && !synced.is_stub)
+                        && gone_by_content.get(&key) == Some(&1)
+                        && let Some([candidate]) = new_by_content.get(&key).map(Vec::as_slice)
+                        && !matched_local_ids.contains(&candidate.local_file_id)
+                    {
+                        // Same bytes elsewhere: the planner below sees a local move (#192).
+                        matched_local_ids.insert(candidate.local_file_id.clone());
+                        Some(*candidate)
                     } else {
                         None
                     }

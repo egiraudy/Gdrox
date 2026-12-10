@@ -823,3 +823,57 @@ async fn failed_stub_swap_leaves_no_temp_file() {
             .is_some()
     );
 }
+
+/// #192: a file deleted here whose bytes reappear elsewhere under a new inode (copy then delete,
+/// another volume) is the same Drive file moved, not a trash plus a fresh upload.
+#[tokio::test]
+async fn same_bytes_under_a_new_inode_are_a_drive_move() {
+    let w = World::new();
+    w.remote.put_folder("d-docs", "root", "Docs", t0());
+    w.remote
+        .put_file("f-a", "root", "a.txt", "r1", b"unique bytes".to_vec(), t0());
+    w.cycle().await;
+
+    w.fs.user_delete(&rel("a.txt"));
+    w.fs.seed_file(
+        RelPath::new(vec!["Docs".into(), "b.txt".into()]),
+        b"unique bytes".to_vec(),
+    );
+    w.cycle().await;
+
+    let items = w.remote.all_items();
+    let a = items.iter().find(|r| r.id.0 == "f-a").unwrap();
+    assert!(!a.trashed, "moved, not trashed: {items:#?}");
+    assert_eq!(a.name, "b.txt");
+    assert_eq!(a.parent_id.as_ref().map(|p| p.0.as_str()), Some("d-docs"));
+    let live_files = items
+        .iter()
+        .filter(|r| !r.trashed && r.mime_type != gdrox_core::stubs::FOLDER_MIME_TYPE)
+        .count();
+    assert_eq!(live_files, 1, "no extra upload: {items:#?}");
+    // Settled: a second cycle changes nothing.
+    assert_eq!(w.cycle().await.completed_ops, 0);
+}
+
+/// #192: two new files with the deleted file's bytes: no guessing, trash plus uploads.
+#[tokio::test]
+async fn two_identical_candidates_fall_back_to_trash_and_upload() {
+    let w = World::new();
+    w.remote
+        .put_file("f-a", "root", "a.txt", "r1", b"unique bytes".to_vec(), t0());
+    w.cycle().await;
+
+    w.fs.user_delete(&rel("a.txt"));
+    w.fs.seed_file(rel("b.txt"), b"unique bytes".to_vec());
+    w.fs.seed_file(rel("c.txt"), b"unique bytes".to_vec());
+    w.cycle().await;
+
+    let items = w.remote.all_items();
+    assert!(items.iter().find(|r| r.id.0 == "f-a").unwrap().trashed);
+    let live: Vec<_> = items
+        .iter()
+        .filter(|r| !r.trashed)
+        .map(|r| &r.name)
+        .collect();
+    assert_eq!(live.len(), 2, "{live:?}");
+}
