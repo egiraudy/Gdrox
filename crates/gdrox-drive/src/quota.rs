@@ -111,13 +111,17 @@ impl TokenBucket {
                 Duration::from_secs_f64(((-self.tokens) / self.refill_per_sec).max(0.01))
             }
         } else {
-            let available = (self.tokens - reserve_floor).max(0.0);
-            if available >= needed {
+            // Tokens needed before taking: floor + cost, but never more than a full bucket, so a
+            // request bigger than the space above the floor still succeeds and is charged in
+            // full (going into debt, like the high-priority lanes) (#149).
+            let target = (reserve_floor + needed).min(self.capacity);
+            if self.tokens >= target {
                 self.tokens -= needed;
                 Duration::ZERO
             } else {
-                let deficit = needed - available;
-                Duration::from_secs_f64((deficit / self.refill_per_sec).max(0.01))
+                // Sleep through the whole gap, including any debt high-priority lanes left
+                // below the floor, instead of waking up again and again (#149).
+                Duration::from_secs_f64(((target - self.tokens) / self.refill_per_sec).max(0.01))
             }
         }
     }
@@ -448,6 +452,36 @@ impl QuotaGovernor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #149: below the reserve floor (debt left by high-priority lanes), one sleep covers the
+    /// whole gap; a request bigger than the space above the floor still completes.
+    #[test]
+    fn reserved_lane_waits_out_the_full_gap_and_never_livelocks() {
+        let mut b = TokenBucket::new(600); // 10 units/s
+        b.tokens = -50.0; // debt from the zero-reserve lanes
+        let floor = 60.0;
+        let wait = b.take_or_wait(10, floor);
+        // Gap = 60 floor + 10 needed - (-50) = 120 units = 12 s (a little refill may land).
+        assert!(
+            wait.as_secs_f64() > 11.9 && wait.as_secs_f64() <= 12.0,
+            "{wait:?}"
+        );
+        b.tokens += wait.as_secs_f64() * b.refill_per_sec;
+        b.last_refill = Instant::now();
+        assert_eq!(
+            b.take_or_wait(10, floor),
+            Duration::ZERO,
+            "one sleep was enough"
+        );
+
+        // 580 units > capacity - floor (540): a full bucket serves it.
+        let mut b = TokenBucket::new(600);
+        assert_eq!(b.take_or_wait(580, floor), Duration::ZERO);
+        // Larger than the whole bucket: completes once the bucket is full and is charged in full.
+        let mut b = TokenBucket::new(600);
+        assert_eq!(b.take_or_wait(900, floor), Duration::ZERO);
+        assert!(b.tokens <= -299.0, "{}", b.tokens);
+    }
 
     #[test]
     fn adaptive_concurrency_halves_on_throttle_and_recovers_slowly() {
