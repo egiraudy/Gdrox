@@ -2641,3 +2641,67 @@ async fn scenario_edit_inside_a_folder_trashed_on_drive_wins() {
     );
     assert_eq!(db.list_held_items(&acct).unwrap().len(), 1);
 }
+
+/// #197: renaming a disambiguated item only on this Mac is enough: the next cycle carries the
+/// rename to Drive through the ordinary rename path and clears the disambiguation.
+#[tokio::test]
+async fn local_rename_of_a_disambiguated_item_reaches_drive() {
+    let acct = AccountId("acct-1".into());
+    let db = StateDb::open_in_memory().unwrap();
+    let fs = SimFs::new(VolumeRules::macos_apfs_default());
+    let remote = SimRemote::new();
+    let ctrl = SyncController::new();
+    let ctx = make_ctx(ProfileSyncMode::ReadWrite);
+    remote.put_file(
+        "f1",
+        "root",
+        "Report.pdf",
+        "r1",
+        b"one".to_vec(),
+        base_time(),
+    );
+    remote.put_file(
+        "f2",
+        "root",
+        "report.pdf",
+        "r1",
+        b"two".to_vec(),
+        base_time(),
+    );
+    sync_remote_into_db(&db, &acct, &remote);
+    let p0 = plan(&ctx, &build_state(&db, &acct, &fs));
+    execute_plan(&ctx, &acct, &p0, &db, &fs, &remote, &ctrl, None)
+        .await
+        .unwrap();
+    let dup = db
+        .list_disambiguated_synced_nodes(&acct)
+        .unwrap()
+        .pop()
+        .expect("one of the two is disambiguated");
+
+    let from = RelPath::new(vec![dup.agreed_local_name.clone()]);
+    let to = RelPath::new(vec!["Report final.pdf".into()]);
+    let fp = fs.stat(&from).unwrap().unwrap().fingerprint;
+    fs.rename(&from, &to, &fp).unwrap();
+
+    let p1 = plan(&ctx, &build_state(&db, &acct, &fs));
+    assert!(
+        p1.ops
+            .iter()
+            .any(|op| matches!(op, PlannedOp::MoveOrRenameRemote { file_id, .. } if *file_id == dup.file_id)),
+        "{:?}",
+        p1.ops
+    );
+    execute_plan(&ctx, &acct, &p1, &db, &fs, &remote, &ctrl, None)
+        .await
+        .unwrap();
+    let on_drive = remote
+        .all_items()
+        .into_iter()
+        .find(|i| i.id == dup.file_id)
+        .unwrap();
+    assert_eq!(on_drive.name, "Report final.pdf");
+    let synced = db.get_synced_node(&acct, &dup.file_id).unwrap().unwrap();
+    assert!(!synced.was_disambiguated);
+    assert_eq!(synced.agreed_local_name, "Report final.pdf");
+}
