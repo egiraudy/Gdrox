@@ -34,7 +34,7 @@ SQLite in WAL mode, with `synchronous=FULL` and `fullfsync=ON`, stored in the pr
 
 | Table | Key fields | Meaning |
 | --- | --- | --- |
-| remote\_node | fileId, parentId, driveName, mimeType, sha256 / md5, size, headRevisionId, version, trashed, capabilities, resourceKey, shortcut target | Last known Drive state, including excluded folders (metadata only) |
+| remote\_node | fileId, parentId, driveName, mimeType, sha256 / md5, size, headRevisionId, version, trashed, capabilities, resourceKey, shortcut target | Last known Drive state, including excluded folders (metadata only). Every Drive endpoint that returns a file, reads and writes alike, asks for the same field list (`FILE_FIELDS`), so items Gdrox just created, uploaded, moved or trashed keep their ownership, capabilities, resource key and shortcut target (#128) |
 | local\_node | account, volume ID, local file ID, parent, on-disk name, name key, size, mtime, hash | Last observed disk state |
 | synced\_node | account, fileId ↔ local file ID, agreed parent, local name, content hash, revision | The merge base: what both sides last agreed on |
 | selection\_rule | account, folderId, include / exclude / detached, local file ID when detached | Selective sync, by ID so renames and moves keep the rule |

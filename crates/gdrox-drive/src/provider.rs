@@ -30,15 +30,13 @@ use gdrox_core::{
 };
 use serde::Deserialize;
 
-use crate::client::{DriveClient, RawFile, ResumableChunkOutcome};
+use crate::client::{DriveClient, FILE_FIELDS, RawFile, ResumableChunkOutcome};
 use crate::quota::{PriorityLane, QuotaGovernor};
 
 const DRIVE_API_BASE: &str = "https://www.googleapis.com/drive/v3";
 
 /// Resumable upload chunk granularity (8 * 256 KiB = 2 MiB; Google Drive requires multiples of 256 KiB).
 const RESUMABLE_CHUNK_BYTES: usize = 8 * 256 * 1024;
-
-const FILE_FIELDS: &str = "id,name,mimeType,parents,size,md5Checksum,sha256Checksum,headRevisionId,version,trashed,createdTime,modifiedTime,ownedByMe,resourceKey,capabilities(canTrash,canEdit),shortcutDetails(targetId)";
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]

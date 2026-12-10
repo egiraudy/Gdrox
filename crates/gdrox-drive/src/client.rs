@@ -26,6 +26,16 @@ use tracing::debug;
 use crate::oauth::{DriveCredentials, OAuthError, refresh_credentials};
 
 const DRIVE_API_BASE: &str = "https://www.googleapis.com/drive/v3";
+
+/// The file fields every read and write endpoint asks for, so a created, uploaded, moved or
+/// trashed item is stored with its ownership, capabilities, resource key and shortcut target
+/// (#128).
+macro_rules! file_fields {
+    () => {
+        "id,name,mimeType,parents,size,md5Checksum,sha256Checksum,headRevisionId,version,trashed,createdTime,modifiedTime,ownedByMe,resourceKey,capabilities(canTrash,canEdit),shortcutDetails(targetId)"
+    };
+}
+pub const FILE_FIELDS: &str = file_fields!();
 const DRIVE_UPLOAD_BASE: &str = "https://www.googleapis.com/upload/drive/v3";
 
 #[derive(Debug, Clone, Deserialize)]
@@ -421,13 +431,7 @@ impl DriveClient {
             .http
             .post(format!("{DRIVE_API_BASE}/files"))
             .bearer_auth(token)
-            .query(&[
-                ("supportsAllDrives", "true"),
-                (
-                    "fields",
-                    "id,name,mimeType,parents,trashed,version,createdTime,modifiedTime",
-                ),
-            ])
+            .query(&[("supportsAllDrives", "true"), ("fields", FILE_FIELDS)])
             .json(&body);
         let resp = self.send_logged("files.create(folder)", req).await?;
         parse_json_response(resp).await
@@ -445,13 +449,7 @@ impl DriveClient {
             .patch(format!("{DRIVE_UPLOAD_BASE}/files/{file_id}"))
             .bearer_auth(token)
             .header(CONTENT_TYPE, mime_type)
-            .query(&[
-                ("uploadType", "media"),
-                (
-                    "fields",
-                    "id,name,mimeType,parents,size,md5Checksum,sha256Checksum,headRevisionId,version,trashed",
-                ),
-            ])
+            .query(&[("uploadType", "media"), ("fields", FILE_FIELDS)])
             .body(content.to_vec());
         let resp = self.send_logged("files.update(media)", req).await?;
         parse_json_response(resp).await
@@ -463,13 +461,7 @@ impl DriveClient {
             .http
             .get(format!("{DRIVE_API_BASE}/files/{file_id}"))
             .bearer_auth(token)
-            .query(&[
-                ("supportsAllDrives", "true"),
-                (
-                    "fields",
-                    "id,name,mimeType,parents,size,md5Checksum,sha256Checksum,headRevisionId,version,trashed,createdTime,modifiedTime,ownedByMe,resourceKey,capabilities(canTrash,canEdit),shortcutDetails(targetId)",
-                ),
-            ]);
+            .query(&[("supportsAllDrives", "true"), ("fields", FILE_FIELDS)]);
         let resp = self.send_logged("files.get(metadata)", req).await?;
         parse_json_response(resp).await
     }
@@ -623,13 +615,8 @@ impl DriveClient {
         remove_parent: Option<&str>,
     ) -> Result<RawFile, RemoteError> {
         let token = self.bearer_token().await?;
-        let mut query: Vec<(&str, &str)> = vec![
-            ("supportsAllDrives", "true"),
-            (
-                "fields",
-                "id,name,mimeType,parents,size,md5Checksum,sha256Checksum,headRevisionId,version,trashed,createdTime,modifiedTime",
-            ),
-        ];
+        let mut query: Vec<(&str, &str)> =
+            vec![("supportsAllDrives", "true"), ("fields", FILE_FIELDS)];
         if let Some(add) = add_parent {
             query.push(("addParents", add));
         }
@@ -665,7 +652,7 @@ impl DriveClient {
             .query(&[
                 ("addParents", add_parent),
                 ("removeParents", remove_parent),
-                ("fields", "id,name,parents,trashed,version"),
+                ("fields", FILE_FIELDS),
             ])
             .json(&json!({}));
         let resp = self.send_logged("files.update(move)", req).await?;
@@ -679,10 +666,7 @@ impl DriveClient {
             .http
             .patch(format!("{DRIVE_API_BASE}/files/{file_id}"))
             .bearer_auth(token)
-            .query(&[
-                ("supportsAllDrives", "true"),
-                ("fields", "id,name,parents,trashed,version"),
-            ])
+            .query(&[("supportsAllDrives", "true"), ("fields", FILE_FIELDS)])
             .json(&json!({ "trashed": trashed }));
         let resp = self.send_logged("files.update(trash)", req).await?;
         parse_json_response(resp).await
@@ -798,7 +782,11 @@ fn build_changes_list_query<'a>(
         ("includeRemoved", "true"),
         (
             "fields",
-            "nextPageToken,newStartPageToken,changes(fileId,removed,changeType,file(id,name,mimeType,parents,trashed,headRevisionId,version,sha256Checksum,md5Checksum,size,createdTime,modifiedTime,ownedByMe,resourceKey,capabilities(canTrash,canEdit),shortcutDetails(targetId)))",
+            concat!(
+                "nextPageToken,newStartPageToken,changes(fileId,removed,changeType,file(",
+                file_fields!(),
+                "))"
+            ),
         ),
     ];
     if let Some(did) = drive_id {
@@ -943,11 +931,10 @@ fn resumable_upload_request(
     total_size: u64,
     mime_type: Option<&str>,
 ) -> reqwest::RequestBuilder {
-    const FIELDS: &str = "id,name,mimeType,parents,size,md5Checksum,sha256Checksum,headRevisionId,version,trashed,createdTime,modifiedTime";
     let query = [
         ("uploadType", "resumable"),
         ("supportsAllDrives", "true"),
-        ("fields", FIELDS),
+        ("fields", FILE_FIELDS),
     ];
     let builder = match update_file_id {
         Some(fid) => http.patch(format!("{DRIVE_UPLOAD_BASE}/files/{fid}")),
@@ -1085,6 +1072,27 @@ mod tests {
         ));
         assert!(!redacted.contains(secret_token));
         assert!(redacted.contains("upload_id=<redacted>&foo=bar"));
+    }
+
+    /// #128: every endpoint that returns a file object asks for the shared field list; a
+    /// hand-written list would drop ownership or capabilities on just-created items.
+    #[test]
+    fn every_file_endpoint_uses_the_shared_field_list() {
+        let src = include_str!("client.rs");
+        let start = src.find("pub const FILE_FIELDS").unwrap();
+        let body = &src[start..src.find("#[cfg(test)]").unwrap()];
+        assert!(
+            !body.contains("\"id,name") && !body.contains("headRevisionId,"),
+            "a hand-written file field list is back; use FILE_FIELDS"
+        );
+        for f in [
+            "ownedByMe",
+            "resourceKey",
+            "capabilities(canTrash,canEdit)",
+            "shortcutDetails(targetId)",
+        ] {
+            assert!(FILE_FIELDS.contains(f), "{f}");
+        }
     }
 
     #[test]
