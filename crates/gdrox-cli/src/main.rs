@@ -1135,6 +1135,17 @@ async fn main() -> Result<()> {
                     }
                 };
                 let db = sync_ops::open_profile_db(&profiles, &profile_id)?;
+                let acct = cfg.account_id.as_ref().context("account_id missing")?;
+                // Without a Drive index the plan would wrongly list every local file as new.
+                if db
+                    .load_cursor(acct, &gdrox_core::FeedId::MyDrive)?
+                    .is_none()
+                {
+                    bail!(
+                        "Google Drive is not indexed yet: generate the dry-run report first: gdrox config --profile {profile_id} --root {}",
+                        root.display()
+                    );
+                }
                 let fs = MacOsLocalFs::with_internal_dirs(root.clone())?;
                 let info = fs.probe(root)?;
                 let plan = sync_ops::compute_plan(&cfg, &db, &fs, root_id, &info)?;
@@ -1746,23 +1757,31 @@ fn load_dotenv_local() -> std::collections::HashMap<String, String> {
 }
 
 /// Routes a mutating CLI request through a running `gdrox-agent` over Unix socket IPC when
-/// active (preserving single-writer isolation). Returns `None` if no agent is listening.
+/// active (preserving single-writer isolation). Returns `None` only if no agent is listening.
 async fn try_agent_ipc(
     host: &MacOsHost,
     profile_id: &ProfileId,
     req: gdrox_ipc::Request,
 ) -> Option<Result<gdrox_ipc::Response>> {
-    let sock = host.socket_path(profile_id).ok()?;
-    if !sock.exists() {
-        return None;
-    }
-    match gdrox_ipc::call_unix_socket(&sock, req).await {
+    agent_or_offline(&host.socket_path(profile_id).ok()?, req).await
+}
+
+/// Any failure other than "no agent" is reported: working offline beside a running agent would
+/// break its single-writer rule (#191).
+async fn agent_or_offline(
+    sock: &std::path::Path,
+    req: gdrox_ipc::Request,
+) -> Option<Result<gdrox_ipc::Response>> {
+    match gdrox_ipc::call_unix_socket(sock, req).await {
         Ok(env) if env.ok => env.payload.map(Ok),
         Ok(env) => Some(Err(anyhow::anyhow!(
             "agent error: {}",
             env.error.unwrap_or_else(|| "unknown error".into())
         ))),
-        Err(_) => None,
+        Err(gdrox_ipc::IpcError::NotRunning(_)) => None,
+        Err(e) => Some(Err(anyhow::anyhow!(
+            "the gdrox agent is running but did not answer: {e}"
+        ))),
     }
 }
 
@@ -1842,6 +1861,46 @@ fn acquire_cli_lock(profiles: &ProfileStore, profile_id: &ProfileId) -> Result<P
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #191: only "no agent" falls back to offline; an agent that fails to answer is an error.
+    #[tokio::test]
+    async fn only_a_missing_agent_falls_back_to_offline() {
+        let dir = std::env::temp_dir().join(format!("gdrox-ipc-191-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("agent.sock");
+
+        // No socket file.
+        assert!(
+            agent_or_offline(&sock, gdrox_ipc::Request::Report)
+                .await
+                .is_none()
+        );
+
+        // A stale socket file nobody listens on.
+        drop(std::os::unix::net::UnixListener::bind(&sock).unwrap());
+        assert!(
+            agent_or_offline(&sock, gdrox_ipc::Request::Report)
+                .await
+                .is_none()
+        );
+
+        // An agent that answers with a bad frame.
+        std::fs::remove_file(&sock).unwrap();
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        let server = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 256];
+            let _ = s.read(&mut buf).await;
+            s.write_all(b"not a frame\n").await.unwrap();
+        });
+        let res = agent_or_offline(&sock, gdrox_ipc::Request::Report).await;
+        let err = res.expect("must not fall back to offline").unwrap_err();
+        assert!(err.to_string().contains("agent"), "{err}");
+        server.await.unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn cached_local_timezone_returns_stable_pointer_and_formats() {

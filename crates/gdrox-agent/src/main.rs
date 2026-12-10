@@ -909,6 +909,9 @@ async fn dispatch_request(
             Ok(Response::Status(build_status_dto(&state).await?))
         }
         Request::Report => {
+            // It writes local_node and pending folders, so it must not run beside a sync cycle (#191).
+            let _preempt = PreemptGuard::acquire(state.clone(), true);
+            let _guard = state.sync_lock.lock().await;
             let st = state.clone();
             let report = tokio::task::spawn_blocking(move || -> Result<_> {
                 let cfg = load_cfg(&st)?;
