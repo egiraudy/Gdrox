@@ -1340,8 +1340,21 @@ pub fn plan(ctx: &PlanContext, state: &TreeState) -> SyncPlan {
     ops.extend(renames);
     ops.extend(freeing_holds);
     ops.extend(renames_into_freed);
+    // Moves into existing folders go first, so a name they free is free before a new folder takes
+    // it (#186); moves into a folder created in this plan wait for it.
+    let (moves_into_new, moves_into_existing): (Vec<PlannedOp>, Vec<PlannedOp>) =
+        remote_moves.into_iter().partition(|op| {
+            matches!(
+                op,
+                PlannedOp::MoveOrRenameRemote {
+                    new_parent_file_id: None,
+                    ..
+                }
+            )
+        });
+    ops.extend(moves_into_existing);
     ops.extend(remote_dir_creates);
-    ops.extend(remote_moves);
+    ops.extend(moves_into_new);
     ops.extend(holds);
     ops.extend(remote_trashes);
     ops.extend(transfers);

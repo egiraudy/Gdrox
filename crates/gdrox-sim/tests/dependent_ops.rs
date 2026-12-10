@@ -580,3 +580,67 @@ async fn restore_of_an_unedited_file_not_yours_is_not_a_conflict() {
             .is_empty()
     );
 }
+
+/// #186: a synced file moved into a folder created locally in the same cycle is moved on Drive
+/// (same file ID), not deleted and uploaded again.
+#[tokio::test]
+async fn move_into_a_new_local_folder_is_a_drive_move() {
+    let w = World::new();
+    w.remote
+        .put_file("f-a", "root", "a.txt", "r1", b"A".to_vec(), t0());
+    w.cycle().await;
+
+    w.fs.seed_dir(rel("New"));
+    w.fs.user_rename(
+        &rel("a.txt"),
+        &RelPath::new(vec!["New".into(), "a.txt".into()]),
+    );
+    w.cycle().await;
+    w.cycle().await;
+
+    let items = w.remote.all_items();
+    let a = items.iter().find(|r| r.id.0 == "f-a").unwrap();
+    assert!(!a.trashed, "moved, not trashed: {items:#?}");
+    let new = items
+        .iter()
+        .find(|r| r.name == "New" && !r.trashed)
+        .unwrap();
+    assert_eq!(a.parent_id.as_ref(), Some(&new.id));
+    assert_eq!(
+        items
+            .iter()
+            .filter(|r| r.name == "a.txt" && !r.trashed)
+            .count(),
+        1
+    );
+}
+
+/// #186: `A` renamed to `B` and a new `A` created with `c.txt`, all in one cycle: `c.txt` lands
+/// in a new Drive folder `A`, and `B` keeps its contents.
+#[tokio::test]
+async fn folder_renamed_and_recreated_keeps_uploads_in_the_new_folder() {
+    let w = World::new();
+    w.remote.put_folder("d-a", "root", "A", t0());
+    w.remote
+        .put_file("f-b", "d-a", "b.txt", "r1", b"B".to_vec(), t0());
+    w.cycle().await;
+
+    w.fs.user_rename_tree(&rel("A"), &rel("B"));
+    w.fs.seed_dir(rel("A"));
+    w.fs.seed_file(
+        RelPath::new(vec!["A".into(), "c.txt".into()]),
+        b"C".to_vec(),
+    );
+    w.cycle().await;
+    w.cycle().await;
+
+    let items = w.remote.all_items();
+    let live = |n: &str| items.iter().find(|r| r.name == n && !r.trashed).cloned();
+    let old = items.iter().find(|r| r.id.0 == "d-a").unwrap();
+    assert_eq!(old.name, "B", "{items:#?}");
+    assert_eq!(live("b.txt").unwrap().parent_id.unwrap().0, "d-a");
+    let new_a = live("A").expect("a new Drive folder A");
+    assert_ne!(new_a.id.0, "d-a");
+    assert_eq!(live("c.txt").unwrap().parent_id, Some(new_a.id));
+    assert_eq!(w.paths(), ["A", "A/c.txt", "B", "B/b.txt"]);
+}
