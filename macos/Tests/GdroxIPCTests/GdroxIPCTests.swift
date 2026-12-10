@@ -1087,3 +1087,15 @@ import Testing
     #expect(GdroxIPCClient.syncLockedOps.contains("apply_folder_selections"))
     #expect(!GdroxIPCClient.syncLockedOps.contains("status"))
 }
+
+@Test func maintenanceSentinelHoldsTheSupervisorOffUntilStale() throws {
+    let url = FileManager.default.temporaryDirectory
+        .appendingPathComponent("gdrox-sentinel-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: url) }
+    #expect(!GdroxAgentFiles.sentinelIsFresh(at: url, now: Date()))
+    FileManager.default.createFile(atPath: url.path, contents: nil)
+    #expect(GdroxAgentFiles.sentinelIsFresh(at: url, now: Date()))
+    // Left over from a crashed app: ignored, so the Supervisor isn't blocked for good.
+    let later = Date().addingTimeInterval(GdroxAgentFiles.maintenanceMaxAge + 1)
+    #expect(!GdroxAgentFiles.sentinelIsFresh(at: url, now: later))
+}
