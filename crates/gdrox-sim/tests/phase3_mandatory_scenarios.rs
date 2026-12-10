@@ -1107,3 +1107,85 @@ async fn scenario_large_merge_into_excluded_folder_waits_for_approval() {
         "the local file is never replaced by the excluded cloud copy"
     );
 }
+
+/// #174: after a small merge has made an excluded Drive folder a bridge, a large upload into
+/// that same folder still waits in the Safety Gate (`upload_merge_guard`).
+#[tokio::test]
+async fn large_upload_into_a_bridged_excluded_folder_still_waits() {
+    let acct = AccountId("acct-1".into());
+    let db = StateDb::open_in_memory().unwrap();
+    let fs = SimFs::new(VolumeRules::macos_apfs_default());
+    let remote = SimRemote::new();
+    let ctrl = SyncController::new();
+    let ctx = make_ctx(ProfileSyncMode::ReadWrite);
+    let cycle = || async {
+        sync_remote_into_db(&db, &acct, &remote);
+        let p = plan(&ctx, &build_state(&db, &acct, &fs));
+        execute_plan(&ctx, &acct, &p, &db, &fs, &remote, &ctrl, None)
+            .await
+            .unwrap();
+    };
+
+    remote.put_folder("dir-archive", "root", "Archive", base_time());
+    remote.put_file(
+        "f-old",
+        "dir-archive",
+        "old.txt",
+        "r1",
+        b"cloud".to_vec(),
+        base_time(),
+    );
+    sync_remote_into_db(&db, &acct, &remote);
+    db.set_selection_rule(&acct, &FileId("root".into()), SelectionMode::Exclude, None)
+        .unwrap();
+
+    // A small merge (one file) goes through and leaves `Archive` as a bridge.
+    fs.seed_dir(RelPath::new(vec!["Archive".into()]));
+    fs.seed_file(
+        RelPath::new(vec!["Archive".into(), "first.txt".into()]),
+        b"1".to_vec(),
+    );
+    for _ in 0..3 {
+        cycle().await;
+    }
+    assert!(
+        db.list_safety_holds(&acct, Some("pending"))
+            .unwrap()
+            .is_empty()
+    );
+    assert!(remote.all_items().iter().any(|i| i.name == "first.txt"));
+
+    // Then 101 new files land in the same excluded folder.
+    for i in 0..101u32 {
+        fs.seed_file(
+            RelPath::new(vec!["Archive".into(), format!("bulk-{i:03}.txt")]),
+            b"x".to_vec(),
+        );
+    }
+    let writes_before = remote.write_calls();
+    cycle().await;
+    assert_eq!(
+        remote.write_calls(),
+        writes_before,
+        "nothing uploads before approval"
+    );
+    let holds = db.list_safety_holds(&acct, Some("pending")).unwrap();
+    assert_eq!(holds.len(), 1, "{holds:?}");
+    assert_eq!(holds[0].direction, "upload_merge_guard");
+    assert_eq!(holds[0].item_count, 101);
+
+    SafetyGate::approve_hold(&db, &acct, holds[0].id, base_time()).unwrap();
+    cycle().await;
+    let bulk = remote
+        .all_items()
+        .into_iter()
+        .filter(|i| i.name.starts_with("bulk-"))
+        .count();
+    assert_eq!(bulk, 101);
+    cycle().await;
+    assert!(
+        db.list_safety_holds(&acct, Some("pending"))
+            .unwrap()
+            .is_empty()
+    );
+}
