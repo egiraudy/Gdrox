@@ -619,6 +619,9 @@ struct DownloadPreconditions {
     modified_time: Option<DateTime<Utc>>,
     is_replace: bool,
     displaced_path: Option<PathBuf>,
+    /// Drive's side of a conflict whose local side was set aside: never a restore (#173).
+    #[serde(default)]
+    conflict_side: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1050,6 +1053,7 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                         modified_time: *modified_time,
                         is_replace: false,
                         displaced_path: None,
+                        conflict_side: false,
                     },
                     folder_id: op_folder_id.clone(),
                 });
@@ -1100,6 +1104,7 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                         modified_time: *modified_time,
                         is_replace: true,
                         displaced_path: None,
+                        conflict_side: false,
                     },
                     folder_id: op_folder_id.clone(),
                 });
@@ -1494,6 +1499,7 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                     modified_time: *modified_time,
                     is_replace: false,
                     displaced_path: None,
+                    conflict_side: true,
                 };
                 queue.active_transfers = 1;
                 set_active_worker(
@@ -1900,6 +1906,7 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                     modified_time: *remote_modified_time,
                     is_replace: false,
                     displaced_path: None,
+                    conflict_side: true,
                 };
                 let outcome = match run_journaled_download(
                     ctx, account_id, pre, db, fs, remote, opts,
@@ -4099,11 +4106,28 @@ fn commit_download_synced(
     op_id_num: i64,
     db: &StateDb,
 ) -> Result<(), ExecError> {
-    let restored = if pre.is_replace {
+    let restored = if pre.is_replace || pre.conflict_side {
         None
     } else {
         restore_note(ctx, account_id, &pre.file_id, db)?
     };
+    // Deleted here while edited on Drive: the edit won, so tell the user and offer
+    // "Delete again" (#173). Read Only and not-yours restores have no choice to offer.
+    let edit_beat_delete = restored.is_some()
+        && ctx.sync_mode == ProfileSyncMode::ReadWrite
+        && db
+            .get_synced_node(account_id, &pre.file_id)?
+            .is_some_and(|base| {
+                let differs = |new: &str, old: &Option<String>| {
+                    !new.is_empty() && old.as_ref().is_some_and(|o| !o.eq_ignore_ascii_case(new))
+                };
+                base.revision_id
+                    .as_ref()
+                    .is_some_and(|r| *r != pre.revision_id)
+                    || differs(&sha256, &base.content_sha256)
+                    || differs(&md5, &base.content_md5)
+            });
+    let restored_local_id = fp.local_file_id.clone();
     db.commit_synced_and_finish_op(
         &SyncedNodeRow {
             account_id: account_id.clone(),
@@ -4137,6 +4161,30 @@ fn commit_download_synced(
         "ok",
         restored,
     )?;
+    if edit_beat_delete {
+        // The restored file is the "copy": Delete again holds it and trashes it on Drive.
+        db.record_conflict_full(
+            account_id,
+            &pre.file_id,
+            Some(&pre.file_id),
+            Some(&restored_local_id),
+            "edit_vs_delete",
+            None,
+            None,
+            Some(&pre.revision_id),
+            ctx.now,
+        )?;
+        db.record_activity(
+            account_id,
+            ctx.now,
+            "conflict_edit_vs_delete",
+            Some(&pre.file_id),
+            Some(&pre.rel_path),
+            Some(size),
+            "conflict",
+            Some("deleted on this Mac but edited on Drive: the edit was kept"),
+        )?;
+    }
     Ok(())
 }
 
