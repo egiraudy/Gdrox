@@ -1260,7 +1260,18 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                 local_name,
                 name_key,
                 was_disambiguated,
+                conflicted_copy_path,
             } => {
+                move_aside_for_new_remote(
+                    account_id,
+                    file_id,
+                    rel_path,
+                    conflicted_copy_path.as_ref(),
+                    ctx.now,
+                    db,
+                    fs,
+                    &mut summary,
+                )?;
                 let installed = match fs.create_dir(rel_path) {
                     Ok(i) => i,
                     Err(FsError::AlreadyExists) => {
@@ -1316,7 +1327,18 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                 resource_key,
                 shortcut_target_id,
                 replacing_existing,
+                conflicted_copy_path,
             } => {
+                move_aside_for_new_remote(
+                    account_id,
+                    file_id,
+                    rel_path,
+                    conflicted_copy_path.as_ref(),
+                    ctx.now,
+                    db,
+                    fs,
+                    &mut summary,
+                )?;
                 let payload = StubPayload::build(
                     *stub_kind,
                     file_id,
@@ -1477,7 +1499,16 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                 was_disambiguated,
             } => {
                 if let Some(entry) = fs.stat(from)? {
-                    fs.rename(from, to, &entry.fingerprint)?;
+                    match fs.rename(from, to, &entry.fingerprint) {
+                        Ok(()) => {}
+                        // Still occupied (its hold is waiting in the Safety Gate, or a new local
+                        // item took the name): try again next cycle, don't abort this one (#151).
+                        Err(FsError::AlreadyExists) => {
+                            summary.deferred_ops += 1;
+                            continue;
+                        }
+                        Err(e) => return Err(e.into()),
+                    }
                     if let Some(echo) = opts.echo {
                         echo.record_local_write(to, &entry.fingerprint);
                     }
@@ -2565,6 +2596,39 @@ async fn flush_uploads_concurrent<R: RemoteProvider>(
         return Ok(BatchControl::YieldRefresh);
     }
     Ok(BatchControl::Continue)
+}
+
+/// Moves an unsynced local item out of the way of a new Drive folder or Google file of the same
+/// name, as `ResolveInitialConflict` does for two files: nothing local is lost, Drive keeps the
+/// name, and the moved copy uploads as a new item next cycle (#151).
+#[allow(clippy::too_many_arguments)]
+fn move_aside_for_new_remote(
+    account_id: &AccountId,
+    file_id: &FileId,
+    rel_path: &RelPath,
+    conflicted_copy_path: Option<&RelPath>,
+    now: DateTime<Utc>,
+    db: &StateDb,
+    fs: &dyn LocalFs,
+    summary: &mut ExecutionSummary,
+) -> Result<(), ExecError> {
+    let Some(copy) = conflicted_copy_path else {
+        return Ok(());
+    };
+    if let Some(existing) = fs.stat(rel_path)? {
+        fs.rename(rel_path, copy, &existing.fingerprint)?;
+        db.record_conflict(
+            account_id,
+            file_id,
+            Some(&existing.fingerprint.local_file_id),
+            "initial_merge_conflict",
+            None,
+            None,
+            now,
+        )?;
+        summary.conflicts_recorded += 1;
+    }
+    Ok(())
 }
 
 fn resolve_parent_id(
@@ -5056,6 +5120,7 @@ mod tests {
                 local_name: "B".into(),
                 name_key: "b".into(),
                 was_disambiguated: false,
+                conflicted_copy_path: None,
             },
         ];
 

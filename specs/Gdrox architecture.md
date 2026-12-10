@@ -159,6 +159,8 @@ Every cycle runs observe → plan → safety gate → execute → commit. Events
 - Upload after a file has been quiet for a few seconds. Snapshot it (a copy-on-write clone where the volume supports it, otherwise a copy that is discarded if the source changed meanwhile), then hash and upload the snapshot.
 - Echo suppression: before a rename or swap, journal the expected path, file ID, mtime and size. An event whose observed state matches all of them is the agent's own write; anything else, including a later save to the same path, is processed normally. Match own uploads in the changes feed by file ID and revision the same way.
 
+**Op order within a plan (#151).** Ops run in phases (local folders, adoptions, local renames, remote folders and moves, holds and trashes, transfers, uploads), with three dependency fixes. A hold that frees the target of a local rename runs just before that rename; other holds stay after the renames, so a held folder never sweeps up a child being moved out. Nested local renames are rebased so each is valid when it runs: a source under a folder renamed earlier follows it, and a target under a folder renamed later points at the folder's current place. A local rename whose target is still occupied (its hold waiting in the Safety Gate) is deferred to the next cycle instead of failing the cycle.
+
 ### Conflict rules
 
 | Local | Remote | Result |
@@ -170,6 +172,7 @@ Every cycle runs observe → plan → safety gate → execute → commit. Events
 | Move / rename | Different move / rename | Remote wins; local item follows |
 | Move | Edit | Apply both |
 | New file | New file, same name key | Keep both, disambiguate locally |
+| New file or folder | New folder or Google file, same path | Remote keeps the name; the local item becomes `name (conflicted copy, device, date)` first and uploads as a new item on the next cycle (#151) |
 
 Drive v3 exposes no ETag for a conditional overwrite ([one client falls back to v2 for it](https://github.com/openclaw/gogcli/pull/929)). So re-read metadata just before an update, then check the revision list afterwards. If an unknown revision landed between your base and your upload, download it as a conflicted copy.
 
