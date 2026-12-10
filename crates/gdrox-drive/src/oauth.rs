@@ -354,26 +354,20 @@ impl DriveCredentials {
     }
 }
 
+/// The only token endpoints a key file may name; the signed assertion goes nowhere else (#153).
+const ALLOWED_TOKEN_URIS: [&str; 2] = [
+    "https://oauth2.googleapis.com/token",
+    "https://accounts.google.com/o/oauth2/token",
+];
+
 fn validate_google_token_uri(raw: &str) -> Result<(), OAuthError> {
     let parsed = Url::parse(raw)
         .map_err(|e| OAuthError::InvalidServiceAccountKey(format!("invalid token_uri: {e}")))?;
-    if parsed.scheme() != "https" {
+    // The parsed form lowercases the host and drops a default :443, but keeps any userinfo,
+    // other port, path, query or fragment, so an exact match rejects all of them.
+    if !ALLOWED_TOKEN_URIS.contains(&parsed.as_str()) {
         return Err(OAuthError::InvalidServiceAccountKey(format!(
-            "token_uri must use https, got '{}'",
-            parsed.scheme()
-        )));
-    }
-    let Some(host) = parsed.host_str() else {
-        return Err(OAuthError::InvalidServiceAccountKey(
-            "token_uri missing host".into(),
-        ));
-    };
-    let allowed = host.eq_ignore_ascii_case("oauth2.googleapis.com")
-        || host.eq_ignore_ascii_case("accounts.google.com")
-        || host.to_ascii_lowercase().ends_with(".googleapis.com");
-    if !allowed {
-        return Err(OAuthError::InvalidServiceAccountKey(format!(
-            "token_uri host '{host}' is not a Google OAuth token endpoint"
+            "token_uri '{raw}' is not a Google OAuth token endpoint"
         )));
     }
     Ok(())
@@ -758,6 +752,18 @@ pub async fn refresh_service_account_token(
     profile: &ProfileId,
     existing: &ServiceAccountCredentials,
 ) -> Result<ServiceAccountCredentials, OAuthError> {
+    let updated = mint_service_account_token(http, existing).await?;
+    save_service_account(host, profile, &updated)?;
+    Ok(updated)
+}
+
+/// Mints an access token without storing anything.
+async fn mint_service_account_token(
+    http: &reqwest::Client,
+    existing: &ServiceAccountCredentials,
+) -> Result<ServiceAccountCredentials, OAuthError> {
+    // Stored credentials were checked when saved; check again before signing for them (#153).
+    validate_google_token_uri(&existing.token_uri)?;
     let assertion = existing.build_jwt_assertion(Utc::now())?;
     let form: [(&str, &str); 2] = [
         ("grant_type", JWT_BEARER_GRANT_TYPE),
@@ -779,19 +785,16 @@ pub async fn refresh_service_account_token(
     updated.access_token = body.access_token;
     updated.expires_at = Utc::now() + chrono::Duration::seconds(body.expires_in);
     updated.scope = body.scope.or_else(|| existing.scope.clone());
-
-    save_service_account(host, profile, &updated)?;
     Ok(updated)
 }
 
-/// Validates, exchanges, and stores a Service Account JSON key file for `profile`.
+/// Exchanges a Service Account key for an access token. Stores nothing: the caller saves the
+/// credentials with `save_service_account` once it has checked which account they reach (#153).
 pub async fn authenticate_service_account(
     http: &reqwest::Client,
-    host: &dyn Host,
-    profile: &ProfileId,
     creds: &ServiceAccountCredentials,
 ) -> Result<ServiceAccountCredentials, OAuthError> {
-    refresh_service_account_token(http, host, profile, creds).await
+    mint_service_account_token(http, creds).await
 }
 
 /// Refreshes either OAuth 2.0 tokens or Service Account credentials and persists the result.
@@ -1107,6 +1110,48 @@ mod tests {
         .to_string();
         let err = ServiceAccountCredentials::from_json_str(&bad_pem, None).unwrap_err();
         assert!(matches!(err, OAuthError::InvalidServiceAccountKey(_)));
+    }
+
+    /// #153: only Google's two token endpoints, exactly; and stored credentials are checked
+    /// again before an assertion is signed for them.
+    #[tokio::test]
+    async fn token_uri_must_be_an_exact_google_endpoint() {
+        for ok in [
+            "https://oauth2.googleapis.com/token",
+            "https://accounts.google.com/o/oauth2/token",
+            "HTTPS://OAUTH2.GOOGLEAPIS.COM:443/token",
+        ] {
+            assert!(validate_google_token_uri(ok).is_ok(), "{ok}");
+        }
+        for bad in [
+            "https://storage.googleapis.com/token",
+            "https://oauth2.googleapis.com:8443/token",
+            "https://user@oauth2.googleapis.com/token",
+            "https://oauth2.googleapis.com/token/../upload",
+            "https://oauth2.googleapis.com/other",
+            "https://oauth2.googleapis.com/token?x=1",
+            "http://oauth2.googleapis.com/token",
+            "https://oauth2.googleapis.com.evil.com/token",
+        ] {
+            assert!(validate_google_token_uri(bad).is_err(), "{bad}");
+        }
+
+        let pem = generate_ephemeral_rsa_pkcs8_pem();
+        let json = serde_json::json!({
+            "type": "service_account",
+            "client_email": "sync@proj.iam.gserviceaccount.com",
+            "private_key": pem,
+        })
+        .to_string();
+        let mut stored = ServiceAccountCredentials::from_json_str(&json, None).unwrap();
+        stored.token_uri = "https://storage.googleapis.com/token".into();
+        let err = mint_service_account_token(&reqwest::Client::new(), &stored)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, OAuthError::InvalidServiceAccountKey(_)),
+            "{err:?}"
+        );
     }
 
     #[test]

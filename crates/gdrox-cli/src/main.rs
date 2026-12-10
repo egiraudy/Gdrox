@@ -484,13 +484,13 @@ async fn main() -> Result<()> {
                 let profile_id = ProfileId::new(profile)?;
                 // No agent lock: sign-in only saves new credentials and account details, and must work
                 // while a paused agent holds the lock (it reloads credentials on Resume).
-                let mut cfg = profiles
+                let cfg = profiles
                     .load(&profile_id)?
                     .unwrap_or_else(|| ProfileConfig::new(profile_id.clone()));
 
                 if let Some(key_path) = service_account_key {
-                    // Saving the key happens inside the token exchange, before the account is
-                    // known, so this path still requires the agent to be stopped.
+                    // A running agent would keep using the old key, so this path still needs it
+                    // stopped (the app restarts it afterwards).
                     let _lock = acquire_cli_lock(&profiles, &profile_id)?;
                     let parsed = ServiceAccountCredentials::from_json_file(&key_path, subject)
                         .with_context(|| {
@@ -503,10 +503,9 @@ async fn main() -> Result<()> {
                         "Authenticating profile '{}' with Google Service Account '{}'...",
                         profile_id, parsed.client_email
                     );
-                    let authenticated =
-                        authenticate_service_account(&http, host.as_ref(), &profile_id, &parsed)
-                            .await
-                            .context("service account JWT token exchange failed")?;
+                    let authenticated = authenticate_service_account(&http, &parsed)
+                        .await
+                        .context("service account JWT token exchange failed")?;
 
                     let drive = DriveClient::new(
                         http.clone(),
@@ -518,12 +517,13 @@ async fn main() -> Result<()> {
                         .about_get()
                         .await
                         .context("verifying Drive identity via about.get")?;
-
-                    cfg.oauth_client_id = None;
-                    cfg.account_email = Some(about.user.email_address.clone());
-                    cfg.account_id = about.user.permission_id.clone().map(AccountId);
-                    cfg.updated_at = Utc::now();
-                    profiles.save(&cfg)?;
+                    save_service_account_sign_in(
+                        host.as_ref(),
+                        &profiles,
+                        cfg,
+                        &authenticated,
+                        &about.user,
+                    )?;
 
                     println!("Signed in successfully!");
                     println!("  Profile: {}", profile_id);
@@ -1806,6 +1806,28 @@ fn check_same_account(
     }
 }
 
+/// Stores a service-account sign-in once Drive has said which account the key reaches. Like the
+/// browser sign-in, the account is checked before the Keychain or the profile changes, so a key
+/// for another account can't take over an existing profile (#153).
+fn save_service_account_sign_in(
+    host: &dyn Host,
+    profiles: &ProfileStore,
+    mut cfg: ProfileConfig,
+    creds: &ServiceAccountCredentials,
+    user: &gdrox_drive::client::AboutUser,
+) -> Result<()> {
+    let signed_in = user.permission_id.clone().map(AccountId);
+    check_same_account(&cfg, signed_in.as_ref(), &user.email_address)?;
+    gdrox_drive::save_service_account(host, &cfg.profile_id, creds)
+        .context("storing the Service Account key in the Keychain")?;
+    cfg.oauth_client_id = None;
+    cfg.account_email = Some(user.email_address.clone());
+    cfg.account_id = signed_in;
+    cfg.updated_at = Utc::now();
+    profiles.save(&cfg)?;
+    Ok(())
+}
+
 /// Acquires the exclusive per-profile writer lock (`agent.lock`) before any offline CLI
 /// mutation so two processes can never write `state.db` or the sync root simultaneously.
 fn acquire_cli_lock(profiles: &ProfileStore, profile_id: &ProfileId) -> Result<ProfileLock> {
@@ -1847,6 +1869,98 @@ mod tests {
             err.contains("a@example.com") && err.contains("b@example.com"),
             "{err}"
         );
+    }
+
+    /// #153: a key for another account leaves the Keychain and the profile as they were.
+    #[test]
+    fn service_account_key_for_another_account_changes_nothing() {
+        use std::collections::HashMap;
+        use std::sync::Mutex;
+
+        use gdrox_core::{HostConditions, HostError};
+
+        struct MemHost(Mutex<HashMap<String, String>>);
+        impl Host for MemHost {
+            fn get_secret(&self, _: &ProfileId, key: &str) -> Result<Option<String>, HostError> {
+                Ok(self.0.lock().unwrap().get(key).cloned())
+            }
+            fn set_secret(&self, _: &ProfileId, key: &str, value: &str) -> Result<(), HostError> {
+                self.0.lock().unwrap().insert(key.into(), value.into());
+                Ok(())
+            }
+            fn delete_secret(&self, _: &ProfileId, key: &str) -> Result<(), HostError> {
+                self.0.lock().unwrap().remove(key);
+                Ok(())
+            }
+            fn data_dir(&self) -> Result<std::path::PathBuf, HostError> {
+                Ok("/tmp".into())
+            }
+            fn socket_path(&self, _: &ProfileId) -> Result<std::path::PathBuf, HostError> {
+                Ok("/tmp/gdrox.sock".into())
+            }
+            fn open_google_url(&self, _: &str) -> Result<(), HostError> {
+                Ok(())
+            }
+            fn conditions(&self) -> HostConditions {
+                HostConditions {
+                    network_online: true,
+                    network_metered: false,
+                    on_battery: false,
+                }
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let profiles = ProfileStore::in_dir(tmp.path().to_path_buf());
+        let host = MemHost(Mutex::new(HashMap::new()));
+        let pid = ProfileId::new("work").unwrap();
+        let mut cfg = ProfileConfig::new(pid.clone());
+        cfg.account_id = Some(AccountId("perm-a".into()));
+        cfg.account_email = Some("a@example.com".into());
+        profiles.save(&cfg).unwrap();
+        let creds = ServiceAccountCredentials {
+            client_email: "sync@proj.iam.gserviceaccount.com".into(),
+            private_key_pem: "pem".into(),
+            private_key_id: None,
+            project_id: None,
+            token_uri: "https://oauth2.googleapis.com/token".into(),
+            subject: None,
+            access_token: "tok".into(),
+            expires_at: Utc::now(),
+            scope: None,
+        };
+        let user = |perm: &str, email: &str| gdrox_drive::client::AboutUser {
+            display_name: None,
+            email_address: email.into(),
+            permission_id: Some(perm.into()),
+        };
+
+        let err = save_service_account_sign_in(
+            &host,
+            &profiles,
+            cfg.clone(),
+            &creds,
+            &user("perm-b", "b@example.com"),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("b@example.com"), "{err}");
+        assert!(
+            host.0.lock().unwrap().is_empty(),
+            "the Keychain is untouched"
+        );
+        let kept = profiles.load(&pid).unwrap().unwrap();
+        assert_eq!(kept.account_email.as_deref(), Some("a@example.com"));
+
+        // Its own account signs in and is stored.
+        save_service_account_sign_in(
+            &host,
+            &profiles,
+            cfg,
+            &creds,
+            &user("perm-a", "a@example.com"),
+        )
+        .unwrap();
+        assert!(!host.0.lock().unwrap().is_empty());
     }
 
     #[test]
