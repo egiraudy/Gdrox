@@ -168,6 +168,9 @@ Held items you leave alone are deleted automatically after 30 days. This cleanup
 
 ### Conflicts (`Conflicts` Tab)
 When the same file is modified on both your Mac and Google Drive simultaneously (or edited locally while deleted remotely), Gdrox never overwrites either version. Both copies are preserved (with your local edit saved as `name (conflicted copy, device, date).ext`). Resolve them from the **Conflicts** tab:
+
+![Conflicts tab](images/conflicts.png)
+
 - **Open Both** opens the two copies so you can compare them.
 - **Keep Both**, **Keep Remote**, or **Keep Local** settle the conflict.
 - For a file edited on one side and deleted on the other: **Keep Edited File**, or **Delete Again** (the file goes to the Holding area and Drive Trash through the Safety Gate).
