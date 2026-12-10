@@ -684,7 +684,7 @@ impl LocalFs for MacOsLocalFs {
         Ok(RootInfo {
             volume_id,
             root_file_id: LocalFileId(meta.ino().to_le_bytes().to_vec()),
-            volume_rules: VolumeRules::macos_apfs_default(),
+            volume_rules: volume_rules_for(root)?,
             supports_atomic_swap: supports_swap,
             supports_exclusive_create: supports_excl,
             supports_cow_clone: true,
@@ -1028,11 +1028,18 @@ impl LocalFs for MacOsLocalFs {
         let src = self.resolve(from)?;
         let dst = self.resolve(to)?;
         let src_meta = fs::symlink_metadata(&src).map_err(map_io_err)?;
-        if &metadata_to_fingerprint(&src_meta) != expected {
-            return Err(FsError::Io(
-                "source fingerprint changed before rename".into(),
-            ));
-        }
+        // Checked again inside the coordinated block, so a write that lands while we wait for
+        // the coordinator is not renamed blind (#195).
+        let unchanged = |p: &Path| -> Result<(), FsError> {
+            let meta = fs::symlink_metadata(p).map_err(map_io_err)?;
+            if &metadata_to_fingerprint(&meta) != expected {
+                return Err(FsError::Io(
+                    "source fingerprint changed before rename".into(),
+                ));
+            }
+            Ok(())
+        };
+        unchanged(&src)?;
 
         // Case-only rename on case-insensitive APFS: `src` and `dst` resolve to the SAME inode!
         if let Ok(dst_meta) = fs::symlink_metadata(&dst) {
@@ -1040,7 +1047,10 @@ impl LocalFs for MacOsLocalFs {
                 return crate::bridge::coordinate_write_for_replacing(
                     &src,
                     crate::bridge::DEFAULT_COORDINATION_TIMEOUT_MS,
-                    |coord_src| rename_same_inode(coord_src, &dst),
+                    |coord_src| {
+                        unchanged(coord_src)?;
+                        rename_same_inode(coord_src, &dst)
+                    },
                 );
             }
             return Err(FsError::AlreadyExists);
@@ -1050,15 +1060,24 @@ impl LocalFs for MacOsLocalFs {
             &src,
             &dst,
             crate::bridge::DEFAULT_COORDINATION_TIMEOUT_MS,
-            rename_excl,
+            |coord_src, coord_dst| {
+                unchanged(coord_src)?;
+                rename_excl(coord_src, coord_dst)
+            },
         )
     }
 
     fn hold(&self, path: &RelPath, op: OpId) -> Result<Held, FsError> {
         let src = self.resolve(path)?;
         fs::create_dir_all(&self.holding_dir).map_err(map_io_err)?;
+        // Op IDs are never reused, so the name is unique; coordinated like any other move (#195).
         let held_path = self.holding_dir.join(format!("hold-op-{}", op.0));
-        rename_excl(&src, &held_path)?;
+        crate::bridge::coordinate_write_for_moving(
+            &src,
+            &held_path,
+            crate::bridge::DEFAULT_COORDINATION_TIMEOUT_MS,
+            rename_excl,
+        )?;
         Ok(Held {
             op,
             path: held_path,
@@ -1080,6 +1099,16 @@ impl LocalFs for MacOsLocalFs {
     }
 
     fn purge(&self, held: &Held, _permit: PurgePermit) -> Result<(), FsError> {
+        // Only ever delete inside Holding, whatever path a held row carries (#195).
+        let inside = held.path != self.holding_dir
+            && held.path.starts_with(&self.holding_dir)
+            && !held
+                .path
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir));
+        if !inside {
+            return Err(FsError::PermissionDenied);
+        }
         let meta = match fs::symlink_metadata(&held.path) {
             Ok(m) => m,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -1240,6 +1269,21 @@ fn full_fsync(file: &File) -> Result<(), FsError> {
 }
 
 #[cfg(target_os = "macos")]
+/// Naming rules for the volume holding `root`: APFS defaults, with case sensitivity asked of the
+/// volume itself (#195).
+fn volume_rules_for(root: &Path) -> Result<VolumeRules, FsError> {
+    let c_path = path_to_cstring(root)?;
+    let rc = unsafe { libc::pathconf(c_path.as_ptr(), libc::_PC_CASE_SENSITIVE) };
+    if rc < 0 {
+        return Err(map_io_err(std::io::Error::last_os_error()));
+    }
+    let mut rules = VolumeRules::macos_apfs_default();
+    if rc == 1 {
+        rules.case_sensitivity = gdrox_core::CaseSensitivity::Sensitive;
+    }
+    Ok(rules)
+}
+
 fn probe_volume_statfs(root: &Path) -> Result<(String, VolumeId, bool), FsError> {
     let c_path = path_to_cstring(root)?;
     let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
@@ -1426,8 +1470,9 @@ fn copy_xattrs(from: &Path, to: &Path) -> Result<(), FsError> {
 #[cfg(target_os = "macos")]
 fn set_file_mtime(path: &Path, mtime_nanos: i128) -> Result<(), FsError> {
     let c_path = path_to_cstring(path)?;
-    let secs = (mtime_nanos / 1_000_000_000) as libc::time_t;
-    let nsecs = (mtime_nanos % 1_000_000_000) as libc::c_long;
+    // Euclidean split keeps tv_nsec in 0..1e9 for times before 1970 (#195).
+    let secs = mtime_nanos.div_euclid(1_000_000_000) as libc::time_t;
+    let nsecs = mtime_nanos.rem_euclid(1_000_000_000) as libc::c_long;
     let times = [
         libc::timespec {
             tv_sec: 0,
@@ -1489,6 +1534,114 @@ mod tests {
             db.upsert_remote_node(acct, &gdrox_core::FeedId::MyDrive, &item, None)
                 .unwrap();
         }
+    }
+
+    /// #195: purge deletes inside Holding only; a held row pointing elsewhere is refused.
+    #[test]
+    fn purge_refuses_paths_outside_holding() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fs = MacOsLocalFs::with_internal_dirs(tmp.path().to_path_buf()).unwrap();
+        let db = gdrox_core::StateDb::open_in_memory().unwrap();
+        let acct = gdrox_core::AccountId("a".into());
+        let now = chrono::Utc::now();
+        let row = |held_path: String| gdrox_core::db::HeldItemRow {
+            id: 0,
+            account_id: acct.clone(),
+            file_id: None,
+            original_rel_path: RelPath::new(vec!["x.txt".into()]),
+            held_path,
+            reason: "test".into(),
+            size_bytes: 1,
+            held_at: now,
+            expires_at: now,
+        };
+
+        // A row whose held path is a live file in the sync folder.
+        let victim = tmp.path().join("keep.txt");
+        std::fs::write(&victim, b"keep").unwrap();
+        db.record_held_item(&row(victim.display().to_string()))
+            .unwrap();
+        // A row escaping Holding with `..`.
+        let escape = fs.holding_dir.join("..").join("keep.txt");
+        db.record_held_item(&row(escape.display().to_string()))
+            .unwrap();
+        for item in db.list_held_items(&acct).unwrap() {
+            let res = gdrox_core::delete_held_item(&acct, item.id, now, &db, &fs);
+            assert!(res.is_err(), "{} was purged", item.held_path);
+        }
+        assert!(victim.exists());
+
+        // A real held item still purges.
+        std::fs::write(tmp.path().join("gone.txt"), b"g").unwrap();
+        let held = fs
+            .hold(&RelPath::new(vec!["gone.txt".into()]), OpId(7))
+            .unwrap();
+        db.record_held_item(&row(held.path.display().to_string()))
+            .unwrap();
+        let id = db.list_held_items(&acct).unwrap()[0].id;
+        gdrox_core::delete_held_item(&acct, id, now, &db, &fs).unwrap();
+        assert!(!held.path.exists());
+    }
+
+    /// #195: a modification time before 1970 is written and read back exactly.
+    #[test]
+    fn pre_1970_mtime_round_trips() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("old.txt");
+        std::fs::write(&path, b"old").unwrap();
+        // 1969-12-31T23:59:58.5Z, one nanosecond before the epoch, and 1950.
+        for mtime in [-1_500_000_000i128, -1, -631_152_000_250_000_000] {
+            set_file_mtime(&path, mtime).unwrap();
+            let meta = std::fs::symlink_metadata(&path).unwrap();
+            assert_eq!(metadata_to_fingerprint(&meta).mtime_nanos, mtime, "{mtime}");
+        }
+    }
+
+    /// #195: a sync folder on a case-sensitive APFS volume gets case-sensitive naming rules;
+    /// the boot volume (case-insensitive) keeps the default.
+    #[test]
+    fn probe_reads_case_sensitivity_from_the_volume() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fs = MacOsLocalFs::with_internal_dirs(tmp.path().to_path_buf()).unwrap();
+        let info = fs.probe(tmp.path()).unwrap();
+        assert_eq!(
+            info.volume_rules.case_sensitivity,
+            gdrox_core::CaseSensitivity::Insensitive
+        );
+
+        let img = tmp.path().join("cs.dmg");
+        let created = std::process::Command::new("hdiutil")
+            .args([
+                "create",
+                "-quiet",
+                "-size",
+                "20m",
+                "-fs",
+                "Case-sensitive APFS",
+            ])
+            .args(["-volname", "GdroxCS"])
+            .arg(&img)
+            .status();
+        assert!(created.is_ok_and(|s| s.success()), "hdiutil create failed");
+        let mnt = tmp.path().join("mnt");
+        std::fs::create_dir(&mnt).unwrap();
+        let attached = std::process::Command::new("hdiutil")
+            .args(["attach", "-quiet", "-nobrowse", "-mountpoint"])
+            .arg(&mnt)
+            .arg(&img)
+            .status();
+        assert!(attached.is_ok_and(|s| s.success()), "hdiutil attach failed");
+        let root = mnt.join("root");
+        std::fs::create_dir(&root).unwrap();
+        let probed = MacOsLocalFs::with_internal_dirs(root.clone()).and_then(|fs| fs.probe(&root));
+        let _ = std::process::Command::new("hdiutil")
+            .args(["detach", "-quiet", "-force"])
+            .arg(&mnt)
+            .status();
+        assert_eq!(
+            probed.unwrap().volume_rules.case_sensitivity,
+            gdrox_core::CaseSensitivity::Sensitive
+        );
     }
 
     /// #120: a held folder lists its contents under the original path, keeping each inode.
