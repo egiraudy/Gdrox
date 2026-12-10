@@ -1099,3 +1099,17 @@ import Testing
     let later = Date().addingTimeInterval(GdroxAgentFiles.maintenanceMaxAge + 1)
     #expect(!GdroxAgentFiles.sentinelIsFresh(at: url, now: later))
 }
+
+@Test func lockProbeSeesAHeldProfileLockAndReleasesAFreeOne() throws {
+    let url = FileManager.default.temporaryDirectory
+        .appendingPathComponent("gdrox-lock-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: url) }
+    #expect(!GdroxAgentFiles.lockIsHeld(at: url), "no lock file: nobody holds it")
+    FileManager.default.createFile(atPath: url.path, contents: nil)
+    #expect(!GdroxAgentFiles.lockIsHeld(at: url))
+    // Held like `ProfileLock` holds it (flock on its own open file).
+    let holder = open(url.path, O_RDWR)
+    defer { close(holder) }
+    #expect(flock(holder, LOCK_EX | LOCK_NB) == 0, "the probe released the lock")
+    #expect(GdroxAgentFiles.lockIsHeld(at: url))
+}

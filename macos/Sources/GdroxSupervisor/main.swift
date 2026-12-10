@@ -22,8 +22,8 @@ import GdroxIPC
 /// Spawns and monitors one isolated `gdrox-agent --profile <id>` child process per
 /// configured profile, terminates children cleanly on `SIGTERM`/`SIGINT`, stops agents
 /// for removed profiles, and backs off on rapid crash loops. It leaves a profile alone while
-/// another agent (the app's own) answers on its socket, or while the app has stopped the agent
-/// to run a `gdrox` command (#152).
+/// another agent (the app's own) or a `gdrox` command holds its lock, or while the app has
+/// stopped the agent to run a `gdrox` command (#152).
 @main
 struct GdroxSupervisorMain {
     static func main() {
@@ -89,8 +89,8 @@ struct GdroxSupervisorMain {
                 if GdroxAgentFiles.isUnderMaintenance(profileID: pid, now: now) {
                     continue
                 }
-                // Another agent already serves this profile (the app started it): don't race it.
-                if GdroxIPCClient(profileID: pid).ping() {
+                // Another agent (the app's own) or an offline `gdrox` command holds the profile.
+                if GdroxAgentFiles.isProfileLocked(profileID: pid) {
                     continue
                 }
 

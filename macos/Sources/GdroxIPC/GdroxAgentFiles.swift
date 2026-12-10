@@ -13,6 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+import Darwin
 import Foundation
 
 /// Per-profile files shared by the app and the Supervisor, so both start agents the same way.
@@ -52,6 +53,24 @@ public enum GdroxAgentFiles {
         guard let attrs = try? FileManager.default.attributesOfItem(atPath: path),
               let modified = attrs[.modificationDate] as? Date else { return false }
         return now.timeIntervalSince(modified) < maintenanceMaxAge
+    }
+
+    /// True while an agent or an offline `gdrox` command holds the profile's `agent.lock` (#152).
+    public static func isProfileLocked(profileID: String) -> Bool {
+        lockIsHeld(at: profileDirectory(profileID).appendingPathComponent("agent.lock"))
+    }
+
+    /// Probes the `flock` that `ProfileLock` takes, releasing it at once. A missing lock file
+    /// means nobody holds it.
+    static func lockIsHeld(at url: URL) -> Bool {
+        let fd = open(url.path, O_RDONLY | O_CLOEXEC)
+        guard fd >= 0 else { return false }
+        defer { close(fd) }
+        if flock(fd, LOCK_EX | LOCK_NB) == 0 {
+            flock(fd, LOCK_UN)
+            return false
+        }
+        return errno == EWOULDBLOCK
     }
 
     /// Appends to `~/Library/Logs/Gdrox/agent-<id>.log`, or nil if it can't be opened.
