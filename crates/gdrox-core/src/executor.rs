@@ -38,7 +38,7 @@ use crate::db::{
 use crate::naming::name_key;
 use crate::planner::{PlanContext, PlannedOp, SyncPlan, conflicted_copy_path};
 use crate::profile::ProfileSyncMode;
-use crate::safety::{SafetyGate, SafetyPreconditions};
+use crate::safety::{DeleteDirection, SafetyGate, SafetyPreconditions};
 use crate::stubs::StubPayload;
 use crate::traits::{FsError, Host, LocalFs, RemoteError, RemoteProvider, SessionJournal};
 use crate::types::{
@@ -730,6 +730,7 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
     // Non-destructive ops proceed normally even if deletes are paused awaiting user approval.
     let gate = SafetyGate::default();
     let decision = gate.evaluate_plan(db, account_id, ctx.now, opts.preconditions, &plan.ops)?;
+    let mut uncommitted_deletes = decision.allowed_deletes.clone();
 
     let dl_workers = if crash_at.is_some() {
         1
@@ -1204,6 +1205,22 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
             queue.active_workers.clear();
             controller.set_snapshot(queue);
             return Ok(summary);
+        }
+        if is_delete {
+            // The batch's approval and ledger entry count from its first delete (#160).
+            let direction = if matches!(op, PlannedOp::HoldLocal { .. }) {
+                DeleteDirection::RemoteToLocal
+            } else {
+                DeleteDirection::LocalToRemote
+            };
+            if let Some(i) = uncommitted_deletes
+                .iter()
+                .position(|d| d.direction == direction)
+            {
+                uncommitted_deletes
+                    .swap_remove(i)
+                    .commit(db, account_id, ctx.now)?;
+            }
         }
         controller.set_active_folder(op_folder_id.clone());
         let mut pending_guard = PendingFolderDecrementGuard::new(controller, op_folder_id.as_ref());
