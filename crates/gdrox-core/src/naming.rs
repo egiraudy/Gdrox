@@ -41,16 +41,18 @@ impl VolumeRules {
             normalization: Normalization::Nfd,
             max_name_bytes: 255,
             disallow_windows_reserved: false,
+            slash_maps_to_colon: true,
         }
     }
 
-    /// Strictest cross-platform naming rules for roots that may be copied across OSes.
+    /// macOS rules plus Windows-safe names, for roots that may be copied to Windows.
     pub fn portable_strict() -> Self {
         Self {
             case_sensitivity: CaseSensitivity::Insensitive,
             normalization: Normalization::Nfd,
             max_name_bytes: 255,
             disallow_windows_reserved: true,
+            slash_maps_to_colon: true,
         }
     }
 }
@@ -79,7 +81,7 @@ pub fn local_name_to_drive_name(
         None => local_name,
     };
     // On macOS, a local `:` represents a `/` in Finder.
-    let unmapped: String = if !rules.disallow_windows_reserved {
+    let unmapped: String = if rules.slash_maps_to_colon {
         without_stub.replace(':', "/")
     } else {
         without_stub.to_string()
@@ -97,16 +99,12 @@ pub fn sanitize_drive_name(
     let mut out = String::with_capacity(drive_name.len());
     for ch in drive_name.chars() {
         match ch {
-            '/' => {
-                if rules.disallow_windows_reserved {
-                    out.push('_');
-                } else {
-                    // macOS POSIX stores `:` on disk, which Finder displays as `/`.
-                    out.push(':');
-                }
-            }
-            ':' => {
-                out.push(LOOKALIKE_COLON);
+            // macOS stores `:` on disk, which Finder displays as `/`; Windows forbids `:`.
+            '/' if rules.slash_maps_to_colon && !rules.disallow_windows_reserved => out.push(':'),
+            '/' => out.push('_'),
+            // `:` is the on-disk `/` on macOS and is reserved on Windows.
+            ':' if rules.slash_maps_to_colon || rules.disallow_windows_reserved => {
+                out.push(LOOKALIKE_COLON)
             }
             '\0'..='\x1f' | '\x7f' => out.push('_'),
             '<' | '>' | '"' | '\\' | '|' | '?' | '*' if rules.disallow_windows_reserved => {
@@ -476,6 +474,23 @@ mod tests {
             sanitize_drive_name("CON.txt", None, &id, &strict),
             "_CON.txt"
         );
+        // #197: Windows-safe names on a Mac: no on-disk `:`, yet a Finder `/` (on-disk `:`)
+        // still goes back to Drive as `/`.
+        assert_eq!(
+            sanitize_drive_name("Q1/Q2:2026", None, &id, &strict),
+            "Q1_Q2\u{A789}2026"
+        );
+        assert_eq!(local_name_to_drive_name("a:b", None, &strict), "a/b");
+        // #197: a volume without the macOS mapping (Linux) keeps `:` and turns `/` into `_`.
+        let linux = VolumeRules {
+            slash_maps_to_colon: false,
+            ..VolumeRules::macos_apfs_default()
+        };
+        assert_eq!(
+            sanitize_drive_name("Q1/Q2:2026", None, &id, &linux),
+            "Q1_Q2:2026"
+        );
+        assert_eq!(local_name_to_drive_name("a:b", None, &linux), "a:b");
         assert_eq!(sanitize_drive_name("hello.", None, &id, &strict), "hello_");
 
         let long_name = format!("{}.txt", "é".repeat(200)); // 400 UTF-8 bytes

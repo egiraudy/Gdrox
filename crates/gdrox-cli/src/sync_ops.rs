@@ -443,7 +443,7 @@ fn compute_plan_with_local(
         now: Utc::now(),
         device_name: gdrox_platform_macos::device_name(),
         account_email: email,
-        volume_rules: root_info.volume_rules.clone(),
+        volume_rules: cfg.volume_rules(root_info.volume_rules.clone()),
         sync_mode: cfg.sync_mode,
         root_folder_id,
     };
@@ -519,7 +519,7 @@ pub async fn run_read_only_sync_once(
         now: Utc::now(),
         device_name: gdrox_platform_macos::device_name(),
         account_email: email,
-        volume_rules: root_info.volume_rules.clone(),
+        volume_rules: cfg.volume_rules(root_info.volume_rules.clone()),
         sync_mode: cfg.sync_mode,
         root_folder_id: root_folder_id.clone(),
     };
@@ -728,7 +728,7 @@ pub async fn handle_select_action(
                 now,
                 device_name: gdrox_platform_macos::device_name(),
                 account_email: cfg.account_email.clone().unwrap_or_default(),
-                volume_rules: info.volume_rules,
+                volume_rules: cfg.volume_rules(info.volume_rules.clone()),
                 sync_mode: ProfileSyncMode::DryRunPendingReview,
                 root_folder_id: root_id.clone(),
             };
