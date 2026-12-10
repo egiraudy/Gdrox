@@ -23,11 +23,10 @@ use gdrox_core::{
     AccountId, ConflictResolution, ExportType, FeedId, FileId, LocalFs, OpId, PlanContext,
     PlannedOp, ProfileConfig, ProfileId, ProfileSyncMode, RelPath, RemoteProvider, RootInfo,
     SafetyGate, SafetyHoldManifest, SelectionMode, StateDb, SyncController, SyncPlan,
-    SyncPlanReport, TreeState, UncheckOutcome, build_folder_tree, compute_top_level_folder_sizes,
-    delete_held_item, detach_folder, empty_holding, execute_plan, plan, poll_feed_changes,
-    purge_expired_held_items, recheck_folder_preview, recover_on_launch, resolve_conflict,
-    resolve_conflict_paths, resolve_folder_rel_path, resolve_timezone, restore_held_item,
-    uncheck_folder,
+    SyncPlanReport, TreeState, build_folder_tree, compute_top_level_folder_sizes, delete_held_item,
+    detach_folder, empty_holding, execute_plan, plan, poll_feed_changes, purge_expired_held_items,
+    recheck_folder_preview, recover_on_launch, resolve_conflict, resolve_conflict_paths,
+    resolve_folder_rel_path, resolve_timezone, restore_held_item,
 };
 use gdrox_drive::oauth::load_credentials;
 use gdrox_drive::{DriveClient, DriveProvider, QuotaConfig, QuotaGovernor};
@@ -677,67 +676,19 @@ pub async fn handle_select_action(
     let info = fs.probe(root)?;
 
     let remote = db.list_remote_nodes(acct)?;
-    let synced = db.list_synced_nodes(acct)?;
-    let root_id = provider.resolve_my_drive_root_id().await?;
-    let folder = remote
-        .iter()
-        .find(|r| r.id.0 == folder_target || r.name == folder_target)
-        .with_context(|| format!("folder '{folder_target}' not found in cached Drive metadata"))?;
-    let rel_path = resolve_folder_rel_path(&remote, &synced, &root_id, &folder.id)
-        .unwrap_or_else(|| RelPath::new(vec![folder.name.clone()]));
+    // The root ID is cached at configure time, so selection works offline.
+    let root_id = match cfg.root_folder_id.clone() {
+        Some(id) => id,
+        None => provider.resolve_my_drive_root_id().await?,
+    };
+    let (folder_id, name) = gdrox_core::find_selectable_folder(&remote, folder_target)?;
     let now = Utc::now();
 
-    match action {
-        "exclude" => match uncheck_folder(acct, &folder.id, &rel_path, now, &db, &fs, None)? {
-            UncheckOutcome::ExcludedAndPurged { purged_items } => {
-                println!(
-                    "Excluded '{}' ({}) and cleanly removed {} local item(s). Drive copy untouched.",
-                    folder.name, folder.id.0, purged_items
-                );
-            }
-            UncheckOutcome::ExcludedAlreadyAbsent => {
-                println!(
-                    "Excluded '{}' ({}) (no local copy was present).",
-                    folder.name, folder.id.0
-                );
-            }
-            UncheckOutcome::ExcludedAndKeptInHolding { changed_paths } => {
-                println!(
-                    "Excluded '{}' ({}). These changed during the exclude, so the local folder was moved to Holding instead of being deleted:",
-                    folder.name, folder.id.0
-                );
-                for p in changed_paths {
-                    println!("  - {p}");
-                }
-            }
-            UncheckOutcome::BlockedDirty { dirty_paths } => {
-                println!(
-                    "Cannot exclude '{}': local dirty/unsynced files exist (kept safely on disk):",
-                    folder.name
-                );
-                for p in dirty_paths {
-                    println!("  - {p}");
-                }
-                println!(
-                    "Use `gdrox select detach {} --profile {}` to stop syncing while keeping local files.",
-                    folder.id.0, cfg.profile_id
-                );
-            }
-        },
-        "detach" => {
-            let out = detach_folder(&cfg.profile_id, acct, &folder.id, &rel_path, now, &db, &fs)?;
-            if let Some(tag) = out.tag_value {
-                println!(
-                    "Detached '{}' ({}) at {}: kept all local copies in place, stopped syncing, tagged with com.gdrox.detached={}.",
-                    folder.name, out.folder_id.0, out.rel_path, tag
-                );
-            } else {
-                eprintln!(
-                    "Warning: no local folder found at '{}' — marked '{}' ({}) as detached (stopped syncing).",
-                    out.rel_path, folder.name, out.folder_id.0
-                );
-            }
-        }
+    // Exclude, inherit and applied include share the app's Save path (#147).
+    let mode = match action {
+        "exclude" => gdrox_core::FolderSelectionChangeMode::Exclude,
+        "inherit" => gdrox_core::FolderSelectionChangeMode::Inherit,
+        "include" if apply_include => gdrox_core::FolderSelectionChangeMode::Include,
         "include" => {
             let local_rows = scan_local_with_cache(acct, &db, &fs, &info)?;
             let ctx = PlanContext {
@@ -748,60 +699,60 @@ pub async fn handle_select_action(
                 sync_mode: ProfileSyncMode::DryRunPendingReview,
                 root_folder_id: root_id.clone(),
             };
-            let preview = recheck_folder_preview(&ctx, acct, &folder.id, local_rows, &db)?;
+            let preview = recheck_folder_preview(&ctx, acct, &folder_id, local_rows, &db)?;
             print_plan_report(&preview, 30);
-            if apply_include {
-                gdrox_core::check_selection_fits(
-                    acct,
-                    &root_id,
-                    &[gdrox_core::FolderSelectionChange {
-                        folder_id: folder.id.clone(),
-                        mode: gdrox_core::FolderSelectionChangeMode::Include,
-                    }],
-                    &db,
-                    &fs,
-                )?;
-                db.set_selection_rule(acct, &folder.id, SelectionMode::Include, None)?;
-                db.record_activity(
-                    acct,
-                    now,
-                    "selective_include",
-                    Some(&folder.id),
-                    Some(&rel_path),
-                    None,
-                    "ok",
-                    Some("folder included via union merge"),
-                )?;
+            println!(
+                "\nPreview only (no changes made). Re-run with `--apply` to include '{name}'."
+            );
+            return Ok(());
+        }
+        "detach" => {
+            if folder_id.0 == gdrox_core::ROOT_FILES_RULE_ID {
+                bail!("files at the top of My Drive can't be detached; exclude them instead");
+            }
+            let synced = db.list_synced_nodes(acct)?;
+            let rel_path = resolve_folder_rel_path(&remote, &synced, &root_id, &folder_id)
+                .unwrap_or_else(|| RelPath::new(vec![name.clone()]));
+            let out = detach_folder(&cfg.profile_id, acct, &folder_id, &rel_path, now, &db, &fs)?;
+            if let Some(tag) = out.tag_value {
                 println!(
-                    "\nApplied SelectionMode::Include for '{}' ({}). Run `gdrox sync --profile {}` to sync.",
-                    folder.name, folder.id.0, cfg.profile_id
+                    "Detached '{name}' ({}) at {}: kept all local copies in place, stopped syncing, tagged with com.gdrox.detached={tag}.",
+                    out.folder_id.0, out.rel_path
                 );
             } else {
-                println!(
-                    "\nPreview only (no changes made). Re-run with `--apply` to include '{}'.",
-                    folder.name
+                eprintln!(
+                    "Warning: no local folder found at '{}' — marked '{name}' ({}) as detached (stopped syncing).",
+                    out.rel_path, out.folder_id.0
                 );
             }
-        }
-        "inherit" => {
-            db.delete_selection_rule(acct, &folder.id)?;
-            db.record_activity(
-                acct,
-                now,
-                "selective_inherit",
-                Some(&folder.id),
-                Some(&rel_path),
-                None,
-                "ok",
-                Some("cleared explicit rule; inheriting from parent"),
-            )?;
-            println!(
-                "Cleared explicit selection rule for '{}' ({}); now inherits from parent.",
-                folder.name, folder.id.0
-            );
+            return Ok(());
         }
         other => bail!("unknown select action '{other}'"),
+    };
+    let outcome = gdrox_core::apply_folder_selection_batch(
+        acct,
+        &root_id,
+        &[gdrox_core::FolderSelectionChange {
+            folder_id: folder_id.clone(),
+            mode,
+        }],
+        now,
+        &db,
+        &fs,
+    )?;
+    if let gdrox_core::ApplySelectionBatchOutcome::BlockedDirty { .. } = outcome {
+        bail!(
+            "{} Or run `gdrox select detach {} --profile {}` to stop syncing and keep the local files.",
+            outcome.summary(),
+            folder_id.0,
+            cfg.profile_id
+        );
     }
+    println!(
+        "'{name}': {} Run `gdrox sync --profile {}` to sync.",
+        outcome.summary(),
+        cfg.profile_id
+    );
     Ok(())
 }
 

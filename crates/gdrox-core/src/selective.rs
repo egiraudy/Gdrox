@@ -52,6 +52,8 @@ pub enum SelectiveError {
     InsufficientSpace { needed: u64, available: u64 },
     #[error("'{}' is not excluded, so its local copy was kept", .0.0)]
     NotExcluded(FileId),
+    #[error("{1} folders are named '{0}'; use the folder ID instead")]
+    AmbiguousFolderName(String, usize),
 }
 
 /// Selection-rule key for the files directly in My Drive (not in any folder). Stored with the
@@ -63,6 +65,36 @@ pub const ROOT_FILES_ROW_NAME: &str = "Files at the top of My Drive";
 
 pub fn root_files_rule_id() -> FileId {
     FileId(ROOT_FILES_RULE_ID.to_string())
+}
+
+/// Resolves the target of a one-folder command (`gdrox select`, the `SelectFolder` request): a
+/// folder ID, a folder name, or the top-of-My-Drive files row. Files never match, and a name
+/// shared by several folders is refused rather than guessed.
+pub fn find_selectable_folder(
+    remote: &[RemoteItem],
+    target: &str,
+) -> Result<(FileId, String), SelectiveError> {
+    if target == ROOT_FILES_RULE_ID || target == ROOT_FILES_ROW_NAME {
+        return Ok((root_files_rule_id(), ROOT_FILES_ROW_NAME.to_string()));
+    }
+    // Like the folder tree, trashed folders aren't selectable.
+    let folders = || {
+        remote
+            .iter()
+            .filter(|r| is_drive_folder(&r.mime_type) && !r.trashed)
+    };
+    if let Some(f) = folders().find(|r| r.id.0 == target) {
+        return Ok((f.id.clone(), f.name.clone()));
+    }
+    let named: Vec<&RemoteItem> = folders().filter(|r| r.name == target).collect();
+    match named.as_slice() {
+        [f] => Ok((f.id.clone(), f.name.clone())),
+        [] => Err(SelectiveError::FolderNotFound(FileId(target.to_string()))),
+        many => Err(SelectiveError::AmbiguousFolderName(
+            target.to_string(),
+            many.len(),
+        )),
+    }
 }
 
 /// Effective rule for a file directly under the root: its own rule, else the root-files rule,
@@ -108,6 +140,58 @@ pub enum ApplySelectionBatchOutcome {
     },
     /// Nothing was changed; every folder that blocks the batch is listed.
     BlockedDirty { blocked: Vec<BlockedFolder> },
+}
+
+impl ApplySelectionBatchOutcome {
+    /// One-paragraph result for the app and the CLI.
+    pub fn summary(&self) -> String {
+        match self {
+            Self::Applied {
+                changes_applied,
+                purged_items,
+                held_items,
+            } => {
+                let mut msg = format!("Saved {changes_applied} folder selection change(s).");
+                if *purged_items > 0 {
+                    msg.push_str(&format!(" Purged {purged_items} clean local item(s)."));
+                }
+                if *held_items > 0 {
+                    msg.push_str(&format!(
+                        " Moved {held_items} never-uploaded temp/backup file(s) to Holding (30 days)."
+                    ));
+                }
+                msg
+            }
+            Self::BlockedDirty { blocked } => {
+                let folders = blocked
+                    .iter()
+                    .map(|b| {
+                        let sample = b
+                            .dirty_paths
+                            .iter()
+                            .take(3)
+                            .map(|p| p.to_string())
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        let more = b.dirty_paths.len().saturating_sub(3);
+                        let more = if more > 0 {
+                            format!(" (+{more} more)")
+                        } else {
+                            String::new()
+                        };
+                        format!("'{}': {}{more}", b.folder_name, sample)
+                    })
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                format!(
+                    "Nothing was saved: {} folder(s) hold local items that are not on Google Drive \
+                     (unsynced edits or open documents), so unchecking them would lose them. \
+                     {folders}. Wait for them to upload, close the apps, or keep those folders selected.",
+                    blocked.len(),
+                )
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

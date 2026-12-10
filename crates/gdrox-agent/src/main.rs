@@ -28,13 +28,12 @@ use gdrox_core::{
     FileId, FolderPendingSnapshot, Host, LocalFs, MetadataChange, OpId, PlanContext, ProfileConfig,
     ProfileId, ProfileSyncMode, RelPath, RemoteProvider, SafetyGate, SafetyHoldManifest,
     SafetyPreconditions, SelectionMode, StateDb, StubKind, SyncController, TreeState,
-    UncheckOutcome, append_google_url_hints, build_folder_tree, compute_pending_by_folder,
-    delete_held_item, detach_folder, detect_system_timezone, empty_holding,
-    execute_plan_with_options, local_name_to_drive_name, name_key, plan, poll_feed_changes,
-    purge_expired_held_items, rebuild_remote_index_no_deletes, recheck_folder_preview,
-    recover_on_launch, resolve_conflict, resolve_conflict_paths, resolve_folder_rel_path,
-    resolve_timezone, restore_held_item, should_poll_shared_drive, sync_shared_drives_discovery,
-    uncheck_folder, validate_timezone,
+    append_google_url_hints, build_folder_tree, compute_pending_by_folder, delete_held_item,
+    detach_folder, detect_system_timezone, empty_holding, execute_plan_with_options,
+    local_name_to_drive_name, name_key, plan, poll_feed_changes, purge_expired_held_items,
+    rebuild_remote_index_no_deletes, recheck_folder_preview, recover_on_launch, resolve_conflict,
+    resolve_conflict_paths, resolve_folder_rel_path, resolve_timezone, restore_held_item,
+    should_poll_shared_drive, sync_shared_drives_discovery, validate_timezone,
 };
 use gdrox_drive::oauth::load_credentials;
 use gdrox_drive::{DriveClient, DriveProvider, QuotaConfig, QuotaGovernor};
@@ -783,6 +782,18 @@ fn disk_size(path: &std::path::Path) -> Option<u64> {
     Some(total)
 }
 
+/// A saved selection is a message; a blocked one is an error, so the app shows it as one.
+fn selection_outcome_response(
+    outcome: &gdrox_core::ApplySelectionBatchOutcome,
+) -> Result<Response> {
+    match outcome {
+        gdrox_core::ApplySelectionBatchOutcome::Applied { .. } => Ok(Response::Message {
+            text: outcome.summary(),
+        }),
+        gdrox_core::ApplySelectionBatchOutcome::BlockedDirty { .. } => bail!(outcome.summary()),
+    }
+}
+
 fn is_mutating_request(req: &Request) -> bool {
     matches!(
         req,
@@ -1054,85 +1065,18 @@ async fn dispatch_request(
                 let acct = cfg.account_id.as_ref().context("account_id missing")?;
                 let root = cfg.sync_root.as_ref().context("sync_root missing")?;
                 let fs = MacOsLocalFs::with_internal_dirs(root.clone())?;
-                let info = fs.probe(root)?;
                 let remote = st.db.list_remote_nodes(acct)?;
-                let synced = st.db.list_synced_nodes(acct)?;
-                let item = remote
-                    .iter()
-                    .find(|r| r.id.0 == folder || r.name == folder)
-                    .with_context(|| format!("folder '{folder}' not found"))?;
-                let rel_path =
-                    resolve_folder_rel_path(&remote, &synced, &st.root_folder_id(), &item.id)
-                        .unwrap_or_else(|| RelPath::new(vec![item.name.clone()]));
+                let (folder_id, name) = gdrox_core::find_selectable_folder(&remote, &folder)?;
                 let now = Utc::now();
-
-                let msg = match mode.as_str() {
-                    "exclude" => {
-                        match uncheck_folder(acct, &item.id, &rel_path, now, &st.db, &fs, None)? {
-                            UncheckOutcome::ExcludedAndPurged { purged_items } => {
-                                format!(
-                                    "Excluded '{}' and purged {purged_items} clean local item(s).",
-                                    item.name
-                                )
-                            }
-                            UncheckOutcome::ExcludedAlreadyAbsent => {
-                                format!("Excluded '{}' (no local copy present).", item.name)
-                            }
-                            UncheckOutcome::ExcludedAndKeptInHolding { changed_paths } => {
-                                format!(
-                                    "Excluded '{}'. {} item(s) changed during the exclude, so the local folder was moved to Holding instead of being deleted.",
-                                    item.name,
-                                    changed_paths.len()
-                                )
-                            }
-                            UncheckOutcome::BlockedDirty { dirty_paths } => {
-                                let all_paths: Vec<String> =
-                                    dirty_paths.iter().map(|p| p.to_string()).collect();
-                                warn!(
-                                    folder = %item.name,
-                                    folder_id = %item.id.0,
-                                    count = all_paths.len(),
-                                    dirty_paths = ?all_paths,
-                                    "exclude blocked by dirty/unsynced local files"
-                                );
-                                let sample = all_paths
-                                    .iter()
-                                    .take(5)
-                                    .cloned()
-                                    .collect::<Vec<_>>()
-                                    .join(", ");
-                                let more = if all_paths.len() > 5 {
-                                    format!(" (+{} more)", all_paths.len() - 5)
-                                } else {
-                                    String::new()
-                                };
-                                bail!(
-                                    "dirty/unsynced local files block exclude of '{}' ({} item(s)): {}{more}. Use Detach to keep local copies and stop syncing.",
-                                    item.name,
-                                    all_paths.len(),
-                                    sample
-                                );
-                            }
-                        }
-                    }
-                    "detach" => {
-                        let out = detach_folder(
-                            &st.profile_id,
-                            acct,
-                            &item.id,
-                            &rel_path,
-                            now,
-                            &st.db,
-                            &fs,
-                        )?;
-                        if out.local_copy_present {
-                            format!("Detached '{}' (local copies kept).", item.name)
-                        } else {
-                            format!("Marked '{}' detached (no local copy on disk).", item.name)
-                        }
-                    }
+                // Exclude, inherit and applied include share the app's Save path (#147).
+                let change_mode = match mode.as_str() {
+                    "exclude" => gdrox_core::FolderSelectionChangeMode::Exclude,
+                    "inherit" => gdrox_core::FolderSelectionChangeMode::Inherit,
+                    "include" if apply => gdrox_core::FolderSelectionChangeMode::Include,
                     "include" => {
-                        let local_rows = scan_local_cached(acct, &st.db, &fs, &info, ScanMode::Full)?;
+                        let info = fs.probe(root)?;
+                        let local_rows =
+                            scan_local_cached(acct, &st.db, &fs, &info, ScanMode::Full)?;
                         let ctx = PlanContext {
                             now,
                             device_name: gdrox_platform_macos::device_name(),
@@ -1142,52 +1086,51 @@ async fn dispatch_request(
                             root_folder_id: st.root_folder_id(),
                         };
                         let preview =
-                            recheck_folder_preview(&ctx, acct, &item.id, local_rows, &st.db)?;
-                        if apply {
-                            gdrox_core::check_selection_fits(
-                                acct,
-                                &st.root_folder_id(),
-                                &[gdrox_core::FolderSelectionChange {
-                                    folder_id: item.id.clone(),
-                                    mode: gdrox_core::FolderSelectionChangeMode::Include,
-                                }],
-                                &st.db,
-                                &fs,
-                            )?;
-                            st.db
-                                .set_selection_rule(acct, &item.id, SelectionMode::Include, None)?;
-                            format!(
-                                "Included '{}' (adopt={}, download={}, upload={}, conflict={}).",
-                                item.name,
-                                preview.report.adopt_count,
-                                preview.report.download_count,
-                                preview.report.upload_count,
-                                preview.report.conflict_count
-                            )
-                        } else {
-                            return Ok(Response::Report(preview.report));
-                        }
+                            recheck_folder_preview(&ctx, acct, &folder_id, local_rows, &st.db)?;
+                        return Ok(Response::Report(preview.report));
                     }
-                    "inherit" => {
-                        st.db.delete_selection_rule(acct, &item.id)?;
-                        st.db.record_activity(
-                            acct,
-                            now,
-                            "selective_inherit",
-                            Some(&item.id),
-                            Some(&rel_path),
-                            None,
-                            "ok",
-                            Some("cleared explicit rule; inheriting from parent"),
-                        )?;
-                        format!(
-                            "Cleared explicit rule on '{}' (now inherits parent rule).",
-                            item.name
+                    "detach" => {
+                        if folder_id.0 == gdrox_core::ROOT_FILES_RULE_ID {
+                            bail!("files at the top of My Drive can't be detached; exclude them instead");
+                        }
+                        let synced = st.db.list_synced_nodes(acct)?;
+                        let rel_path = resolve_folder_rel_path(
+                            &remote,
+                            &synced,
+                            &st.root_folder_id(),
+                            &folder_id,
                         )
+                        .unwrap_or_else(|| RelPath::new(vec![name.clone()]));
+                        let out = detach_folder(
+                            &st.profile_id,
+                            acct,
+                            &folder_id,
+                            &rel_path,
+                            now,
+                            &st.db,
+                            &fs,
+                        )?;
+                        let text = if out.local_copy_present {
+                            format!("Detached '{name}' (local copies kept).")
+                        } else {
+                            format!("Marked '{name}' detached (no local copy on disk).")
+                        };
+                        return Ok(Response::Message { text });
                     }
                     other => bail!("unsupported select mode '{other}'"),
                 };
-                Ok(Response::Message { text: msg })
+                let outcome = gdrox_core::apply_folder_selection_batch(
+                    acct,
+                    &st.root_folder_id(),
+                    &[gdrox_core::FolderSelectionChange {
+                        folder_id,
+                        mode: change_mode,
+                    }],
+                    now,
+                    &st.db,
+                    &fs,
+                )?;
+                selection_outcome_response(&outcome)
             })
             .await?
         }
@@ -1220,56 +1163,15 @@ async fn dispatch_request(
                     });
                 }
 
-                match gdrox_core::apply_folder_selection_batch(
+                let outcome = gdrox_core::apply_folder_selection_batch(
                     acct,
                     &st.root_folder_id(),
                     &parsed,
                     Utc::now(),
                     &st.db,
                     &fs,
-                )? {
-                    gdrox_core::ApplySelectionBatchOutcome::Applied {
-                        changes_applied,
-                        purged_items,
-                        held_items,
-                    } => {
-                        let mut msg =
-                            format!("Saved {changes_applied} folder selection change(s).");
-                        if purged_items > 0 {
-                            msg.push_str(&format!(" Purged {purged_items} clean local item(s)."));
-                        }
-                        if held_items > 0 {
-                            msg.push_str(&format!(
-                                " Moved {held_items} never-uploaded temp/backup file(s) to Holding (30 days)."
-                            ));
-                        }
-                        Ok(Response::Message { text: msg })
-                    }
-                    gdrox_core::ApplySelectionBatchOutcome::BlockedDirty { blocked } => {
-                        let folders = blocked
-                            .iter()
-                            .map(|b| {
-                                let sample = b
-                                    .dirty_paths
-                                    .iter()
-                                    .take(3)
-                                    .map(|p| p.to_string())
-                                    .collect::<Vec<_>>()
-                                    .join(", ");
-                                let more = b.dirty_paths.len().saturating_sub(3);
-                                let more = if more > 0 { format!(" (+{more} more)") } else { String::new() };
-                                format!("'{}': {}{more}", b.folder_name, sample)
-                            })
-                            .collect::<Vec<_>>()
-                            .join("; ");
-                        bail!(
-                            "Nothing was saved: {} folder(s) hold local items that are not on Google Drive \
-                             (unsynced edits or open documents), so unchecking them would lose them. \
-                             {folders}. Wait for them to upload, close the apps, or keep those folders selected.",
-                            blocked.len(),
-                        );
-                    }
-                }
+                )?;
+                selection_outcome_response(&outcome)
             })
             .await?
         }

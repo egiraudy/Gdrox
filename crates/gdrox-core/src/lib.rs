@@ -69,8 +69,9 @@ pub use selective::{
     FolderSelectionChangeMode, FolderSizeSummary, FolderTreeNode, ROOT_FILES_ROW_NAME,
     ROOT_FILES_RULE_ID, SelectiveCrashPoint, SelectiveError, UncheckOutcome,
     apply_folder_selection_batch, build_folder_tree, check_selection_fits,
-    compute_top_level_folder_sizes, detach_folder, recheck_folder_preview, resolve_folder_rel_path,
-    root_file_mode, root_files_rule_id, selection_download_bytes, uncheck_folder,
+    compute_top_level_folder_sizes, detach_folder, find_selectable_folder, recheck_folder_preview,
+    resolve_folder_rel_path, root_file_mode, root_files_rule_id, selection_download_bytes,
+    uncheck_folder,
 };
 pub use stubs::{
     FOLDER_MIME_TYPE, SHORTCUT_MIME_TYPE, StubKind, StubPayload, append_google_url_hints,

@@ -1327,3 +1327,129 @@ async fn scenario_drive_move_with_local_edit_records_the_new_location() {
         Some(b"v2 from mac".len() as u64)
     );
 }
+
+/// #147: `gdrox select` and the `SelectFolder` request resolve their target with
+/// `find_selectable_folder` and apply it with `apply_folder_selection_batch`, like the app's Save.
+#[tokio::test]
+async fn scenario_one_folder_select_uses_the_checked_batch_path() {
+    use gdrox_core::{
+        FolderSelectionChange, FolderSelectionChangeMode as Mode, ROOT_FILES_ROW_NAME,
+        ROOT_FILES_RULE_ID, apply_folder_selection_batch, find_selectable_folder,
+    };
+    let acct = AccountId("acct-select".into());
+    let db = StateDb::open_in_memory().unwrap();
+    let fs = SimFs::new(VolumeRules::macos_apfs_default());
+    let remote = SimRemote::new();
+    let ctrl = SyncController::new();
+    let now = ts(1_800_000_000);
+    let root = FileId("root".into());
+    for item in [
+        remote.put_folder("dir-work", "root", "Work", now),
+        remote.put_folder("dir-active", "dir-work", "Active", now),
+        remote.put_file("f-a", "dir-active", "a.txt", "r1", b"active".to_vec(), now),
+        remote.put_file("f-old", "dir-work", "old.txt", "r1", b"old".to_vec(), now),
+        // A file with a folder's name, and a second folder named "Notes".
+        remote.put_file("f-work", "root", "Work", "r1", b"file".to_vec(), now),
+        remote.put_folder("dir-notes-1", "root", "Notes", now),
+        remote.put_folder("dir-notes-2", "dir-work", "Notes", now),
+        gdrox_core::RemoteItem {
+            trashed: true,
+            ..remote.put_folder("dir-work-trashed", "dir-notes-1", "Work", now)
+        },
+    ] {
+        db.upsert_remote_node(&acct, &FeedId::MyDrive, &item, Some(1))
+            .unwrap();
+    }
+    let ctx = base_ctx(now, ProfileSyncMode::ReadWrite);
+    let state = |db: &StateDb| TreeState {
+        remote: db.list_remote_nodes(&acct).unwrap(),
+        local: fs.snapshot_local_rows(&acct, 1),
+        synced: db.list_synced_nodes(&acct).unwrap(),
+        selection_rules: db.list_selection_rules(&acct).unwrap(),
+    };
+    let p0 = plan(&ctx, &state(&db));
+    execute_plan(&ctx, &acct, &p0, &db, &fs, &remote, &ctrl, None)
+        .await
+        .unwrap();
+    let nodes = db.list_remote_nodes(&acct).unwrap();
+    let one = |id: &FileId, mode| {
+        apply_folder_selection_batch(
+            &acct,
+            &root,
+            &[FolderSelectionChange {
+                folder_id: id.clone(),
+                mode,
+            }],
+            now,
+            &db,
+            &fs,
+        )
+        .unwrap()
+    };
+
+    // Name lookup: the folder wins over a file of the same name; shared names are refused.
+    let (work, _) = find_selectable_folder(&nodes, "Work").unwrap();
+    assert_eq!(work, FileId("dir-work".into()));
+    assert!(matches!(
+        find_selectable_folder(&nodes, "Notes"),
+        Err(SelectiveError::AmbiguousFolderName(_, 2))
+    ));
+    assert!(matches!(
+        find_selectable_folder(&nodes, "f-work"),
+        Err(SelectiveError::FolderNotFound(_))
+    ));
+
+    // Excluding Work keeps the explicitly included Work/Active subfolder.
+    db.set_selection_rule(
+        &acct,
+        &FileId("dir-active".into()),
+        SelectionMode::Include,
+        None,
+    )
+    .unwrap();
+    one(&work, Mode::Exclude);
+    let a_rel = RelPath::new(vec!["Work".into(), "Active".into(), "a.txt".into()]);
+    let old_rel = RelPath::new(vec!["Work".into(), "old.txt".into()]);
+    assert_eq!(fs.read_file(&a_rel), Some(b"active".to_vec()));
+    assert_eq!(fs.read_file(&old_rel), None);
+
+    // Root files resolve by ID or row name and can be excluded.
+    let (rf, _) = find_selectable_folder(&nodes, ROOT_FILES_ROW_NAME).unwrap();
+    assert_eq!(rf.0, ROOT_FILES_RULE_ID);
+    assert_eq!(
+        find_selectable_folder(&nodes, ROOT_FILES_RULE_ID)
+            .unwrap()
+            .0,
+        rf
+    );
+    one(&rf, Mode::Exclude);
+    assert!(
+        db.get_synced_node(&acct, &FileId("f-work".into()))
+            .unwrap()
+            .is_none(),
+        "the top-level file is no longer synced"
+    );
+
+    // Inherit runs the free-space check: Work would download again but the disk is full.
+    fs.set_max_disk_bytes(Some(0));
+    let err = apply_folder_selection_batch(
+        &acct,
+        &root,
+        &[FolderSelectionChange {
+            folder_id: work.clone(),
+            mode: Mode::Inherit,
+        }],
+        now,
+        &db,
+        &fs,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, SelectiveError::InsufficientSpace { .. }),
+        "{err:?}"
+    );
+    assert!(
+        db.list_selection_rules(&acct).unwrap().contains_key(&work),
+        "a refused inherit keeps the exclude rule"
+    );
+}
