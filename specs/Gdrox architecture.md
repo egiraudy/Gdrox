@@ -300,6 +300,8 @@ Drive names are labels, not paths: siblings may share a name and names may conta
 
 Every operation is journaled with its preconditions before it touches disk or Drive, and every step is safe to repeat.
 
+**Renames, moves and shortcut writes are repaired by the next plan instead (#188).** A crash after one of these changed disk or Drive, but before the database recorded it, leaves the item already where the other side has it. The planner adopts it there, recording the new place with the content as last agreed, so a stale row never makes Drive "win" and undo the next rename made on this Mac. A Google file's shortcut found in the way of the same shortcut is our own leftover: it is rewritten in place, not kept as a conflicted copy. A failed shortcut swap discards its staged copy. Holds to Holding are journaled (`hold_local`): recovery records an item that reached Holding unrecorded, so it is listed, restorable and expires.
+
 ### Download and replace
 
 1. Journal the intent: fileId, revision, expected hash, expected current local state.

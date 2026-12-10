@@ -481,6 +481,39 @@ pub fn plan(ctx: &PlanContext, state: &TreeState) -> SyncPlan {
                             name_key: node.assigned.name_key.clone(),
                             was_disambiguated: node.assigned.was_disambiguated,
                         });
+                    } else if !in_cycle_temp && !synced.is_stub {
+                        // Already where Drive has it: both sides renamed alike, or a crash came
+                        // before the rename was recorded. Record it, or the stale row keeps
+                        // making Drive "win" and undoes the next rename made here (#188).
+                        // Content stays as last agreed, so a local edit is still seen.
+                        adoptions.push(if node.is_dir {
+                            PlannedOp::AdoptDir {
+                                file_id: node.item.id.clone(),
+                                parent_file_id: node.parent_file_id.clone(),
+                                local_file_id: loc.local_file_id.clone(),
+                                rel_path: node.rel_path.clone(),
+                                drive_name: node.item.name.clone(),
+                                local_name: node.assigned.local_name.clone(),
+                                name_key: node.assigned.name_key.clone(),
+                                was_disambiguated: node.assigned.was_disambiguated,
+                            }
+                        } else {
+                            PlannedOp::AdoptFile {
+                                file_id: node.item.id.clone(),
+                                parent_file_id: node.parent_file_id.clone(),
+                                local_file_id: loc.local_file_id.clone(),
+                                rel_path: node.rel_path.clone(),
+                                drive_name: node.item.name.clone(),
+                                local_name: node.assigned.local_name.clone(),
+                                name_key: node.assigned.name_key.clone(),
+                                was_disambiguated: node.assigned.was_disambiguated,
+                                sha256: synced.content_sha256.clone(),
+                                md5: synced.content_md5.clone(),
+                                revision_id: synced.revision_id.clone(),
+                                size: synced.size,
+                                mtime_nanos: synced.mtime_nanos,
+                            }
+                        });
                     }
                 } else if !moved_into_detached {
                     let loc_parent_rel = loc.rel_path.parent().unwrap_or_else(RelPath::root);

@@ -82,6 +82,8 @@ pub enum CrashPoint {
     AfterReserveIdBeforeUpload,
     /// Crash right after Drive accepted an upload/create, before committing the reply to SQLite.
     AfterUploadReplyLost,
+    /// Crash right after moving a local item to Holding, before recording it (#188).
+    AfterHoldBeforeDbCommit,
 }
 
 /// Echo suppressor for agent-initiated local writes and Drive uploads.
@@ -622,6 +624,15 @@ struct DownloadPreconditions {
     /// Drive's side of a conflict whose local side was set aside: never a restore (#173).
     #[serde(default)]
     conflict_side: bool,
+}
+
+/// A hold to Holding in progress: recovery records it if the item got there (#188).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct HoldLocalPreconditions {
+    rel_path: RelPath,
+    size: u64,
+    reason: String,
+    held_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1364,16 +1375,6 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                 replacing_existing,
                 conflicted_copy_path,
             } => {
-                move_aside_for_new_remote(
-                    ctx,
-                    account_id,
-                    file_id,
-                    rel_path,
-                    conflicted_copy_path.is_some(),
-                    db,
-                    fs,
-                    &mut summary,
-                )?;
                 let payload = StubPayload::build(
                     *stub_kind,
                     file_id,
@@ -1382,15 +1383,35 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                     shortcut_target_id.as_ref(),
                 );
                 let bytes = payload.to_json_bytes();
+                // The file in the way is exactly this shortcut: our own write, left unrecorded
+                // by a crash. Rewrite it in place instead of keeping it as a conflicted copy (#188).
+                let own_leftover = conflicted_copy_path.is_some()
+                    && fs
+                        .read_head(rel_path, bytes.len() + 1)
+                        .is_ok_and(|head| head == bytes);
+                let replacing_existing = *replacing_existing || own_leftover;
+                move_aside_for_new_remote(
+                    ctx,
+                    account_id,
+                    file_id,
+                    rel_path,
+                    conflicted_copy_path.is_some() && !own_leftover,
+                    db,
+                    fs,
+                    &mut summary,
+                )?;
                 let op_id = OpId(db.next_op_id()? as u64);
                 let staged = fs.open_staging(op_id)?;
                 fs.write_staged(&staged, 0, &bytes)?;
                 fs.make_durable(&[DurableItem::Staged(staged.path.clone())])?;
-                let fp = if *replacing_existing {
+                let fp = if replacing_existing {
                     let cur = fs.stat(rel_path)?.ok_or(FsError::NotFound)?;
                     match fs.replace(&staged, rel_path, &cur.fingerprint)? {
                         Replaced::Done { new, .. } => new,
                         Replaced::Stale | Replaced::Busy | Replaced::Partial { .. } => {
+                            // The shortcut is rewritten on the next cycle: don't leave the
+                            // staged copy behind (#188).
+                            let _ = fs.discard_staged(&staged);
                             summary.deferred_ops += 1;
                             continue;
                         }
@@ -1410,7 +1431,7 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                 if let Some(echo) = opts.echo {
                     echo.record_local_write(rel_path, &fp);
                 }
-                let restored = if *replacing_existing {
+                let restored = if replacing_existing {
                     None
                 } else {
                     restore_note(ctx, account_id, file_id, db)?
@@ -1599,8 +1620,32 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                     } else {
                         *size
                     };
-                    let op_id = OpId(db.next_op_id()? as u64);
+                    let op_id_num = db.next_op_id()?;
+                    let op_id = OpId(op_id_num as u64);
+                    db.insert_journal_op(&OpJournalRow {
+                        op_id: op_id_num,
+                        account_id: account_id.clone(),
+                        op_type: "hold_local".into(),
+                        file_id: Some(file_id.clone()),
+                        state: "executing".into(),
+                        preconditions_json: serde_json::to_string(&HoldLocalPreconditions {
+                            rel_path: rel_path.clone(),
+                            size: *size,
+                            reason: reason.clone(),
+                            held_at: ctx.now,
+                        })
+                        .unwrap_or_default(),
+                        reserved_file_id: None,
+                        upload_session_uri: None,
+                        staging_path: None,
+                        updated_at: ctx.now,
+                    })?;
                     let held = fs.hold(rel_path, op_id)?;
+                    if crash_at == Some(CrashPoint::AfterHoldBeforeDbCommit) {
+                        return Err(ExecError::InjectedCrash(
+                            CrashPoint::AfterHoldBeforeDbCommit,
+                        ));
+                    }
                     db.record_held_item(&HeldItemRow {
                         id: 0,
                         account_id: account_id.clone(),
@@ -1613,6 +1658,7 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                         expires_at: ctx.now + Duration::days(HOLDING_RETENTION_DAYS),
                     })?;
                     db.delete_synced_node(account_id, file_id)?;
+                    db.remove_journal_op(op_id_num)?;
                     db.append_audit_log(
                         account_id,
                         ctx.now,
@@ -4239,6 +4285,40 @@ pub async fn recover_on_launch<R: RemoteProvider>(
         if row.op_type == "resolve_conflict" {
             // Unfinished conflict resolution: drop stale journal row so the conflict stays open
             // for safe re-evaluation with fresh preconditions.
+            db.remove_journal_op(row.op_id)?;
+            recovered += 1;
+            continue;
+        }
+
+        if row.op_type == "hold_local" {
+            // Moved to Holding but maybe not recorded: record it, so it is listed, restorable
+            // and expires like any held item (#188).
+            if let (Ok(pre), Some(path)) = (
+                serde_json::from_str::<HoldLocalPreconditions>(&row.preconditions_json),
+                fs.held_at(OpId(row.op_id as u64)),
+            ) {
+                let held_path = path.display().to_string();
+                let recorded = db
+                    .list_held_items(account_id)?
+                    .iter()
+                    .any(|h| h.held_path == held_path);
+                if !recorded {
+                    db.record_held_item(&HeldItemRow {
+                        id: 0,
+                        account_id: account_id.clone(),
+                        file_id: row.file_id.clone(),
+                        original_rel_path: pre.rel_path,
+                        held_path,
+                        reason: pre.reason,
+                        size_bytes: pre.size,
+                        held_at: pre.held_at,
+                        expires_at: pre.held_at + Duration::days(HOLDING_RETENTION_DAYS),
+                    })?;
+                }
+                if let Some(fid) = &row.file_id {
+                    db.delete_synced_node(account_id, fid)?;
+                }
+            }
             db.remove_journal_op(row.op_id)?;
             recovered += 1;
             continue;
