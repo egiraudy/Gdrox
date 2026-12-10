@@ -568,7 +568,16 @@ impl SafetyGate {
         let mut tripped_reason: Option<String> = None;
 
         if t.pause_on_top_level_folder && top_level_disappeared {
-            tripped_reason = Some("a top-level folder disappeared".into());
+            let revoked = revoked_shared_drive_roots(batch);
+            tripped_reason = Some(if revoked.is_empty() {
+                "a top-level folder disappeared".into()
+            } else {
+                // Not a deletion: Drive no longer lists the drive for this account (#197).
+                format!(
+                    "this account lost access to Shared Drive {}; its {batch_items} local item(s) wait for your choice",
+                    revoked.join(", ")
+                )
+            });
         } else if direction == DeleteDirection::LocalToRemote && stub_deletions > 0 {
             tripped_reason = Some(format!(
                 "deleting {stub_deletions} Google Workspace stub(s) requires confirmation (the stub is tiny, the cloud document is not)"
@@ -940,6 +949,24 @@ fn file_extension_changed(old_name: &str, new_name: &str) -> bool {
     new_ext.is_some() && old_ext != new_ext
 }
 
+/// Top-level folders held because the account lost access to their Shared Drive.
+fn revoked_shared_drive_roots(batch: &[PlannedOp]) -> Vec<String> {
+    batch
+        .iter()
+        .filter_map(|op| match op {
+            PlannedOp::HoldLocal {
+                rel_path,
+                is_dir: true,
+                reason,
+                ..
+            } if reason == "shared_access_revoked" && rel_path.segments().len() == 1 => {
+                Some(format!("'{rel_path}'"))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 fn summarize_delete_ops(ops: &[PlannedOp]) -> (u64, u64, bool, u64, SafetyHoldManifest) {
     let mut ids = BTreeSet::new();
     let mut sample_paths = Vec::new();
@@ -1152,6 +1179,48 @@ mod tests {
         db.set_selection_rule(&acct, &root_files, SelectionMode::Include, None)
             .unwrap();
         assert!(!mint(&db), "its own Include wins");
+    }
+
+    /// #197: losing access to a Shared Drive is explained as that, not as a deleted folder.
+    #[test]
+    fn revoked_shared_drive_hold_says_so() {
+        let db = StateDb::open_in_memory().unwrap();
+        let acct = AccountId("acct-1".into());
+        let pre = SafetyPreconditions {
+            root_verified: true,
+            scan_complete: true,
+            account_matches: true,
+            rebuild_in_progress: false,
+        };
+        let hold = |id: &str, path: Vec<&str>, is_dir: bool, reason: &str| PlannedOp::HoldLocal {
+            file_id: FileId(id.into()),
+            rel_path: RelPath::new(path.into_iter().map(String::from).collect()),
+            size: 1,
+            is_dir,
+            reason: reason.into(),
+        };
+        let revoked = vec![
+            hold("sd", vec!["Team"], true, "shared_access_revoked"),
+            hold("f", vec!["Team", "a.txt"], false, "shared_access_revoked"),
+        ];
+        let gate = SafetyGate::default();
+        let d = gate
+            .evaluate_plan(&db, &acct, Utc::now(), pre, &revoked)
+            .unwrap();
+        let reason = d.hold_reason.unwrap();
+        assert!(
+            reason.contains("lost access to Shared Drive 'Team'"),
+            "{reason}"
+        );
+
+        let deleted = vec![hold("w", vec!["Work"], true, "remote_deleted_or_excluded")];
+        let d = gate
+            .evaluate_plan(&db, &acct, Utc::now(), pre, &deleted)
+            .unwrap();
+        assert_eq!(
+            d.hold_reason.as_deref(),
+            Some("a top-level folder disappeared")
+        );
     }
 
     /// #196: a hold keeps every path, so the app's Review Full List can show all of them.
