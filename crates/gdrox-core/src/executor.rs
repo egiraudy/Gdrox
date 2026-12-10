@@ -2967,7 +2967,13 @@ async fn run_journaled_trash_remote<R: RemoteProvider>(
         return Ok(true);
     }
 
-    if !meta.owned_by_me && !meta.can_trash {
+    // Only an owner can trash a My Drive item; in a Shared Drive, nobody owns it and Drive's
+    // canTrash decides (#197).
+    let may_trash = match &item_feed {
+        FeedId::MyDrive => meta.owned_by_me,
+        FeedId::SharedDrive(_) => meta.can_trash,
+    };
+    if !may_trash {
         db.upsert_remote_node(account_id, &item_feed, &meta, None)?;
         db.record_activity(
             account_id,
@@ -2984,10 +2990,7 @@ async fn run_journaled_trash_remote<R: RemoteProvider>(
 
     if !is_dir
         && !is_stub
-        && let Some(synced) = db
-            .list_synced_nodes(account_id)?
-            .into_iter()
-            .find(|s| s.file_id == *file_id)
+        && let Some(synced) = db.get_synced_node(account_id, file_id)?
     {
         let rev_changed = meta.head_revision_id.is_some()
             && synced.revision_id.is_some()
@@ -3048,11 +3051,7 @@ async fn run_journaled_trash_remote<R: RemoteProvider>(
         }
 
         // Verify no non-trashed children remain under this folder on Drive.
-        let has_surviving_child = db
-            .list_remote_nodes(account_id)?
-            .iter()
-            .any(|r| !r.trashed && r.parent_id.as_ref() == Some(file_id));
-        if has_surviving_child {
+        if db.has_live_remote_child(account_id, file_id)? {
             db.record_activity(
                 account_id,
                 ctx.now,
@@ -4443,11 +4442,9 @@ pub async fn recover_on_launch<R: RemoteProvider>(
                             Some(&pre.parent_file_id),
                         )?;
                         db.upsert_remote_node(account_id, &feed, &item, None)?;
-                        let slot_occupied = db.list_synced_nodes(account_id)?.iter().any(|s| {
-                            s.file_id != item.id
-                                && s.agreed_parent_file_id.as_ref() == Some(&pre.parent_file_id)
-                                && s.name_key == pre.name_key
-                        });
+                        let slot_occupied = db
+                            .synced_slot_holder(account_id, &pre.parent_file_id, &pre.name_key)?
+                            .is_some_and(|holder| holder != item.id);
                         if !slot_occupied {
                             db.upsert_synced_node(&SyncedNodeRow {
                                 account_id: account_id.clone(),

@@ -758,12 +758,8 @@ impl SafetyGate {
         } else {
             // Walk up `remote_node.parent_id` to resolve an inherited Exclude rule
             // (e.g., when a child's explicit Include rule was cleared to Inherit under an excluded parent).
-            let remote = db.list_remote_nodes(account_id)?;
-            let parent_map: std::collections::HashMap<&FileId, Option<&FileId>> = remote
-                .iter()
-                .map(|r| (&r.id, r.parent_id.as_ref()))
-                .collect();
-            let mut cur = parent_map.get(folder_id).copied().flatten();
+            // One indexed parent lookup per level instead of loading every Drive item (#197).
+            let mut cur = db.get_remote_parent_id(account_id, folder_id)?.flatten();
             let mut depth = 0usize;
             let mut found = None;
             while let Some(pid) = cur {
@@ -771,11 +767,11 @@ impl SafetyGate {
                 if depth > 128 {
                     break;
                 }
-                if let Some(mode) = rules.get(pid).copied() {
+                if let Some(mode) = rules.get(&pid).copied() {
                     found = Some(mode);
                     break;
                 }
-                cur = parent_map.get(pid).copied().flatten();
+                cur = db.get_remote_parent_id(account_id, &pid)?.flatten();
             }
             found
         };

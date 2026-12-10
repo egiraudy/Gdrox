@@ -1308,6 +1308,40 @@ impl StateDb {
             .map_err(DbError::from)
     }
 
+    /// The synced item holding `name_key` under `parent`, via the table's unique key (#197).
+    pub fn synced_slot_holder(
+        &self,
+        account_id: &AccountId,
+        parent: &FileId,
+        name_key: &str,
+    ) -> Result<Option<FileId>, DbError> {
+        self.lock_conn()
+            .query_row(
+                "SELECT file_id FROM synced_node
+                 WHERE account_id = ?1 AND agreed_parent_file_id = ?2 AND name_key = ?3",
+                params![account_id.0, parent.0, name_key],
+                |row| Ok(FileId(row.get(0)?)),
+            )
+            .optional()
+            .map_err(DbError::from)
+    }
+
+    /// Whether a Drive folder still has a child that isn't trashed, via `idx_remote_parent`.
+    pub fn has_live_remote_child(
+        &self,
+        account_id: &AccountId,
+        parent: &FileId,
+    ) -> Result<bool, DbError> {
+        self.lock_conn()
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM remote_node
+                 WHERE account_id = ?1 AND parent_id = ?2 AND trashed = 0)",
+                params![account_id.0, parent.0],
+                |row| row.get(0),
+            )
+            .map_err(DbError::from)
+    }
+
     /// Indexed lookup via `idx_synced_local_id(account_id, local_file_id)`.
     pub fn get_synced_node_by_local_id(
         &self,
@@ -2316,6 +2350,37 @@ CREATE TABLE IF NOT EXISTS shared_drive (
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #197: the recovery slot check finds who holds a name under a parent, by key.
+    #[test]
+    fn synced_slot_holder_finds_the_name_under_its_parent() {
+        let db = StateDb::open_in_memory().unwrap();
+        let acct = AccountId("a".into());
+        db.upsert_synced_node(&SyncedNodeRow {
+            account_id: acct.clone(),
+            file_id: FileId("f1".into()),
+            local_file_id: LocalFileId("l1".into()),
+            agreed_parent_file_id: Some(FileId("dir".into())),
+            agreed_drive_name: "Notes".into(),
+            agreed_local_name: "Notes".into(),
+            name_key: "notes".into(),
+            is_stub: false,
+            was_disambiguated: false,
+            content_sha256: None,
+            content_md5: None,
+            revision_id: None,
+            size: 0,
+            mtime_nanos: 0,
+        })
+        .unwrap();
+        let holder = |parent: &str, key: &str| {
+            db.synced_slot_holder(&acct, &FileId(parent.into()), key)
+                .unwrap()
+        };
+        assert_eq!(holder("dir", "notes"), Some(FileId("f1".into())));
+        assert_eq!(holder("dir", "other"), None);
+        assert_eq!(holder("elsewhere", "notes"), None);
+    }
 
     /// #194: the queries run every cycle use an index, not a table scan.
     #[test]
