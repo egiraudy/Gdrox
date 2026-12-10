@@ -824,15 +824,7 @@ async fn scenario_upload_transport_error_and_offline_recovery_keep_resumable_ses
     remote.inject_next_error(gdrox_sim::RemoteErrorKind::Transport(
         "still offline on launch".into(),
     ));
-    let _ = gdrox_core::recover_on_launch_with_host(
-        &ctx,
-        &acct,
-        &db,
-        &fs,
-        &remote,
-        Some((&host, &pid)),
-    )
-    .await;
+    let _ = gdrox_core::recover_on_launch(&ctx, &acct, &db, &fs, &remote).await;
 
     let pending = db.list_pending_journal_ops(&acct).unwrap();
     assert_eq!(
@@ -847,11 +839,60 @@ async fn scenario_upload_transport_error_and_offline_recovery_keep_resumable_ses
     );
 
     // Once back online, recovery resumes and commits the upload cleanly!
-    gdrox_core::recover_on_launch_with_host(&ctx, &acct, &db, &fs, &remote, Some((&host, &pid)))
+    gdrox_core::recover_on_launch(&ctx, &acct, &db, &fs, &remote)
         .await
         .unwrap();
     assert!(db.list_pending_journal_ops(&acct).unwrap().is_empty());
     assert!(remote.all_items().iter().any(|i| i.name == "big.bin"));
+}
+
+/// #126: the upload landed before the crash, but Drive's metadata isn't visible yet, so recovery
+/// resumes and Drive answers 409 for the reserved ID. Recovery commits the existing file instead
+/// of dropping the row, so the next sync doesn't upload a duplicate.
+#[tokio::test]
+async fn scenario_upload_reply_lost_then_409_on_resume_never_duplicates() {
+    let acct = AccountId("acct-up409".into());
+    let db = StateDb::open_in_memory().unwrap();
+    let fs = SimFs::new(VolumeRules::macos_apfs_default());
+    let remote = SimRemote::new();
+    let ctrl = SyncController::new();
+    let ctx = make_ctx(ProfileSyncMode::ReadWrite);
+    let bytes = b"big-upload-bytes".to_vec();
+    fs.seed_file(RelPath::new(vec!["big.bin".into()]), bytes.clone());
+
+    // The upload drops mid-transfer, leaving a journal row with its session and snapshot.
+    remote.inject_next_upload_error(gdrox_sim::RemoteErrorKind::Transport("dropped".into()));
+    let p0 = plan(&ctx, &build_state(&db, &acct, &fs));
+    assert!(
+        execute_plan(&ctx, &acct, &p0, &db, &fs, &remote, &ctrl, None)
+            .await
+            .is_err()
+    );
+    let row = db.list_pending_journal_ops(&acct).unwrap().remove(0);
+    let reserved = row.reserved_file_id.clone().expect("reserved id");
+
+    // It actually landed on Drive, but metadata says "not found" once (not visible yet).
+    remote.put_file(&reserved.0, "root", "big.bin", "r1", bytes, base_time());
+    remote.inject_next_error(gdrox_sim::RemoteErrorKind::NotFound);
+    gdrox_core::recover_on_launch(&ctx, &acct, &db, &fs, &remote)
+        .await
+        .unwrap();
+
+    assert!(db.list_pending_journal_ops(&acct).unwrap().is_empty());
+    assert!(
+        db.get_synced_node(&acct, &reserved).unwrap().is_some(),
+        "committed"
+    );
+    let p1 = plan(&ctx, &build_state(&db, &acct, &fs));
+    execute_plan(&ctx, &acct, &p1, &db, &fs, &remote, &ctrl, None)
+        .await
+        .unwrap();
+    let copies = remote
+        .all_items()
+        .into_iter()
+        .filter(|i| i.name == "big.bin")
+        .count();
+    assert_eq!(copies, 1, "no duplicate upload");
 }
 
 #[tokio::test]

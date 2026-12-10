@@ -568,6 +568,24 @@ impl StateDb {
         Ok(rows.len())
     }
 
+    /// Records a finished transfer: upserts its `synced_node` row and deletes its `op_journal`
+    /// row in ONE transaction, so a crash can't leave one without the other (#126).
+    pub fn commit_synced_and_finish_op(
+        &self,
+        row: &SyncedNodeRow,
+        op_id: i64,
+    ) -> Result<(), DbError> {
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare_cached(UPSERT_SYNCED_NODE_SQL)?;
+            exec_upsert_synced_node(&mut stmt, row)?;
+        }
+        tx.execute("DELETE FROM op_journal WHERE op_id = ?1", params![op_id])?;
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn upsert_synced_node(&self, row: &SyncedNodeRow) -> Result<(), DbError> {
         let conn = self.lock_conn();
         let mut stmt = conn.prepare_cached(UPSERT_SYNCED_NODE_SQL)?;

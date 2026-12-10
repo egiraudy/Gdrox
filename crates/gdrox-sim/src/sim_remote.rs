@@ -88,6 +88,7 @@ pub enum RemoteErrorKind {
     RateLimited(Option<u64>),
     InvalidChangeToken,
     Transport(String),
+    NotFound,
 }
 
 pub struct SimRemote {
@@ -426,6 +427,7 @@ impl SimRemote {
             },
             RemoteErrorKind::InvalidChangeToken => RemoteError::InvalidChangeToken,
             RemoteErrorKind::Transport(msg) => RemoteError::Transport(msg),
+            RemoteErrorKind::NotFound => RemoteError::NotFound("injected".into()),
         }
     }
 }
@@ -650,15 +652,7 @@ impl RemoteProvider for SimRemote {
             });
         }
         if let Some(kind) = self.inner.lock().unwrap().next_upload_error.take() {
-            return Err(match kind {
-                RemoteErrorKind::AuthRevoked => RemoteError::AuthRevoked,
-                RemoteErrorKind::RateLimited(retry_after_secs) => RemoteError::RateLimited {
-                    retry_after_secs,
-                    message: "injected upload rate limit".into(),
-                },
-                RemoteErrorKind::InvalidChangeToken => RemoteError::InvalidChangeToken,
-                RemoteErrorKind::Transport(msg) => RemoteError::Transport(msg),
-            });
+            return Err(Self::injected(kind));
         }
         // Read snapshot bytes via LocalFs (mirrors chunked streaming on real DriveProvider).
         let mut bytes = Vec::with_capacity(req.size as usize);

@@ -591,3 +591,107 @@ async fn scenario_md5_only_legacy_drive_file_and_full_staged_recovery_avoids_416
         payload
     );
 }
+
+/// #126: a crash after the swap, then a local edit before relaunch. Recovery must not record the
+/// edited file as the downloaded Drive revision; the next sync keeps both versions.
+#[tokio::test]
+async fn scenario_local_edit_after_swap_crash_is_never_overwritten() {
+    let acct = AccountId("acct1".into());
+    let db = StateDb::open_in_memory().unwrap();
+    let fs = SimFs::new(gdrox_core::VolumeRules::macos_apfs_default());
+    let remote = SimRemote::new();
+    let ctrl = SyncController::new();
+    let ctx = base_ctx(ProfileSyncMode::ReadWrite);
+    let path = RelPath::new(vec!["report.txt".into()]);
+
+    let v1 = remote.put_file(
+        "f1",
+        "root",
+        "report.txt",
+        "r1",
+        b"base-v1".to_vec(),
+        ts(10),
+    );
+    db.upsert_remote_node(&acct, &FeedId::MyDrive, &v1, None)
+        .unwrap();
+    let state = |db: &StateDb| TreeState {
+        remote: db.list_remote_nodes(&acct).unwrap(),
+        local: fs.snapshot_local_rows(&acct, 2),
+        synced: db.list_synced_nodes(&acct).unwrap(),
+        selection_rules: HashMap::new(),
+    };
+    execute_plan(
+        &ctx,
+        &acct,
+        &plan(&ctx, &state(&db)),
+        &db,
+        &fs,
+        &remote,
+        &ctrl,
+        None,
+    )
+    .await
+    .unwrap();
+
+    let v2 = remote.put_file(
+        "f1",
+        "root",
+        "report.txt",
+        "r2",
+        b"remote-v2".to_vec(),
+        ts(30),
+    );
+    db.upsert_remote_node(&acct, &FeedId::MyDrive, &v2, None)
+        .unwrap();
+    let err = execute_plan(
+        &ctx,
+        &acct,
+        &plan(&ctx, &state(&db)),
+        &db,
+        &fs,
+        &remote,
+        &ctrl,
+        Some(CrashPoint::AfterSwapBeforeDbCommit),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, ExecError::InjectedCrash(_)));
+    assert_eq!(fs.read_file(&path).unwrap(), b"remote-v2");
+
+    // The user edits the file before Gdrox restarts.
+    fs.edit_file_in_place(&path, b"my edit after the swap".to_vec());
+    recover_on_launch(&ctx, &acct, &db, &fs, &remote)
+        .await
+        .unwrap();
+    let synced = db
+        .get_synced_node(&acct, &FileId("f1".into()))
+        .unwrap()
+        .unwrap();
+    assert_ne!(
+        synced.revision_id.as_ref().map(|r| r.0.as_str()),
+        Some("r2"),
+        "the edited file must not be recorded as Drive revision r2"
+    );
+
+    execute_plan(
+        &ctx,
+        &acct,
+        &plan(&ctx, &state(&db)),
+        &db,
+        &fs,
+        &remote,
+        &ctrl,
+        None,
+    )
+    .await
+    .unwrap();
+    let kept_somewhere = fs
+        .all_paths()
+        .iter()
+        .any(|p| fs.read_file(p).as_deref() == Some(b"my edit after the swap".as_slice()))
+        || remote
+            .all_items()
+            .iter()
+            .any(|i| i.size == Some(b"my edit after the swap".len() as u64));
+    assert!(kept_somewhere, "the local edit must survive the next sync");
+}
