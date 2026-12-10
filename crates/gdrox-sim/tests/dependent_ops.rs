@@ -398,3 +398,96 @@ async fn an_unsynced_cycle_temp_file_is_not_uploaded() {
         "left alone, not deleted"
     );
 }
+
+/// #172: a file renamed on this Mac and, after the plan was made, renamed on Drive too. The
+/// planned Drive rename must not overwrite Drive's newer name: it is deferred, and the next
+/// cycle applies the spec's rule (Drive wins, the local file follows).
+#[tokio::test]
+async fn a_drive_rename_after_planning_is_not_overwritten() {
+    let w = World::new();
+    w.remote
+        .put_file("f-a", "root", "a.txt", "r1", b"A".to_vec(), t0());
+    w.cycle().await;
+
+    w.fs.user_rename(&rel("a.txt"), &rel("mine.txt"));
+    for item in w.remote.all_items() {
+        w.db.upsert_remote_node(&w.acct, &FeedId::MyDrive, &item, None)
+            .unwrap();
+    }
+    let state = TreeState {
+        remote: w.db.list_remote_nodes(&w.acct).unwrap(),
+        local: w.fs.snapshot_local_rows(&w.acct, 1),
+        synced: w.db.list_synced_nodes(&w.acct).unwrap(),
+        selection_rules: w.db.list_selection_rules(&w.acct).unwrap(),
+    };
+    let p = plan(&w.ctx, &state);
+    // Someone renames it on Drive between the pull and the run.
+    w.remote
+        .put_file("f-a", "root", "theirs.txt", "r1", b"A".to_vec(), t0());
+    let s = execute_plan(&w.ctx, &w.acct, &p, &w.db, &w.fs, &w.remote, &w.ctrl, None)
+        .await
+        .unwrap();
+    assert!(s.deferred_ops >= 1, "{s:?}");
+    let name = |w: &World| {
+        w.remote
+            .all_items()
+            .into_iter()
+            .find(|r| r.id.0 == "f-a")
+            .unwrap()
+            .name
+    };
+    assert_eq!(name(&w), "theirs.txt", "Drive's newer name is kept");
+
+    w.cycle().await;
+    assert_eq!(name(&w), "theirs.txt");
+    assert_eq!(
+        w.paths(),
+        vec!["theirs.txt"],
+        "the local file follows Drive"
+    );
+}
+
+/// #172: same, when Drive moves the file to another folder after the plan was made.
+#[tokio::test]
+async fn a_drive_move_after_planning_is_not_overwritten() {
+    let w = World::new();
+    w.remote.put_folder("d-x", "root", "X", t0());
+    w.remote
+        .put_file("f-a", "root", "a.txt", "r1", b"A".to_vec(), t0());
+    w.cycle().await;
+
+    w.fs.user_rename(&rel("a.txt"), &rel("mine.txt"));
+    for item in w.remote.all_items() {
+        w.db.upsert_remote_node(&w.acct, &FeedId::MyDrive, &item, None)
+            .unwrap();
+    }
+    let state = TreeState {
+        remote: w.db.list_remote_nodes(&w.acct).unwrap(),
+        local: w.fs.snapshot_local_rows(&w.acct, 1),
+        synced: w.db.list_synced_nodes(&w.acct).unwrap(),
+        selection_rules: w.db.list_selection_rules(&w.acct).unwrap(),
+    };
+    let p = plan(&w.ctx, &state);
+    w.remote
+        .put_file("f-a", "d-x", "a.txt", "r1", b"A".to_vec(), t0());
+    execute_plan(&w.ctx, &w.acct, &p, &w.db, &w.fs, &w.remote, &w.ctrl, None)
+        .await
+        .unwrap();
+    w.cycle().await;
+
+    let item = w
+        .remote
+        .all_items()
+        .into_iter()
+        .find(|r| r.id.0 == "f-a")
+        .unwrap();
+    assert_eq!(
+        (item.parent_id.unwrap().0, item.name),
+        ("d-x".into(), "a.txt".into())
+    );
+    assert!(
+        w.paths().contains(&"X/a.txt".to_string()),
+        "{:?}",
+        w.paths()
+    );
+}
