@@ -54,6 +54,8 @@ struct Inner {
     /// Optional fault: right before `replace` swaps `rel_path`, overwrite its bytes to simulate
     /// an app saving to the file during the swap race!
     race_overwrite_on_replace: Option<(RelPath, Vec<u8>)>,
+    partial_next_replace: bool,
+    last_prepared_mtime: Option<Option<i128>>,
     /// Optional fault: `replace` on this path swaps, then fails before the displaced file reaches
     /// the holding area, leaving it at the staged path (a crash between the two renames).
     crash_after_swap_on_replace: Option<RelPath>,
@@ -80,6 +82,8 @@ impl SimFs {
                 held_entries: HashMap::new(),
                 edit_before_hold: None,
                 race_overwrite_on_replace: None,
+                partial_next_replace: false,
+                last_prepared_mtime: None,
                 crash_after_swap_on_replace: None,
             }),
         }
@@ -102,6 +106,17 @@ impl SimFs {
 
     /// Arms a one-shot crash: the next `replace` on `path` swaps the new content in, leaves the
     /// displaced version at the staged path, and returns an error instead of holding it.
+    /// The next `replace` stops midway, like an interrupted Windows `ReplaceFileW`, and changes
+    /// nothing.
+    pub fn inject_partial_on_next_replace(&self) {
+        self.inner.lock().unwrap().partial_next_replace = true;
+    }
+
+    /// The mtime the last `prepare_staged_metadata` call was asked to set: `None` if never called.
+    pub fn last_prepared_mtime(&self) -> Option<Option<i128>> {
+        self.inner.lock().unwrap().last_prepared_mtime
+    }
+
     pub fn inject_edit_before_next_hold(&self, path: RelPath, bytes: Vec<u8>) {
         self.inner.lock().unwrap().edit_before_hold = Some((path, bytes));
     }
@@ -384,10 +399,11 @@ impl LocalFs for SimFs {
     fn staged_len(&self, staged: &Staged) -> Result<u64, FsError> {
         let g = self.inner.lock().unwrap();
         g.ensure_mounted()?;
-        Ok(g.staged
+        // Like the real filesystem, a staging file that doesn't exist is an error, not 0 bytes.
+        g.staged
             .get(&staged.path)
             .map(|v| v.len() as u64)
-            .unwrap_or(0))
+            .ok_or(FsError::NotFound)
     }
 
     fn hash_staged(&self, staged: &Staged) -> Result<(u64, String, String), FsError> {
@@ -412,9 +428,12 @@ impl LocalFs for SimFs {
         &self,
         _staged: &Staged,
         _copy_from: Option<&RelPath>,
-        _mtime_nanos: Option<i128>,
+        mtime_nanos: Option<i128>,
     ) -> Result<(), FsError> {
-        self.inner.lock().unwrap().ensure_mounted()
+        let mut g = self.inner.lock().unwrap();
+        g.ensure_mounted()?;
+        g.last_prepared_mtime = Some(mtime_nanos);
+        Ok(())
     }
 
     fn discard_staged(&self, staged: &Staged) -> Result<(), FsError> {
@@ -545,6 +564,11 @@ impl LocalFs for SimFs {
         let mut g = self.inner.lock().unwrap();
         g.ensure_mounted()?;
 
+        if std::mem::take(&mut g.partial_next_replace) {
+            return Ok(Replaced::Partial {
+                leftovers: vec![to.clone()],
+            });
+        }
         let key = norm_key(to, &g.rules);
         let Some(existing) = g.entries.get(&key).cloned() else {
             return Ok(Replaced::Stale);
