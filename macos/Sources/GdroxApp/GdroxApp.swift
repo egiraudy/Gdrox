@@ -1538,6 +1538,7 @@ struct JournalTab: View {
         ("All Actions", ""),
         ("Downloads (new)", "download_new"),
         ("Downloads (replace)", "download_replace"),
+        ("Restored after local delete", "restore_deleted"),
         ("Uploads (new)", "upload_new"),
         ("Uploads (update)", "upload_update"),
         ("Drive Trash", "trash_remote"),
@@ -1587,7 +1588,13 @@ struct JournalTab: View {
                     Text(entry.timestamp_pst).font(.system(.caption, design: .monospaced)).frame(width: 170, alignment: .leading)
                     Text(entry.action).bold().frame(width: 140, alignment: .leading)
                     Text(entry.outcome).font(.caption).frame(width: 75, alignment: .leading)
-                    Text(entry.rel_path ?? entry.detail ?? "-").lineLimit(1)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(entry.rel_path ?? entry.detail ?? "-").lineLimit(1)
+                        if entry.rel_path != nil, let detail = entry.detail, !detail.isEmpty {
+                            Text(detail).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                        }
+                    }
+                    .help(entry.detail ?? "")
                     Spacer()
                     if let b = entry.bytes {
                         Text(formatByteCount(b)).font(.caption).foregroundStyle(.secondary)

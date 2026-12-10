@@ -43,7 +43,7 @@ SQLite in WAL mode, with `synchronous=FULL` and `fullfsync=ON`, stored in the pr
 | cursor | account, one changes page token per feed (user and each shared drive), watcher resume token if the platform has one | Resume points |
 | shared\_drive | account, drive ID, name, enabled flag, last polled time, last activity time | Per-drive Shared Drive discovery & adaptive quiet-drive polling (schema v2) |
 | held\_item / safety\_hold | held paths, expiration, reason; pending/approved/rejected bidirectional safety holds & manifests | 30-day Holding area & unbypassable Safety Gate state |
-| activity\_log / audit\_log | 45-day user-facing sync activity journal; append-only destructive-action audit trail | Visibility, troubleshooting and forensic safety audit |
+| activity\_log / audit\_log | 45-day user-facing sync activity journal (a synced file deleted on this computer and downloaded again is logged as `restore_deleted` with the reason, such as Read Only mode); append-only destructive-action audit trail | Visibility, troubleshooting and forensic safety audit |
 
 Every row is keyed by account, because one file ID can appear in two accounts. Local file and volume IDs are opaque values supplied by the platform layer. The planner is a pure function of these trees: no I/O, no clock, no platform calls. That makes it testable with millions of generated histories.
 

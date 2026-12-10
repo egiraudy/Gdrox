@@ -190,7 +190,9 @@ Every sync operation—downloads, uploads, folder selection updates, conflicts, 
 
 ![Activity Journal tab](images/journal.png)
 
-Use the **Window** dropdown (`24h`, `7 days`, `45 days`), **Action** filter, and path/detail search box, then click **Filter** to audit exactly what happened to any file.
+Use the **Window** dropdown (`24h`, `7 days`, `45 days`), **Action** filter, and path/detail search box, then click **Filter** to audit exactly what happened to any file. Entries with an explanation show it under the path.
+
+**A file I deleted came back:** in Read-Only mode, Gdrox never changes Google Drive, so a synced file you delete on your Mac is downloaded again. The Journal lists it as **Restored after local delete** (`restore_deleted`) and says why. To move deletions to Drive Trash, enable Write Mode in **Settings**.
 
 ---
 
