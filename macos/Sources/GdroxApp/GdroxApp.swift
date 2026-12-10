@@ -62,15 +62,21 @@ final class GdroxAppDelegate: NSObject, NSApplicationDelegate {
 
     func application(_ application: NSApplication, open urls: [URL]) {
         for url in urls where url.isFileURL && StubFileOpener.isStubFile(url) {
-            do {
-                let googleURL = try StubFileOpener.resolveOpenURL(fileURL: url)
-                NSWorkspace.shared.open(googleURL)
-            } catch {
-                let alert = NSAlert()
-                alert.alertStyle = .warning
-                alert.messageText = "Cannot Open Google Workspace Stub"
-                alert.informativeText = "\(url.lastPathComponent): \(error.localizedDescription)"
-                alert.runModal()
+            // The agent lookup does socket I/O: keep it off the main thread (#196).
+            Task.detached {
+                let result = Result { try StubFileOpener.resolveOpenURL(fileURL: url) }
+                await MainActor.run {
+                    switch result {
+                    case let .success(googleURL):
+                        NSWorkspace.shared.open(googleURL)
+                    case let .failure(error):
+                        let alert = NSAlert()
+                        alert.alertStyle = .warning
+                        alert.messageText = "Cannot Open Google Workspace Stub"
+                        alert.informativeText = "\(url.lastPathComponent): \(error.localizedDescription)"
+                        alert.runModal()
+                    }
+                }
             }
         }
     }
