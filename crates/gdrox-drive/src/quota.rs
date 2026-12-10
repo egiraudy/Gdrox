@@ -270,6 +270,16 @@ impl QuotaGovernor {
             PriorityLane::SmallFiles => 0.10,
             PriorityLane::BulkTransfers => 0.15,
         };
+        // Drive throttles per user: every lane waits out a recorded 429 back-off (#150).
+        let throttled = self
+            .rate_limited_until
+            .lock()
+            .unwrap()
+            .map(|t| t.saturating_duration_since(Instant::now()))
+            .unwrap_or_default();
+        if !throttled.is_zero() {
+            tokio::time::sleep(throttled).await;
+        }
         loop {
             let wait = {
                 let mut bucket = self.unit_bucket.lock().unwrap();
@@ -394,6 +404,15 @@ impl QuotaGovernor {
         total.min(Duration::from_secs(64))
     }
 
+    /// Records a throttling back-off; `acquire_units` holds every lane until it ends.
+    pub fn note_rate_limited(&self, delay: Duration) {
+        let until = Instant::now() + delay;
+        let mut g = self.rate_limited_until.lock().unwrap();
+        if g.is_none_or(|t| t < until) {
+            *g = Some(until);
+        }
+    }
+
     /// Runs an async Drive operation with quota-governed retries on 429 / rate-limit 403 / 5xx.
     pub async fn run_with_retry<T, F, Fut>(
         &self,
@@ -419,7 +438,7 @@ impl QuotaGovernor {
                 }) => {
                     self.on_throttled();
                     let delay = Self::retry_backoff(attempt, retry_after_secs);
-                    *self.rate_limited_until.lock().unwrap() = Some(Instant::now() + delay);
+                    self.note_rate_limited(delay);
                     if attempt + 1 >= max_attempts {
                         return Err(RemoteError::RateLimited {
                             retry_after_secs,

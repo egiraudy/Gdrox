@@ -931,13 +931,13 @@ fn resumable_upload_request(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::oauth::OAuthTokens;
     use gdrox_core::{HostConditions, HostError};
     use std::path::PathBuf;
 
-    struct DummyHost;
+    pub(crate) struct DummyHost;
     impl Host for DummyHost {
         fn get_secret(&self, _: &ProfileId, _: &str) -> Result<Option<String>, HostError> {
             Ok(None)

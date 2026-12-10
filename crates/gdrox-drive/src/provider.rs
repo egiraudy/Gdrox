@@ -101,6 +101,93 @@ impl DriveProvider {
         Self { client, governor }
     }
 
+    /// Sends one resumable chunk. Throttling and transient failures are retried after a back-off
+    /// and an offset query; every request takes quota units first, a 429 holds every lane, and
+    /// a fatal offset-query error (session gone, auth revoked) ends the upload (#150).
+    async fn send_chunk(
+        &self,
+        session_uri: &str,
+        offset: u64,
+        total: u64,
+        chunk: &[u8],
+        lane: PriorityLane,
+    ) -> Result<ResumableChunkOutcome, RemoteError> {
+        let cost = self.governor.config.cost_write;
+        let mut attempt = 0u32;
+        loop {
+            self.governor.acquire_units(cost, lane).await;
+            match self
+                .client
+                .upload_resumable_chunk(session_uri, offset, total, chunk.to_vec())
+                .await
+            {
+                Ok(ResumableChunkOutcome::Complete(raw)) => {
+                    self.governor.on_success();
+                    return Ok(ResumableChunkOutcome::Complete(raw));
+                }
+                Ok(ResumableChunkOutcome::Incomplete { next_offset }) => {
+                    if let Some(advanced) = advance_resumable_offset(offset, next_offset) {
+                        self.governor.on_success();
+                        return Ok(ResumableChunkOutcome::Incomplete {
+                            next_offset: advanced,
+                        });
+                    }
+                    // Drive returned 308 without a Range header (or no forward progress):
+                    // NEVER skip uncommitted bytes — retry the chunk after backoff.
+                    if attempt >= 4 {
+                        return Err(RemoteError::Transient {
+                            status: 308,
+                            message: format!(
+                                "resumable upload made no forward progress at offset {offset} (server reported {next_offset})"
+                            ),
+                        });
+                    }
+                    tokio::time::sleep(QuotaGovernor::retry_backoff(attempt, None)).await;
+                    attempt += 1;
+                }
+                Err(err) if is_retryable(&err) => {
+                    let retry_after = match &err {
+                        RemoteError::RateLimited {
+                            retry_after_secs, ..
+                        } => {
+                            self.governor.on_throttled();
+                            *retry_after_secs
+                        }
+                        _ => None,
+                    };
+                    if attempt >= 4 {
+                        return Err(err);
+                    }
+                    let delay = QuotaGovernor::retry_backoff(attempt, retry_after);
+                    if matches!(err, RemoteError::RateLimited { .. }) {
+                        self.governor.note_rate_limited(delay);
+                    }
+                    tokio::time::sleep(delay).await;
+                    attempt += 1;
+                    self.governor.acquire_units(cost, lane).await;
+                    match self
+                        .client
+                        .query_resumable_upload_offset(session_uri, total)
+                        .await
+                    {
+                        Ok(ResumableChunkOutcome::Complete(raw)) => {
+                            return Ok(ResumableChunkOutcome::Complete(raw));
+                        }
+                        Ok(ResumableChunkOutcome::Incomplete { next_offset })
+                            if next_offset > offset =>
+                        {
+                            return Ok(ResumableChunkOutcome::Incomplete { next_offset });
+                        }
+                        Ok(_) => {}
+                        Err(e) if is_retryable(&e) => {}
+                        Err(e) => return Err(e),
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
     /// See [`DriveClient::replace_credentials`].
     pub async fn replace_credentials(&self, credentials: crate::oauth::DriveCredentials) {
         self.client.replace_credentials(credentials).await;
@@ -525,81 +612,9 @@ impl RemoteProvider for DriveProvider {
             let chunk_len = chunk.len() as u64;
             self.governor.throttle_upload_bytes(chunk_len).await;
 
-            let mut attempt = 0u32;
-            let outcome = loop {
-                match self
-                    .client
-                    .upload_resumable_chunk(&session_uri, offset, req.size, chunk.clone())
-                    .await
-                {
-                    Ok(ResumableChunkOutcome::Complete(raw)) => {
-                        self.governor.on_success();
-                        break ResumableChunkOutcome::Complete(raw);
-                    }
-                    Ok(ResumableChunkOutcome::Incomplete { next_offset }) => {
-                        if let Some(advanced) = advance_resumable_offset(offset, next_offset) {
-                            self.governor.on_success();
-                            break ResumableChunkOutcome::Incomplete {
-                                next_offset: advanced,
-                            };
-                        }
-                        // Drive returned 308 without a Range header (or no forward progress):
-                        // NEVER skip uncommitted bytes — retry the chunk after backoff.
-                        if attempt >= 4 {
-                            return Err(RemoteError::Transient {
-                                status: 308,
-                                message: format!(
-                                    "resumable upload made no forward progress at offset {offset} (server reported {next_offset})"
-                                ),
-                            });
-                        }
-                        tokio::time::sleep(QuotaGovernor::retry_backoff(attempt, None)).await;
-                        attempt += 1;
-                    }
-                    Err(err)
-                        if matches!(
-                            err,
-                            RemoteError::RateLimited { .. }
-                                | RemoteError::Transient { .. }
-                                | RemoteError::Transport(_)
-                        ) =>
-                    {
-                        let retry_after = match &err {
-                            RemoteError::RateLimited {
-                                retry_after_secs, ..
-                            } => {
-                                self.governor.on_throttled();
-                                *retry_after_secs
-                            }
-                            _ => None,
-                        };
-                        if attempt >= 4 {
-                            return Err(err);
-                        }
-                        tokio::time::sleep(QuotaGovernor::retry_backoff(attempt, retry_after))
-                            .await;
-                        attempt += 1;
-                        if let Ok(q) = self
-                            .client
-                            .query_resumable_upload_offset(&session_uri, req.size)
-                            .await
-                        {
-                            match q {
-                                ResumableChunkOutcome::Complete(raw) => {
-                                    break ResumableChunkOutcome::Complete(raw);
-                                }
-                                ResumableChunkOutcome::Incomplete { next_offset }
-                                    if next_offset > offset =>
-                                {
-                                    break ResumableChunkOutcome::Incomplete { next_offset };
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                    Err(e) => return Err(e),
-                }
-            };
+            let outcome = self
+                .send_chunk(&session_uri, offset, req.size, &chunk, lane)
+                .await?;
 
             match outcome {
                 ResumableChunkOutcome::Complete(raw) => return Ok(raw_file_to_remote_item(*raw)),
@@ -611,8 +626,11 @@ impl RemoteProvider for DriveProvider {
 
         // If the final chunk returned 308 (rare), query status to obtain the finalized metadata.
         match self
-            .client
-            .query_resumable_upload_offset(&session_uri, req.size)
+            .governor
+            .run_with_retry(self.governor.config.cost_write, lane, 5, || {
+                self.client
+                    .query_resumable_upload_offset(&session_uri, req.size)
+            })
             .await?
         {
             ResumableChunkOutcome::Complete(raw) => Ok(raw_file_to_remote_item(*raw)),
@@ -759,6 +777,13 @@ where
     }
 }
 
+fn is_retryable(err: &RemoteError) -> bool {
+    matches!(
+        err,
+        RemoteError::RateLimited { .. } | RemoteError::Transient { .. } | RemoteError::Transport(_)
+    )
+}
+
 #[cfg(test)]
 mod tests {
     /// #129: two pages, the newest revision only on the second; all of them come back.
@@ -782,6 +807,126 @@ mod tests {
     }
 
     use super::*;
+    use std::time::Instant;
+
+    /// Answers requests on one local port in order with `responses` ("429 Too Many Requests\r\n
+    /// Retry-After: 1"), recording each request's Content-Range and arrival time.
+    async fn scripted_server(
+        responses: Vec<&'static str>,
+    ) -> (String, Arc<std::sync::Mutex<Vec<(String, Instant)>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "http://{}/upload?upload_id=x",
+            listener.local_addr().unwrap()
+        );
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = seen.clone();
+        tokio::spawn(async move {
+            let mut responses = responses.into_iter();
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = Vec::new();
+                loop {
+                    let mut tmp = [0u8; 4096];
+                    let Ok(n) = sock.read(&mut tmp).await else {
+                        break;
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+                        continue;
+                    };
+                    let head = String::from_utf8_lossy(&buf[..end]).to_lowercase();
+                    let header = |name: &str| {
+                        head.lines()
+                            .find_map(|l| l.strip_prefix(name).map(|v| v.trim().to_string()))
+                    };
+                    let body_len: usize = header("content-length:")
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(0);
+                    if buf.len() < end + 4 + body_len {
+                        continue;
+                    }
+                    log.lock()
+                        .unwrap()
+                        .push((header("content-range:").unwrap_or_default(), Instant::now()));
+                    buf.drain(..end + 4 + body_len);
+                    let Some(resp) = responses.next() else { return };
+                    let reply = format!("HTTP/1.1 {resp}\r\nContent-Length: 0\r\n\r\n");
+                    if sock.write_all(reply.as_bytes()).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+        (url, seen)
+    }
+
+    fn test_provider() -> DriveProvider {
+        let tokens = crate::OAuthTokens {
+            access_token: "test-access".into(),
+            refresh_token: "test-refresh".into(),
+            expires_at: Utc::now() + chrono::Duration::hours(1),
+            client_id: "test-client".into(),
+            client_secret: None,
+            scope: None,
+        };
+        let client = DriveClient::new(
+            reqwest::Client::new(),
+            Arc::new(crate::client::tests::DummyHost),
+            gdrox_core::ProfileId::new("test").unwrap(),
+            tokens,
+        );
+        DriveProvider::new(
+            Arc::new(client),
+            Arc::new(QuotaGovernor::new(crate::quota::QuotaConfig::default())),
+        )
+    }
+
+    /// #150: a chunk 429 holds every lane for its back-off, and a 410 on the offset query that
+    /// follows ends the upload with an error instead of retrying.
+    #[tokio::test]
+    async fn chunk_throttle_holds_other_lanes_and_a_gone_session_ends_the_upload() {
+        let (url, seen) =
+            scripted_server(vec!["429 Too Many Requests\r\nRetry-After: 1", "410 Gone"]).await;
+        let provider = Arc::new(test_provider());
+        let p = provider.clone();
+        let upload = tokio::spawn(async move {
+            p.send_chunk(&url, 0, 4, b"data", PriorityLane::BulkTransfers)
+                .await
+        });
+
+        // Wait for the 429, then time another lane's quota request.
+        while seen.lock().unwrap().is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let started = Instant::now();
+        provider
+            .governor
+            .acquire_units(1, PriorityLane::ChangePolling)
+            .await;
+        assert!(
+            started.elapsed() >= std::time::Duration::from_millis(500),
+            "polling waited {:?}",
+            started.elapsed()
+        );
+
+        let result = upload.await.unwrap();
+        assert!(
+            matches!(result, Err(RemoteError::InvalidChangeToken)),
+            "{result:?}"
+        );
+        let seen = seen.lock().unwrap();
+        let ranges: Vec<&str> = seen.iter().map(|(r, _)| r.as_str()).collect();
+        assert_eq!(
+            ranges,
+            ["bytes 0-3/4", "bytes */4"],
+            "no request after the 410"
+        );
+        assert!(seen[1].1 - seen[0].1 >= std::time::Duration::from_millis(950));
+    }
 
     #[test]
     fn resumable_308_without_range_never_advances_offset_past_uncommitted_bytes() {
