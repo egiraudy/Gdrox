@@ -36,7 +36,7 @@ use crate::db::{
     AdoptionBatchItem, DbError, HeldItemRow, OpJournalRow, SelectionMode, StateDb, SyncedNodeRow,
 };
 use crate::naming::name_key;
-use crate::planner::{PlanContext, PlannedOp, SyncPlan, conflicted_copy_path};
+use crate::planner::{PlanContext, PlannedOp, SyncPlan, numbered_conflicted_copy_path};
 use crate::profile::ProfileSyncMode;
 use crate::safety::{DeleteDirection, SafetyGate, SafetyPreconditions};
 use crate::stubs::StubPayload;
@@ -1263,11 +1263,11 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                 conflicted_copy_path,
             } => {
                 move_aside_for_new_remote(
+                    ctx,
                     account_id,
                     file_id,
                     rel_path,
-                    conflicted_copy_path.as_ref(),
-                    ctx.now,
+                    conflicted_copy_path.is_some(),
                     db,
                     fs,
                     &mut summary,
@@ -1336,11 +1336,11 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                 conflicted_copy_path,
             } => {
                 move_aside_for_new_remote(
+                    ctx,
                     account_id,
                     file_id,
                     rel_path,
-                    conflicted_copy_path.as_ref(),
-                    ctx.now,
+                    conflicted_copy_path.is_some(),
                     db,
                     fs,
                     &mut summary,
@@ -1424,7 +1424,7 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                 file_id,
                 parent_file_id,
                 rel_path,
-                conflicted_copy_path,
+                conflicted_copy_path: _,
                 drive_name,
                 local_name,
                 name_key,
@@ -1437,7 +1437,14 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
             } => {
                 // Move existing local file to its conflicted-copy name first so zero local bytes are lost.
                 if let Some(existing) = fs.stat(rel_path)? {
-                    fs.rename(rel_path, conflicted_copy_path, &existing.fingerprint)?;
+                    let copy = free_conflicted_copy_path(
+                        fs,
+                        rel_path,
+                        &ctx.device_name,
+                        ctx.now,
+                        ctx.volume_rules.max_name_bytes,
+                    )?;
+                    fs.rename(rel_path, &copy, &existing.fingerprint)?;
                     db.record_conflict(
                         account_id,
                         file_id,
@@ -1805,7 +1812,7 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                 file_id,
                 parent_file_id,
                 rel_path,
-                conflicted_copy_path: conflict_path,
+                conflicted_copy_path: _,
                 drive_name,
                 local_name,
                 name_key: nk,
@@ -1819,6 +1826,13 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                 local_size,
             } => {
                 // 1. Preserve edited local file under its conflicted-copy name.
+                let conflict_path = &free_conflicted_copy_path(
+                    fs,
+                    rel_path,
+                    &ctx.device_name,
+                    ctx.now,
+                    ctx.volume_rules.max_name_bytes,
+                )?;
                 let mut conflicted_local_id = None;
                 if let Some(existing) = fs.stat(rel_path)? {
                     fs.rename(rel_path, conflict_path, &existing.fingerprint)?;
@@ -2609,20 +2623,27 @@ async fn flush_uploads_concurrent<R: RemoteProvider>(
 /// name, and the moved copy uploads as a new item next cycle (#151).
 #[allow(clippy::too_many_arguments)]
 fn move_aside_for_new_remote(
+    ctx: &PlanContext,
     account_id: &AccountId,
     file_id: &FileId,
     rel_path: &RelPath,
-    conflicted_copy_path: Option<&RelPath>,
-    now: DateTime<Utc>,
+    planned: bool,
     db: &StateDb,
     fs: &dyn LocalFs,
     summary: &mut ExecutionSummary,
 ) -> Result<(), ExecError> {
-    let Some(copy) = conflicted_copy_path else {
+    if !planned {
         return Ok(());
-    };
+    }
     if let Some(existing) = fs.stat(rel_path)? {
-        fs.rename(rel_path, copy, &existing.fingerprint)?;
+        let copy = free_conflicted_copy_path(
+            fs,
+            rel_path,
+            &ctx.device_name,
+            ctx.now,
+            ctx.volume_rules.max_name_bytes,
+        )?;
+        fs.rename(rel_path, &copy, &existing.fingerprint)?;
         db.record_conflict(
             account_id,
             file_id,
@@ -2630,11 +2651,32 @@ fn move_aside_for_new_remote(
             "initial_merge_conflict",
             None,
             None,
-            now,
+            ctx.now,
         )?;
         summary.conflicts_recorded += 1;
     }
     Ok(())
+}
+
+/// The first conflicted-copy name for `original` that is free on disk right now. Checked here,
+/// not in the planner, so copies made earlier the same day (or earlier in this cycle) and files
+/// that appeared after the scan never make the rename fail (#168).
+fn free_conflicted_copy_path(
+    fs: &dyn LocalFs,
+    original: &RelPath,
+    device_name: &str,
+    now: DateTime<Utc>,
+    max_name_bytes: usize,
+) -> Result<RelPath, ExecError> {
+    // shortcut: gives up after 999 copies of one file in one day, which no real use reaches.
+    for n in 1..1000 {
+        let candidate =
+            numbered_conflicted_copy_path(original, device_name, now, max_name_bytes, n);
+        if fs.stat(&candidate)?.is_none() {
+            return Ok(candidate);
+        }
+    }
+    Err(FsError::AlreadyExists.into())
 }
 
 fn resolve_parent_id(
@@ -3288,12 +3330,13 @@ async fn run_journaled_upload_update<R: RemoteProvider>(
         && head_rev != base_rev
     {
         let _ = fs.discard_snapshot(&snapshot);
-        let conflict_path = conflicted_copy_path(
+        let conflict_path = free_conflicted_copy_path(
+            fs,
             rel_path,
             &ctx.device_name,
             ctx.now,
             ctx.volume_rules.max_name_bytes,
-        );
+        )?;
         let conflict_name = conflict_path
             .segments()
             .last()
@@ -3669,7 +3712,8 @@ pub(crate) async fn recover_missed_revisions<R: RemoteProvider>(
         && new_idx > base_idx + 1
     {
         for missed in &revs[base_idx + 1..new_idx] {
-            let race_path = conflicted_copy_path(rel_path, "remote", now, max_name_bytes);
+            // Each missed revision gets its own name; they all share one day (#168).
+            let race_path = free_conflicted_copy_path(fs, rel_path, "remote", now, max_name_bytes)?;
             let race_op = OpId(db.next_op_id()? as u64);
             if let Ok(staged) = fs.open_staging(race_op) {
                 if remote
@@ -3873,12 +3917,13 @@ fn handle_displaced_after_swap(
         pre.base_md5.as_deref(),
     );
     if !expected_matches {
-        let conflict_path = conflicted_copy_path(
+        let conflict_path = free_conflicted_copy_path(
+            fs,
             &pre.rel_path,
             &ctx.device_name,
             ctx.now,
             ctx.volume_rules.max_name_bytes,
-        );
+        )?;
         fs.restore(displaced, &conflict_path)?;
         let conflict_entry = fs.stat(&conflict_path)?;
         db.record_conflict(

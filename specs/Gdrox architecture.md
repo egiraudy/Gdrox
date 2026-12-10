@@ -165,7 +165,7 @@ Every cycle runs observe → plan → safety gate → execute → commit. Events
 
 | Local | Remote | Result |
 | --- | --- | --- |
-| Edit | Edit, different hash | Remote keeps the name; local becomes `name (conflicted copy, device, date).ext` and uploads as a new file |
+| Edit | Edit, different hash | Remote keeps the name; local becomes `name (conflicted copy, device, date).ext` and uploads as a new file. If that name is taken (an earlier conflict the same day), the next free `name (conflicted copy, device, date, 2).ext`, `…, 3).ext` is used, chosen just before the rename (#168) |
 | Same hash | Same hash | Record as synced, transfer nothing |
 | Delete | Edit | Edit wins: download again |
 | Edit | Delete | Edit wins: upload as a new file, tell the user. "Deleted" includes trashed or unshared on Drive through any parent folder, and a file an app re-saved under a new inode at the same path (#148) |
