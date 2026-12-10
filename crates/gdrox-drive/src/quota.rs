@@ -342,11 +342,24 @@ impl QuotaGovernor {
     pub async fn acquire_folder_write_lock(&self, parent_id: &FileId) -> OwnedMutexGuard<()> {
         let lock = {
             let mut map = self.folder_write_locks.lock().unwrap();
+            // Drop locks nobody holds or waits on, so the map stays as small as the folders
+            // being written right now (#197).
+            map.retain(|_, l| Arc::strong_count(l) > 1);
             map.entry(parent_id.clone())
                 .or_insert_with(|| Arc::new(AsyncMutex::new(())))
                 .clone()
         };
         lock.lock_owned().await
+    }
+
+    /// Folders with a lock entry right now (for tests).
+    pub fn folder_lock_count(&self) -> usize {
+        self.folder_write_locks.lock().unwrap().len()
+    }
+
+    /// The upload cap in bytes per second, if one is set.
+    pub fn upload_cap(&self) -> Option<u64> {
+        self.upload_bw.lock().unwrap().bytes_per_sec
     }
 
     /// Acquires one transfer slot governed by the live adaptive `concurrency_limit`.
@@ -480,6 +493,19 @@ impl QuotaGovernor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #197: a folder's lock entry goes away once nobody holds it.
+    #[tokio::test]
+    async fn folder_locks_are_dropped_when_free() {
+        let gov = QuotaGovernor::new(QuotaConfig::default());
+        let a = gov.acquire_folder_write_lock(&FileId("a".into())).await;
+        drop(gov.acquire_folder_write_lock(&FileId("b".into())).await);
+        let _c = gov.acquire_folder_write_lock(&FileId("c".into())).await;
+        assert_eq!(gov.folder_lock_count(), 2, "a (held) and c; b was pruned");
+        drop(a);
+        drop(gov.acquire_folder_write_lock(&FileId("d".into())).await);
+        assert_eq!(gov.folder_lock_count(), 2, "c (held) and d");
+    }
 
     /// #149: below the reserve floor (debt left by high-priority lanes), one sleep covers the
     /// whole gap; a request bigger than the space above the floor still completes.

@@ -790,7 +790,10 @@ final class GdroxViewModel: ObservableObject {
                     signatureData: bodies[1]
                 )
                 await MainActor.run {
-                    if let upgrade {
+                    if let upgrade, !UpdateManifestValidator.meetsMinimumMacOS(upgrade.min_macos_version) {
+                        // A release this Mac can't run is not offered (#197).
+                        self.updateStatusMessage = "Gdrox v\(upgrade.version) needs macOS \(upgrade.min_macos_version ?? "?") or later; staying on v\(currentVersion)."
+                    } else if let upgrade {
                         self.availableUpdate = upgrade
                         self.updateStatusMessage = "Update available: v\(upgrade.version) (current v\(currentVersion))."
                     } else {

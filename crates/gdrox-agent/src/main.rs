@@ -2331,6 +2331,10 @@ async fn poll_changes_into_db<R: RemoteProvider>(
 ) -> Result<()> {
     // 1. Always poll the user's primary My Drive feed.
     let _ = poll_feed_changes_into_db(state, provider, acct, &FeedId::MyDrive, watcher).await?;
+    if state.provider.take_drives_changed() {
+        // A Shared Drive was added, renamed or removed: discover now (#197).
+        *state.last_shared_drive_discovery.lock().await = None;
+    }
 
     // 2. Periodically discover Shared Drives (every 15 min) and poll enabled drives adaptively
     //    (active drives every 30 s, quiet drives every 5 min).
