@@ -189,8 +189,41 @@ enum Commands {
         /// Filter by action name (e.g. download_new, adopt_file, hold_local)
         #[arg(long)]
         action: Option<String>,
+        /// Only entries whose path contains this text
+        #[arg(long)]
+        path: Option<String>,
         #[arg(long, default_value_t = 50)]
         limit: usize,
+    },
+    /// Show or change a profile's settings (bandwidth caps, metered pause, timezone, debug API
+    /// logging); with no flags it shows them. Applies live when the agent runs.
+    Settings {
+        #[arg(long, default_value = "default")]
+        profile: String,
+        #[arg(long)]
+        pause_on_metered: Option<bool>,
+        /// Download cap in KiB/s (0 = unlimited)
+        #[arg(long)]
+        download_limit_kbps: Option<u64>,
+        /// Upload cap in KiB/s (0 = unlimited)
+        #[arg(long)]
+        upload_limit_kbps: Option<u64>,
+        /// Display timezone (IANA name like Europe/Paris, or UTC)
+        #[arg(long)]
+        timezone: Option<String>,
+        /// Log every Google Drive API call (tokens redacted)
+        #[arg(long)]
+        debug_api_logging: Option<bool>,
+    },
+    /// Items kept under disambiguated names (duplicate or colliding Drive names)
+    Duplicates {
+        #[command(subcommand)]
+        action: DuplicateCommands,
+    },
+    /// Google Workspace stub files (.gdoc, .gsheet, ...)
+    Stubs {
+        #[command(subcommand)]
+        action: StubCommands,
     },
     /// Pause synchronization immediately for a profile
     Pause {
@@ -338,6 +371,29 @@ enum SelectCommands {
 }
 
 #[derive(Debug, Subcommand)]
+enum DuplicateCommands {
+    /// List items kept under a disambiguated local name
+    List {
+        #[arg(long, default_value = "default")]
+        profile: String,
+    },
+    /// Rename an item on this Mac and on Google Drive (needs the running agent)
+    Rename {
+        file_id: String,
+        new_name: String,
+        #[arg(long, default_value = "default")]
+        profile: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum StubCommands {
+    /// Open a stub in the browser. Inside a sync folder the agent's link is used; the stub's
+    /// own link only when no agent runs.
+    Open { path: PathBuf },
+}
+
+#[derive(Debug, Subcommand)]
 enum HoldingCommands {
     /// List items currently held in the 30-day local holding area
     List {
@@ -350,11 +406,14 @@ enum HoldingCommands {
         #[arg(long, default_value = "default")]
         profile: String,
     },
-    /// Permanently delete a held item from the 30-day holding area
+    /// Permanently delete a held item from the 30-day holding area (requires --yes)
     Delete {
         id: i64,
         #[arg(long, default_value = "default")]
         profile: String,
+        /// Confirm the permanent deletion
+        #[arg(long)]
+        yes: bool,
     },
     /// Permanently delete EVERY item in the 30-day holding area (requires --yes)
     Empty {
@@ -743,11 +802,26 @@ async fn main() -> Result<()> {
                 if !dir.exists() {
                     bail!("profile '{profile_id}' not found");
                 }
-                let lock = acquire_cli_lock(&profiles, &profile_id)?;
+                let sock = host.socket_path(&profile_id)?;
+                let lock = match acquire_cli_lock(&profiles, &profile_id) {
+                    Ok(lock) => lock,
+                    // A running agent is stopped first, as the app does (#197).
+                    Err(locked) => {
+                        match agent_or_offline(&sock, gdrox_ipc::Request::Shutdown).await {
+                            Some(Ok(_)) => {
+                                wait_for_cli_lock(&profiles, &profile_id, Duration::from_secs(20))
+                                    .await?
+                            }
+                            Some(Err(e)) => return Err(e),
+                            None => return Err(locked),
+                        }
+                    }
+                };
                 delete_credentials(host.as_ref(), &profile_id)?;
                 // Removed while still locked, so no agent can start on it halfway through.
                 std::fs::remove_dir_all(&dir)
                     .with_context(|| format!("removing {}", dir.display()))?;
+                let _ = std::fs::remove_file(&sock);
                 drop(lock);
                 println!(
                     "Removed profile '{profile_id}'. Files in its sync folder were left in place."
@@ -916,7 +990,10 @@ async fn main() -> Result<()> {
                     sync_ops::handle_holding_restore(&profiles, &cfg, id)?;
                 }
             }
-            HoldingCommands::Delete { id, profile } => {
+            HoldingCommands::Delete { id, profile, yes } => {
+                if !yes {
+                    bail!("this permanently deletes held item {id}; re-run with --yes to confirm");
+                }
                 let profile_id = ProfileId::new(profile)?;
                 if let Some(res) =
                     try_agent_ipc(&host, &profile_id, gdrox_ipc::Request::DeleteHolding { id })
@@ -1229,16 +1306,201 @@ async fn main() -> Result<()> {
                 let cfg = profiles
                     .load(&profile_id)?
                     .with_context(|| format!("profile '{profile_id}' not found"))?;
+                // A flag overrides the saved cap for this run; 0 is unlimited (#197).
+                let kbps = |flag: Option<u64>, saved: Option<u64>| {
+                    kbps_to_cap(flag, saved).map(|b| b.div_ceil(1024))
+                };
                 let provider = sync_ops::build_drive_provider_with_limits(
                     &http,
                     &host,
                     &profile_id,
-                    download_limit_kbps,
-                    upload_limit_kbps,
+                    kbps(download_limit_kbps, cfg.max_download_bytes_per_sec),
+                    kbps(upload_limit_kbps, cfg.max_upload_bytes_per_sec),
                 )?;
-                sync_ops::run_read_only_sync_once(&provider, &profiles, &cfg).await?;
+                sync_ops::run_read_only_sync_once(&provider, &profiles, &cfg, &host).await?;
             }
         }
+        Commands::Settings {
+            profile,
+            pause_on_metered,
+            download_limit_kbps,
+            upload_limit_kbps,
+            timezone,
+            debug_api_logging,
+        } => {
+            let profile_id = ProfileId::new(profile)?;
+            let change = pause_on_metered.is_some()
+                || download_limit_kbps.is_some()
+                || upload_limit_kbps.is_some()
+                || timezone.is_some()
+                || debug_api_logging.is_some();
+            let sock = host.socket_path(&profile_id)?;
+            let shown = match agent_or_offline(&sock, gdrox_ipc::Request::GetSettings).await {
+                Some(res) => {
+                    let gdrox_ipc::Response::Settings(cur) = res? else {
+                        bail!("unexpected answer from the agent");
+                    };
+                    if !change {
+                        cur
+                    } else {
+                        // The agent's update replaces every field: unchanged ones are sent back.
+                        let req = gdrox_ipc::Request::UpdateSettings {
+                            pause_on_metered: pause_on_metered.unwrap_or(cur.pause_on_metered),
+                            max_download_bytes_per_sec: kbps_to_cap(
+                                download_limit_kbps,
+                                cur.max_download_bytes_per_sec,
+                            ),
+                            max_upload_bytes_per_sec: kbps_to_cap(
+                                upload_limit_kbps,
+                                cur.max_upload_bytes_per_sec,
+                            ),
+                            timezone,
+                            debug_api_logging,
+                        };
+                        match agent_or_offline(&sock, req).await {
+                            Some(res) => match res? {
+                                gdrox_ipc::Response::Settings(s) => s,
+                                _ => bail!("unexpected answer from the agent"),
+                            },
+                            None => bail!("the agent stopped before saving; run this again"),
+                        }
+                    }
+                }
+                None => {
+                    let _lock = acquire_cli_lock(&profiles, &profile_id)?;
+                    let mut cfg = profiles
+                        .load(&profile_id)?
+                        .with_context(|| format!("profile '{profile_id}' not found"))?;
+                    if change {
+                        if let Some(v) = pause_on_metered {
+                            cfg.pause_on_metered = v;
+                        }
+                        cfg.max_download_bytes_per_sec =
+                            kbps_to_cap(download_limit_kbps, cfg.max_download_bytes_per_sec);
+                        cfg.max_upload_bytes_per_sec =
+                            kbps_to_cap(upload_limit_kbps, cfg.max_upload_bytes_per_sec);
+                        if let Some(tz) = timezone {
+                            cfg.timezone = Some(
+                                gdrox_core::validate_timezone(tz.trim())
+                                    .map_err(|e| anyhow::anyhow!(e))?,
+                            );
+                        }
+                        if let Some(v) = debug_api_logging {
+                            cfg.debug_api_logging = v;
+                        }
+                        cfg.updated_at = Utc::now();
+                        profiles.save(&cfg)?;
+                    }
+                    gdrox_ipc::ProfileSettingsDto {
+                        pause_on_metered: cfg.pause_on_metered,
+                        max_download_bytes_per_sec: cfg.max_download_bytes_per_sec,
+                        max_upload_bytes_per_sec: cfg.max_upload_bytes_per_sec,
+                        timezone: cfg.timezone,
+                        debug_api_logging: cfg.debug_api_logging,
+                    }
+                }
+            };
+            let cap = |c: Option<u64>| {
+                c.map_or("unlimited".to_string(), |b| format!("{} KiB/s", b / 1024))
+            };
+            println!("Settings for '{profile_id}':");
+            println!("  pause on metered:   {}", shown.pause_on_metered);
+            println!(
+                "  download limit:     {}",
+                cap(shown.max_download_bytes_per_sec)
+            );
+            println!(
+                "  upload limit:       {}",
+                cap(shown.max_upload_bytes_per_sec)
+            );
+            println!(
+                "  timezone:           {}",
+                shown.timezone.as_deref().unwrap_or("system")
+            );
+            println!("  debug API logging:  {}", shown.debug_api_logging);
+        }
+        Commands::Duplicates { action } => match action {
+            DuplicateCommands::List { profile } => {
+                let profile_id = ProfileId::new(profile)?;
+                if let Some(res) =
+                    try_agent_ipc(&host, &profile_id, gdrox_ipc::Request::ListDisambiguated).await
+                {
+                    let gdrox_ipc::Response::Disambiguated { items } = res? else {
+                        bail!("unexpected answer from the agent");
+                    };
+                    if items.is_empty() {
+                        println!("No items are kept under a disambiguated name.");
+                    }
+                    for i in items {
+                        println!(
+                            "  {}  {}  (Drive name: {})",
+                            i.file_id, i.rel_path, i.drive_name
+                        );
+                    }
+                } else {
+                    let cfg = profiles
+                        .load(&profile_id)?
+                        .with_context(|| format!("profile '{profile_id}' not found"))?;
+                    let acct = cfg
+                        .account_id
+                        .as_ref()
+                        .context("profile missing account_id")?;
+                    let db = sync_ops::open_profile_db(&profiles, &profile_id)?;
+                    let rows = db.list_disambiguated_synced_nodes(acct)?;
+                    if rows.is_empty() {
+                        println!("No items are kept under a disambiguated name.");
+                    }
+                    for r in rows {
+                        println!(
+                            "  {}  {}  (Drive name: {})",
+                            r.file_id.0, r.agreed_local_name, r.agreed_drive_name
+                        );
+                    }
+                }
+            }
+            DuplicateCommands::Rename {
+                file_id,
+                new_name,
+                profile,
+            } => {
+                let profile_id = ProfileId::new(profile)?;
+                let req = gdrox_ipc::Request::RenameDisambiguated { file_id, new_name };
+                match try_agent_ipc(&host, &profile_id, req).await {
+                    Some(res) => print_agent_response(res?)?,
+                    None => bail!(
+                        "renaming on this Mac and on Google Drive needs the agent: start it with `gdrox-agent --profile {profile_id}`"
+                    ),
+                }
+            }
+        },
+        Commands::Stubs { action } => match action {
+            StubCommands::Open { path } => {
+                let url = match locate_in_sync_folders(&path, &profiles.list()?) {
+                    Some((pid, rel_path)) => {
+                        let sock = host.socket_path(&pid)?;
+                        match agent_or_offline(&sock, gdrox_ipc::Request::DriveLink { rel_path })
+                            .await
+                        {
+                            Some(res) => match res? {
+                                gdrox_ipc::Response::DriveLink { url } => url,
+                                _ => bail!("unexpected answer from the agent"),
+                            },
+                            // No agent: the stub's own link is all there is.
+                            None => stub_file_url(&path)?,
+                        }
+                    }
+                    None => stub_file_url(&path)?,
+                };
+                let url = gdrox_platform_macos::validate_google_url(&url)?;
+                let status = std::process::Command::new("/usr/bin/open")
+                    .arg(url.as_str())
+                    .status()?;
+                if !status.success() {
+                    bail!("could not open {url}");
+                }
+                println!("Opened {url}");
+            }
+        },
         Commands::Conflicts { action } => match action {
             ConflictCommands::List { profile } => {
                 let profile_id = ProfileId::new(profile)?;
@@ -1395,6 +1657,7 @@ async fn main() -> Result<()> {
             profile,
             days,
             action,
+            path,
             limit,
         } => {
             let profile_id = ProfileId::new(profile)?;
@@ -1404,7 +1667,7 @@ async fn main() -> Result<()> {
                 gdrox_ipc::Request::QueryActivityLog {
                     days,
                     action: action.clone(),
-                    path_contains: None,
+                    path_contains: path.clone(),
                     limit,
                 },
             )
@@ -1450,6 +1713,7 @@ async fn main() -> Result<()> {
                     acct,
                     days,
                     action.as_deref(),
+                    path.as_deref(),
                     limit,
                     cfg.timezone.as_deref(),
                 )?;
@@ -1579,8 +1843,20 @@ async fn main() -> Result<()> {
                         .context("profile missing account_id")?;
                     let db = sync_ops::open_profile_db(&profiles, &profile_id)?;
                     let did = gdrox_core::FileId(drive_id.clone());
+                    if !db
+                        .list_shared_drives(acct)?
+                        .iter()
+                        .any(|d| d.drive_id == did)
+                    {
+                        bail!("Shared Drive '{drive_id}' not found; run `gdrox drives list` first");
+                    }
+                    // The selection Save path checks disk space and dirty files first (#197).
+                    let provider = sync_ops::build_drive_provider(&http, &host, &profile_id, None)?;
+                    sync_ops::handle_select_action(
+                        &provider, &profiles, &cfg, "include", &drive_id, true,
+                    )
+                    .await?;
                     db.set_shared_drive_enabled(acct, &did, true)?;
-                    db.set_selection_rule(acct, &did, gdrox_core::SelectionMode::Include, None)?;
                     println!("Enabled Shared Drive '{drive_id}' for profile '{profile_id}'.");
                 }
             }
@@ -1608,8 +1884,20 @@ async fn main() -> Result<()> {
                         .context("profile missing account_id")?;
                     let db = sync_ops::open_profile_db(&profiles, &profile_id)?;
                     let did = gdrox_core::FileId(drive_id.clone());
+                    if !db
+                        .list_shared_drives(acct)?
+                        .iter()
+                        .any(|d| d.drive_id == did)
+                    {
+                        bail!("Shared Drive '{drive_id}' not found; run `gdrox drives list` first");
+                    }
+                    // The selection Save path checks disk space and dirty files first (#197).
+                    let provider = sync_ops::build_drive_provider(&http, &host, &profile_id, None)?;
+                    sync_ops::handle_select_action(
+                        &provider, &profiles, &cfg, "exclude", &drive_id, true,
+                    )
+                    .await?;
                     db.set_shared_drive_enabled(acct, &did, false)?;
-                    db.set_selection_rule(acct, &did, gdrox_core::SelectionMode::Exclude, None)?;
                     println!("Disabled Shared Drive '{drive_id}' for profile '{profile_id}'.");
                 }
             }
@@ -1849,6 +2137,60 @@ fn save_service_account_sign_in(
 
 /// Acquires the exclusive per-profile writer lock (`agent.lock`) before any offline CLI
 /// mutation so two processes can never write `state.db` or the sync root simultaneously.
+/// A KiB/s flag as a byte cap: absent keeps `current`, 0 means unlimited.
+fn kbps_to_cap(flag: Option<u64>, current: Option<u64>) -> Option<u64> {
+    match flag {
+        None => current,
+        Some(0) => None,
+        Some(k) => Some(k.saturating_mul(1024)),
+    }
+}
+
+/// The profile whose sync folder holds `path`, and the path inside it. Symlinks are resolved
+/// on both sides; the file itself is not followed (#197, as the app does in #196).
+fn locate_in_sync_folders(
+    path: &std::path::Path,
+    profiles: &[ProfileConfig],
+) -> Option<(ProfileId, String)> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let full = std::fs::canonicalize(parent).ok()?.join(path.file_name()?);
+    profiles.iter().find_map(|p| {
+        let root = std::fs::canonicalize(p.sync_root.as_ref()?).ok()?;
+        let rel = full.strip_prefix(&root).ok()?;
+        (!rel.as_os_str().is_empty())
+            .then(|| (p.profile_id.clone(), rel.to_string_lossy().into_owned()))
+    })
+}
+
+/// The link written in a stub file, with the account and resource key hints.
+fn stub_file_url(path: &std::path::Path) -> Result<String> {
+    let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+    let stub: gdrox_core::StubPayload = serde_json::from_slice(&bytes)
+        .with_context(|| format!("{} is not a Gdrox stub file", path.display()))?;
+    Ok(stub.open_url_with_hints())
+}
+
+/// Waits for a stopping agent to release the profile lock.
+async fn wait_for_cli_lock(
+    profiles: &ProfileStore,
+    profile_id: &ProfileId,
+    timeout: Duration,
+) -> Result<ProfileLock> {
+    let started = std::time::Instant::now();
+    loop {
+        match acquire_cli_lock(profiles, profile_id) {
+            Ok(lock) => return Ok(lock),
+            Err(e) if started.elapsed() >= timeout => {
+                return Err(e.context("the agent did not stop in time"));
+            }
+            Err(_) => tokio::time::sleep(Duration::from_millis(250)).await,
+        }
+    }
+}
+
 fn acquire_cli_lock(profiles: &ProfileStore, profile_id: &ProfileId) -> Result<ProfileLock> {
     let lock_path = profiles.profile_dir(profile_id).join("agent.lock");
     ProfileLock::acquire(&lock_path).with_context(|| {
@@ -2020,6 +2362,80 @@ mod tests {
         )
         .unwrap();
         assert!(!host.0.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn kbps_flags_keep_or_clear_the_saved_cap() {
+        assert_eq!(kbps_to_cap(None, Some(2048)), Some(2048), "absent keeps it");
+        assert_eq!(kbps_to_cap(Some(0), Some(2048)), None, "0 is unlimited");
+        assert_eq!(kbps_to_cap(Some(4), None), Some(4096));
+    }
+
+    /// #197: a direct sync skips like an agent cycle when offline or metered.
+    #[test]
+    fn direct_sync_skips_offline_and_metered() {
+        let mut cfg = ProfileConfig::new(ProfileId::new("p").unwrap());
+        let cond = |online, metered| gdrox_core::HostConditions {
+            network_online: online,
+            network_metered: metered,
+            on_battery: false,
+        };
+        assert!(sync_ops::skip_reason(&cfg, &cond(false, false)).is_some());
+        assert!(sync_ops::skip_reason(&cfg, &cond(true, true)).is_none());
+        cfg.pause_on_metered = true;
+        assert!(sync_ops::skip_reason(&cfg, &cond(true, true)).is_some());
+        assert!(sync_ops::skip_reason(&cfg, &cond(true, false)).is_none());
+    }
+
+    /// #197: `gdrox stubs open` finds a stub under a symlinked sync folder, and reads the
+    /// stub's own link for the no-agent case.
+    #[test]
+    fn stubs_open_locates_the_profile_and_reads_the_stub() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().join("real");
+        std::fs::create_dir_all(real.join("Docs")).unwrap();
+        let link = tmp.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let stub = real.join("Docs/Notes.gdoc");
+        std::fs::write(
+            &stub,
+            br#"{"doc_id":"abc","url":"https://docs.google.com/document/d/abc/edit","resource_key":"","email":"u@example.com"}"#,
+        )
+        .unwrap();
+        let mut cfg = ProfileConfig::new(ProfileId::new("work").unwrap());
+        cfg.sync_root = Some(link);
+        let (pid, rel) = locate_in_sync_folders(&stub, &[cfg]).expect("inside the sync folder");
+        assert_eq!(pid.to_string(), "work");
+        assert_eq!(rel, "Docs/Notes.gdoc");
+        assert!(locate_in_sync_folders(&tmp.path().join("x.gdoc"), &[]).is_none());
+        let url = stub_file_url(&stub).unwrap();
+        assert!(url.starts_with("https://docs.google.com/document/d/abc/edit"));
+        assert!(url.contains("authuser="));
+    }
+
+    /// #197: `profile remove` waits for a stopping agent to release the lock.
+    #[tokio::test]
+    async fn waits_for_a_stopping_agent_to_release_the_lock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = ProfileStore::in_dir(tmp.path().to_path_buf());
+        let pid = ProfileId::new("work").unwrap();
+        let held = acquire_cli_lock(&store, &pid).unwrap();
+        let release = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            drop(held);
+        });
+        wait_for_cli_lock(&store, &pid, Duration::from_secs(5))
+            .await
+            .expect("acquired once released");
+        release.await.unwrap();
+        let still = acquire_cli_lock(&store, &pid).unwrap();
+        assert!(
+            wait_for_cli_lock(&store, &pid, Duration::from_millis(300))
+                .await
+                .is_err(),
+            "gives up when the lock stays held"
+        );
+        drop(still);
     }
 
     #[test]

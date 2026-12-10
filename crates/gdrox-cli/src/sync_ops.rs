@@ -25,9 +25,9 @@ use gdrox_core::{
     ProfileConfig, ProfileId, ProfileSyncMode, RelPath, RemoteProvider, RootInfo, SafetyGate,
     SafetyHoldManifest, SelectionMode, StateDb, SyncController, SyncPlan, SyncPlanReport,
     TreeState, build_folder_tree, compute_top_level_folder_sizes, delete_held_item, detach_folder,
-    empty_holding, execute_plan, plan, poll_feed_changes, purge_expired_held_items,
-    recheck_folder_preview, recover_on_launch, resolve_conflict, resolve_conflict_paths,
-    resolve_folder_rel_path, resolve_timezone, restore_held_item,
+    empty_holding, plan, poll_feed_changes, purge_expired_held_items, recheck_folder_preview,
+    recover_on_launch, resolve_conflict, resolve_conflict_paths, resolve_folder_rel_path,
+    resolve_timezone, restore_held_item,
 };
 use gdrox_drive::oauth::load_credentials;
 use gdrox_drive::{DriveClient, DriveProvider, QuotaConfig, QuotaGovernor};
@@ -464,7 +464,13 @@ pub async fn run_read_only_sync_once(
     provider: &DriveProvider,
     profiles: &ProfileStore,
     cfg: &ProfileConfig,
+    host: &MacOsHost,
 ) -> Result<()> {
+    // The agent's cycle guards, so a direct sync behaves like one agent cycle (#197).
+    if let Some(why) = skip_reason(cfg, &gdrox_core::Host::conditions(host)) {
+        println!("Sync skipped for '{}': {why}.", cfg.profile_id);
+        return Ok(());
+    }
     if cfg.paused {
         println!(
             "Profile '{}' is paused. Run `gdrox resume --profile {}` to continue.",
@@ -501,6 +507,8 @@ pub async fn run_read_only_sync_once(
 
     let db = open_profile_db(profiles, &cfg.profile_id)?;
     db.quick_check()?;
+    // Cleared until the pass ends, so a crash mid-sync is recovered on the next start.
+    db.set_clean_shutdown(false)?;
     db.prune_expired_activity(Utc::now())?;
 
     let root_folder_id = match cfg.root_folder_id.clone() {
@@ -528,7 +536,12 @@ pub async fn run_read_only_sync_once(
     let sync_plan = compute_plan(cfg, &db, &fs, root_folder_id, &root_info)?;
     let exec_started = Instant::now();
     let ctrl = SyncController::new();
-    let summary = execute_plan(
+    // The host keeps resumable upload sessions in the Keychain, as the agent does.
+    let opts = gdrox_core::ExecOptions {
+        host: Some((host, &cfg.profile_id)),
+        ..gdrox_core::ExecOptions::default()
+    };
+    let summary = gdrox_core::execute_plan_with_options(
         &ctx,
         &account_id,
         &sync_plan,
@@ -536,7 +549,7 @@ pub async fn run_read_only_sync_once(
         &fs,
         provider,
         &ctrl,
-        None,
+        &opts,
     )
     .await?;
     debug!(
@@ -568,6 +581,17 @@ pub async fn run_read_only_sync_once(
         );
     }
     Ok(())
+}
+
+/// Why a sync must not run now (offline, or metered with `pause_on_metered`), as in the agent.
+pub fn skip_reason(cfg: &ProfileConfig, cond: &gdrox_core::HostConditions) -> Option<&'static str> {
+    if !cond.network_online {
+        Some("the network is offline")
+    } else if cfg.pause_on_metered && cond.network_metered {
+        Some("the network is metered or in Low Data Mode, and pause on metered is on")
+    } else {
+        None
+    }
 }
 
 pub async fn print_folders_with_sizes(
@@ -946,8 +970,23 @@ pub async fn handle_export_offline_copy(
         .export(&FileId(file_id.into()), kind, &fs, &staged)
         .await
         .context("Drive export failed (note: files.export caps output at 10 MB)")?;
-    std::fs::rename(&staged.path, out_path)?;
+    let name = out_path
+        .file_name()
+        .context("--out has no file name")?
+        .to_string_lossy()
+        .into_owned();
+    // Never replaces an existing file (#197).
+    let installed = fs.install_export(&staged, &name);
     let _ = std::fs::remove_dir(&staging_dir);
+    match installed {
+        Err(gdrox_core::FsError::AlreadyExists) => {
+            bail!(
+                "{} already exists; choose another --out",
+                out_path.display()
+            )
+        }
+        other => other?,
+    }
     println!(
         "Saved offline copy ({}) to {} (exports are one-time snapshots; comments/history are not preserved).",
         format_bytes(bytes),
@@ -1002,11 +1041,13 @@ pub fn print_activity_log(
     account_id: &AccountId,
     days: i64,
     action_filter: Option<&str>,
+    path_contains: Option<&str>,
     limit: usize,
     timezone: Option<&str>,
 ) -> Result<()> {
     let since = Utc::now() - Duration::days(days.clamp(1, 45));
-    let entries = db.query_activity(account_id, Some(since), action_filter, None, limit)?;
+    let entries =
+        db.query_activity(account_id, Some(since), action_filter, path_contains, limit)?;
     if entries.is_empty() {
         println!("No journal entries found in the last {days} day(s).");
         return Ok(());

@@ -120,7 +120,7 @@ pub enum WatchEvent {
 
 The signatures compile against stub types (Rust 1.100 or later). `purge` needs a `PurgePermit` that only the safety gate can mint, and no method unlinks user data, so the gate stays unbypassable across platforms. `RelPath` is a sequence of names, not a string, so each platform applies its own separators and length limits. The planner and executor are tested against an in-memory `LocalFs` that can inject `Partial`, `Busy` and `Lost`.
 
-The core is a library with no UI. Three crates sit above it: the agent (core plus the real `LocalFs`, `Watcher` and `Host` for one OS), the command-line shell (the first and reference client) and the per-OS native shells.
+The core is a library with no UI. Three crates sit above it: the agent (core plus the real `LocalFs`, `Watcher` and `Host` for one OS), the command-line shell (the first and reference client) and the per-OS native shells. The command-line shell offers every app control (#197): `gdrox settings` (caps, metered pause, timezone, debug API logging), `gdrox duplicates list|rename`, `gdrox log --path`, `gdrox stubs open` (agent link first, the stub's own link only without an agent), and `--yes` on every permanent Holding delete. It goes through the running agent when there is one; offline it takes the profile lock and applies the same rules: a direct `gdrox sync` honours saved caps, offline and metered pause, Keychain upload sessions and the clean-shutdown flag; Shared Drive enable/disable uses the selection Save path (free space, dirty files); `profile remove` stops a running agent first and removes its socket; exports never replace an existing file.
 
 ### Platform matrix
 

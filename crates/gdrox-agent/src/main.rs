@@ -27,13 +27,13 @@ use gdrox_core::{
     AccountId, ConflictResolution, DisplayTimeZone, EchoTracker, ExecOptions, ExportType, FeedId,
     FileId, FolderPendingSnapshot, Host, LocalFs, MetadataChange, OpId, PlanContext, ProfileConfig,
     ProfileId, ProfileSyncMode, RelPath, RemoteProvider, SafetyGate, SafetyHoldManifest,
-    SafetyPreconditions, SelectionMode, StateDb, StubKind, SyncController, TreeState,
-    append_google_url_hints, build_folder_tree, compute_pending_by_folder, delete_held_item,
-    detach_folder, detect_system_timezone, empty_holding, execute_plan_with_options,
-    local_name_to_drive_name, name_key, plan, poll_feed_changes, purge_expired_held_items,
-    rebuild_remote_index_no_deletes, recheck_folder_preview, recover_on_launch, resolve_conflict,
-    resolve_conflict_paths, resolve_folder_rel_path, resolve_timezone, restore_held_item,
-    should_poll_shared_drive, sync_shared_drives_discovery, validate_timezone,
+    SafetyPreconditions, StateDb, StubKind, SyncController, TreeState, append_google_url_hints,
+    build_folder_tree, compute_pending_by_folder, delete_held_item, detach_folder,
+    detect_system_timezone, empty_holding, execute_plan_with_options, local_name_to_drive_name,
+    name_key, plan, poll_feed_changes, purge_expired_held_items, rebuild_remote_index_no_deletes,
+    recheck_folder_preview, recover_on_launch, resolve_conflict, resolve_conflict_paths,
+    resolve_folder_rel_path, resolve_timezone, restore_held_item, should_poll_shared_drive,
+    sync_shared_drives_discovery, validate_timezone,
 };
 use gdrox_drive::oauth::load_credentials;
 use gdrox_drive::{DriveClient, DriveProvider, QuotaConfig, QuotaGovernor};
@@ -770,6 +770,14 @@ fn request_label(req: &Request) -> &'static str {
         Request::DriveLink { .. } => "drive_link",
         Request::ExportOfflineCopy { .. } => "export_offline_copy",
         Request::Shutdown => "shutdown",
+    }
+}
+
+fn export_install_error(e: gdrox_core::FsError, dest: &Path) -> anyhow::Error {
+    if matches!(e, gdrox_core::FsError::AlreadyExists) {
+        anyhow::anyhow!("{} already exists; choose another name", dest.display())
+    } else {
+        e.into()
     }
 }
 
@@ -1553,8 +1561,13 @@ async fn dispatch_request(
             let cfg = load_cfg(&state)?;
             let acct = cfg.account_id.clone().context("account_id missing")?;
             let did = FileId(drive_id.clone());
-            // Ensure drive exists in DB before toggling.
-            if !state.db.set_shared_drive_enabled(&acct, &did, enabled)? {
+            let known = |db: &StateDb| -> Result<bool> {
+                Ok(db
+                    .list_shared_drives(&acct)?
+                    .iter()
+                    .any(|d| d.drive_id == did))
+            };
+            if !known(&state.db)? {
                 let _ = sync_shared_drives_discovery(
                     &acct,
                     &state.root_folder_id(),
@@ -1563,18 +1576,51 @@ async fn dispatch_request(
                     state.provider.as_ref(),
                 )
                 .await;
-                if !state.db.set_shared_drive_enabled(&acct, &did, enabled)? {
+                if !known(&state.db)? {
                     bail!("Shared Drive '{drive_id}' not found");
                 }
             }
             if enabled {
-                state
-                    .db
-                    .set_selection_rule(&acct, &did, SelectionMode::Include, None)?;
+                // Metadata first, so the disk-space check below sees what the drive holds.
                 let feed = FeedId::SharedDrive(drive_id.clone());
                 let _ =
                     poll_feed_changes_into_db(&state, state.provider.as_ref(), &acct, &feed, None)
                         .await;
+            }
+            // The Folders tab's Save path: free space checked before an include, dirty files
+            // before an exclude, and clean local copies held (#197).
+            let st = state.clone();
+            let change = gdrox_core::FolderSelectionChange {
+                folder_id: did.clone(),
+                mode: if enabled {
+                    gdrox_core::FolderSelectionChangeMode::Include
+                } else {
+                    gdrox_core::FolderSelectionChangeMode::Exclude
+                },
+            };
+            let outcome = tokio::task::spawn_blocking(move || -> Result<_> {
+                let cfg = load_cfg(&st)?;
+                let acct = cfg.account_id.as_ref().context("account_id missing")?;
+                let root = cfg.sync_root.as_ref().context("sync_root missing")?;
+                let fs = MacOsLocalFs::with_internal_dirs(root.clone())?;
+                Ok(gdrox_core::apply_folder_selection_batch(
+                    acct,
+                    &st.root_folder_id(),
+                    &[change],
+                    Utc::now(),
+                    &st.db,
+                    &fs,
+                )?)
+            })
+            .await??;
+            if matches!(
+                outcome,
+                gdrox_core::ApplySelectionBatchOutcome::BlockedDirty { .. }
+            ) {
+                return selection_outcome_response(&outcome);
+            }
+            state.db.set_shared_drive_enabled(&acct, &did, enabled)?;
+            if enabled {
                 let _ = state
                     .db
                     .touch_shared_drive_poll(&acct, &did, Utc::now(), true);
@@ -1583,11 +1629,11 @@ async fn dispatch_request(
                     text: format!("Enabled Shared Drive '{drive_id}' and queued sync."),
                 })
             } else {
-                state
-                    .db
-                    .set_selection_rule(&acct, &did, SelectionMode::Exclude, None)?;
                 Ok(Response::Message {
-                    text: format!("Disabled Shared Drive '{drive_id}' (excluded from sync)."),
+                    text: format!(
+                        "Disabled Shared Drive '{drive_id}' (excluded from sync; {}).",
+                        outcome.summary()
+                    ),
                 })
             }
         }
@@ -1794,7 +1840,12 @@ async fn dispatch_request(
                     return Err(e.into());
                 }
             };
-            fs::rename(&staged.path, &dest)?;
+            let name = dest
+                .file_name()
+                .context("export destination has no file name")?;
+            local_fs
+                .install_export(&staged, &name.to_string_lossy())
+                .map_err(|e| export_install_error(e, &dest))?;
             let _ = fs::remove_dir(&tmp_dir);
             let _ = state.db.record_activity(
                 &acct,
@@ -2924,7 +2975,7 @@ mod tests {
             name: "Work".into(),
             total_files: 12,
             total_bytes: 1200,
-            effective_rule: SelectionMode::Include,
+            effective_rule: gdrox_core::SelectionMode::Include,
             has_explicit_rule: true,
             children: vec![
                 FolderTreeNode {
@@ -2932,7 +2983,7 @@ mod tests {
                     name: "Specs".into(),
                     total_files: 5,
                     total_bytes: 500,
-                    effective_rule: SelectionMode::Include,
+                    effective_rule: gdrox_core::SelectionMode::Include,
                     has_explicit_rule: false,
                     children: vec![],
                 },
@@ -2941,7 +2992,7 @@ mod tests {
                     name: "Media".into(),
                     total_files: 7,
                     total_bytes: 700,
-                    effective_rule: SelectionMode::Include,
+                    effective_rule: gdrox_core::SelectionMode::Include,
                     has_explicit_rule: false,
                     children: vec![],
                 },

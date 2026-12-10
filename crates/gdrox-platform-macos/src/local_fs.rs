@@ -292,6 +292,16 @@ impl MacOsLocalFs {
         })
     }
 
+    /// Moves a finished export to `<root>/<file_name>`, never replacing a file already there
+    /// (`AlreadyExists`); the staged file is discarded on failure (#197).
+    pub fn install_export(&self, staged: &Staged, file_name: &str) -> Result<(), FsError> {
+        let res = self.create(staged, &RelPath::new(vec![file_name.to_string()]));
+        if res.is_err() {
+            let _ = self.discard_staged(staged);
+        }
+        res.map(|_| ())
+    }
+
     /// Convenience constructor placing staging & holding inside `<root>/.gdrox-internal/`.
     pub fn with_internal_dirs(root: PathBuf) -> Result<Self, FsError> {
         let internal = root.join(".gdrox-internal");
@@ -1534,6 +1544,34 @@ mod tests {
             db.upsert_remote_node(acct, &gdrox_core::FeedId::MyDrive, &item, None)
                 .unwrap();
         }
+    }
+
+    /// #197: an export never replaces a file already at its destination.
+    #[test]
+    fn export_install_never_replaces_a_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tmp_dir = tmp.path().join(".gdrox-export-tmp");
+        let fs = MacOsLocalFs::new(tmp.path().to_path_buf(), tmp_dir.clone(), tmp_dir).unwrap();
+        std::fs::write(tmp.path().join("Report.pdf"), b"mine").unwrap();
+        let staged = fs.open_staging(OpId(1)).unwrap();
+        fs.write_staged(&staged, 0, b"export").unwrap();
+        assert!(matches!(
+            fs.install_export(&staged, "Report.pdf"),
+            Err(FsError::AlreadyExists)
+        ));
+        assert_eq!(
+            std::fs::read(tmp.path().join("Report.pdf")).unwrap(),
+            b"mine"
+        );
+        assert!(!staged.path.exists(), "the refused export is discarded");
+
+        let staged = fs.open_staging(OpId(2)).unwrap();
+        fs.write_staged(&staged, 0, b"export").unwrap();
+        fs.install_export(&staged, "Report 2.pdf").unwrap();
+        assert_eq!(
+            std::fs::read(tmp.path().join("Report 2.pdf")).unwrap(),
+            b"export"
+        );
     }
 
     /// #195: purge deletes inside Holding only; a held row pointing elsewhere is refused.
