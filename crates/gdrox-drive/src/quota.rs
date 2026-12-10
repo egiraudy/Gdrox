@@ -20,6 +20,7 @@
 //! and optional download/upload speed caps in bytes/sec.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -199,6 +200,8 @@ pub struct QuotaGovernor {
     /// `(active_transfers, current_concurrency_limit)`
     concurrency_state: Arc<Mutex<(usize, usize)>>,
     concurrency_notify: Arc<Notify>,
+    /// Successes since the concurrency limit last changed; updated under `concurrency_state`.
+    success_streak: AtomicUsize,
     /// Set while backing off after a Drive rate-limit response.
     rate_limited_until: Mutex<Option<Instant>>,
 }
@@ -218,6 +221,7 @@ impl QuotaGovernor {
             last_write_at: Mutex::new(None),
             concurrency_state: Arc::new(Mutex::new((0, initial))),
             concurrency_notify: Arc::new(Notify::new()),
+            success_streak: AtomicUsize::new(0),
             rate_limited_until: Mutex::new(None),
         }
     }
@@ -370,13 +374,18 @@ impl QuotaGovernor {
     pub fn on_throttled(&self) {
         if let Ok(mut g) = self.concurrency_state.lock() {
             g.1 = (g.1 / 2).max(1);
+            self.success_streak.store(0, Ordering::Relaxed);
         }
     }
 
+    /// Additive increase: one more slot per `limit` successes in a row, about one step per round
+    /// of transfers, so a halving after a 429 isn't undone within a few requests (#190).
     pub fn on_success(&self) {
         let grew = if let Ok(mut g) = self.concurrency_state.lock() {
-            if g.1 < self.config.max_concurrency {
+            let streak = self.success_streak.fetch_add(1, Ordering::Relaxed) + 1;
+            if streak >= g.1 && g.1 < self.config.max_concurrency {
                 g.1 += 1;
+                self.success_streak.store(0, Ordering::Relaxed);
                 true
             } else {
                 false
@@ -515,7 +524,50 @@ mod tests {
         gov.on_throttled();
         assert_eq!(gov.current_concurrency(), 2);
         gov.on_success();
+        gov.on_success();
         assert_eq!(gov.current_concurrency(), 3);
+    }
+
+    /// #190: after a 429 halves the limit, fewer successes than the limit don't raise it; it
+    /// grows by one per round, and a throttle mid-round starts the count again.
+    #[test]
+    fn concurrency_grows_one_step_per_round_of_successes() {
+        let gov = QuotaGovernor::new(QuotaConfig {
+            initial_concurrency: 8,
+            max_concurrency: 12,
+            ..Default::default()
+        });
+        gov.on_throttled();
+        assert_eq!(gov.current_concurrency(), 4);
+        for _ in 0..3 {
+            gov.on_success();
+        }
+        assert_eq!(gov.current_concurrency(), 4, "3 successes < limit 4");
+        gov.on_success();
+        assert_eq!(gov.current_concurrency(), 5);
+        for _ in 0..4 {
+            gov.on_success();
+        }
+        assert_eq!(gov.current_concurrency(), 5, "the next step needs 5");
+        gov.on_throttled();
+        assert_eq!(gov.current_concurrency(), 2);
+        gov.on_success();
+        assert_eq!(
+            gov.current_concurrency(),
+            2,
+            "the count restarted after the throttle"
+        );
+        gov.on_success();
+        assert_eq!(gov.current_concurrency(), 3);
+    }
+
+    /// #190: a shorter back-off never cuts a longer one short.
+    #[test]
+    fn a_shorter_back_off_keeps_the_longer_one() {
+        let gov = QuotaGovernor::new(QuotaConfig::default());
+        gov.note_rate_limited(Duration::from_secs(60));
+        gov.note_rate_limited(Duration::from_secs(2));
+        assert!(gov.status().1 >= 58, "{:?}", gov.status());
     }
 
     #[test]
