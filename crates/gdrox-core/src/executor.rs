@@ -1276,6 +1276,12 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                     Ok(i) => i,
                     Err(FsError::AlreadyExists) => {
                         let existing = fs.stat(rel_path)?.ok_or(FsError::NotFound)?;
+                        // A file that appeared after the scan is never taken for the folder; the
+                        // next plan moves it to a conflicted copy (#151).
+                        if !matches!(existing.kind, EntryKind::Directory | EntryKind::Package) {
+                            summary.deferred_ops += 1;
+                            continue;
+                        }
                         crate::types::Installed {
                             fingerprint: existing.fingerprint,
                         }

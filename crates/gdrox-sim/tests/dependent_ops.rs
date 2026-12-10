@@ -248,3 +248,37 @@ async fn new_file_versus_new_folder_with_the_same_name_both_survive() {
     );
     assert!(names.contains(&"local.txt".to_string()), "{names:?}");
 }
+
+/// A local file created at a new Drive folder's path after the scan is never taken for the
+/// folder: that cycle defers the folder, and the next one keeps the file as a conflicted copy.
+#[tokio::test]
+async fn a_file_created_after_the_scan_is_not_taken_for_a_new_folder() {
+    let w = World::new();
+    w.cycle().await;
+    w.remote.put_folder("d-x", "root", "X", t0());
+    for item in w.remote.all_items() {
+        w.db.upsert_remote_node(&w.acct, &FeedId::MyDrive, &item, None)
+            .unwrap();
+    }
+    let state = TreeState {
+        remote: w.db.list_remote_nodes(&w.acct).unwrap(),
+        local: w.fs.snapshot_local_rows(&w.acct, 1),
+        synced: w.db.list_synced_nodes(&w.acct).unwrap(),
+        selection_rules: w.db.list_selection_rules(&w.acct).unwrap(),
+    };
+    let p = plan(&w.ctx, &state);
+    w.fs.seed_file(rel("X"), b"late".to_vec());
+    execute_plan(&w.ctx, &w.acct, &p, &w.db, &w.fs, &w.remote, &w.ctrl, None)
+        .await
+        .unwrap();
+    assert_eq!(w.read("X"), Some(b"late".to_vec()), "the file is untouched");
+    assert!(
+        w.db.get_synced_node(&w.acct, &FileId("d-x".into()))
+            .unwrap()
+            .is_none()
+    );
+
+    w.cycle().await;
+    assert_eq!(w.read(&conflicted(&w, "X")), Some(b"late".to_vec()));
+    assert!(w.paths().contains(&"X".to_string()));
+}
