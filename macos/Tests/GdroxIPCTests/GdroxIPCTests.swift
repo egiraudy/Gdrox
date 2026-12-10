@@ -1213,3 +1213,43 @@ import Testing
         try UpdateManifestValidator.verifyArtifact(Data("tampered".utf8), sha256: sha)
     }
 }
+
+/// #196: the stub's own JSON is used only when the agent can't be reached; an agent refusal is
+/// reported, and a sync folder reached through a symlink still counts as the sync folder.
+@Test func stubOpenerFallsBackOnlyWhenTheAgentIsAbsent() throws {
+    let base = FileManager.default.temporaryDirectory.appendingPathComponent("gdrox-stub-196-\(UUID().uuidString)")
+    let realRoot = base.appendingPathComponent("real")
+    try FileManager.default.createDirectory(at: realRoot, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: base) }
+    let linkRoot = base.appendingPathComponent("link")
+    try FileManager.default.createSymbolicLink(at: linkRoot, withDestinationURL: realRoot)
+    let stub = realRoot.appendingPathComponent("Notes.gdoc")
+    try """
+    {"doc_id":"abc","url":"https://docs.google.com/document/d/abc/edit","resource_key":"","email":"u@example.com"}
+    """.write(to: stub, atomically: true, encoding: .utf8)
+    let profile = ProfileMetadataFile(
+        profile_id: "p", account_email: "u@example.com", sync_root: linkRoot.path,
+        sync_mode: "ReadWrite", paused: false)
+
+    // Symlinked root: the file under the real path is still found inside the profile.
+    var asked: String?
+    let viaAgent = try StubFileOpener.resolveOpenURL(fileURL: stub, profiles: [profile]) { _, rel in
+        asked = rel
+        return URL(string: "https://docs.google.com/document/d/REAL/edit")!
+    }
+    #expect(asked == "Notes.gdoc")
+    #expect(viaAgent.absoluteString.contains("/REAL/"))
+
+    // The agent refuses (for example a copied stub): reported, not replaced by the JSON link.
+    #expect(throws: GdroxIPCError.self) {
+        _ = try StubFileOpener.resolveOpenURL(fileURL: stub, profiles: [profile]) { _, _ in
+            throw GdroxIPCError.agentError("local copy of a stub")
+        }
+    }
+
+    // The agent isn't running: the file's own link is used.
+    let offline = try StubFileOpener.resolveOpenURL(fileURL: stub, profiles: [profile]) { _, _ in
+        throw GdroxIPCError.connectFailed("No such file or directory")
+    }
+    #expect(offline.absoluteString.hasPrefix("https://docs.google.com/document/d/abc/edit"))
+}

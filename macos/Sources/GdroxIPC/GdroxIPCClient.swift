@@ -558,18 +558,26 @@ public enum StubFileOpener {
         profiles: [ProfileMetadataFile] = GdroxIPCClient.discoverProfiles(),
         ipcLookup: ((_ profileID: String, _ relPath: String) throws -> URL)? = nil
     ) throws -> URL {
-        let stdPath = fileURL.standardizedFileURL.path
+        // Symlinks resolved on both sides (`/var` vs `/private/var`); the file itself is not
+        // followed, only its folder (#196).
+        func real(_ url: URL) -> String { url.resolvingSymlinksInPath().standardizedFileURL.path }
+        let stdPath = real(fileURL.deletingLastPathComponent()) + "/" + fileURL.lastPathComponent
         for profile in profiles {
             guard let root = profile.sync_root else { continue }
-            let rootPath = URL(fileURLWithPath: root).standardizedFileURL.path
+            let rootPath = real(URL(fileURLWithPath: root))
             if stdPath.hasPrefix(rootPath + "/") {
                 let relPath = String(stdPath.dropFirst(rootPath.count + 1))
                 let lookup = ipcLookup ?? { pid, rel in
                     try GdroxIPCClient(profileID: pid).driveLink(relPath: rel)
                 }
-                if let resolved = try? lookup(profile.profile_id, relPath) {
+                do {
+                    let resolved = try lookup(profile.profile_id, relPath)
                     return try StubURLValidator.validateGoogleURL(resolved.absoluteString)
+                } catch GdroxIPCError.connectFailed, GdroxIPCError.socketPathTooLong {
+                    // Agent not running: the file's own link below is all there is.
                 }
+                // Any other answer (say, a copied stub the agent refuses) is the agent's verdict:
+                // reported, not overridden by the file's JSON (#196).
             }
         }
 

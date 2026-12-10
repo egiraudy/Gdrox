@@ -253,7 +253,7 @@ Yes, handle them as URL pointers: write a tiny JSON stub per document and never 
 | shortcut | `.gshortcut` stub pointing at `targetId`; never follow it, which avoids cycles and double sync |
 | folder | Real directory |
 
-The app registers these extensions and opens the URL in the default browser, with the account hint. If Google's Drive app may coexist, use your own extensions or offer the platform's plain link file (`.webloc` on macOS, .url on Windows, .desktop on Linux), which opens without this app. Validate that the host is a Google domain before opening.
+The app registers these extensions and opens the URL in the default browser, with the account hint. If Google's Drive app may coexist, use your own extensions or offer the platform's plain link file (`.webloc` on macOS, .url on Windows, .desktop on Linux), which opens without this app. Validate that the host is a Google domain before opening. Inside a sync folder (symlinks resolved, so `/var` and `/private/var` match), the agent's link for the file wins; the stub's own JSON link is used only when the agent can't be reached, and any agent refusal, such as a copied stub, is shown instead. The lookup runs off the main thread (#196).
 
 | Local action on a stub | Sync behavior |
 | --- | --- |
