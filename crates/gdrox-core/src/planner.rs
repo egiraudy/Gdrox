@@ -451,6 +451,9 @@ pub fn plan(ctx: &PlanContext, state: &TreeState) -> SyncPlan {
                 || node.item.name != synced.agreed_drive_name;
 
             let mut local_moved = false;
+            // Where the file ends up after a move planned on this Mac: (parent, Drive name,
+            // local name, name key, disambiguated). Follow-on ops record these, not the old ones.
+            let mut post_move: Option<(Option<FileId>, String, String, String, bool)> = None;
             if let Some(loc) = current_local {
                 let loc_path_key = normalized_path_key(&loc.rel_path, &ctx.volume_rules);
                 let moved_into_detached = is_under_prefix(&loc_path_key, &detached_prefixes);
@@ -482,11 +485,28 @@ pub fn plan(ctx: &PlanContext, state: &TreeState) -> SyncPlan {
                         let is_case_only = !parent_changed
                             && name_changed
                             && name_key(&loc.disk_name, &ctx.volume_rules) == synced.name_key;
-                        let new_drive_name = local_name_to_drive_name(
-                            &loc.disk_name,
-                            if synced.is_stub { node.stub_kind } else { None },
-                            &ctx.volume_rules,
-                        );
+                        // A pure move keeps the agreed Drive name: the local name may carry a
+                        // disambiguation suffix or sanitized characters Drive never had (#127).
+                        let new_drive_name = if name_changed {
+                            local_name_to_drive_name(
+                                &loc.disk_name,
+                                if synced.is_stub { node.stub_kind } else { None },
+                                &ctx.volume_rules,
+                            )
+                        } else {
+                            synced.agreed_drive_name.clone()
+                        };
+                        post_move = Some((
+                            if parent_changed {
+                                loc_parent_file_id.clone()
+                            } else {
+                                synced.agreed_parent_file_id.clone()
+                            },
+                            new_drive_name.clone(),
+                            loc.disk_name.clone(),
+                            name_key(&loc.disk_name, &ctx.volume_rules),
+                            !name_changed && synced.was_disambiguated,
+                        ));
                         remote_moves.push(PlannedOp::MoveOrRenameRemote {
                             file_id: node.item.id.clone(),
                             rel_path: loc.rel_path.clone(),
@@ -610,6 +630,16 @@ pub fn plan(ctx: &PlanContext, state: &TreeState) -> SyncPlan {
                         }
                     }
                 } else {
+                    let (op_parent, op_drive_name, op_local_name, op_name_key, op_disamb) =
+                        post_move.clone().unwrap_or_else(|| {
+                            (
+                                node.parent_file_id.clone(),
+                                node.item.name.clone(),
+                                node.assigned.local_name.clone(),
+                                node.assigned.name_key.clone(),
+                                node.assigned.was_disambiguated,
+                            )
+                        });
                     let remote_changed = content_differs_from_synced(&node.item, synced);
                     let local_changed = current_local
                         .map(|loc| local_content_differs_from_synced(loc, synced))
@@ -639,12 +669,12 @@ pub fn plan(ctx: &PlanContext, state: &TreeState) -> SyncPlan {
                             let size = node.item.size.unwrap_or(0);
                             transfers.push(PlannedOp::DownloadNew {
                                 file_id: node.item.id.clone(),
-                                parent_file_id: node.parent_file_id.clone(),
+                                parent_file_id: op_parent.clone(),
                                 rel_path: node.rel_path.clone(),
-                                drive_name: node.item.name.clone(),
-                                local_name: node.assigned.local_name.clone(),
-                                name_key: node.assigned.name_key.clone(),
-                                was_disambiguated: node.assigned.was_disambiguated,
+                                drive_name: op_drive_name.clone(),
+                                local_name: op_local_name.clone(),
+                                name_key: op_name_key.clone(),
+                                was_disambiguated: op_disamb,
                                 revision_id: rev,
                                 expected_sha256: node.item.sha256.clone(),
                                 expected_md5: node.item.md5.clone(),
@@ -659,13 +689,13 @@ pub fn plan(ctx: &PlanContext, state: &TreeState) -> SyncPlan {
                                 // Same hash on both sides: record synced, transfer nothing.
                                 adoptions.push(PlannedOp::AdoptFile {
                                     file_id: node.item.id.clone(),
-                                    parent_file_id: node.parent_file_id.clone(),
+                                    parent_file_id: op_parent.clone(),
                                     local_file_id: loc.local_file_id.clone(),
                                     rel_path: effective_rel_path,
-                                    drive_name: node.item.name.clone(),
-                                    local_name: node.assigned.local_name.clone(),
-                                    name_key: node.assigned.name_key.clone(),
-                                    was_disambiguated: node.assigned.was_disambiguated,
+                                    drive_name: op_drive_name.clone(),
+                                    local_name: op_local_name.clone(),
+                                    name_key: op_name_key.clone(),
+                                    was_disambiguated: op_disamb,
                                     sha256: node.item.sha256.clone().or(loc.sha256.clone()),
                                     md5: node.item.md5.clone().or(loc.md5.clone()),
                                     revision_id: node.item.head_revision_id.clone(),
@@ -689,13 +719,13 @@ pub fn plan(ctx: &PlanContext, state: &TreeState) -> SyncPlan {
                                 let remote_size = node.item.size.unwrap_or(0);
                                 transfers.push(PlannedOp::ResolveEditConflict {
                                     file_id: node.item.id.clone(),
-                                    parent_file_id: node.parent_file_id.clone(),
+                                    parent_file_id: op_parent.clone(),
                                     rel_path: effective_rel_path,
                                     conflicted_copy_path: conflict_path,
-                                    drive_name: node.item.name.clone(),
-                                    local_name: node.assigned.local_name.clone(),
-                                    name_key: node.assigned.name_key.clone(),
-                                    was_disambiguated: node.assigned.was_disambiguated,
+                                    drive_name: op_drive_name.clone(),
+                                    local_name: op_local_name.clone(),
+                                    name_key: op_name_key.clone(),
+                                    was_disambiguated: op_disamb,
                                     remote_revision_id: rev,
                                     expected_sha256: node.item.sha256.clone(),
                                     expected_md5: node.item.md5.clone(),
@@ -720,12 +750,12 @@ pub fn plan(ctx: &PlanContext, state: &TreeState) -> SyncPlan {
                             let size = node.item.size.unwrap_or(0);
                             transfers.push(PlannedOp::DownloadReplace {
                                 file_id: node.item.id.clone(),
-                                parent_file_id: node.parent_file_id.clone(),
+                                parent_file_id: op_parent.clone(),
                                 rel_path: effective_rel_path,
-                                drive_name: node.item.name.clone(),
-                                local_name: node.assigned.local_name.clone(),
-                                name_key: node.assigned.name_key.clone(),
-                                was_disambiguated: node.assigned.was_disambiguated,
+                                drive_name: op_drive_name.clone(),
+                                local_name: op_local_name.clone(),
+                                name_key: op_name_key.clone(),
+                                was_disambiguated: op_disamb,
                                 revision_id: rev,
                                 expected_sha256: node.item.sha256.clone(),
                                 expected_md5: node.item.md5.clone(),
@@ -742,13 +772,13 @@ pub fn plan(ctx: &PlanContext, state: &TreeState) -> SyncPlan {
                                 // Only mtime/inode changed; content matches remote -> adopt with zero transfer.
                                 adoptions.push(PlannedOp::AdoptFile {
                                     file_id: node.item.id.clone(),
-                                    parent_file_id: node.parent_file_id.clone(),
+                                    parent_file_id: op_parent.clone(),
                                     local_file_id: loc.local_file_id.clone(),
                                     rel_path: effective_rel_path,
-                                    drive_name: node.item.name.clone(),
+                                    drive_name: op_drive_name.clone(),
                                     local_name: loc.disk_name.clone(),
                                     name_key: name_key(&loc.disk_name, &ctx.volume_rules),
-                                    was_disambiguated: node.assigned.was_disambiguated,
+                                    was_disambiguated: op_disamb,
                                     sha256: node.item.sha256.clone().or(loc.sha256.clone()),
                                     md5: node.item.md5.clone().or(loc.md5.clone()),
                                     revision_id: node.item.head_revision_id.clone(),
@@ -762,13 +792,13 @@ pub fn plan(ctx: &PlanContext, state: &TreeState) -> SyncPlan {
                                 if !is_under_prefix(&loc_path_key, &detached_prefixes) {
                                     uploads.push(PlannedOp::UploadUpdate {
                                         file_id: node.item.id.clone(),
-                                        parent_file_id: node.parent_file_id.clone(),
+                                        parent_file_id: op_parent.clone(),
                                         rel_path: effective_rel_path,
                                         local_file_id: loc.local_file_id.clone(),
-                                        drive_name: node.item.name.clone(),
+                                        drive_name: op_drive_name.clone(),
                                         local_name: loc.disk_name.clone(),
                                         name_key: name_key(&loc.disk_name, &ctx.volume_rules),
-                                        was_disambiguated: node.assigned.was_disambiguated,
+                                        was_disambiguated: op_disamb,
                                         base_revision_id: synced.revision_id.clone(),
                                         size: loc.size,
                                     });
@@ -780,13 +810,13 @@ pub fn plan(ctx: &PlanContext, state: &TreeState) -> SyncPlan {
                         (Some(loc), false, false) if inode_replaced => {
                             adoptions.push(PlannedOp::AdoptFile {
                                 file_id: node.item.id.clone(),
-                                parent_file_id: node.parent_file_id.clone(),
+                                parent_file_id: op_parent.clone(),
                                 local_file_id: loc.local_file_id.clone(),
                                 rel_path: effective_rel_path,
-                                drive_name: node.item.name.clone(),
+                                drive_name: op_drive_name.clone(),
                                 local_name: loc.disk_name.clone(),
                                 name_key: name_key(&loc.disk_name, &ctx.volume_rules),
-                                was_disambiguated: node.assigned.was_disambiguated,
+                                was_disambiguated: op_disamb,
                                 sha256: node.item.sha256.clone().or(loc.sha256.clone()),
                                 md5: node.item.md5.clone().or(loc.md5.clone()),
                                 revision_id: node.item.head_revision_id.clone(),
