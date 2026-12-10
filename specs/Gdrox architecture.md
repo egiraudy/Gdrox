@@ -268,7 +268,7 @@ A file-manager action, **Save offline copy** (DOCX, XLSX, PPTX or PDF), exports 
 
 ## Naming: duplicates, special characters, case
 
-Drive names are labels, not paths: siblings may share a name and names may contain `/`. Store both the Drive name and the assigned local name. A local disambiguation is **never** pushed back as a Drive rename.
+Drive names are labels, not paths: siblings may share a name and names may contain `/`. Store both the Drive name and the assigned local name. A local disambiguation is **never** pushed back as a Drive rename. Moving a file to another folder without renaming it keeps its agreed Drive name, so a disambiguation suffix or sanitized character never reaches Drive; and when a move on this computer meets a content change, the content op records the post-move parent and names in `synced_node` (#127).
 
 | Case | Local rule | Upload rule |
 | --- | --- | --- |

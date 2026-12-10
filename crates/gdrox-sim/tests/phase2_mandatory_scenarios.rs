@@ -1189,3 +1189,141 @@ async fn scenario_edit_upload_keeps_the_drive_mime_type() {
         Some(Some("application/pdf".to_string()))
     );
 }
+
+/// #127 setup: `Archive` folder plus files at the top of My Drive, all downloaded, Write Mode.
+async fn synced_with_archive(
+    files: &[(&str, &str, &[u8])],
+) -> (AccountId, StateDb, SimFs, SimRemote, PlanContext) {
+    let acct = AccountId("acct-move".into());
+    let db = StateDb::open_in_memory().unwrap();
+    let fs = SimFs::new(VolumeRules::macos_apfs_default());
+    let remote = SimRemote::new();
+    let now = ts(1_800_000_000);
+    let mut items = vec![remote.put_folder("dir-archive", "root", "Archive", now)];
+    for (id, name, bytes) in files {
+        items.push(remote.put_file(id, "root", name, "r1", bytes.to_vec(), now));
+    }
+    for item in items {
+        db.upsert_remote_node(&acct, &FeedId::MyDrive, &item, Some(1))
+            .unwrap();
+    }
+    let ctx = base_ctx(now, ProfileSyncMode::ReadWrite);
+    sync_once(&ctx, &acct, &db, &fs, &remote, &SyncController::new()).await;
+    (acct, db, fs, remote, ctx)
+}
+
+fn remote_item(remote: &SimRemote, id: &str) -> gdrox_core::RemoteItem {
+    remote
+        .all_items()
+        .into_iter()
+        .find(|i| i.id.0 == id)
+        .unwrap()
+}
+
+/// #127: moving a file shown locally with a disambiguation suffix doesn't rename it on Drive.
+#[tokio::test]
+async fn scenario_moving_a_disambiguated_file_keeps_its_drive_name() {
+    let (acct, db, fs, remote, ctx) =
+        synced_with_archive(&[("f-1", "Budget.pdf", b"one"), ("f-2", "Budget.pdf", b"two")]).await;
+    let synced = db.list_synced_nodes(&acct).unwrap();
+    let dis = synced
+        .iter()
+        .find(|s| s.was_disambiguated)
+        .expect("one is disambiguated");
+    assert_ne!(dis.agreed_local_name, "Budget.pdf");
+    let from = RelPath::new(vec![dis.agreed_local_name.clone()]);
+    let to = RelPath::new(vec!["Archive".into(), dis.agreed_local_name.clone()]);
+    fs.user_rename(&from, &to);
+
+    sync_once(&ctx, &acct, &db, &fs, &remote, &SyncController::new()).await;
+
+    let moved = remote_item(&remote, &dis.file_id.0);
+    assert_eq!(moved.parent_id, Some(FileId("dir-archive".into())));
+    assert_eq!(
+        moved.name, "Budget.pdf",
+        "Drive name must not take the local suffix"
+    );
+}
+
+/// #127: moved on this Mac while edited on Drive: the downloaded revision is recorded at the
+/// new location, so nothing moves back or re-syncs.
+#[tokio::test]
+async fn scenario_local_move_with_drive_edit_records_the_new_location() {
+    let (acct, db, fs, remote, ctx) = synced_with_archive(&[("f-n", "notes.txt", b"v1")]).await;
+    fs.user_rename(
+        &RelPath::new(vec!["notes.txt".into()]),
+        &RelPath::new(vec!["Archive".into(), "notes.txt".into()]),
+    );
+    let edited = remote.put_file(
+        "f-n",
+        "root",
+        "notes.txt",
+        "r2",
+        b"v2 from drive".to_vec(),
+        ts(1_800_000_100),
+    );
+    db.upsert_remote_node(&acct, &FeedId::MyDrive, &edited, Some(2))
+        .unwrap();
+
+    for _ in 0..2 {
+        sync_once(&ctx, &acct, &db, &fs, &remote, &SyncController::new()).await;
+    }
+
+    let s = db
+        .get_synced_node(&acct, &FileId("f-n".into()))
+        .unwrap()
+        .unwrap();
+    assert_eq!(s.agreed_parent_file_id, Some(FileId("dir-archive".into())));
+    assert_eq!(s.revision_id.as_ref().map(|r| r.0.as_str()), Some("r2"));
+    assert_eq!(
+        remote_item(&remote, "f-n").parent_id,
+        Some(FileId("dir-archive".into()))
+    );
+    assert_eq!(
+        fs.read_file(&RelPath::new(vec!["Archive".into(), "notes.txt".into()]))
+            .unwrap(),
+        b"v2 from drive"
+    );
+}
+
+/// #127: moved on Drive while edited on this Mac: the upload is recorded at the new location.
+#[tokio::test]
+async fn scenario_drive_move_with_local_edit_records_the_new_location() {
+    let (acct, db, fs, remote, ctx) = synced_with_archive(&[("f-n", "notes.txt", b"v1")]).await;
+    let moved = gdrox_core::RemoteProvider::update_metadata(
+        &remote,
+        &FileId("f-n".into()),
+        &gdrox_core::MetadataChange {
+            name: None,
+            add_parent: Some(FileId("dir-archive".into())),
+            remove_parent: Some(FileId("root".into())),
+        },
+    )
+    .await
+    .unwrap();
+    db.upsert_remote_node(&acct, &FeedId::MyDrive, &moved, Some(2))
+        .unwrap();
+    fs.edit_file_in_place(
+        &RelPath::new(vec!["notes.txt".into()]),
+        b"v2 from mac".to_vec(),
+    );
+
+    for _ in 0..2 {
+        sync_once(&ctx, &acct, &db, &fs, &remote, &SyncController::new()).await;
+    }
+
+    let s = db
+        .get_synced_node(&acct, &FileId("f-n".into()))
+        .unwrap()
+        .unwrap();
+    assert_eq!(s.agreed_parent_file_id, Some(FileId("dir-archive".into())));
+    assert_eq!(
+        fs.read_file(&RelPath::new(vec!["Archive".into(), "notes.txt".into()]))
+            .unwrap(),
+        b"v2 from mac"
+    );
+    assert_eq!(
+        remote_item(&remote, "f-n").size,
+        Some(b"v2 from mac".len() as u64)
+    );
+}
