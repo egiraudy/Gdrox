@@ -694,7 +694,7 @@ async fn scenario_delete_held_item_purges_via_safety_gate_and_logs_audit() {
     assert!(db.list_held_items(&acct).unwrap().is_empty());
 
     let logs = db
-        .query_activity(&acct, None, Some("holding_delete"), 10)
+        .query_activity(&acct, None, Some("holding_delete"), None, 10)
         .unwrap();
     assert_eq!(logs.len(), 1);
     // Keep unused import check happy across platforms.
@@ -741,7 +741,7 @@ async fn scenario_empty_holding_deletes_every_held_item_and_logs_each() {
     );
     assert_eq!(fs.held_count(), 1);
     let logs = db
-        .query_activity(&acct, None, Some("holding_delete"), 10)
+        .query_activity(&acct, None, Some("holding_delete"), None, 10)
         .unwrap();
     assert_eq!(logs.len(), 2);
 }

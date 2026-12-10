@@ -268,7 +268,7 @@ async fn duplicated_stub_json_is_not_uploaded_while_real_gdoc_file_uploads_norma
         "real non-stub file named .gdoc must upload normally with .gdoc kept"
     );
     let logs = db
-        .query_activity(&acct, None, Some("stub_duplicate_local"), 10)
+        .query_activity(&acct, None, Some("stub_duplicate_local"), None, 10)
         .unwrap();
     assert_eq!(logs.len(), 1);
 }
@@ -316,7 +316,7 @@ async fn macos_package_bundle_syncs_as_folder_with_grouped_children() {
 
     // Activity log notes macOS package metadata caveat.
     let logs = db
-        .query_activity(&acct, None, Some("create_remote_dir"), 10)
+        .query_activity(&acct, None, Some("create_remote_dir"), None, 10)
         .unwrap();
     assert!(
         logs.iter()
