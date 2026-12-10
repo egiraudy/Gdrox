@@ -644,3 +644,182 @@ async fn folder_renamed_and_recreated_keeps_uploads_in_the_new_folder() {
     assert_eq!(live("c.txt").unwrap().parent_id, Some(new_a.id));
     assert_eq!(w.paths(), ["A", "A/c.txt", "B", "B/b.txt"]);
 }
+
+/// #188 crash helpers: runs one cycle, then puts `file_id`'s synced row back as it was before,
+/// as if the process died after the disk or Drive change and before the database commit.
+async fn cycle_then_lose_commit(w: &World, file_id: &str) {
+    let fid = FileId(file_id.into());
+    let before = w.db.get_synced_node(&w.acct, &fid).unwrap();
+    w.cycle().await;
+    match before {
+        Some(row) => {
+            w.db.delete_synced_node(&w.acct, &fid).unwrap();
+            w.db.upsert_synced_node(&row).unwrap();
+        }
+        None => {
+            w.db.delete_synced_node(&w.acct, &fid).unwrap();
+        }
+    }
+}
+
+fn drive_name(w: &World, id: &str) -> String {
+    w.remote
+        .all_items()
+        .into_iter()
+        .find(|r| r.id.0 == id)
+        .unwrap()
+        .name
+}
+
+/// #188: crash after a local rename reached Drive, before the database recorded it. Later
+/// renames on this Mac still reach Drive (the stale row must not make Drive "win").
+#[tokio::test]
+async fn crash_after_drive_rename_converges() {
+    let w = World::new();
+    w.remote
+        .put_file("f-a", "root", "a.txt", "r1", b"A".to_vec(), t0());
+    w.cycle().await;
+    w.fs.user_rename(&rel("a.txt"), &rel("b.txt"));
+    cycle_then_lose_commit(&w, "f-a").await;
+    assert_eq!(drive_name(&w, "f-a"), "b.txt");
+
+    w.cycle().await;
+    w.fs.user_rename(&rel("b.txt"), &rel("c.txt"));
+    w.cycle().await;
+    assert_eq!(drive_name(&w, "f-a"), "c.txt");
+    assert_eq!(w.paths(), ["c.txt"]);
+}
+
+/// #188: crash after a Drive rename reached this Mac, before the database recorded it.
+#[tokio::test]
+async fn crash_after_local_rename_converges() {
+    let w = World::new();
+    w.remote
+        .put_file("f-a", "root", "a.txt", "r1", b"A".to_vec(), t0());
+    w.cycle().await;
+    w.remote
+        .put_file("f-a", "root", "b.txt", "r1", b"A".to_vec(), t0());
+    cycle_then_lose_commit(&w, "f-a").await;
+    assert_eq!(w.paths(), ["b.txt"]);
+
+    w.cycle().await;
+    w.fs.user_rename(&rel("b.txt"), &rel("c.txt"));
+    w.cycle().await;
+    assert_eq!(drive_name(&w, "f-a"), "c.txt");
+    assert_eq!(w.paths(), ["c.txt"]);
+}
+
+/// #188: crash after a Google Doc's shortcut file was written, before the database recorded it.
+/// The shortcut must not be uploaded as a file of its own or turned into a conflict.
+#[tokio::test]
+async fn crash_after_stub_write_converges() {
+    let w = World::new();
+    w.remote.put_stub(
+        "doc-1",
+        "root",
+        "Notes",
+        "application/vnd.google-apps.document",
+        None,
+        t0(),
+    );
+    cycle_then_lose_commit(&w, "doc-1").await;
+    assert_eq!(w.paths(), ["Notes.gdoc"]);
+
+    w.cycle().await;
+    w.cycle().await;
+    assert_eq!(w.paths(), ["Notes.gdoc"]);
+    assert_eq!(w.remote.all_items().len(), 1, "{:#?}", w.remote.all_items());
+    assert!(
+        w.db.list_conflicts(&w.acct, Some("open"))
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        w.db.get_synced_node(&w.acct, &FileId("doc-1".into()))
+            .unwrap()
+            .is_some()
+    );
+}
+
+/// #188: crash after a file was moved to Holding (Drive trashed it), before it was recorded.
+/// Recovery records it, so it is listed, restorable and expires like any held item.
+#[tokio::test]
+async fn crash_after_hold_is_recorded_by_recovery() {
+    let w = World::new();
+    w.remote
+        .put_file("f-a", "root", "a.txt", "r1", b"A".to_vec(), t0());
+    w.cycle().await;
+    w.remote.mark_trashed_remotely("f-a");
+    for item in w.remote.all_items() {
+        w.db.upsert_remote_node(&w.acct, &FeedId::MyDrive, &item, None)
+            .unwrap();
+    }
+    let state = TreeState {
+        remote: w.db.list_remote_nodes(&w.acct).unwrap(),
+        local: w.fs.snapshot_local_rows(&w.acct, 1),
+        synced: w.db.list_synced_nodes(&w.acct).unwrap(),
+        selection_rules: w.db.list_selection_rules(&w.acct).unwrap(),
+    };
+    let p = plan(&w.ctx, &state);
+    let opts = gdrox_core::ExecOptions {
+        crash_at: Some(gdrox_core::CrashPoint::AfterHoldBeforeDbCommit),
+        ..Default::default()
+    };
+    let crashed = gdrox_core::execute_plan_with_options(
+        &w.ctx, &w.acct, &p, &w.db, &w.fs, &w.remote, &w.ctrl, &opts,
+    )
+    .await;
+    assert!(crashed.is_err(), "{crashed:?}");
+    assert!(w.paths().is_empty(), "the file is in Holding");
+    assert!(
+        w.db.list_held_items(&w.acct).unwrap().is_empty(),
+        "not recorded yet"
+    );
+
+    gdrox_core::recover_on_launch(&w.ctx, &w.acct, &w.db, &w.fs, &w.remote)
+        .await
+        .unwrap();
+    let held = w.db.list_held_items(&w.acct).unwrap();
+    assert_eq!(held.len(), 1);
+    assert_eq!(held[0].original_rel_path, rel("a.txt"));
+    assert!(
+        w.db.get_synced_node(&w.acct, &FileId("f-a".into()))
+            .unwrap()
+            .is_none()
+    );
+
+    // Recovery again changes nothing, and the next cycle is quiet.
+    gdrox_core::recover_on_launch(&w.ctx, &w.acct, &w.db, &w.fs, &w.remote)
+        .await
+        .unwrap();
+    assert_eq!(w.db.list_held_items(&w.acct).unwrap().len(), 1);
+    w.cycle().await;
+    assert!(w.paths().is_empty());
+}
+
+/// #188: a shortcut rewrite whose swap fails leaves no staged temp file, and the next cycle
+/// finishes it.
+#[tokio::test]
+async fn failed_stub_swap_leaves_no_temp_file() {
+    let w = World::new();
+    w.remote.put_stub(
+        "doc-1",
+        "root",
+        "Notes",
+        "application/vnd.google-apps.document",
+        None,
+        t0(),
+    );
+    cycle_then_lose_commit(&w, "doc-1").await;
+    w.fs.inject_partial_on_next_replace();
+    let s = w.cycle().await;
+    assert!(s.deferred_ops >= 1, "{s:?}");
+    assert_eq!(w.fs.staged_count(), 0);
+    w.cycle().await;
+    assert_eq!(w.paths(), ["Notes.gdoc"]);
+    assert!(
+        w.db.get_synced_node(&w.acct, &FileId("doc-1".into()))
+            .unwrap()
+            .is_some()
+    );
+}

@@ -1066,6 +1066,11 @@ impl LocalFs for MacOsLocalFs {
         })
     }
 
+    fn held_at(&self, op: OpId) -> Option<PathBuf> {
+        let path = self.holding_dir.join(format!("hold-op-{}", op.0));
+        fs::symlink_metadata(&path).is_ok().then_some(path)
+    }
+
     fn restore(&self, held: &Held, to: &RelPath) -> Result<(), FsError> {
         let dst = self.resolve(to)?;
         if let Some(parent) = dst.parent() {
@@ -1537,6 +1542,19 @@ mod tests {
         assert!(row("same.txt").sha256.is_some() && row("same.txt").md5.is_some());
         assert!(row("unique.txt").sha256.is_none() && row("unique.txt").md5.is_none());
         assert_eq!(out.hashed, 1);
+    }
+
+    /// #188: recovery finds a held item by the op that held it.
+    #[test]
+    fn held_at_finds_the_item_a_hold_moved() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fs = MacOsLocalFs::with_internal_dirs(tmp.path().to_path_buf()).unwrap();
+        std::fs::write(tmp.path().join("a.txt"), b"A").unwrap();
+        let held = fs
+            .hold(&RelPath::new(vec!["a.txt".into()]), OpId(41))
+            .unwrap();
+        assert_eq!(fs.held_at(OpId(41)), Some(held.path));
+        assert_eq!(fs.held_at(OpId(42)), None);
     }
 
     /// #187: the ransomware guard reads the start of regular files only.

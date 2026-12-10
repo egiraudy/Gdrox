@@ -762,6 +762,16 @@ impl LocalFs for SimFs {
         })
     }
 
+    fn held_at(&self, op: OpId) -> Option<PathBuf> {
+        let path = PathBuf::from(format!("/sim/holding/hold-op-{}", op.0));
+        self.inner
+            .lock()
+            .unwrap()
+            .held
+            .contains_key(&path)
+            .then_some(path)
+    }
+
     fn restore(&self, held: &Held, to: &RelPath) -> Result<(), FsError> {
         let mut g = self.inner.lock().unwrap();
         g.ensure_mounted()?;

@@ -211,6 +211,12 @@ pub trait LocalFs: Send + Sync {
     fn rename(&self, from: &RelPath, to: &RelPath, expected: &Fingerprint) -> Result<(), FsError>;
     fn hold(&self, path: &RelPath, op: OpId) -> Result<Held, FsError>;
     fn restore(&self, held: &Held, to: &RelPath) -> Result<(), FsError>;
+    /// Where `hold(_, op)` put its item, if it is still there: crash recovery records a hold
+    /// whose database write was lost (#188).
+    fn held_at(&self, op: OpId) -> Option<std::path::PathBuf> {
+        let _ = op;
+        None
+    }
     fn purge(&self, held: &Held, permit: PurgePermit) -> Result<(), FsError>;
     fn set_tag(&self, path: &RelPath, tag: &ItemTag) -> Result<(), FsError>;
     fn make_durable(&self, items: &[DurableItem]) -> Result<(), FsError>;
