@@ -17,7 +17,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use gdrox_core::{Host, ProfileId, RemoteError};
-use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, RANGE, RETRY_AFTER};
+use reqwest::header::{AUTHORIZATION, RANGE, RETRY_AFTER};
 use serde::Deserialize;
 use serde_json::json;
 use tokio::sync::Mutex;
@@ -437,24 +437,6 @@ impl DriveClient {
         parse_json_response(resp).await
     }
 
-    pub async fn update_file_media(
-        &self,
-        file_id: &str,
-        mime_type: &str,
-        content: &[u8],
-    ) -> Result<RawFile, RemoteError> {
-        let token = self.bearer_token().await?;
-        let req = self
-            .http
-            .patch(format!("{DRIVE_UPLOAD_BASE}/files/{file_id}"))
-            .bearer_auth(token)
-            .header(CONTENT_TYPE, mime_type)
-            .query(&[("uploadType", "media"), ("fields", FILE_FIELDS)])
-            .body(content.to_vec());
-        let resp = self.send_logged("files.update(media)", req).await?;
-        parse_json_response(resp).await
-    }
-
     pub async fn get_metadata(&self, file_id: &str) -> Result<RawFile, RemoteError> {
         let token = self.bearer_token().await?;
         let req = self
@@ -635,27 +617,6 @@ impl DriveClient {
             .query(&query)
             .json(&body);
         let resp = self.send_logged("files.update(metadata)", req).await?;
-        parse_json_response(resp).await
-    }
-
-    pub async fn move_file(
-        &self,
-        file_id: &str,
-        add_parent: &str,
-        remove_parent: &str,
-    ) -> Result<RawFile, RemoteError> {
-        let token = self.bearer_token().await?;
-        let req = self
-            .http
-            .patch(format!("{DRIVE_API_BASE}/files/{file_id}"))
-            .bearer_auth(token)
-            .query(&[
-                ("addParents", add_parent),
-                ("removeParents", remove_parent),
-                ("fields", FILE_FIELDS),
-            ])
-            .json(&json!({}));
-        let resp = self.send_logged("files.update(move)", req).await?;
         parse_json_response(resp).await
     }
 
