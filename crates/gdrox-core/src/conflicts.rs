@@ -520,10 +520,15 @@ async fn resolve_conflict_inner<R: RemoteProvider>(
                 db,
             )?;
             let read_write = sync_mode == ProfileSyncMode::ReadWrite;
-            // ... or if Drive moved on since the conflict was recorded (#144).
-            if read_write && let Some(shown) = &conflict.remote_revision {
+            // ... or if Drive moved on from the revision the original was last synced at (#144).
+            // Not `conflict.remote_revision`: for a revision race that's the missed revision.
+            let base_rev = db
+                .get_synced_node(account_id, &conflict.file_id)?
+                .and_then(|s| s.revision_id)
+                .or_else(|| conflict.remote_revision.clone());
+            if read_write && let Some(base) = &base_rev {
                 let meta = remote.metadata(&conflict.file_id).await?;
-                if meta.head_revision_id.as_ref() != Some(shown) {
+                if meta.head_revision_id.as_ref() != Some(base) {
                     return Err(ConflictError::RemoteChangedSinceShown);
                 }
             }
@@ -556,7 +561,7 @@ async fn resolve_conflict_inner<R: RemoteProvider>(
                 let req = UploadRequest {
                     target: UploadTarget::Update {
                         file_id: conflict.file_id.clone(),
-                        expected_head_rev: conflict.remote_revision.clone(),
+                        expected_head_rev: base_rev.clone(),
                         mime_type: db
                             .get_remote_node(account_id, &conflict.file_id)?
                             .map(|r| r.mime_type),
@@ -578,7 +583,7 @@ async fn resolve_conflict_inner<R: RemoteProvider>(
                     account_id,
                     &conflict.file_id,
                     orig_path,
-                    conflict.remote_revision.as_ref(),
+                    base_rev.as_ref(),
                     uploaded.head_revision_id.as_ref(),
                     db,
                     fs,

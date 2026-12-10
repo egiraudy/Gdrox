@@ -2228,3 +2228,51 @@ async fn scenario_edited_unsynced_conflict_copy_is_not_discarded() {
     assert!(matches!(err, ConflictError::ModifiedSinceShown), "{err}");
     assert_eq!(fs.read_file(&copy_path).unwrap(), b"theirs, plus my notes");
 }
+
+/// #144: on a revision-race conflict the recorded remote revision is the missed one, while
+/// Drive's head is our own upload. Keep local must still work there.
+#[tokio::test]
+async fn scenario_keep_local_works_on_a_revision_race_conflict() {
+    let acct = AccountId("acct-144d".into());
+    let db = StateDb::open_in_memory().unwrap();
+    let fs = SimFs::new(VolumeRules::macos_apfs_default());
+    let remote = SimRemote::new();
+    let ctrl = SyncController::new();
+    let ctx = make_ctx(ProfileSyncMode::ReadWrite);
+    remote.put_file("f-r", "root", "race.txt", "r1", b"v1".to_vec(), base_time());
+    sync_remote_into_db(&db, &acct, &remote);
+    let p0 = plan(&ctx, &build_state(&db, &acct, &fs));
+    execute_plan(&ctx, &acct, &p0, &db, &fs, &remote, &ctrl, None)
+        .await
+        .unwrap();
+    fs.edit_file_in_place(&RelPath::new(vec!["race.txt".into()]), b"mine".to_vec());
+    remote.inject_concurrent_revision_on_next_upload("f-r", "r-theirs", b"theirs".to_vec());
+    let p1 = plan(&ctx, &build_state(&db, &acct, &fs));
+    execute_plan(&ctx, &acct, &p1, &db, &fs, &remote, &ctrl, None)
+        .await
+        .unwrap();
+    let conflict = db.list_conflicts(&acct, Some("open")).unwrap().remove(0);
+
+    resolve_conflict(
+        &acct,
+        conflict.id,
+        ConflictResolution::KeepLocal,
+        ProfileSyncMode::ReadWrite,
+        gdrox_core::SafetyPreconditions::default(),
+        base_time(),
+        &db,
+        &fs,
+        &remote,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        remote.read_head_bytes("f-r").as_deref(),
+        Some(b"theirs".as_slice())
+    );
+    assert_eq!(
+        fs.read_file(&RelPath::new(vec!["race.txt".into()]))
+            .unwrap(),
+        b"theirs"
+    );
+}
