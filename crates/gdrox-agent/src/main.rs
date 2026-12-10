@@ -1743,10 +1743,12 @@ async fn dispatch_request(
                 Err(e) => {
                     let _ = local_fs.discard_staged(&staged);
                     let _ = fs::remove_dir(&tmp_dir);
-                    let msg = e.to_string();
-                    if msg.contains("exportSizeLimitExceeded") || msg.contains("too large") {
+                    if matches!(e, gdrox_core::RemoteError::ExportTooLarge(_)) {
                         bail!(
-                            "Google Drive export failed: document exceeds the 10 MB files.export limit ({msg})"
+                            "'{rel_path}' is too large for Google Drive to export (over the 10 MB \
+                             limit). Open it in the browser and use File > Download there: \
+                             https://drive.google.com/open?id={}",
+                            file_id.0
                         );
                     }
                     return Err(e.into());

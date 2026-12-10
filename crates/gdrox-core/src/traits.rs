@@ -44,6 +44,10 @@ pub enum RemoteError {
     /// A 4xx answer that will fail the same way however often it is retried (#176).
     #[error("request rejected ({status}): {message}")]
     Rejected { status: u16, message: String },
+    /// The document is over Drive's `files.export` size limit; it can only be opened in the
+    /// browser (#194).
+    #[error("too large to export (exportSizeLimitExceeded): {0}")]
+    ExportTooLarge(String),
     #[error("network or I/O error: {0}")]
     Transport(String),
     #[error("operation interrupted")]

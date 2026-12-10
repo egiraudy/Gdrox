@@ -38,7 +38,9 @@ pub const CURRENT_SCHEMA_VERSION: i64 = 2;
 /// Idempotent additions applied on every open, so existing databases get them without a migration.
 const ENSURE_EXTRAS: &str = "CREATE TABLE IF NOT EXISTS op_seq (id INTEGER PRIMARY KEY AUTOINCREMENT);
 CREATE INDEX IF NOT EXISTS idx_synced_disambiguated ON synced_node(account_id) WHERE was_disambiguated != 0;
-CREATE TABLE IF NOT EXISTS agent_timer (name TEXT PRIMARY KEY, last_run_at INTEGER NOT NULL);";
+CREATE TABLE IF NOT EXISTS agent_timer (name TEXT PRIMARY KEY, last_run_at INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_safety_hold_status ON safety_hold(account_id, status);
+CREATE INDEX IF NOT EXISTS idx_activity_ts ON activity_log(timestamp_unix);";
 pub const ACTIVITY_LOG_RETENTION_DAYS: i64 = 45;
 
 #[derive(Debug, Error)]
@@ -1640,8 +1642,15 @@ impl StateDb {
         account_id: &AccountId,
         now: DateTime<Utc>,
     ) -> Result<Vec<HeldItemRow>, DbError> {
-        let all = self.list_held_items(account_id)?;
-        Ok(all.into_iter().filter(|h| h.expires_at <= now).collect())
+        // `expires_at` is always written with `to_rfc3339()` in UTC, so text order is time order
+        // and the comparison can use `idx_held_expires` (#194).
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare(
+            "SELECT id, account_id, file_id, original_rel_path_json, held_path, reason, size_bytes, held_at, expires_at
+             FROM held_item WHERE account_id = ?1 AND expires_at <= ?2 ORDER BY id DESC",
+        )?;
+        let rows = stmt.query_map(params![account_id.0, now.to_rfc3339()], row_to_held_item)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(DbError::from)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2307,6 +2316,73 @@ CREATE TABLE IF NOT EXISTS shared_drive (
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #194: the queries run every cycle use an index, not a table scan.
+    #[test]
+    fn per_cycle_queries_use_an_index() {
+        let db = StateDb::open_in_memory().unwrap();
+        let plan_of = |sql: &str| -> String {
+            let conn = db.lock_conn();
+            let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            let rows = stmt
+                .query_map([], |r| r.get::<_, String>(3))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect::<Vec<_>>();
+            rows.join("; ")
+        };
+        for (sql, index) in [
+            (
+                "SELECT id FROM held_item WHERE account_id = 'a' AND expires_at <= 'z'",
+                "idx_held_expires",
+            ),
+            (
+                "SELECT COUNT(*) FROM safety_hold WHERE account_id = 'a' AND status = 'pending'",
+                "idx_safety_hold_status",
+            ),
+            (
+                "DELETE FROM activity_log WHERE timestamp_unix < 5",
+                "idx_activity_ts",
+            ),
+        ] {
+            let p = plan_of(sql);
+            assert!(p.contains(index), "{sql}\n  -> {p}");
+        }
+    }
+
+    /// #194: expiry is decided in SQL; text order of `to_rfc3339()` matches time order,
+    /// fractional seconds included.
+    #[test]
+    fn expired_held_items_are_selected_by_time() {
+        let db = StateDb::open_in_memory().unwrap();
+        let acct = AccountId("a".into());
+        let base = DateTime::parse_from_rfc3339("2026-05-01T10:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        for (i, offset_ms) in [-1500i64, 0, 500, 60_000].into_iter().enumerate() {
+            db.record_held_item(&HeldItemRow {
+                id: 0,
+                account_id: acct.clone(),
+                file_id: None,
+                original_rel_path: RelPath::new(vec![format!("f{i}")]),
+                held_path: format!("/h/{i}"),
+                reason: "test".into(),
+                size_bytes: 1,
+                held_at: base,
+                expires_at: base + Duration::milliseconds(offset_ms),
+            })
+            .unwrap();
+        }
+        let now = base + Duration::milliseconds(200);
+        let mut names: Vec<String> = db
+            .list_expired_held_items(&acct, now)
+            .unwrap()
+            .into_iter()
+            .map(|h| h.original_rel_path.to_string())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["f0", "f1"]);
+    }
 
     /// #189: a batch of rule changes is all or nothing.
     #[test]
