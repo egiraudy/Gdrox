@@ -169,7 +169,7 @@ Every cycle runs observe → plan → safety gate → execute → commit. Events
 | Same hash | Same hash | Record as synced, transfer nothing |
 | Delete | Edit | Edit wins: download again |
 | Edit | Delete | Edit wins: upload as a new file, tell the user. "Deleted" includes trashed or unshared on Drive through any parent folder, and a file an app re-saved under a new inode at the same path (#148) |
-| Move / rename | Different move / rename | Remote wins; local item follows |
+| Move / rename | Different move / rename | Remote wins; local item follows. This holds when Drive's move lands after the plan was made too: a planned Drive move or rename first checks the file's current Drive name and parent, and is deferred to the next cycle if either changed (#172) |
 | Move | Edit | Apply both |
 | New file | New file, same name key | Keep both, disambiguate locally |
 | New file or folder | New folder or Google file, same path | Remote keeps the name; the local item becomes `name (conflicted copy, device, date)` first and uploads as a new item on the next cycle (#151) |

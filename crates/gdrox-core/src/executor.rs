@@ -1748,6 +1748,17 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                     summary.deferred_ops += 1;
                     continue;
                 }
+                // Moved or renamed on Drive since the plan was made: Drive wins move-vs-move, so
+                // don't overwrite it. The next pull sees both moves and the local item follows
+                // (#172). A missing parent on either side (e.g. the root's alias) isn't compared.
+                let drive_parent_moved = matches!(
+                    (&remote_meta.parent_id, old_parent_file_id),
+                    (Some(now_parent), Some(agreed)) if now_parent != agreed
+                );
+                if remote_meta.name != *old_drive_name || drive_parent_moved {
+                    summary.deferred_ops += 1;
+                    continue;
+                }
                 let parent_changed = old_parent_file_id.as_ref() != Some(&resolved_new_parent);
                 let name_changed = new_drive_name != old_drive_name;
                 if !parent_changed && !name_changed {
