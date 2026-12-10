@@ -1002,6 +1002,26 @@ impl StateDb {
             .map(str::to_ascii_lowercase);
         // SQLite reads a negative LIMIT as no limit: the needle is applied below.
         let sql_limit = if needle.is_some() { -1 } else { limit as i64 };
+        // Coarse SQL pre-filter, so a search doesn't parse every row of the period. It can only
+        // over-match; the exact check below decides. A path is stored as a JSON array, so
+        // "taxes/2026" becomes LIKE '%taxes%2026%' (pieces stay in order, `/` never appears inside
+        // a segment). LIKE ignores ASCII case, as the exact check does.
+        let like = |piece: &str| {
+            piece
+                .replace('\\', "\\\\")
+                .replace('%', "\\%")
+                .replace('_', "\\_")
+        };
+        let text_pattern = needle.as_deref().map(|q| format!("%{}%", like(q)));
+        let path_pattern = needle.as_deref().map(|q| {
+            if q.contains('"') || q.contains('\\') || q.chars().any(char::is_control) {
+                // JSON escapes these, so the stored form differs: don't pre-filter the path.
+                "%".to_string()
+            } else {
+                let pieces: Vec<String> = q.split('/').map(like).collect();
+                format!("%{}%", pieces.join("%"))
+            }
+        });
         let conn = self.lock_conn();
         let mut stmt = conn.prepare(
             "SELECT id, timestamp_iso, action, file_id, rel_path_json, bytes, outcome, detail
@@ -1009,11 +1029,22 @@ impl StateDb {
              WHERE account_id = ?1
                AND timestamp_unix >= ?2
                AND (?3 IS NULL OR action = ?3)
+               AND (?5 IS NULL
+                    OR rel_path_json LIKE ?5 ESCAPE '\\'
+                    OR detail LIKE ?6 ESCAPE '\\'
+                    OR action LIKE ?6 ESCAPE '\\')
              ORDER BY timestamp_unix DESC, id DESC
              LIMIT ?4",
         )?;
         let rows = stmt.query_map(
-            params![account_id.0, since_unix, action_filter, sql_limit],
+            params![
+                account_id.0,
+                since_unix,
+                action_filter,
+                sql_limit,
+                path_pattern,
+                text_pattern
+            ],
             |row| {
                 let ts_str: String = row.get(1)?;
                 let rel_json: Option<String> = row.get(4)?;
@@ -2529,6 +2560,19 @@ mod tests {
                 .len(),
             10
         );
+
+        // LIKE wildcards in the search are literal, and characters JSON escapes still match.
+        rec(now - Duration::days(4), &["Notes", "100%_done.txt"]);
+        rec(now - Duration::days(4), &["Notes", "say \"hi\".txt"]);
+        rec(now - Duration::days(4), &["Notes", "100xxdone.txt"]);
+        let pct = db
+            .query_activity(&acct, since, None, Some("100%_"), 50)
+            .unwrap();
+        assert_eq!(pct.len(), 1, "% and _ are literal");
+        let quoted = db
+            .query_activity(&acct, since, None, Some("y \"hi"), 50)
+            .unwrap();
+        assert_eq!(quoted.len(), 1, "a quote in the search still finds the row");
     }
 
     #[test]
