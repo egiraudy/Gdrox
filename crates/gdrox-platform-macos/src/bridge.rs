@@ -227,13 +227,9 @@ where
                 ))
             }),
             -2 => Err(FsError::Busy),
-            _ => {
-                if let Some(func) = state.func.take() {
-                    func(path)
-                } else {
-                    Err(FsError::Io("NSFileCoordinator write failed".into()))
-                }
-            }
+            // The coordinator failed before running the write: never write uncoordinated; Busy
+            // makes the caller defer and retry (#195).
+            _ => Err(FsError::Busy),
         }
     }
     #[cfg(not(target_os = "macos"))]
@@ -306,13 +302,8 @@ where
                 ))
             }),
             -2 => Err(FsError::Busy),
-            _ => {
-                if let Some(func) = state.func.take() {
-                    func(from, to)
-                } else {
-                    Err(FsError::Io("NSFileCoordinator move failed".into()))
-                }
-            }
+            // As for writes: no uncoordinated fallback (#195).
+            _ => Err(FsError::Busy),
         }
     }
     #[cfg(not(target_os = "macos"))]
