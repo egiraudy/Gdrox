@@ -423,7 +423,7 @@ Each scenario is a release blocker for the build step that introduces the behavi
 | Large remote deletion | Safety gate holds every local removal |
 | Parent with excluded or detached subfolders deleted locally | Those remote folders survive |
 | Folder unchecked or detached, including a crash midway | No remote delete |
-| Shared access revoked | Quarantine local copies and explain |
+| Shared access revoked | Quarantine local copies and explain. A Shared Drive the account can no longer see gets its own Safety Gate reason ("this account lost access to Shared Drive 'X'"), not "a top-level folder disappeared" (#197) |
 | File changes during upload | Upload the clone, then queue the newer version |
 | Remote file deleted during upload | Preserve the edit and record a conflict |
 | App saves during a download swap | Both versions preserved |
