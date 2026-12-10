@@ -984,14 +984,44 @@ impl StateDb {
     }
 
     /// Queries the user-facing sync journal ordered newest-first.
+    /// Newest first, at most `limit` entries. `contains` keeps only entries whose path, detail
+    /// or action contains it (ignoring ASCII case); it is matched while reading, so older matches
+    /// are found however many newer rows don't match (#171).
     pub fn query_activity(
         &self,
         account_id: &AccountId,
         since: Option<DateTime<Utc>>,
         action_filter: Option<&str>,
+        contains: Option<&str>,
         limit: usize,
     ) -> Result<Vec<ActivityLogEntry>, DbError> {
         let since_unix = since.map(|t| t.timestamp()).unwrap_or(i64::MIN);
+        let needle = contains
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase);
+        // SQLite reads a negative LIMIT as no limit: the needle is applied below.
+        let sql_limit = if needle.is_some() { -1 } else { limit as i64 };
+        // Coarse SQL pre-filter, so a search doesn't parse every row of the period. It can only
+        // over-match; the exact check below decides. A path is stored as a JSON array, so
+        // "taxes/2026" becomes LIKE '%taxes%2026%' (pieces stay in order, `/` never appears inside
+        // a segment). LIKE ignores ASCII case, as the exact check does.
+        let like = |piece: &str| {
+            piece
+                .replace('\\', "\\\\")
+                .replace('%', "\\%")
+                .replace('_', "\\_")
+        };
+        let text_pattern = needle.as_deref().map(|q| format!("%{}%", like(q)));
+        let path_pattern = needle.as_deref().map(|q| {
+            if q.contains('"') || q.contains('\\') || q.chars().any(char::is_control) {
+                // JSON escapes these, so the stored form differs: don't pre-filter the path.
+                "%".to_string()
+            } else {
+                let pieces: Vec<String> = q.split('/').map(like).collect();
+                format!("%{}%", pieces.join("%"))
+            }
+        });
         let conn = self.lock_conn();
         let mut stmt = conn.prepare(
             "SELECT id, timestamp_iso, action, file_id, rel_path_json, bytes, outcome, detail
@@ -999,11 +1029,22 @@ impl StateDb {
              WHERE account_id = ?1
                AND timestamp_unix >= ?2
                AND (?3 IS NULL OR action = ?3)
+               AND (?5 IS NULL
+                    OR rel_path_json LIKE ?5 ESCAPE '\\'
+                    OR detail LIKE ?6 ESCAPE '\\'
+                    OR action LIKE ?6 ESCAPE '\\')
              ORDER BY timestamp_unix DESC, id DESC
              LIMIT ?4",
         )?;
         let rows = stmt.query_map(
-            params![account_id.0, since_unix, action_filter, limit as i64],
+            params![
+                account_id.0,
+                since_unix,
+                action_filter,
+                sql_limit,
+                path_pattern,
+                text_pattern
+            ],
             |row| {
                 let ts_str: String = row.get(1)?;
                 let rel_json: Option<String> = row.get(4)?;
@@ -1028,7 +1069,24 @@ impl StateDb {
         )?;
         let mut out = Vec::new();
         for r in rows {
-            out.push(r?);
+            if out.len() >= limit {
+                break;
+            }
+            let entry = r?;
+            let keep = needle.as_deref().is_none_or(|q| {
+                entry
+                    .rel_path
+                    .as_ref()
+                    .is_some_and(|p| p.to_string().to_ascii_lowercase().contains(q))
+                    || entry
+                        .detail
+                        .as_ref()
+                        .is_some_and(|d| d.to_ascii_lowercase().contains(q))
+                    || entry.action.to_ascii_lowercase().contains(q)
+            });
+            if keep {
+                out.push(entry);
+            }
         }
         Ok(out)
     }
@@ -2450,10 +2508,71 @@ mod tests {
         let pruned = db.prune_expired_activity(now).unwrap();
         assert_eq!(pruned, 1);
 
-        let entries = db.query_activity(&acct, None, None, 10).unwrap();
+        let entries = db.query_activity(&acct, None, None, None, 10).unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].file_id, Some(FileId("recent".into())));
         assert_eq!(entries[0].bytes, Some(256));
+    }
+
+    /// #171: a path search finds an older match behind any number of newer non-matching
+    /// entries, and stops at `limit` matches.
+    #[test]
+    fn activity_search_finds_old_matches_behind_many_newer_rows() {
+        let db = StateDb::open_in_memory().unwrap();
+        let acct = AccountId("acct1".into());
+        let now = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        let rec = |at: DateTime<Utc>, path: &[&str]| {
+            db.record_activity(
+                &acct,
+                at,
+                "download",
+                None,
+                Some(&RelPath::new(path.iter().map(|s| s.to_string()).collect())),
+                None,
+                "ok",
+                None,
+            )
+            .unwrap();
+        };
+        rec(now - Duration::days(3), &["Taxes", "2026.pdf"]);
+        rec(now - Duration::days(2), &["Taxes", "old.pdf"]);
+        for i in 0..600 {
+            rec(now - Duration::hours(1), &["Photos", &format!("{i}.jpg")]);
+        }
+        let since = Some(now - Duration::days(7));
+
+        let hits = db
+            .query_activity(&acct, since, None, Some("taxes/2026"), 50)
+            .unwrap();
+        assert_eq!(hits.len(), 1, "matched across segments, case ignored");
+        let all_taxes = db
+            .query_activity(&acct, since, None, Some("Taxes"), 1)
+            .unwrap();
+        assert_eq!(all_taxes.len(), 1, "limit applies to matches");
+        assert_eq!(
+            all_taxes[0].rel_path.as_ref().unwrap().to_string(),
+            "Taxes/old.pdf",
+            "newest match first"
+        );
+        assert_eq!(
+            db.query_activity(&acct, since, None, None, 10)
+                .unwrap()
+                .len(),
+            10
+        );
+
+        // LIKE wildcards in the search are literal, and characters JSON escapes still match.
+        rec(now - Duration::days(4), &["Notes", "100%_done.txt"]);
+        rec(now - Duration::days(4), &["Notes", "say \"hi\".txt"]);
+        rec(now - Duration::days(4), &["Notes", "100xxdone.txt"]);
+        let pct = db
+            .query_activity(&acct, since, None, Some("100%_"), 50)
+            .unwrap();
+        assert_eq!(pct.len(), 1, "% and _ are literal");
+        let quoted = db
+            .query_activity(&acct, since, None, Some("y \"hi"), 50)
+            .unwrap();
+        assert_eq!(quoted.len(), 1, "a quote in the search still finds the row");
     }
 
     #[test]
@@ -2673,7 +2792,7 @@ mod tests {
             FileId("f-55".into())
         );
         assert_eq!(
-            db.query_activity(&acct, None, Some("adopt_file"), 200)
+            db.query_activity(&acct, None, Some("adopt_file"), None, 200)
                 .unwrap()
                 .len(),
             100

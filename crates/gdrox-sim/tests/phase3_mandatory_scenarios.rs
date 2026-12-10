@@ -1082,7 +1082,7 @@ async fn scenario_large_merge_into_excluded_folder_waits_for_approval() {
     );
     assert_eq!(in_archive.iter().filter(|i| i.name == "old.txt").count(), 2);
     let merges = db
-        .query_activity(&acct, None, Some("selective_merge"), 10)
+        .query_activity(&acct, None, Some("selective_merge"), None, 10)
         .unwrap();
     assert_eq!(merges.len(), 1);
     assert!(

@@ -1635,7 +1635,7 @@ async fn scenario_local_delete_of_non_owned_file_restores_it_without_trashing() 
             .any(|i| i.id.0 == "f-shared" && i.trashed)
     );
     let denied = db
-        .query_activity(&acct, None, Some("trash_remote_denied"), 10)
+        .query_activity(&acct, None, Some("trash_remote_denied"), None, 10)
         .unwrap();
     assert_eq!(denied.len(), 1);
 
@@ -1707,7 +1707,7 @@ async fn scenario_incomplete_search_rebuild_keeps_cursor_and_infers_no_deletes()
         "an incomplete listing must not save a cursor"
     );
     let rebuilt = db
-        .query_activity(&acct, None, Some("index_rebuilt"), 10)
+        .query_activity(&acct, None, Some("index_rebuilt"), None, 10)
         .unwrap();
     assert_eq!(rebuilt.len(), 1);
     assert_eq!(rebuilt[0].outcome, "incomplete");
@@ -2310,7 +2310,7 @@ async fn scenario_read_only_restore_of_a_local_delete_is_explained() {
 
     assert_eq!(fs.read_file(&path).unwrap(), b"pdf");
     let restored = db
-        .query_activity(&acct, None, Some("restore_deleted"), 10)
+        .query_activity(&acct, None, Some("restore_deleted"), None, 10)
         .unwrap();
     assert_eq!(restored.len(), 1);
     assert!(
@@ -2321,7 +2321,7 @@ async fn scenario_read_only_restore_of_a_local_delete_is_explained() {
             .contains("Read Only")
     );
     let first = db
-        .query_activity(&acct, None, Some("download_new"), 10)
+        .query_activity(&acct, None, Some("download_new"), None, 10)
         .unwrap();
     assert_eq!(first.len(), 1, "the first download stays a plain download");
 }

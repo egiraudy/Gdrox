@@ -145,7 +145,7 @@ async fn scenario_non_empty_local_dir_dry_run_blocks_all_writes_until_approved()
         b"my-local-draft"
     );
     // Activity log recorded all actions.
-    let logs = db.query_activity(&acct, None, None, 50).unwrap();
+    let logs = db.query_activity(&acct, None, None, None, 50).unwrap();
     assert!(logs.len() >= 3);
 }
 

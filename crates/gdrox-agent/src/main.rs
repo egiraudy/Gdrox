@@ -979,32 +979,15 @@ async fn dispatch_request(
                 let cfg = load_cfg(&st)?;
                 let acct = cfg.account_id.as_ref().context("account_id missing")?;
                 let since = Utc::now() - chrono::Duration::days(days.clamp(1, 45));
-                let needle = path_contains
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(|s| s.to_ascii_lowercase());
-                let fetch_limit = if needle.is_some() {
-                    500
-                } else {
-                    limit.min(500)
-                };
-                let rows =
-                    st.db
-                        .query_activity(acct, Some(since), action.as_deref(), fetch_limit)?;
+                let rows = st.db.query_activity(
+                    acct,
+                    Some(since),
+                    action.as_deref(),
+                    path_contains.as_deref(),
+                    limit.min(500),
+                )?;
                 Ok(rows
                     .into_iter()
-                    .filter(|r| {
-                        let Some(ref q) = needle else { return true };
-                        r.rel_path
-                            .as_ref()
-                            .is_some_and(|p| p.to_string().to_ascii_lowercase().contains(q))
-                            || r.detail
-                                .as_ref()
-                                .is_some_and(|d| d.to_ascii_lowercase().contains(q))
-                            || r.action.to_ascii_lowercase().contains(q)
-                    })
-                    .take(limit.min(500))
                     .map(|r| ActivityItemDto {
                         id: r.id,
                         timestamp_pst: format_pst(r.timestamp),

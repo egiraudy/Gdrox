@@ -1070,7 +1070,7 @@ pub fn print_activity_log(
     timezone: Option<&str>,
 ) -> Result<()> {
     let since = Utc::now() - Duration::days(days.clamp(1, 45));
-    let entries = db.query_activity(account_id, Some(since), action_filter, limit)?;
+    let entries = db.query_activity(account_id, Some(since), action_filter, None, limit)?;
     if entries.is_empty() {
         println!("No journal entries found in the last {days} day(s).");
         return Ok(());
