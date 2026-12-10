@@ -292,7 +292,7 @@ Drive names are labels, not paths: siblings may share a name and names may conta
 - **Stability:** once assigned, a local name does not shift when a sibling disappears.
 - **User renames:** if the user edits a suffixed name, that new name is an intentional rename and goes to Drive.
 - Duplicate names view: the menu bar app lists every disambiguated item with its Drive name and local name, with a rename action.
-- **Bundles** (`.key`, `.pages` packages, `.app`, matched case-insensitively): sync as folders but apply a package's changes as one group. This is macOS-only. Warn that Drive does not preserve all macOS metadata.
+- **Bundles** (`.key`, `.pages` packages, `.app`, matched case-insensitively): sync as folders but apply a package's changes as one group: transfers inside a package are sorted together, and once one op inside a package has started, the executor does not end its time slice until every op inside that package has been reached and every transfer for it dispatched (#193). Phase order (deletes before transfers) is kept. This is macOS-only. Warn that Drive does not preserve all macOS metadata.
 - **Parents and limits:** model one parent per item. My Drive allows [100 folder levels and 500,000 items per folder](https://knowledge.workspace.google.com/admin/drive/storage-and-upload-limits-for-google-workspace) (root excepted).
 - **Shared with me:** items outside My Drive appear only through a shortcut or an explicitly added virtual root.
 

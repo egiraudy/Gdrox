@@ -806,6 +806,7 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
         ..ExecutionSummary::default()
     };
     let mut created_dirs_by_path: HashMap<RelPath, FileId> = HashMap::new();
+    let packages = Mutex::new(PackageTracker::new(&decision.allowed_ops));
     let slice_started = Instant::now();
     let should_yield_slice = |completed: u64| -> bool {
         if completed == 0 {
@@ -853,6 +854,7 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                     &mut pending_downloads,
                     dl_workers,
                     slice_started,
+                    &packages,
                     ctx,
                     account_id,
                     db,
@@ -881,6 +883,7 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                     &mut pending_uploads,
                     ul_workers,
                     slice_started,
+                    &packages,
                     ctx,
                     account_id,
                     db,
@@ -901,6 +904,13 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
     }
 
     for (op, op_folder_id) in decision.allowed_ops.iter().zip(allowed_op_folders.iter()) {
+        // Whether a package was mid-way before this op; this op may itself open one.
+        let package_open = {
+            let mut t = packages.lock().unwrap_or_else(|e| e.into_inner());
+            let open = t.is_open();
+            t.reach(op);
+            open
+        };
         // An approved upload guard counts from the first op it covers (#175). Outside Read &
         // Write those ops are deferred, not run, so the approval waits.
         while ctx.sync_mode == ProfileSyncMode::ReadWrite
@@ -1049,6 +1059,10 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                 }
                 pending_dl_ids.insert(file_id.clone());
                 pending_dl_paths.insert(rel_path.clone());
+                packages
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .queue(rel_path, 1);
                 pending_downloads.push(PendingDownload {
                     pre: DownloadPreconditions {
                         file_id: file_id.clone(),
@@ -1100,6 +1114,10 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                 }
                 pending_dl_ids.insert(file_id.clone());
                 pending_dl_paths.insert(rel_path.clone());
+                packages
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .queue(rel_path, 1);
                 pending_downloads.push(PendingDownload {
                     pre: DownloadPreconditions {
                         file_id: file_id.clone(),
@@ -1160,6 +1178,10 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                     flush_uploads!();
                 }
                 pending_ul_paths.insert(rel_path.clone());
+                packages
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .queue(rel_path, 1);
                 pending_uploads.push(PendingUpload::New {
                     parent_id,
                     rel_path: rel_path.clone(),
@@ -1199,6 +1221,10 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                 }
                 pending_ul_ids.insert(file_id.clone());
                 pending_ul_paths.insert(rel_path.clone());
+                packages
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .queue(rel_path, 1);
                 pending_uploads.push(PendingUpload::Update {
                     file_id: file_id.clone(),
                     parent_file_id: parent_file_id.clone(),
@@ -1239,7 +1265,7 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
             op,
             PlannedOp::HoldLocal { .. } | PlannedOp::TrashRemote { .. }
         );
-        if !is_delete && should_yield_slice(summary.completed_ops) {
+        if !is_delete && !package_open && should_yield_slice(summary.completed_ops) {
             summary.yielded_for_refresh = true;
             queue.active_transfers = 0;
             queue.active_workers.clear();
@@ -2174,6 +2200,7 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
             &mut pending_downloads,
             dl_workers,
             slice_started,
+            &packages,
             ctx,
             account_id,
             db,
@@ -2194,6 +2221,7 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
             &mut pending_uploads,
             ul_workers,
             slice_started,
+            &packages,
             ctx,
             account_id,
             db,
@@ -2214,6 +2242,42 @@ enum BatchControl {
     Continue,
     StopPaused,
     YieldRefresh,
+}
+
+/// Keeps a slice from ending inside a macOS package (#193): once one of a package's ops has
+/// started, no yield until every op of that package has been reached and every one queued for a
+/// transfer batch has been dispatched.
+#[derive(Default)]
+struct PackageTracker {
+    /// Package root -> (ops not yet reached, ops queued but not dispatched, started).
+    packages: HashMap<String, (usize, usize, bool)>,
+}
+
+impl PackageTracker {
+    fn new(ops: &[PlannedOp]) -> Self {
+        let mut packages: HashMap<String, (usize, usize, bool)> = HashMap::new();
+        for root in ops.iter().filter_map(crate::planner::op_package_root) {
+            packages.entry(root).or_default().0 += 1;
+        }
+        Self { packages }
+    }
+    fn reach(&mut self, op: &PlannedOp) {
+        if let Some(e) = crate::planner::op_package_root(op).and_then(|r| self.packages.get_mut(&r))
+        {
+            e.0 = e.0.saturating_sub(1);
+            e.2 = true;
+        }
+    }
+    fn queue(&mut self, rel: &RelPath, delta: isize) {
+        if let Some(e) = crate::planner::package_root(rel).and_then(|r| self.packages.get_mut(&r)) {
+            e.1 = e.1.saturating_add_signed(delta);
+        }
+    }
+    fn is_open(&self) -> bool {
+        self.packages
+            .values()
+            .any(|&(unreached, queued, started)| started && (unreached > 0 || queued > 0))
+    }
 }
 
 struct PendingDownload {
@@ -2394,6 +2458,7 @@ async fn flush_downloads_concurrent<R: RemoteProvider>(
     pending: &mut Vec<PendingDownload>,
     max_concurrency: usize,
     slice_started: Instant,
+    packages: &Mutex<PackageTracker>,
     ctx: &PlanContext,
     account_id: &AccountId,
     db: &StateDb,
@@ -2424,6 +2489,7 @@ async fn flush_downloads_concurrent<R: RemoteProvider>(
             }
             let completed = st.1.completed_ops;
             if completed > 0
+                && !packages.lock().unwrap_or_else(|e| e.into_inner()).is_open()
                 && (opts.yield_signal.is_some_and(|s| s.load(Ordering::SeqCst))
                     || opts
                         .yield_after
@@ -2435,6 +2501,10 @@ async fn flush_downloads_concurrent<R: RemoteProvider>(
             false
         },
         |slot_id, task| {
+            packages
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .queue(&task.pre.rel_path, -1);
             {
                 let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
                 st.0.active_transfers += 1;
@@ -2512,6 +2582,7 @@ async fn flush_uploads_concurrent<R: RemoteProvider>(
     pending: &mut Vec<PendingUpload>,
     max_concurrency: usize,
     slice_started: Instant,
+    packages: &Mutex<PackageTracker>,
     ctx: &PlanContext,
     account_id: &AccountId,
     db: &StateDb,
@@ -2547,6 +2618,7 @@ async fn flush_uploads_concurrent<R: RemoteProvider>(
             }
             let completed = st.1.completed_ops;
             if completed > 0
+                && !packages.lock().unwrap_or_else(|e| e.into_inner()).is_open()
                 && (opts.yield_signal.is_some_and(|s| s.load(Ordering::SeqCst))
                     || opts
                         .yield_after
@@ -2558,6 +2630,10 @@ async fn flush_uploads_concurrent<R: RemoteProvider>(
             false
         },
         |slot_id, task| {
+            packages
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .queue(task.rel_path(), -1);
             {
                 let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
                 st.0.active_transfers += 1;

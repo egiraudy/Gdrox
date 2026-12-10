@@ -1863,6 +1863,11 @@ fn rebase_nested_renames(mut ops: Vec<PlannedOp>, rules: &VolumeRules) -> Vec<Pl
 }
 
 fn op_depth(op: &PlannedOp) -> usize {
+    op_rel_path(op).map_or(0, |p| p.segments().len())
+}
+
+/// The path an op works on (a rename's destination).
+fn op_rel_path(op: &PlannedOp) -> Option<&RelPath> {
     match op {
         PlannedOp::CreateLocalDir { rel_path, .. }
         | PlannedOp::CreateRemoteDir { rel_path, .. }
@@ -1880,10 +1885,22 @@ fn op_depth(op: &PlannedOp) -> usize {
         | PlannedOp::UploadUpdate { rel_path, .. }
         | PlannedOp::MoveOrRenameRemote { rel_path, .. }
         | PlannedOp::SkipSymlink { rel_path }
-        | PlannedOp::MergeIntoExcluded { rel_path, .. } => rel_path.segments().len(),
-        PlannedOp::RenameLocal { to, .. } => to.segments().len(),
-        PlannedOp::PruneOrphanSynced { .. } => 0,
+        | PlannedOp::MergeIntoExcluded { rel_path, .. } => Some(rel_path),
+        PlannedOp::RenameLocal { to, .. } => Some(to),
+        PlannedOp::PruneOrphanSynced { .. } => None,
     }
+}
+
+/// The macOS package an item lives in (`Docs/Report.pages`), if any: strictly inside it, so
+/// the package folder itself is not counted.
+pub(crate) fn package_root(rel: &RelPath) -> Option<String> {
+    let segs = rel.segments();
+    let idx = segs.iter().position(|s| is_macos_package_name(s))?;
+    (idx + 1 < segs.len()).then(|| segs[..=idx].join("/"))
+}
+
+pub(crate) fn op_package_root(op: &PlannedOp) -> Option<String> {
+    op_rel_path(op).and_then(package_root)
 }
 
 #[cfg(test)]
