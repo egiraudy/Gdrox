@@ -85,6 +85,6 @@ pub use traits::{
 pub use types::*;
 pub use updater::{
     DEFAULT_ALLOWED_UPDATE_HOSTS, ReleaseManifest, SemVer, UPDATE_SIGNING_PUBLIC_KEY_B64,
-    UpdateCheckOutcome, UpdateError, evaluate_signed_release_manifest, sign_manifest,
-    validate_update_url, verify_artifact_sha256, verify_manifest_signature,
+    UpdateCheckOutcome, UpdateError, evaluate_signed_release_manifest, os_version_at_least,
+    sign_manifest, validate_update_url, verify_artifact_sha256, verify_manifest_signature,
 };

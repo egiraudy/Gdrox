@@ -1280,3 +1280,14 @@ import Testing
     """.utf8)).asSettings()
     #expect(settings?.debug_api_logging == true)
 }
+
+/// #197: a release needing a newer macOS than this Mac's is not offered.
+@Test func minimumMacOSIsCompared() {
+    let os = OperatingSystemVersion(majorVersion: 15, minorVersion: 3, patchVersion: 1)
+    #expect(UpdateManifestValidator.meetsMinimumMacOS(nil, os: os))
+    #expect(UpdateManifestValidator.meetsMinimumMacOS("15", os: os))
+    #expect(UpdateManifestValidator.meetsMinimumMacOS("15.3.1", os: os))
+    #expect(!UpdateManifestValidator.meetsMinimumMacOS("15.4", os: os))
+    #expect(!UpdateManifestValidator.meetsMinimumMacOS("26", os: os))
+    #expect(!UpdateManifestValidator.meetsMinimumMacOS("fifteen", os: os))
+}

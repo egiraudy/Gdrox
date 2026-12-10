@@ -748,6 +748,20 @@ public enum UpdateManifestValidator {
         return try evaluate(currentVersion: currentVersion, manifestData: manifestData)
     }
 
+    /// Whether this Mac's macOS (or `os`, for tests) meets a manifest's `min_macos_version`.
+    /// Missing parts count as 0; a minimum that doesn't parse is not met (#197).
+    public static func meetsMinimumMacOS(
+        _ min: String?,
+        os: OperatingSystemVersion = ProcessInfo.processInfo.operatingSystemVersion
+    ) -> Bool {
+        guard let min else { return true }
+        let parts = min.trimmingCharacters(in: .whitespaces).split(separator: ".", omittingEmptySubsequences: false).map { Int($0) }
+        guard !parts.isEmpty, parts.count <= 3, !parts.contains(nil) else { return false }
+        let req = parts.compactMap { $0 } + Array(repeating: 0, count: 3 - parts.count)
+        let cur = [os.majorVersion, os.minorVersion, os.patchVersion]
+        return cur.lexicographicallyPrecedes(req) == false
+    }
+
     /// Internal: callers go through `evaluateSigned` so the signature can't be skipped.
     static func evaluate(currentVersion: String, manifestData: Data) throws -> ReleaseManifestDTO? {
         let manifest = try JSONDecoder().decode(ReleaseManifestDTO.self, from: manifestData)

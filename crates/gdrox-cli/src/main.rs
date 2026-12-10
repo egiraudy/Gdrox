@@ -1981,6 +1981,23 @@ async fn main() -> Result<()> {
                         println!("Gdrox {current} is up to date.");
                     }
                     gdrox_core::UpdateCheckOutcome::UpdateAvailable { current, manifest } => {
+                        // A release this Mac can't run is not offered (#197).
+                        if let Some(min) = manifest.min_macos_version.as_deref() {
+                            let os = std::process::Command::new("/usr/bin/sw_vers")
+                                .arg("-productVersion")
+                                .output()
+                                .ok()
+                                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                                .unwrap_or_default();
+                            if !gdrox_core::os_version_at_least(&os, min) {
+                                println!(
+                                    "Gdrox {} needs macOS {min} or later (this Mac: {}); staying on {current}.",
+                                    manifest.version,
+                                    if os.is_empty() { "unknown" } else { &os }
+                                );
+                                return Ok(());
+                            }
+                        }
                         println!("Update available: {current} -> {}", manifest.version);
                         println!("  Download: {}", manifest.download_url);
                         println!("  SHA-256:  {}", manifest.sha256);

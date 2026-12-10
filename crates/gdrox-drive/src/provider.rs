@@ -38,6 +38,24 @@ const DRIVE_API_BASE: &str = "https://www.googleapis.com/drive/v3";
 /// Resumable upload chunk granularity (8 * 256 KiB = 2 MiB; Google Drive requires multiples of 256 KiB).
 const RESUMABLE_CHUNK_BYTES: usize = 8 * 256 * 1024;
 
+/// Resumable chunk size: about one second of the upload cap, in 256 KiB steps (Drive's unit),
+/// between 256 KiB and 2 MiB. A full 2 MiB chunk at a 64 KiB/s cap waited 32 s before sending
+/// anything and looked stalled (#197).
+/// Drive-level changes carry no file, so they used to be dropped unseen.
+fn raw_changes_include_drive(changes: &[crate::client::RawChange]) -> bool {
+    changes
+        .iter()
+        .any(|c| c.change_type.as_deref() == Some("drive"))
+}
+
+fn resumable_chunk_bytes(upload_cap: Option<u64>) -> usize {
+    const STEP: usize = 256 * 1024;
+    match upload_cap {
+        None => RESUMABLE_CHUNK_BYTES,
+        Some(cap) => ((cap as usize / STEP) * STEP).clamp(STEP, RESUMABLE_CHUNK_BYTES),
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RawFileListResponse {
@@ -94,11 +112,25 @@ fn raw_file_to_remote_item(f: RawFile) -> RemoteItem {
 pub struct DriveProvider {
     client: Arc<DriveClient>,
     governor: Arc<QuotaGovernor>,
+    /// Set when a change page reports `changeType == "drive"` (a Shared Drive added, renamed
+    /// or removed for this account); see [`Self::take_drives_changed`] (#197).
+    drives_changed: std::sync::atomic::AtomicBool,
 }
 
 impl DriveProvider {
     pub fn new(client: Arc<DriveClient>, governor: Arc<QuotaGovernor>) -> Self {
-        Self { client, governor }
+        Self {
+            client,
+            governor,
+            drives_changed: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    /// Whether a Shared Drive changed since the last call, so discovery can run now instead of
+    /// at its 15-minute mark. Clears the flag.
+    pub fn take_drives_changed(&self) -> bool {
+        self.drives_changed
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Sends one resumable chunk. Throttling and transient failures are retried after a back-off
@@ -294,6 +326,10 @@ impl RemoteProvider for DriveProvider {
             )
             .await?;
 
+        if raw_changes_include_drive(&raw.changes) {
+            self.drives_changed
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
         let changes = raw
             .changes
             .into_iter()
@@ -601,8 +637,9 @@ impl RemoteProvider for DriveProvider {
         }
 
         while offset < req.size {
+            let chunk_bytes = resumable_chunk_bytes(self.governor.upload_cap());
             let chunk = fs
-                .read_snapshot_range(&req.snapshot, offset, RESUMABLE_CHUNK_BYTES)
+                .read_snapshot_range(&req.snapshot, offset, chunk_bytes)
                 .map_err(|e| RemoteError::Transport(e.to_string()))?;
             if chunk.is_empty() {
                 return Err(RemoteError::Transport(
@@ -648,11 +685,19 @@ impl RemoteProvider for DriveProvider {
         id: &FileId,
         change: &MetadataChange,
     ) -> Result<RemoteItem, RemoteError> {
-        let _folder_lock = if let Some(ref p) = change.add_parent {
-            Some(self.governor.acquire_folder_write_lock(p).await)
-        } else {
-            None
-        };
+        // A move writes to both folders; lock them in id order so two opposite moves can't
+        // deadlock (#197).
+        let mut folders: Vec<&FileId> = change
+            .add_parent
+            .iter()
+            .chain(change.remove_parent.iter())
+            .collect();
+        folders.sort_by(|a, b| a.0.cmp(&b.0));
+        folders.dedup();
+        let mut _folder_locks = Vec::with_capacity(folders.len());
+        for f in folders {
+            _folder_locks.push(self.governor.acquire_folder_write_lock(f).await);
+        }
         self.governor.pace_write().await;
         let raw = self
             .governor
@@ -786,6 +831,30 @@ fn is_retryable(err: &RemoteError) -> bool {
 
 #[cfg(test)]
 mod tests {
+    /// #197: at a low upload cap a chunk is about one second of it, in 256 KiB steps.
+    #[test]
+    fn chunk_size_follows_the_upload_cap() {
+        const K: usize = 1024;
+        assert_eq!(super::resumable_chunk_bytes(None), 2048 * K);
+        assert_eq!(super::resumable_chunk_bytes(Some(64 * 1024)), 256 * K);
+        assert_eq!(super::resumable_chunk_bytes(Some(1024 * 1024)), 1024 * K);
+        assert_eq!(
+            super::resumable_chunk_bytes(Some(100 * 1024 * 1024)),
+            2048 * K
+        );
+    }
+
+    /// #197: a Shared Drive change (no file) is noticed, not dropped unseen.
+    #[test]
+    fn a_drive_change_is_noticed() {
+        let page: crate::client::RawChangeList = serde_json::from_str(
+            r#"{"changes":[{"changeType":"drive","driveId":"d1"},{"fileId":"f1","changeType":"file"}]}"#,
+        )
+        .unwrap();
+        assert!(super::raw_changes_include_drive(&page.changes));
+        assert!(!super::raw_changes_include_drive(&page.changes[1..]));
+    }
+
     /// #129: two pages, the newest revision only on the second; all of them come back.
     #[tokio::test]
     async fn revisions_read_every_page_newest_included() {

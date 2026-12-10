@@ -98,37 +98,68 @@ fn compare_prerelease(a: &str, b: &str) -> std::cmp::Ordering {
 }
 
 impl SemVer {
+    /// SemVer 2.0.0: `MAJOR.MINOR.PATCH`, numbers without leading zeros, optional `-pre` and
+    /// `+build` of non-empty `[0-9A-Za-z-]` identifiers (numeric pre ones without leading
+    /// zeros), and one optional leading `v` (#197).
     pub fn parse(raw: &str) -> Result<Self, UpdateError> {
-        let trimmed = raw.trim().trim_start_matches('v');
-        let without_build = trimmed.split('+').next().unwrap_or("");
-        let (core, pre_release) = match without_build.split_once('-') {
-            Some((c, pre)) if !pre.is_empty() => (c, Some(pre.to_string())),
-            Some(_) => return Err(UpdateError::InvalidVersion(raw.to_string())),
-            None => (without_build, None),
+        let bad = || UpdateError::InvalidVersion(raw.to_string());
+        let trimmed = raw.trim();
+        let trimmed = trimmed.strip_prefix('v').unwrap_or(trimmed);
+        let (rest, build) = match trimmed.split_once('+') {
+            Some((r, b)) => (r, Some(b)),
+            None => (trimmed, None),
         };
-        let mut parts = core.split('.');
-        let major = parts
-            .next()
-            .and_then(|p| p.parse::<u64>().ok())
-            .ok_or_else(|| UpdateError::InvalidVersion(raw.to_string()))?;
-        let minor = parts
-            .next()
-            .and_then(|p| p.parse::<u64>().ok())
-            .ok_or_else(|| UpdateError::InvalidVersion(raw.to_string()))?;
-        let patch = parts
-            .next()
-            .and_then(|p| p.parse::<u64>().ok())
-            .ok_or_else(|| UpdateError::InvalidVersion(raw.to_string()))?;
-        if parts.next().is_some() {
-            return Err(UpdateError::InvalidVersion(raw.to_string()));
+        let (core, pre_release) = match rest.split_once('-') {
+            Some((c, p)) => (c, Some(p)),
+            None => (rest, None),
+        };
+        let ident_ok =
+            |id: &str| !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+        let numeric = |id: &str| id.bytes().all(|b| b.is_ascii_digit());
+        let no_leading_zero = |id: &str| id == "0" || !id.starts_with('0');
+        if let Some(b) = build
+            && !b.split('.').all(ident_ok)
+        {
+            return Err(bad());
         }
+        if let Some(p) = pre_release
+            && !p
+                .split('.')
+                .all(|id| ident_ok(id) && (!numeric(id) || no_leading_zero(id)))
+        {
+            return Err(bad());
+        }
+        let parts: Vec<&str> = core.split('.').collect();
+        let [major, minor, patch] = parts[..] else {
+            return Err(bad());
+        };
+        let num = |p: &str| -> Result<u64, UpdateError> {
+            if p.is_empty() || !numeric(p) || !no_leading_zero(p) {
+                return Err(bad());
+            }
+            p.parse().map_err(|_| bad())
+        };
         Ok(Self {
-            major,
-            minor,
-            patch,
-            pre_release,
+            major: num(major)?,
+            minor: num(minor)?,
+            patch: num(patch)?,
+            pre_release: pre_release.map(str::to_string),
         })
     }
+}
+
+/// Whether OS version `current` (e.g. `15.2` or `26.1.1`) is at least `min`, comparing dotted
+/// numbers with missing parts as 0. A version that doesn't parse counts as not meeting it.
+pub fn os_version_at_least(current: &str, min: &str) -> bool {
+    let parse =
+        |v: &str| -> Option<Vec<u64>> { v.trim().split('.').map(|p| p.parse().ok()).collect() };
+    let (Some(mut cur), Some(mut req)) = (parse(current), parse(min)) else {
+        return false;
+    };
+    let len = cur.len().max(req.len());
+    cur.resize(len, 0);
+    req.resize(len, 0);
+    cur >= req
 }
 
 /// JSON release manifest published alongside signed/notarized macOS `.zip`/`.dmg` builds.
@@ -305,6 +336,49 @@ pub fn verify_artifact_sha256(bytes: &[u8], expected_sha256: &str) -> Result<(),
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #197: only real SemVer 2.0 parses; malformed versions are refused, not guessed.
+    #[test]
+    fn semver_parse_is_strict() {
+        for ok in [
+            "1.2.3",
+            "v1.2.3",
+            "0.0.0",
+            "1.2.3-rc.1",
+            "1.2.3-0.beta",
+            "1.2.3+build.7",
+            "1.2.3-a-b+x",
+        ] {
+            assert!(SemVer::parse(ok).is_ok(), "{ok}");
+        }
+        for bad in [
+            "1.2",
+            "1.2.3.4",
+            "01.2.3",
+            "1.02.3",
+            "1.2.3-",
+            "1.2.3-01",
+            "1.2.3-a..b",
+            "1.2.3+",
+            "1.2.3-a_b",
+            "+1.2.3",
+            "1.2.x",
+            "",
+        ] {
+            assert!(SemVer::parse(bad).is_err(), "{bad}");
+        }
+    }
+
+    /// #197: a release that needs a newer macOS than this Mac's isn't offered.
+    #[test]
+    fn os_version_comparison() {
+        assert!(os_version_at_least("15.2", "15"));
+        assert!(os_version_at_least("26.1.1", "15.4"));
+        assert!(os_version_at_least("15.4", "15.4.0"));
+        assert!(!os_version_at_least("14.7", "15"));
+        assert!(!os_version_at_least("15.3.9", "15.4"));
+        assert!(!os_version_at_least("", "15"));
+    }
 
     #[test]
     fn evaluates_semver_upgrade_rejects_downgrade_and_http_urls() {
