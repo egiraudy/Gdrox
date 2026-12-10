@@ -70,7 +70,7 @@ The **Status & Queue** tab provides a complete overview of the selected profile:
   - **Sync Now:** Triggers an immediate Drive check and comparison cycle.
   - **Generate Dry-Run Report** (before approval): scans Google Drive and the sync folder and shows the plan. **Approve Read-Only** appears once a report is shown.
   - **Dry-Run Diff Report** (after approval): computes a fresh read-only preview of pending changes without writing anything.
-- **Dry-Run Plan Report:** lists what the plan would do: identical files adopted, downloads, local-only files (uploaded only in Write Mode), conflicts, and renamed duplicates.
+- **Dry-Run Plan Report:** lists what the plan would do: identical files adopted, downloads, local-only files (uploaded only in Write Mode), conflicts, renamed duplicates, and ignored items. Open **Planned actions** to see each action.
 
 ---
 
@@ -139,8 +139,8 @@ A Safety Gate hold triggers automatically when:
 - A large batch of files (over 100 items or 5 GiB) would upload **into a folder you excluded**.
 
 For any **pending** hold:
-- Click **Review Full List** to inspect the affected file paths.
-- Click **Restore / Keep Files** to cancel the deletion and keep/restore your files (for upload holds, **Keep Paused**).
+- Click **Review Full List** to see every affected path.
+- Click **Restore / Keep Files** to cancel the deletion and keep your files (files deleted on your Mac download again). For upload holds the button is **Keep Paused**: those files stay un-uploaded without asking again, and you can still click **Allow Uploads** later.
 - Approve only if the deletion was intentional. The button depends on the direction:
   - **Move to Drive Trash** — files deleted on your Mac (`Mac → Google Drive Trash`).
   - **Delete as Shown** — files deleted on Google Drive (`Google Drive → Local Holding`); the local copies go to the 30-day Holding area.
@@ -164,7 +164,7 @@ The top of the **Holding (30d)** tab shows how much space Holding uses on this M
 - **Delete** a single item permanently (confirm with **Delete Permanently**).
 - **Empty Holding…** to permanently delete every held item at once (confirm with **Delete All Permanently**).
 
-Held items you leave alone expire automatically after 30 days.
+Held items you leave alone are deleted automatically after 30 days. This cleanup waits while sync is paused or while a Safety Gate hold waits for your decision.
 
 ### Conflicts (`Conflicts` Tab)
 When the same file is modified on both your Mac and Google Drive simultaneously (or edited locally while deleted remotely), Gdrox never overwrites either version. Both copies are preserved (with your local edit saved as `name (conflicted copy, device, date).ext`). Resolve them from the **Conflicts** tab:
@@ -172,7 +172,7 @@ When the same file is modified on both your Mac and Google Drive simultaneously 
 - **Keep Both**, **Keep Remote**, or **Keep Local** settle the conflict.
 - For a file edited on one side and deleted on the other: **Keep Edited File**, or **Delete Again** (the file goes to the Holding area and Drive Trash through the Safety Gate).
 
-A discarded copy is never deleted outright: it goes to the Holding area.
+A discarded copy is never deleted outright: it goes to the Holding area. From the command line: `gdrox conflicts resolve <ID> --resolution keep-both|keep-remote|keep-local`.
 
 ---
 
@@ -189,13 +189,13 @@ Google Drive allows multiple files with identical names (or names differing only
 
 ## 9. Google Workspace Files
 
-Google Docs, Sheets, Slides, Drawings, Forms, and Shortcuts appear on your Mac as lightweight stub files (`.gdoc`, `.gsheet`, `.gslides`, `.gdraw`, `.gform`, `.gshortcut`).
+Google Docs, Sheets, Slides, Drawings, Forms, Sites, My Maps, shortcuts and other Google links appear on your Mac as small stub files: `.gdoc`, `.gsheet`, `.gslides`, `.gdraw`, `.gform`, `.gsite`, `.gmap`, `.gshortcut`, `.glink`.
 
 - **Double-click** any stub file to open it directly in your browser with the correct Google account selected.
 - Deleting a stub locally is guarded by the Safety Gate so you don't accidentally trash a cloud document.
-- To save an offline snapshot (PDF, DOCX, XLSX, or PPTX), use **Save Offline Copy** in Finder or the `gdrox export` command.
+- To save an offline snapshot (PDF, DOCX, XLSX, or PPTX), use the `gdrox export` command (the Finder menu comes later, see below).
 
-**Finder:** when the Gdrox Finder extension is installed, right-click an item in the sync folder for **Open in Google Drive**, **Copy Google Drive Link**, and **Save Offline Copy**.
+**Finder:** a Finder extension (badges, **Open in Google Drive**, **Copy Google Drive Link**, **Save Offline Copy**) is written but not yet shipped in the app: its Xcode signing target is still pending. Until then, use `gdrox export`.
 
 ---
 
@@ -209,7 +209,7 @@ Every sync operation—downloads, uploads, folder selection updates, conflicts, 
 - Type in **Filter by path or detail…** and press Return or click **Filter**.
 - **Reset** clears all filters. Entries with an explanation show it under the path.
 
-**A file I deleted came back:** in Read-Only mode, Gdrox never changes Google Drive, so a synced file you delete on your Mac is downloaded again. The Journal lists it as **Restored after local delete** (`restore_deleted`) and says why. To move deletions to Drive Trash, enable Write Mode in **Settings**.
+**A file I deleted came back:** in Read-Only mode, Gdrox never changes Google Drive, so a synced file you delete on your Mac is downloaded again. The Journal lists it as **Restored after local delete** (`restore_deleted`) and says why. To move deletions to Drive Trash, click **Enable Write Mode** on the **Status & Queue** tab.
 
 ---
 
@@ -221,9 +221,10 @@ Every sync operation—downloads, uploads, folder selection updates, conflicts, 
 - **Network & Power Status:** Displays live macOS network connectivity (`Online`, `Metered`, `Offline`) and power source (`AC Power` vs `Battery`). On battery power, Gdrox automatically slows background polling to save energy.
 - **Pause on metered / Low Data Mode networks:** Automatically pauses sync on personal hotspots or Low Data Mode connections and resumes when back on an unmetered network.
 - **Download / Upload Speed Limits:** Turn on **Limit download speed** or **Limit upload speed** and enter a cap in `KiB/s`. Unchecked means unlimited.
-- **Display Timezone:** Auto-detected from your Mac's current timezone during initial setup and configurable to any IANA timezone (or reset with **Use System**). Click **Apply Settings** to apply bandwidth, metered-pause, and timezone changes immediately to the running agent without restarting.
+- **Display Timezone:** Auto-detected from your Mac's current timezone during initial setup and configurable to any IANA timezone (or reset with **Use System**). Click **Apply Settings** to apply bandwidth, debug logging, metered-pause, and timezone changes immediately to the running agent without restarting.
+- **Debug API logging:** records every Google Drive call in the agent log (tokens are hidden). **Show Agent Log** opens that log.
 - **macOS Login Item:** Toggle automatic startup of the Gdrox supervisor at macOS login.
-- **Signed Software Updates:** Click **Check for Updates** to verify signed release manifests over HTTPS. If a newer release exists, **Download Release** opens it.
+- **Signed Software Updates:** Click **Check for Updates** to verify signed release manifests over HTTPS. If a newer release exists, **Download and Verify** saves it to your Downloads folder after checking its checksum.
 
 ---
 
@@ -258,6 +259,9 @@ The app bundles a `gdrox` command at `Gdrox.app/Contents/MacOS/gdrox`. Most comm
 | Queue and journal | `gdrox queue`, `gdrox log --days 7` |
 | Holding, Safety Gate, conflicts | `gdrox holding list`, `gdrox safety list`, `gdrox conflicts list` |
 | Shared Drives | `gdrox drives list`, `gdrox drives enable <id>` |
+| Speed limits, timezone, debug logging | `gdrox settings` (shows them), `gdrox settings --help` |
+| Duplicate names | `gdrox duplicates list`, `gdrox duplicates rename <file-id> <new-name>` |
+| Open a Google Doc stub | `gdrox stubs open <path>` |
 | Export a Google Doc | `gdrox export <file-id> --format pdf --out ~/Desktop/doc.pdf` |
 
 `gdrox select detach` keeps the local copy and stops syncing that folder in both directions. `gdrox select include` without `--apply` only shows what would change.
