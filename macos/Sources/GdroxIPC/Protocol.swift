@@ -753,6 +753,7 @@ public struct ResponsePayloadDTO: Codable, Sendable {
     public let max_download_bytes_per_sec: UInt64?
     public let max_upload_bytes_per_sec: UInt64?
     public let timezone: String?
+    public let generated_at: String?
     public let adopt_count: UInt64?
     public let download_count: UInt64?
     public let download_bytes: UInt64?
@@ -769,7 +770,7 @@ public struct ResponsePayloadDTO: Codable, Sendable {
         case open_conflicts, held_count, pending_safety_holds, disambiguated_count
         case pause_on_metered, network_online, network_metered, on_battery, sync_phase, pause_reason
         case max_download_bytes_per_sec, max_upload_bytes_per_sec, timezone
-        case adopt_count, download_count, download_bytes, upload_count, upload_bytes
+        case generated_at, adopt_count, download_count, download_bytes, upload_count, upload_bytes
         case conflict_count, disambiguation_count, skipped_count
     }
 
@@ -813,6 +814,7 @@ public struct ResponsePayloadDTO: Codable, Sendable {
         max_download_bytes_per_sec = try c.decodeIfPresent(UInt64.self, forKey: .max_download_bytes_per_sec)
         max_upload_bytes_per_sec = try c.decodeIfPresent(UInt64.self, forKey: .max_upload_bytes_per_sec)
         timezone = try c.decodeIfPresent(String.self, forKey: .timezone)
+        generated_at = try c.decodeIfPresent(String.self, forKey: .generated_at)
         adopt_count = try c.decodeIfPresent(UInt64.self, forKey: .adopt_count)
         download_count = try c.decodeIfPresent(UInt64.self, forKey: .download_count)
         download_bytes = try c.decodeIfPresent(UInt64.self, forKey: .download_bytes)
@@ -890,7 +892,7 @@ public struct ResponsePayloadDTO: Codable, Sendable {
               let skipped_count
         else { return nil }
         return SyncPlanReportDTO(
-            generated_at: nil,
+            generated_at: generated_at,
             adopt_count: adopt_count,
             download_count: download_count,
             download_bytes: download_bytes,

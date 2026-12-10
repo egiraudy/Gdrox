@@ -82,4 +82,12 @@ public struct AttentionTracker: Sendable {
         for item in current { notified[item.id] = max(notified[item.id] ?? 0, item.count) }
         return (post, withdraw)
     }
+
+    /// Forgets a removed profile; returns its delivered notification ids to withdraw (#196).
+    public mutating func forget(profileID: String) -> [String] {
+        let prefix = "\(profileID)."
+        let ids = notified.keys.filter { $0.hasPrefix(prefix) }.sorted()
+        for id in ids { notified[id] = nil }
+        return ids
+    }
 }

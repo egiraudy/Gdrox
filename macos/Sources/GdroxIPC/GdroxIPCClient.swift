@@ -112,12 +112,17 @@ public struct GdroxIPCClient: Sendable {
         return (proc.terminationStatus, text)
     }
 
-    /// Requests the agent serialises behind the running sync cycle (`sync_lock`): it first waits for
-    /// the cycle to yield, then does the work (e.g. scanning large folders), so 10 s is far too short.
+    /// Requests that can take long: the agent serialises them behind the running sync cycle
+    /// (`sync_lock`, which `report` also takes since #191) or they wait on a full scan or on Drive
+    /// (an export, the shared-drive list), so 10 s is far too short (#196).
     static let syncLockedOps: Set<String> = [
         "select_folder", "apply_folder_selections", "restore_holding", "delete_holding", "empty_holding",
         "resolve_conflict", "rename_disambiguated", "enable_shared_drive", "poll_shared_drive_now",
+        "report", "export_offline_copy", "list_shared_drives",
     ]
+
+    /// Same bound as the agent's frame cap (`gdrox-ipc`, 32 MiB).
+    static let maxFrameBytes = 32 * 1024 * 1024
 
     public func sendRaw(requestObject: [String: Any]) throws -> ResponsePayloadDTO {
         let envelope: [String: Any] = [
@@ -172,6 +177,9 @@ public struct GdroxIPCClient: Sendable {
             var sent = 0
             while sent < rawBuf.count {
                 let n = Darwin.write(fd, rawBuf.baseAddress!.advanced(by: sent), rawBuf.count - sent)
+                if n < 0 && errno == EINTR {
+                    continue
+                }
                 if n <= 0 {
                     throw GdroxIPCError.ioFailed(String(cString: strerror(errno)))
                 }
@@ -184,6 +192,9 @@ public struct GdroxIPCClient: Sendable {
         while true {
             let n = Darwin.read(fd, &chunk, chunk.count)
             if n < 0 {
+                if errno == EINTR {
+                    continue
+                }
                 if errno == EAGAIN {
                     // SO_RCVTIMEO expired: the agent may still finish the request after we stop waiting.
                     throw GdroxIPCError.ioFailed(
@@ -199,6 +210,9 @@ public struct GdroxIPCClient: Sendable {
             responseBytes.append(contentsOf: slice)
             if slice.contains(0x0A) {
                 break
+            }
+            if responseBytes.count > Self.maxFrameBytes {
+                throw GdroxIPCError.invalidResponse("agent reply is larger than the 32 MiB frame limit")
             }
         }
 

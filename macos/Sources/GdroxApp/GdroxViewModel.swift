@@ -104,6 +104,13 @@ final class GdroxViewModel: ObservableObject {
         ensureAgentsRunningForConfiguredProfiles()
         startLivePolling()
         startAttentionPolling()
+        // Registered here, not when a window first appears: quitting before any window opened
+        // must still stop the agents this app started (#196).
+        NotificationCenter.default.addObserver(
+            forName: NSApplication.willTerminateNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.stopManagedAgentsIfNotSupervised() }
+        }
         AttentionNotifier.shared.onOpen = { [weak self] profileID, kind in
             guard let self, let item = self.attention.first(where: { $0.profileID == profileID && $0.kind.rawValue == kind })
             else { return }
@@ -946,14 +953,16 @@ final class GdroxViewModel: ObservableObject {
                 await Self.waitForAgent(profileID: pid)
                 await MainActor.run {
                     self.busyProfiles.remove(pid)
+                    // The user may have switched accounts meanwhile: show nothing on the wrong one (#196).
+                    guard self.selectedProfileID == pid else { return }
                     self.refreshAll()
                     self.loadDryRunReport()
                 }
             } catch {
                 await MainActor.run {
                     self.busyProfiles.remove(pid)
-                    self.lastError = "Dry-run report failed: \(error.localizedDescription)"
                     self.startAgentIfNotRunning(profileID: pid, showFeedback: false)
+                    self.lastError = "Dry-run report for '\(pid)' failed: \(error.localizedDescription)"
                 }
             }
         }
@@ -971,14 +980,15 @@ final class GdroxViewModel: ObservableObject {
                     profileID: pid, args: ["config", "--profile", pid, "--root", root, "--skip-report"])
                 await MainActor.run {
                     self.busyProfiles.remove(pid)
+                    self.startAgentIfNotRunning(profileID: pid, showFeedback: false)
+                    guard self.selectedProfileID == pid else { return }
                     self.report = nil
                     self.bannerMessage = "Sync folder changed. Sync is paused: generate the dry-run report to continue."
-                    self.startAgentIfNotRunning(profileID: pid, showFeedback: false)
                 }
             } catch {
                 await MainActor.run {
                     self.busyProfiles.remove(pid)
-                    self.lastError = "Changing the sync folder failed: \(error.localizedDescription)"
+                    self.lastError = "Changing the sync folder of '\(pid)' failed: \(error.localizedDescription)"
                     self.startAgentIfNotRunning(profileID: pid, showFeedback: false)
                 }
             }
@@ -996,8 +1006,13 @@ final class GdroxViewModel: ObservableObject {
                 await MainActor.run {
                     self.busyProfiles.remove(pid)
                     self.managedAgents[pid] = nil
-                    self.status = nil
-                    self.report = nil
+                    // Its delivered notifications and badge items go with it (#196).
+                    AttentionNotifier.shared.withdraw(ids: self.attentionTracker.forget(profileID: pid))
+                    self.attention.removeAll { $0.profileID == pid }
+                    if self.selectedProfileID == pid {
+                        self.status = nil
+                        self.report = nil
+                    }
                     self.refreshProfiles()
                     self.bannerMessage = "Removed account '\(pid)'. Files in its sync folder were kept."
                     self.refreshAll()
