@@ -28,6 +28,9 @@ const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024; // 32 MiB safety cap per RPC li
 
 #[derive(Debug, Error)]
 pub enum IpcError {
+    /// No agent is listening: the socket file is missing or nothing accepts on it.
+    #[error("agent not running: {0}")]
+    NotRunning(String),
     #[error("IPC connection failed: {0}")]
     Connect(String),
     #[error("IPC peer UID mismatch (expected {expected}, got {actual})")]
@@ -133,9 +136,15 @@ pub async fn call_unix_socket(
     socket_path: &Path,
     request: Request,
 ) -> Result<ResponseEnvelope, IpcError> {
-    let stream = UnixStream::connect(socket_path)
-        .await
-        .map_err(|e| IpcError::Connect(format!("{}: {e}", socket_path.display())))?;
+    let stream = UnixStream::connect(socket_path).await.map_err(|e| {
+        let msg = format!("{}: {e}", socket_path.display());
+        match e.kind() {
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused => {
+                IpcError::NotRunning(msg)
+            }
+            _ => IpcError::Connect(msg),
+        }
+    })?;
     verify_peer_same_uid(&stream)?;
     let (read_half, mut write_half) = stream.into_split();
     let env = RequestEnvelope {
