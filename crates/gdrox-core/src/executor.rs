@@ -3673,11 +3673,13 @@ fn recover_install(
         .modified_time
         .and_then(|t| t.timestamp_nanos_opt())
         .map(i128::from);
-    let attempt = (|| -> Result<Option<crate::types::Fingerprint>, ExecError> {
+    // Only work up to and including the swap is caught below: once swapped, the staging path
+    // holds the displaced old version, so an error must keep the row ("swapped") for next launch.
+    let attempt = (|| -> Result<Option<(crate::types::Fingerprint, Option<crate::types::Held>)>, ExecError> {
         fs.prepare_staged_metadata(staged, pre.is_replace.then_some(&pre.rel_path), mtime_nanos)?;
         fs.make_durable(&[DurableItem::Staged(staged.path.clone())])?;
         let Some(cur) = fs.stat(&pre.rel_path)? else {
-            return Ok(Some(fs.create(staged, &pre.rel_path)?.fingerprint));
+            return Ok(Some((fs.create(staged, &pre.rel_path)?.fingerprint, None)));
         };
         match fs.replace(staged, &pre.rel_path, &cur.fingerprint)? {
             Replaced::Done { new, displaced } => {
@@ -3686,18 +3688,7 @@ fn recover_install(
                 swapped_row.state = "swapped".into();
                 swapped_row.preconditions_json = serde_json::to_string(&pre).unwrap_or_default();
                 db.insert_journal_op(&swapped_row)?;
-                handle_displaced_after_swap(
-                    ctx,
-                    account_id,
-                    &pre,
-                    &displaced,
-                    "swap_race_conflict_recovered",
-                    "replaced_version_recovered",
-                    detail,
-                    db,
-                    fs,
-                )?;
-                Ok(Some(new))
+                Ok(Some((new, Some(displaced))))
             }
             Replaced::Stale | Replaced::Busy => {
                 let _ = fs.discard_staged(staged);
@@ -3711,7 +3702,22 @@ fn recover_install(
         }
     })();
     let installed = match attempt {
-        Ok(Some(fp)) => fp,
+        Ok(Some((fp, displaced))) => {
+            if let Some(displaced) = displaced {
+                handle_displaced_after_swap(
+                    ctx,
+                    account_id,
+                    &pre,
+                    &displaced,
+                    "swap_race_conflict_recovered",
+                    "replaced_version_recovered",
+                    detail,
+                    db,
+                    fs,
+                )?;
+            }
+            fp
+        }
         Ok(None) => return Ok(()),
         Err(ExecError::Fs(e)) => {
             let _ = fs.discard_staged(staged);
