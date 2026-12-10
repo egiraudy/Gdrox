@@ -350,7 +350,7 @@ The safety gate sits between planner and executor, covers both directions, and c
 
 ### 2. Classify before counting
 
-- Hold local disappearances 30–60 s and match them by file ID, then hash, so moves are not delete + create.
+- Hold local disappearances 30–60 s and match them by file ID, then hash, so moves are not delete + create. A synced file whose inode is gone matches a new, unsynced local file with the same SHA-256 and size, and becomes a Drive move keeping the file ID, only when that pair is unique on both sides; otherwise it is a trash plus an upload (#192).
 - Selective sync removals are a separate operation type and never reach Drive.
 - Count every descendant. Trashing one folder is one API call but may remove 40,000 files.
 
