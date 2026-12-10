@@ -3324,56 +3324,19 @@ async fn run_journaled_upload_update<R: RemoteProvider>(
         return Err(ExecError::InjectedCrash(CrashPoint::AfterUploadReplyLost));
     }
 
-    // 4. Post-upload revision predecessor check: if an unknown revision landed between
-    //    `base_revision_id` and `uploaded.head_revision_id`, download it as a conflicted copy.
-    let mut conflicts_recorded = 0u64;
-    if let (Some(base_rev), Some(new_rev)) = (base_revision_id, &uploaded.head_revision_id)
-        && let Ok(revs) = remote.revisions(file_id).await
-        && let Some(base_idx) = revs.iter().position(|r| &r.id == base_rev)
-        && let Some(new_idx) = revs.iter().position(|r| &r.id == new_rev)
-        && new_idx > base_idx + 1
-    {
-        for missed in &revs[base_idx + 1..new_idx] {
-            let race_path =
-                conflicted_copy_path(rel_path, "remote", ctx.now, ctx.volume_rules.max_name_bytes);
-            let race_op = OpId(db.next_op_id()? as u64);
-            if let Ok(staged) = fs.open_staging(race_op) {
-                if remote
-                    .download(file_id, &missed.id, 0, fs, &staged)
-                    .await
-                    .is_ok()
-                {
-                    let _ = fs.make_durable(&[DurableItem::Staged(staged.path.clone())]);
-                    if let Ok(inst) = fs.create(&staged, &race_path) {
-                        let _ = db.record_conflict_full(
-                            account_id,
-                            file_id,
-                            None,
-                            Some(&inst.fingerprint.local_file_id),
-                            "revision_race_conflict",
-                            Some(base_rev),
-                            Some(new_rev),
-                            Some(&missed.id),
-                            ctx.now,
-                        );
-                        let _ = db.record_activity(
-                            account_id,
-                            ctx.now,
-                            "conflict_revision_race",
-                            Some(file_id),
-                            Some(&race_path),
-                            missed.size,
-                            "conflict",
-                            Some("concurrent remote revision landed during upload; downloaded as conflicted copy"),
-                        );
-                        conflicts_recorded += 1;
-                    }
-                } else {
-                    let _ = fs.discard_staged(&staged);
-                }
-            }
-        }
-    }
+    // 4. Post-upload revision predecessor check.
+    let conflicts_recorded = recover_missed_revisions(
+        ctx,
+        account_id,
+        file_id,
+        rel_path,
+        base_revision_id,
+        uploaded.head_revision_id.as_ref(),
+        db,
+        fs,
+        remote,
+    )
+    .await?;
 
     // 5. Commit synced_node with SNAPSHOT fingerprint/hash so mid-upload local edits queue v2 next!
     let feed_id = db.resolve_remote_feed_id(
@@ -3538,32 +3501,14 @@ async fn run_journaled_download<R: RemoteProvider>(
                     return Ok(summary);
                 }
                 Replaced::Partial { leftovers } => {
-                    // Leave journal row in `"partial"` state for recovery inspection; never delete leftovers!
-                    journal_row.state = "partial".into();
-                    db.insert_journal_op(&journal_row)?;
-                    let list = leftovers
-                        .iter()
-                        .map(ToString::to_string)
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    let _ = db.append_audit_log(
+                    record_partial_replace(
+                        ctx,
                         account_id,
-                        ctx.now,
-                        "replace_partial",
-                        Some(&pre.file_id),
-                        Some(&pre.rel_path),
-                        &format!("partial replacement stopped midway; leftovers=[{list}]"),
-                    );
-                    let _ = db.record_activity(
-                        account_id,
-                        ctx.now,
-                        "replace_partial",
-                        Some(&pre.file_id),
-                        Some(&pre.rel_path),
-                        None,
-                        "deferred",
-                        Some(&format!("partial replacement; leftovers preserved: {list}")),
-                    );
+                        &pre,
+                        &leftovers,
+                        &mut journal_row,
+                        db,
+                    )?;
                     summary.deferred_ops += 1;
                     return Ok(summary);
                 }
@@ -3601,6 +3546,194 @@ async fn run_journaled_download<R: RemoteProvider>(
     )?;
     summary.completed_ops += 1;
     Ok(summary)
+}
+
+/// After an update upload: if an unknown revision landed between `base_revision_id` and the
+/// uploaded revision, download it as a conflicted copy. Used by the normal path and by crash
+/// recovery (#138). Returns the number of conflicts recorded.
+#[allow(clippy::too_many_arguments)]
+async fn recover_missed_revisions<R: RemoteProvider>(
+    ctx: &PlanContext,
+    account_id: &AccountId,
+    file_id: &FileId,
+    rel_path: &RelPath,
+    base_revision_id: Option<&RevisionId>,
+    new_revision_id: Option<&RevisionId>,
+    db: &StateDb,
+    fs: &dyn LocalFs,
+    remote: &R,
+) -> Result<u64, ExecError> {
+    let mut conflicts_recorded = 0u64;
+    if let (Some(base_rev), Some(new_rev)) = (base_revision_id, new_revision_id)
+        && let Ok(revs) = remote.revisions(file_id).await
+        && let Some(base_idx) = revs.iter().position(|r| &r.id == base_rev)
+        && let Some(new_idx) = revs.iter().position(|r| &r.id == new_rev)
+        && new_idx > base_idx + 1
+    {
+        for missed in &revs[base_idx + 1..new_idx] {
+            let race_path =
+                conflicted_copy_path(rel_path, "remote", ctx.now, ctx.volume_rules.max_name_bytes);
+            let race_op = OpId(db.next_op_id()? as u64);
+            if let Ok(staged) = fs.open_staging(race_op) {
+                if remote
+                    .download(file_id, &missed.id, 0, fs, &staged)
+                    .await
+                    .is_ok()
+                {
+                    let _ = fs.make_durable(&[DurableItem::Staged(staged.path.clone())]);
+                    if let Ok(inst) = fs.create(&staged, &race_path) {
+                        let _ = db.record_conflict_full(
+                            account_id,
+                            file_id,
+                            None,
+                            Some(&inst.fingerprint.local_file_id),
+                            "revision_race_conflict",
+                            Some(base_rev),
+                            Some(new_rev),
+                            Some(&missed.id),
+                            ctx.now,
+                        );
+                        let _ = db.record_activity(
+                            account_id,
+                            ctx.now,
+                            "conflict_revision_race",
+                            Some(file_id),
+                            Some(&race_path),
+                            missed.size,
+                            "conflict",
+                            Some("concurrent remote revision landed during upload; downloaded as conflicted copy"),
+                        );
+                        conflicts_recorded += 1;
+                    }
+                } else {
+                    let _ = fs.discard_staged(&staged);
+                }
+            }
+        }
+    }
+    Ok(conflicts_recorded)
+}
+
+/// A replacement stopped midway: keep the journal row in `"partial"` for recovery to inspect, never
+/// delete leftovers, and tell the user.
+fn record_partial_replace(
+    ctx: &PlanContext,
+    account_id: &AccountId,
+    pre: &DownloadPreconditions,
+    leftovers: &[RelPath],
+    row: &mut crate::db::OpJournalRow,
+    db: &StateDb,
+) -> Result<(), ExecError> {
+    row.state = "partial".into();
+    row.preconditions_json = serde_json::to_string(pre).unwrap_or_default();
+    db.insert_journal_op(row)?;
+    let list = leftovers
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    let _ = db.append_audit_log(
+        account_id,
+        ctx.now,
+        "replace_partial",
+        Some(&pre.file_id),
+        Some(&pre.rel_path),
+        &format!("partial replacement stopped midway; leftovers=[{list}]"),
+    );
+    let _ = db.record_activity(
+        account_id,
+        ctx.now,
+        "replace_partial",
+        Some(&pre.file_id),
+        Some(&pre.rel_path),
+        None,
+        "deferred",
+        Some(&format!("partial replacement; leftovers preserved: {list}")),
+    );
+    Ok(())
+}
+
+/// Installs a staged download during crash recovery the way the normal path does (#138): file
+/// metadata first, then create or swap; a stale or busy destination drops the row so the planner
+/// retries, and a partial replace is kept for inspection. A filesystem error affects only this
+/// row, so one bad row can't block recovery of the others.
+#[allow(clippy::too_many_arguments)]
+fn recover_install(
+    ctx: &PlanContext,
+    account_id: &AccountId,
+    mut pre: DownloadPreconditions,
+    staged: &Staged,
+    row: &crate::db::OpJournalRow,
+    verified: (u64, String, String),
+    detail: &str,
+    db: &StateDb,
+    fs: &dyn LocalFs,
+) -> Result<(), ExecError> {
+    let mtime_nanos = pre
+        .modified_time
+        .and_then(|t| t.timestamp_nanos_opt())
+        .map(i128::from);
+    let attempt = (|| -> Result<Option<crate::types::Fingerprint>, ExecError> {
+        fs.prepare_staged_metadata(staged, pre.is_replace.then_some(&pre.rel_path), mtime_nanos)?;
+        fs.make_durable(&[DurableItem::Staged(staged.path.clone())])?;
+        let Some(cur) = fs.stat(&pre.rel_path)? else {
+            return Ok(Some(fs.create(staged, &pre.rel_path)?.fingerprint));
+        };
+        match fs.replace(staged, &pre.rel_path, &cur.fingerprint)? {
+            Replaced::Done { new, displaced } => {
+                pre.displaced_path = Some(displaced.path.clone());
+                let mut swapped_row = row.clone();
+                swapped_row.state = "swapped".into();
+                swapped_row.preconditions_json = serde_json::to_string(&pre).unwrap_or_default();
+                db.insert_journal_op(&swapped_row)?;
+                handle_displaced_after_swap(
+                    ctx,
+                    account_id,
+                    &pre,
+                    &displaced,
+                    "swap_race_conflict_recovered",
+                    "replaced_version_recovered",
+                    detail,
+                    db,
+                    fs,
+                )?;
+                Ok(Some(new))
+            }
+            Replaced::Stale | Replaced::Busy => {
+                let _ = fs.discard_staged(staged);
+                db.remove_journal_op(row.op_id)?;
+                Ok(None)
+            }
+            Replaced::Partial { leftovers } => {
+                record_partial_replace(ctx, account_id, &pre, &leftovers, &mut row.clone(), db)?;
+                Ok(None)
+            }
+        }
+    })();
+    let installed = match attempt {
+        Ok(Some(fp)) => fp,
+        Ok(None) => return Ok(()),
+        Err(ExecError::Fs(e)) => {
+            let _ = fs.discard_staged(staged);
+            db.remove_journal_op(row.op_id)?;
+            db.record_activity(
+                account_id,
+                ctx.now,
+                "download_recovery_failed",
+                Some(&pre.file_id),
+                Some(&pre.rel_path),
+                None,
+                "error",
+                Some(&format!("could not install the recovered download: {e}")),
+            )?;
+            return Ok(());
+        }
+        Err(e) => return Err(e),
+    };
+    let (size, sha256, md5) = verified;
+    commit_download_synced(
+        ctx, account_id, &pre, installed, size, sha256, md5, row.op_id, db,
+    )
 }
 
 fn is_retryable_remote_err(err: &RemoteError) -> bool {
@@ -4110,6 +4243,18 @@ pub async fn recover_on_launch<R: RemoteProvider>(
                                 &pre.snapshot_md5,
                             ) =>
                     {
+                        recover_missed_revisions(
+                            ctx,
+                            account_id,
+                            &pre.file_id,
+                            &pre.rel_path,
+                            pre.base_revision_id.as_ref(),
+                            item.head_revision_id.as_ref(),
+                            db,
+                            fs,
+                            remote,
+                        )
+                        .await?;
                         let feed = db.resolve_remote_feed_id(
                             account_id,
                             Some(&item.id),
@@ -4173,6 +4318,18 @@ pub async fn recover_on_launch<R: RemoteProvider>(
                             let journal = DbSessionJournal::new(db, row.clone());
                             match remote.upload(&req, fs, Some(&resume), &journal).await {
                                 Ok(item) => {
+                                    recover_missed_revisions(
+                                        ctx,
+                                        account_id,
+                                        &pre.file_id,
+                                        &pre.rel_path,
+                                        pre.base_revision_id.as_ref(),
+                                        item.head_revision_id.as_ref(),
+                                        db,
+                                        fs,
+                                        remote,
+                                    )
+                                    .await?;
                                     let feed = db.resolve_remote_feed_id(
                                         account_id,
                                         Some(&item.id),
@@ -4269,7 +4426,12 @@ pub async fn recover_on_launch<R: RemoteProvider>(
                     db.remove_journal_op(row.op_id)?;
                 } else {
                     // Resume download from existing staged offset (avoid HTTP 416 if already complete).
-                    let mut offset = fs.staged_len(&staged)?;
+                    // A staging file that is gone (cleaned up, never flushed) restarts at 0 (#138).
+                    let (staged, mut offset) = match fs.staged_len(&staged) {
+                        Ok(len) => (staged, len),
+                        Err(FsError::NotFound) => (fs.open_staging(OpId(row.op_id as u64))?, 0),
+                        Err(e) => return Err(e.into()),
+                    };
                     if offset > pre.size {
                         let _ = fs.discard_staged(&staged);
                         let _ = fs.open_staging(OpId(row.op_id as u64))?;
@@ -4287,37 +4449,20 @@ pub async fn recover_on_launch<R: RemoteProvider>(
                         recovered += 1;
                         continue;
                     };
-                    fs.make_durable(&[DurableItem::Staged(staged.path.clone())])?;
-                    let mut pre_mut = pre;
-                    let installed = if let Some(cur) = fs.stat(&pre_mut.rel_path)? {
-                        match fs.replace(&staged, &pre_mut.rel_path, &cur.fingerprint)? {
-                            Replaced::Done { new, displaced } => {
-                                pre_mut.displaced_path = Some(displaced.path.clone());
-                                let mut swapped_row = row.clone();
-                                swapped_row.state = "swapped".into();
-                                swapped_row.preconditions_json =
-                                    serde_json::to_string(&pre_mut).unwrap_or_default();
-                                db.insert_journal_op(&swapped_row)?;
-                                handle_displaced_after_swap(
-                                    ctx,
-                                    account_id,
-                                    &pre_mut,
-                                    &displaced,
-                                    "swap_race_conflict_recovered",
-                                    "replaced_version_recovered",
-                                    "local edit preserved during staging recovery swap",
-                                    db,
-                                    fs,
-                                )?;
-                                new
-                            }
-                            _ => continue,
-                        }
-                    } else {
-                        fs.create(&staged, &pre_mut.rel_path)?.fingerprint
+                    let staged_row = OpJournalRow {
+                        staging_path: Some(staged.path.display().to_string()),
+                        ..row.clone()
                     };
-                    commit_download_synced(
-                        ctx, account_id, &pre_mut, installed, size, sha256, md5, row.op_id, db,
+                    recover_install(
+                        ctx,
+                        account_id,
+                        pre,
+                        &staged,
+                        &staged_row,
+                        (size, sha256, md5),
+                        "local edit preserved during staging recovery swap",
+                        db,
+                        fs,
                     )?;
                 }
                 recovered += 1;
@@ -4331,37 +4476,17 @@ pub async fn recover_on_launch<R: RemoteProvider>(
                     recovered += 1;
                     continue;
                 }
-                if let Ok((size, sha256, md5)) = verify_staged(&pre, fs, &staged) {
-                    let mut pre_mut = pre;
-                    let installed = if let Some(cur) = fs.stat(&pre_mut.rel_path)? {
-                        match fs.replace(&staged, &pre_mut.rel_path, &cur.fingerprint)? {
-                            Replaced::Done { new, displaced } => {
-                                pre_mut.displaced_path = Some(displaced.path.clone());
-                                let mut swapped_row = row.clone();
-                                swapped_row.state = "swapped".into();
-                                swapped_row.preconditions_json =
-                                    serde_json::to_string(&pre_mut).unwrap_or_default();
-                                db.insert_journal_op(&swapped_row)?;
-                                handle_displaced_after_swap(
-                                    ctx,
-                                    account_id,
-                                    &pre_mut,
-                                    &displaced,
-                                    "swap_race_conflict_recovered",
-                                    "replaced_version_recovered",
-                                    "local edit preserved during verified recovery swap",
-                                    db,
-                                    fs,
-                                )?;
-                                new
-                            }
-                            _ => continue,
-                        }
-                    } else {
-                        fs.create(&staged, &pre_mut.rel_path)?.fingerprint
-                    };
-                    commit_download_synced(
-                        ctx, account_id, &pre_mut, installed, size, sha256, md5, row.op_id, db,
+                if let Ok(verified) = verify_staged(&pre, fs, &staged) {
+                    recover_install(
+                        ctx,
+                        account_id,
+                        pre,
+                        &staged,
+                        &row,
+                        verified,
+                        "local edit preserved during verified recovery swap",
+                        db,
+                        fs,
                     )?;
                 } else {
                     let _ = fs.discard_staged(&staged);

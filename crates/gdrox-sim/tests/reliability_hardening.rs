@@ -1899,3 +1899,149 @@ async fn scenario_keep_paused_on_merge_hold_stays_paused_without_a_new_hold() {
         "still nothing uploaded"
     );
 }
+
+/// #138: the staging file is gone when Gdrox restarts mid-download (cleaned up or never
+/// flushed). Recovery starts the download over and installs it, with the Drive modified time,
+/// instead of failing the whole recovery.
+#[tokio::test]
+async fn scenario_staging_recovery_with_missing_staging_file_redownloads() {
+    let acct = AccountId("acct-138a".into());
+    let db = StateDb::open_in_memory().unwrap();
+    let fs = SimFs::new(VolumeRules::macos_apfs_default());
+    let remote = SimRemote::new();
+    let ctrl = SyncController::new();
+    let ctx = make_ctx(ProfileSyncMode::ReadWrite);
+    remote.put_file(
+        "f-a",
+        "root",
+        "a.txt",
+        "r1",
+        b"drive bytes".to_vec(),
+        base_time(),
+    );
+    sync_remote_into_db(&db, &acct, &remote);
+
+    let p0 = plan(&ctx, &build_state(&db, &acct, &fs));
+    let crash = Some(gdrox_core::CrashPoint::AfterDownloadStaged);
+    assert!(
+        execute_plan(&ctx, &acct, &p0, &db, &fs, &remote, &ctrl, crash)
+            .await
+            .is_err()
+    );
+    let row = db.list_pending_journal_ops(&acct).unwrap().remove(0);
+    assert_eq!(row.state, "staging");
+    fs.discard_staged(&gdrox_core::Staged {
+        op: OpId(row.op_id as u64),
+        path: row.staging_path.clone().unwrap().into(),
+    })
+    .unwrap();
+
+    gdrox_core::recover_on_launch(&ctx, &acct, &db, &fs, &remote)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        fs.read_file(&RelPath::new(vec!["a.txt".into()])).unwrap(),
+        b"drive bytes"
+    );
+    assert!(
+        db.get_synced_node(&acct, &FileId("f-a".into()))
+            .unwrap()
+            .is_some()
+    );
+    assert!(db.list_pending_journal_ops(&acct).unwrap().is_empty());
+    assert_eq!(
+        fs.last_prepared_mtime(),
+        Some(base_time().timestamp_nanos_opt().map(i128::from)),
+        "recovery sets the Drive modified time like a normal download"
+    );
+}
+
+/// #138: the swap during recovery stops midway. The row is kept as "partial" for the next
+/// launch to inspect, and the local file is left alone.
+#[tokio::test]
+async fn scenario_verified_recovery_keeps_a_partial_replace_for_inspection() {
+    let acct = AccountId("acct-138b".into());
+    let db = StateDb::open_in_memory().unwrap();
+    let fs = SimFs::new(VolumeRules::macos_apfs_default());
+    let remote = SimRemote::new();
+    let ctrl = SyncController::new();
+    let ctx = make_ctx(ProfileSyncMode::ReadWrite);
+    remote.put_file("f-b", "root", "b.txt", "r1", b"v1".to_vec(), base_time());
+    sync_remote_into_db(&db, &acct, &remote);
+    let p0 = plan(&ctx, &build_state(&db, &acct, &fs));
+    execute_plan(&ctx, &acct, &p0, &db, &fs, &remote, &ctrl, None)
+        .await
+        .unwrap();
+
+    remote.put_file(
+        "f-b",
+        "root",
+        "b.txt",
+        "r2",
+        b"v2 from drive".to_vec(),
+        base_time(),
+    );
+    sync_remote_into_db(&db, &acct, &remote);
+    let p1 = plan(&ctx, &build_state(&db, &acct, &fs));
+    let crash = Some(gdrox_core::CrashPoint::AfterVerifiedDurable);
+    assert!(
+        execute_plan(&ctx, &acct, &p1, &db, &fs, &remote, &ctrl, crash)
+            .await
+            .is_err()
+    );
+
+    fs.inject_partial_on_next_replace();
+    gdrox_core::recover_on_launch(&ctx, &acct, &db, &fs, &remote)
+        .await
+        .unwrap();
+
+    let rows = db.list_pending_journal_ops(&acct).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].state, "partial");
+    assert_eq!(
+        fs.read_file(&RelPath::new(vec!["b.txt".into()])).unwrap(),
+        b"v1"
+    );
+}
+
+/// #138: an update upload is resumed after a crash, and someone edited the file on Drive in
+/// the gap. Recovery runs the same revision check as a normal upload and keeps their edit.
+#[tokio::test]
+async fn scenario_resumed_update_upload_detects_a_concurrent_drive_edit() {
+    let acct = AccountId("acct-138c".into());
+    let db = StateDb::open_in_memory().unwrap();
+    let fs = SimFs::new(VolumeRules::macos_apfs_default());
+    let remote = SimRemote::new();
+    let ctrl = SyncController::new();
+    let ctx = make_ctx(ProfileSyncMode::ReadWrite);
+    remote.put_file("f-c", "root", "c.txt", "r1", b"v1".to_vec(), base_time());
+    sync_remote_into_db(&db, &acct, &remote);
+    let p0 = plan(&ctx, &build_state(&db, &acct, &fs));
+    execute_plan(&ctx, &acct, &p0, &db, &fs, &remote, &ctrl, None)
+        .await
+        .unwrap();
+
+    fs.edit_file_in_place(&RelPath::new(vec!["c.txt".into()]), b"my edit".to_vec());
+    remote.inject_next_upload_error(gdrox_sim::RemoteErrorKind::Transport("dropped".into()));
+    let p1 = plan(&ctx, &build_state(&db, &acct, &fs));
+    assert!(
+        execute_plan(&ctx, &acct, &p1, &db, &fs, &remote, &ctrl, None)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        db.list_pending_journal_ops(&acct).unwrap()[0].op_type,
+        "upload_update"
+    );
+
+    remote.inject_concurrent_revision_on_next_upload("f-c", "r-theirs", b"their edit".to_vec());
+    gdrox_core::recover_on_launch(&ctx, &acct, &db, &fs, &remote)
+        .await
+        .unwrap();
+
+    let open = db.list_conflicts(&acct, Some("open")).unwrap();
+    assert_eq!(open.len(), 1, "their edit is kept as a conflicted copy");
+    assert_eq!(open[0].kind, "revision_race_conflict");
+    assert!(db.list_pending_journal_ops(&acct).unwrap().is_empty());
+}
