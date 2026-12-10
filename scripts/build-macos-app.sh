@@ -32,6 +32,8 @@ set -euo pipefail
 #                               Keychain "Always Allow" across rebuilds; ad-hoc signing resets it.
 #                               Create once: Keychain Access > Certificate Assistant > Create a
 #                               Certificate, name "Gdrox Local Signing", type "Code Signing".
+#   GDROX_BUILD_NUMBER        - CFBundleVersion (default: MAJOR.MINOR.PATCH of the version). Set a
+#                               higher one to ship a rebuild or a prerelease of the same version.
 #   GDROX_FINDERSYNC_APPEX    - optional path to a pre-built GdroxFinderSync.appex to embed & sign
 #   GDROX_NOTARY_PROFILE      - `xcrun notarytool` keychain profile name for Apple notarization
 #   GDROX_RELEASE_BASE_URL    - HTTPS base URL for `update-manifest.json` download_url
@@ -65,6 +67,18 @@ render_entitlements() {
   if command -v plutil >/dev/null 2>&1; then
     plutil -lint "${dst}" >/dev/null
   fi
+}
+
+# CFBundleVersion: up to three dot-separated integers, so "v1.2.3-rc.1+b5" gives "1.2.3" (#197).
+bundle_build_version() {
+  local v="${1#v}"
+  v="${v%%+*}"
+  v="${v%%-*}"
+  if [[ ! "${v}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    echo "error: cannot derive CFBundleVersion from version '${1}'" >&2
+    return 1
+  fi
+  printf '%s\n' "${v}"
 }
 
 main() {
@@ -148,8 +162,15 @@ main() {
   cp "${ROOT_DIR}/macos/Packaging/com.gdrox.supervisor.plist" \
      "${APP_BUNDLE}/Contents/Library/LaunchAgents/com.gdrox.supervisor.plist"
 
-  # Stamp version into Info.plist.
-  /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${VERSION}" "${APP_BUNDLE}/Contents/Info.plist" >/dev/null
+  # Stamp the version and build number into the app and the extension; macOS and Gatekeeper
+  # compare CFBundleVersion, which used to stay at 1 (#197).
+  local BUILD_NUMBER
+  BUILD_NUMBER="${GDROX_BUILD_NUMBER:-$(bundle_build_version "${VERSION}")}" || return 1
+  local plist
+  for plist in "${APP_BUNDLE}/Contents/Info.plist" ${EMBEDDED_APPEX:+"${EMBEDDED_APPEX}/Contents/Info.plist"}; do
+    /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${VERSION}" "${plist}" >/dev/null
+    /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${BUILD_NUMBER}" "${plist}" >/dev/null
+  done
 
   if [[ -n "${GDROX_CODESIGN_IDENTITY:-}" ]]; then
     local TEAM_ID="${GDROX_TEAM_ID:-}"
@@ -164,7 +185,10 @@ main() {
     render_entitlements "${TEAM_ID}" "${ROOT_DIR}/macos/Packaging/GdroxApp.entitlements" "${APP_ENTITLEMENTS}"
 
     echo "==> Signing ${APP_BUNDLE} inside-out with Hardened Runtime ('${GDROX_CODESIGN_IDENTITY}', team '${TEAM_ID}')..."
+    # Helpers carry the app's entitlements (network, app group): the agent and CLI reach Drive
+    # and share the group container with the app (#197).
     codesign --force --options runtime --timestamp \
+      --entitlements "${APP_ENTITLEMENTS}" \
       --sign "${GDROX_CODESIGN_IDENTITY}" \
       "${APP_BUNDLE}/Contents/MacOS/gdrox-agent" \
       "${APP_BUNDLE}/Contents/MacOS/gdrox" \

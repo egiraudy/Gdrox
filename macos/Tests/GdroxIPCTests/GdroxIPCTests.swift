@@ -1291,3 +1291,14 @@ import Testing
     #expect(!UpdateManifestValidator.meetsMinimumMacOS("26", os: os))
     #expect(!UpdateManifestValidator.meetsMinimumMacOS("fifteen", os: os))
 }
+
+/// #197: a speed-limit field with bad text blocks Apply instead of meaning "no limit".
+@Test func bandwidthCapInputRejectsBadText() {
+    #expect(BandwidthCapInput(enabled: false, text: "abc") == .unlimited)
+    #expect(BandwidthCapInput(enabled: true, text: " 512 ") == .kbps(512))
+    #expect(BandwidthCapInput(enabled: true, text: "abc") == .invalid)
+    #expect(BandwidthCapInput(enabled: true, text: "0") == .invalid)
+    #expect(BandwidthCapInput(enabled: true, text: "-5") == .invalid)
+    #expect(BandwidthCapInput(enabled: true, text: "") == .invalid)
+    #expect(BandwidthCapInput.invalid.kbps == nil)
+}

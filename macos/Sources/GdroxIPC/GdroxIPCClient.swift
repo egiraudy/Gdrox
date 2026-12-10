@@ -798,3 +798,25 @@ public final class UpdateRedirectGuard: NSObject, URLSessionTaskDelegate, Sendab
         return (try? UpdateManifestValidator.validateDownloadURL(raw)) != nil
     }
 }
+
+/// A speed-cap field in Settings: off, a positive whole number of KiB/s, or text that is neither.
+/// Invalid text used to become "no limit" silently (#197).
+public enum BandwidthCapInput: Equatable, Sendable {
+    case unlimited
+    case kbps(UInt64)
+    case invalid
+
+    public init(enabled: Bool, text: String) {
+        guard enabled else { self = .unlimited; return }
+        if let v = UInt64(text.trimmingCharacters(in: .whitespaces)), v > 0 {
+            self = .kbps(v)
+        } else {
+            self = .invalid
+        }
+    }
+
+    public var kbps: UInt64? {
+        if case .kbps(let v) = self { return v }
+        return nil
+    }
+}

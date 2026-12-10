@@ -18,7 +18,7 @@ Three invariants drive every choice below:
 2. Uncertainty (unmounted disk, partial listing, lost database) pauses or merges. It never deletes.
 3. Drive file ID is identity. Paths and local names are only a projection.
 
-Assumed scope: your own multiple accounts first, possibly open-sourced later for single users, each of whom may run several instances. My Drive first, shared drives later. macOS first (current releases, outside the Mac App Store, binaries signed with Developer ID and notarized); Windows and Linux are long-term targets.
+Assumed scope: your own multiple accounts first, possibly open-sourced later for single users, each of whom may run several instances. My Drive first, shared drives later. macOS first (current releases, outside the Mac App Store, binaries signed with Developer ID and notarized; `build-macos-app.sh` signs the agent, CLI and Supervisor with the app's entitlements and stamps `CFBundleVersion` (MAJOR.MINOR.PATCH, or `GDROX_BUILD_NUMBER`) into the app and the extension, #197); Windows and Linux are long-term targets.
 
 ## Components and data model
 
@@ -233,7 +233,7 @@ Every request passes through one component.
 
 ### Bandwidth controls
 
-- Separate upload and download speed limits: unlimited or fixed. They throttle transfer streams, independently of quota units.
+- Separate upload and download speed limits: unlimited or fixed. They throttle transfer streams, independently of quota units. In the app, a limit that is on but not a whole number of KiB/s above 0 blocks Apply with a message; it never falls back to unlimited (#197).
 - A pause button, plus optional pausing on metered or low-data networks, as reported by the host layer (on macOS by `NWPathMonitor`).
 - Speed limits exempt change polling and metadata calls. Pause stops file transfers but keeps staging files and upload sessions for resuming.
 
