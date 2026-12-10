@@ -390,9 +390,14 @@ impl SimRemote {
 
     /// Simulates an item shared with the user by someone else: not owned, `canTrash = false`.
     pub fn mark_not_owned(&self, id: &str) {
+        self.set_ownership(id, false, false);
+    }
+
+    /// Sets an item's `ownedByMe` and `capabilities.canTrash` as Drive reports them.
+    pub fn set_ownership(&self, id: &str, owned_by_me: bool, can_trash: bool) {
         if let Some(rec) = self.inner.lock().unwrap().files.get_mut(&FileId(id.into())) {
-            rec.item.owned_by_me = false;
-            rec.item.can_trash = false;
+            rec.item.owned_by_me = owned_by_me;
+            rec.item.can_trash = can_trash;
         }
     }
 

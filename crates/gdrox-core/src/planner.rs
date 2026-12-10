@@ -602,6 +602,8 @@ pub fn plan(ctx: &PlanContext, state: &TreeState) -> SyncPlan {
             }
 
             // Determine remote vs local content edits for files, and handle missing/replaced items.
+            // A first pass: the executor applies the exact rule (owner in My Drive, canTrash in a
+            // Shared Drive) on live metadata and restores the file locally if it may not (#197).
             let can_trash_remotely = ctx.sync_mode == ProfileSyncMode::ReadWrite
                 && (node.item.owned_by_me || node.item.can_trash);
             let disappearance_pending = ctx.sync_mode == ProfileSyncMode::ReadWrite
