@@ -359,7 +359,7 @@ The safety gate sits between planner and executor, covers both directions, and c
 | More than 100 items, more than 5 GB, or more than 10% of synced items (minimum 20), in a rolling 10 minutes | Pause deletes in that direction and ask |
 | A top-level folder disappears | Ask |
 | More than 500 items or 25% in 24 hours | Ask, catching slow drips |
-| Burst of rewrites with new extensions or random-looking content (default: ≥20 extension changes in a cycle) | Pause uploads (`upload_ransomware_guard`); possible ransomware |
+| Burst of suspicious changes in a cycle (default: ≥20), counting: renames that change an extension; new files named after a synced file recorded as gone from disk, with an extension added or swapped (`doc.pdf` → `doc.pdf.locked`); re-uploads whose first 4 KiB look encrypted (near-random bytes, no known file signature; files under 1 KiB aren't judged, and content is read only when a cycle has ≥20 re-uploads) (#187) | Pause uploads (`upload_ransomware_guard`); possible ransomware |
 | Upload into an excluded Drive folder over the 10-minute item or byte limit (default: 100 items or 5 GiB) | Pause those uploads (`upload_merge_guard`). This holds after the first merge made the folder a bridge too: new items in a bridge count the same way (#174) |
 | Account loses access to a shared drive or folder | Quarantine local copies and explain |
 

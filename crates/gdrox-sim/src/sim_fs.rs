@@ -495,6 +495,16 @@ impl LocalFs for SimFs {
         Ok(hash_bytes(buf))
     }
 
+    fn read_head(&self, path: &RelPath, max_len: usize) -> Result<Vec<u8>, FsError> {
+        let g = self.inner.lock().unwrap();
+        g.ensure_mounted()?;
+        let e = g
+            .entries
+            .get(&norm_key(path, &g.rules))
+            .ok_or(FsError::NotFound)?;
+        Ok(e.bytes[..e.bytes.len().min(max_len)].to_vec())
+    }
+
     fn read_snapshot_range(
         &self,
         snapshot: &Snapshot,

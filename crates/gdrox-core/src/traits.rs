@@ -191,6 +191,12 @@ pub trait LocalFs: Send + Sync {
         offset: u64,
         max_len: usize,
     ) -> Result<Vec<u8>, FsError>;
+    /// Reads up to `max_len` bytes from the start of a regular file in the sync root, for the
+    /// ransomware guard's look at content about to be re-uploaded (#187).
+    fn read_head(&self, path: &RelPath, max_len: usize) -> Result<Vec<u8>, FsError> {
+        let _ = (path, max_len);
+        Err(FsError::Unsupported("read_head".into()))
+    }
     /// Removes a temporary upload snapshot once upload completes or is aborted.
     fn discard_snapshot(&self, snapshot: &Snapshot) -> Result<(), FsError>;
     fn create(&self, staged: &Staged, to: &RelPath) -> Result<Installed, FsError>;
