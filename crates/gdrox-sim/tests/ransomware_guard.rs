@@ -65,6 +65,14 @@ impl World {
                 root_folder_id: FileId("root".into()),
             },
         };
+        // Files nobody touches, so 20 deletions stay under the gate's percentage limit as they
+        // would in a real Drive.
+        w.remote.put_folder("d-keep", "root", "Keep", t0());
+        for i in 0..300 {
+            let (id, name) = (format!("k-{i}"), format!("k{i}.txt"));
+            w.remote
+                .put_file(&id, "d-keep", &name, "r1", vec![b'k'], t0());
+        }
         for i in 0..N {
             w.remote.put_file(
                 &format!("f-{i}"),
@@ -159,7 +167,7 @@ async fn ordinary_bulk_edits_upload() {
 
 #[tokio::test]
 async fn files_replaced_by_renamed_copies_wait_in_the_safety_gate() {
-    let w = World::with_synced_files().await;
+    let mut w = World::with_synced_files().await;
     for i in 0..N {
         w.fs.user_delete(&rel(&format!("doc{i}.txt")));
         w.fs.seed_file(rel(&format!("doc{i}.txt.locked")), noise(i as u64, 4096));
@@ -172,6 +180,14 @@ async fn files_replaced_by_renamed_copies_wait_in_the_safety_gate() {
         writes,
         "nothing uploads before approval"
     );
+
+    // A minute later the deletions are due on Drive too: while the guard holds, the originals
+    // aren't trashed, so the copies keep matching them and stay held.
+    w.ctx.now = t0() + chrono::Duration::seconds(60);
+    w.cycle().await;
+    assert_eq!(w.ransomware_holds(), 1);
+    assert_eq!(w.remote.write_calls(), writes, "no trash, no upload");
+    assert!(w.remote.all_items().iter().all(|r| !r.trashed));
 }
 
 #[tokio::test]

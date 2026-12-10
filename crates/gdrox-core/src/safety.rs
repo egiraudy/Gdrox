@@ -345,6 +345,7 @@ impl SafetyGate {
             {
                 // The user chose "Keep Paused" for exactly these files: stay paused quietly (#125).
                 held_delete_ops.extend(upload_ops.into_iter().map(|(_, op)| op));
+                held_delete_ops.extend(local_to_remote_deletes.drain(..).map(|(_, op)| op));
             } else {
                 let reason = format!(
                     "burst of {ext_change_count} suspicious changes (extensions changed, files replaced by renamed copies, or rewritten with unreadable content): possible ransomware; uploads paused"
@@ -364,6 +365,9 @@ impl SafetyGate {
                     first_hold_reason = Some(reason);
                 }
                 held_delete_ops.extend(upload_ops.into_iter().map(|(_, op)| op));
+                // Trashing the vanished originals would end the match that holds their encrypted
+                // copies, and they would then upload: Drive keeps the originals until approval.
+                held_delete_ops.extend(local_to_remote_deletes.drain(..).map(|(_, op)| op));
             }
         } else {
             allowed.extend(upload_ops);
