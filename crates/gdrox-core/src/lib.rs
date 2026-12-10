@@ -61,8 +61,8 @@ pub use planner::{
 };
 pub use profile::{ProfileConfig, ProfileSyncMode};
 pub use safety::{
-    AllowedDeletes, DeleteDirection, GateDecision, PurgePermit, SafetyGate, SafetyHoldManifest,
-    SafetyPreconditions, SafetyThresholds,
+    AllowedDeletes, ApprovedUploads, DeleteDirection, GateDecision, PurgePermit, SafetyGate,
+    SafetyHoldManifest, SafetyPreconditions, SafetyThresholds,
 };
 pub use selective::{
     ApplySelectionBatchOutcome, BlockedFolder, DetachOutcome, FolderSelectionChange,

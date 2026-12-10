@@ -731,6 +731,20 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
     let gate = SafetyGate::default();
     let decision = gate.evaluate_plan(db, account_id, ctx.now, opts.preconditions, &plan.ops)?;
     let mut uncommitted_deletes = decision.allowed_deletes.clone();
+    let mut uncommitted_uploads = decision.approved_uploads.clone();
+    // A plan carrying an approved upload guard runs without slice yields, as approved deletes
+    // do: stopping midway would use up the approval and hold the rest again (#175).
+    let unyielding;
+    let opts = if uncommitted_uploads.is_empty() {
+        opts
+    } else {
+        unyielding = ExecOptions {
+            yield_after: None,
+            yield_signal: None,
+            ..*opts
+        };
+        &unyielding
+    };
 
     let dl_workers = if crash_at.is_some() {
         1
@@ -870,6 +884,13 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
     }
 
     for (op, op_folder_id) in decision.allowed_ops.iter().zip(allowed_op_folders.iter()) {
+        // An approved upload guard counts from the first op it covers (#175). Outside Read &
+        // Write those ops are deferred, not run, so the approval waits.
+        while ctx.sync_mode == ProfileSyncMode::ReadWrite
+            && let Some(i) = uncommitted_uploads.iter().position(|a| a.covers(op))
+        {
+            uncommitted_uploads.swap_remove(i).commit(db)?;
+        }
         // Collect consecutive AdoptDir/AdoptFile, DownloadNew/DownloadReplace, and
         // UploadNew/UploadUpdate runs so each kind executes with its optimal batching/concurrency.
         match op {

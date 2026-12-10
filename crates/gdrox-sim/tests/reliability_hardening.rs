@@ -302,6 +302,85 @@ async fn scenario_ransomware_extension_burst_pauses_uploads() {
     assert_eq!(holds[0].direction, "upload_ransomware_guard");
 }
 
+/// #175: an approved ransomware-guard hold is spent only when its renames run, and an approved
+/// plan runs them all without stopping at the slice limit, so nothing is held a second time.
+/// In Read Only mode (renames deferred) the approval stays.
+#[tokio::test]
+async fn approved_upload_guard_is_spent_only_when_its_ops_run() {
+    let acct = AccountId("acct-1".into());
+    let db = StateDb::open_in_memory().unwrap();
+    let fs = SimFs::new(VolumeRules::macos_apfs_default());
+    let remote = SimRemote::new();
+    let ctrl = SyncController::new();
+    let ctx = make_ctx(ProfileSyncMode::ReadWrite);
+
+    remote.put_folder("dir-work", "root", "Work", base_time());
+    for i in 0..25u32 {
+        remote.put_file(
+            &format!("f-{i}"),
+            "dir-work",
+            &format!("doc-{i:02}.txt"),
+            "r1",
+            format!("content {i}").into_bytes(),
+            base_time(),
+        );
+    }
+    sync_remote_into_db(&db, &acct, &remote);
+    let p0 = plan(&ctx, &build_state(&db, &acct, &fs));
+    execute_plan(&ctx, &acct, &p0, &db, &fs, &remote, &ctrl, None)
+        .await
+        .unwrap();
+    for i in 0..25u32 {
+        fs.user_rename(
+            &RelPath::new(vec!["Work".into(), format!("doc-{i:02}.txt")]),
+            &RelPath::new(vec!["Work".into(), format!("doc-{i:02}.locked")]),
+        );
+    }
+    let p1 = plan(&ctx, &build_state(&db, &acct, &fs));
+    execute_plan(&ctx, &acct, &p1, &db, &fs, &remote, &ctrl, None)
+        .await
+        .unwrap();
+    let hold_id = db.list_safety_holds(&acct, Some("pending")).unwrap()[0].id;
+    gdrox_core::SafetyGate::approve_hold(&db, &acct, hold_id, base_time()).unwrap();
+
+    // Read Only: the renames are deferred, so the approval is not used up.
+    let ro = make_ctx(ProfileSyncMode::ReadOnly);
+    let p_ro = plan(&ro, &build_state(&db, &acct, &fs));
+    execute_plan(&ro, &acct, &p_ro, &db, &fs, &remote, &ctrl, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        db.get_safety_hold(hold_id).unwrap().unwrap().status,
+        "approved"
+    );
+
+    // Read & Write with a slice limit that would stop after the first op.
+    let opts = ExecOptions {
+        yield_after: Some(std::time::Duration::ZERO),
+        ..ExecOptions::default()
+    };
+    let p2 = plan(&ctx, &build_state(&db, &acct, &fs));
+    let s = execute_plan_with_options(&ctx, &acct, &p2, &db, &fs, &remote, &ctrl, &opts)
+        .await
+        .unwrap();
+    assert!(!s.yielded_for_refresh, "{s:?}");
+    assert_eq!(
+        db.get_safety_hold(hold_id).unwrap().unwrap().status,
+        "executed"
+    );
+    let locked = remote
+        .all_items()
+        .iter()
+        .filter(|r| r.name.ends_with(".locked"))
+        .count();
+    assert_eq!(locked, 25, "every approved rename reached Drive");
+    assert!(
+        db.list_safety_holds(&acct, Some("pending"))
+            .unwrap()
+            .is_empty()
+    );
+}
+
 /// Echo Suppression:
 /// Agent-initiated downloads and uploads record exact fingerprints/revisions in `EchoTracker`
 /// so matching echoes are suppressed while subsequent user edits are NOT suppressed.
