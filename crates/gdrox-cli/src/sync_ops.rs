@@ -545,7 +545,15 @@ pub async fn run_read_only_sync_once(
         "execute complete"
     );
 
-    let expired_purged = purge_expired_held_items(&account_id, cfg.paused, Utc::now(), &db, &fs)?;
+    // Housekeeping after the sync: a stuck Holding item is reported, not fatal (#169).
+    let expired_purged =
+        match purge_expired_held_items(&account_id, cfg.paused, Utc::now(), &db, &fs) {
+            Ok(n) => n,
+            Err(e) => {
+                eprintln!("Warning: some expired Holding items could not be removed: {e}");
+                0
+            }
+        };
     db.set_clean_shutdown(true)?;
     println!(
         "Sync pass complete: completed={}, deferred={}, conflicts={}, expired_holding_purged={}",
