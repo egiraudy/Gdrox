@@ -49,7 +49,7 @@ cargo run -p gdrox-cli -- resume --profile personal
 
 # Review & resolve conflicts (keep-both, keep-remote, keep-local, delete-again)
 cargo run -p gdrox-cli -- conflicts list --profile personal
-cargo run -p gdrox-cli -- conflicts resolve <ID> keep-local --profile personal
+cargo run -p gdrox-cli -- conflicts resolve <ID> --resolution keep-local --profile personal
 ```
 
 ---

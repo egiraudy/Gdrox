@@ -18,13 +18,11 @@ Three invariants drive every choice below:
 2. Uncertainty (unmounted disk, partial listing, lost database) pauses or merges. It never deletes.
 3. Drive file ID is identity. Paths and local names are only a projection.
 
-Assumed scope: your own multiple accounts first, possibly open-sourced later for single users, each of whom may run several instances. My Drive first, shared drives later. macOS first (current releases, outside the Mac App Store, binaries signed with Developer ID and notarized; `build-macos-app.sh` signs the agent, CLI and Supervisor with the app's entitlements and stamps `CFBundleVersion` (MAJOR.MINOR.PATCH, or `GDROX_BUILD_NUMBER`) into the app and the extension, #197); Windows and Linux are long-term targets.
+Assumed scope: your own multiple accounts first, possibly open-sourced later for single users, each of whom may run several instances. My Drive first, shared drives later. macOS first (current releases, outside the Mac App Store, binaries signed with Developer ID and notarized; `build-macos-app.sh` signs the agent, CLI and Supervisor with the app's entitlements and stamps `CFBundleVersion` (MAJOR.MINOR.PATCH, or `GDROX_BUILD_NUMBER`) into the app and the extension, #197; updates come from a release `update-manifest.json` signed with Ed25519 into `update-manifest.json.sig` by `gdrox update sign-manifest`, and the app and CLI verify that signature against the public key built into them before trusting the version, download URL or SHA-256, #196); Windows and Linux are long-term targets.
 
 ## Components and data model
 
 Per profile, one background agent hosts the Rust core and owns the database and all sync-root and network writes. Shells (a menu bar or tray app, a command-line tool and a file-manager extension) only send it requests, using one versioned newline-delimited JSON protocol (32 MiB bounded frame cap on the JSON, newline not counted, enforced by both sides; a reply in another protocol version is refused; the agent drops a connection that sends no request within 30 s, #197; the Swift client retries `EINTR` and gives requests that wait on `sync_lock`, a scan or Drive a 300 s timeout instead of 10 s, #196) over a Unix domain socket (macOS, Linux) with `SO_NOSIGPIPE` enabled on client and agent sockets (#197) or a named pipe (Windows) that accepts only the same OS user. When the agent is running, mutating CLI commands forward over IPC; only when the agent is stopped (no socket, or nothing accepts on it) does the CLI acquire the profile lock (`ProfileLock`) directly; any other IPC failure (a bad frame, a dropped connection, a different user) is an error naming the agent, never a silent offline run (#191). Offline `report` refuses to run before Drive is indexed, like the agent's, and the agent's `Report` holds `sync_lock`, preempting a running cycle. Profiles cache their Drive `root_folder_id` so the agent starts cleanly offline and resolves the root ID lazily on the first online cycle. On macOS the app is SwiftUI (stopping the agents it started when it quits, even if no window ever opened; finishing a long account action without touching whichever account is selected by then; withdrawing a removed account's notifications, #196; gating secondary Dashboard tab polling on window visibility and per-tab counters, and using the lightweight in-memory `GetFolderPending` RPC for live 800 ms folder progress), the extension is Finder Sync (badges, copy link, save offline copy), a lightweight `GdroxSupervisor` spawns/supervises one `gdrox-agent` per profile with clean `SIGTERM`/`SIGINT` child teardown (`SIGKILL` after a 3 s grace period) and crash-loop backoff, and the agent is registered with SMAppService. The Supervisor writes each child's output to `~/Library/Logs/Gdrox/agent-<id>.log`, as the app does. It does not start an agent while the profile's `agent.lock` is held (by the app's own agent or an offline `gdrox` command), or while a fresh `maintenance` file sits in the profile folder: the app writes that file while it has stopped the agent to run an offline `gdrox` command (`config`, `profile remove`, service-account sign-in), and the file covers the moment between the agent exiting and the command taking the lock, and the Supervisor ignores one older than 10 minutes, left over from a crashed app (#152). Service-account sign-in saves the key under the profile lock, so the app stops the agent first, then starts it again and resumes it if it was paused by a revoked sign-in.
-
-&#91;embedded content: component architecture and operation flow\]
 
 Both observers write facts into the database; only journaled, gate-approved operations change either side.
 
@@ -53,29 +51,29 @@ The engine reaches Drive only through one trait. The production implementation w
 
 ```rust
 #[allow(async_fn_in_trait)] // statically dispatched
-pub trait RemoteProvider {
+pub trait RemoteProvider: Send + Sync {
+    async fn list_shared_drives(&self) -> Result<Vec<SharedDriveInfo>, RemoteError>; // default: none
     async fn start_token(&self, feed: &FeedId) -> Result<PageToken, RemoteError>;
     async fn changes(&self, feed: &FeedId, after: &PageToken) -> Result<ChangePage, RemoteError>;
     async fn list(&self, feed: &FeedId, page: Option<&PageToken>) -> Result<ItemPage, RemoteError>;
     async fn metadata(&self, id: &FileId) -> Result<RemoteItem, RemoteError>;
     async fn revisions(&self, id: &FileId) -> Result<Vec<Revision>, RemoteError>;
     async fn reserve_ids(&self, count: u32) -> Result<Vec<FileId>, RemoteError>;
-    async fn download(&self, id: &FileId, rev: &RevisionId, offset: u64, to: &mut Staged)
-        -> Result<(), RemoteError>;
-    async fn upload(&self, req: &UploadRequest, resume: Option<&UploadSession>,
+    async fn create_folder(&self, reserved_id: &FileId, parent_id: &FileId, name: &str)
+        -> Result<RemoteItem, RemoteError>;
+    async fn download(&self, id: &FileId, rev: &RevisionId, offset: u64, fs: &dyn LocalFs,
+        to: &Staged) -> Result<u64, RemoteError>;
+    async fn upload(&self, req: &UploadRequest, fs: &dyn LocalFs, resume: Option<&UploadSession>,
         journal: &dyn SessionJournal) -> Result<RemoteItem, RemoteError>;
     async fn update_metadata(&self, id: &FileId, change: &MetadataChange)
         -> Result<RemoteItem, RemoteError>;
-    async fn copy(&self, id: &FileId, to: &CopyTarget, op: OpId)
-        -> Result<RemoteItem, RemoteError>;
-    async fn find_by_operation(&self, op: OpId) -> Result<Vec<RemoteItem>, RemoteError>;
-    async fn export(&self, id: &FileId, kind: ExportType, to: &mut Staged)
-        -> Result<(), RemoteError>;
+    async fn export(&self, id: &FileId, kind: ExportType, fs: &dyn LocalFs, to: &Staged)
+        -> Result<u64, RemoteError>;
     async fn set_trashed(&self, id: &FileId, trashed: bool) -> Result<(), RemoteError>;
 }
 ```
 
-The interface has no permanent delete. In the implementation, `download`, `upload`, and `export` also take `fs: &dyn LocalFs` so staging writes and snapshot reads flow strictly through the filesystem abstraction. `journal` (`DbSessionJournal`) persists the bearer upload session URI in `op_journal` before bytes are sent (#82). `revisions` reads every page of `revisions.list` (1000 per page): Drive lists revisions oldest first, so the newest, which the post-upload race check needs, is on the last page (#129).
+This is the trait in `crates/gdrox-core/src/traits.rs`, without doc comments (#197). The interface has no permanent delete. `download`, `upload` and `export` take `fs: &dyn LocalFs` so staging writes and snapshot reads flow strictly through the filesystem abstraction. `journal` (`DbSessionJournal`) persists the bearer upload session URI in `op_journal` before bytes are sent (#82). `revisions` reads every page of `revisions.list` (1000 per page): Drive lists revisions oldest first, so the newest, which the post-upload race check needs, is on the last page (#129).
 
 ## Portable core and platform interfaces
 
@@ -84,6 +82,8 @@ The Rust core holds everything with a decision in it: planner, safety gate, exec
 - `LocalFs`: scan, stat, stage, snapshot, create (never clobbers), replace (returns the displaced version), rename, hold and restore, durability, item tags.
 - `Watcher`: dirty paths plus an explicit `Lost` event, so overflow always means rescan.
 - `Host`: secret store, power and network conditions, opening URLs, data directory.
+
+An excerpt of `LocalFs` (the full trait in `traits.rs` adds staging, hashing and snapshot-reading helpers, `create_dir`, `remove_empty_dir` and `available_bytes`):
 
 ```rust
 pub trait LocalFs: Send + Sync {

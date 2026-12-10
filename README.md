@@ -17,7 +17,7 @@ Gdrox lives in the macOS menu bar and uploads your local edits once you opt in t
 | --- | --- |
 | ![Gdrox menu bar popover](docs/images/menu-bar.png) | ![Gdrox Dashboard, Status & Queue tab](docs/images/status-queue.png) |
 
-The sync engine is written in Rust and runs as a background agent; the app is native SwiftUI with a Finder Sync extension. macOS first; Linux and Windows are planned. See the [User Guide](docs/user-guide.md) for a tour.
+The sync engine is written in Rust and runs as a background agent; the app is native SwiftUI. A Finder Sync extension (badges, copy link, save offline copy) is written but not yet shipped in the app bundle: its Xcode signing target is still pending. macOS first; Linux and Windows are planned. See the [User Guide](docs/user-guide.md) for a tour.
 
 ## Core Safety Invariants
 
@@ -30,10 +30,11 @@ The sync engine is written in Rust and runs as a background agent; the app is na
 - **Selective sync** down to any subdirectory with tri-state folder checkboxes, staged **Save / Cancel** apply, per-folder file counts and sizes, live upward-propagated pending-change indicators, disk-space checks, and merging of new local folders into excluded Drive folders (`Detach` / `Inherit` also available via CLI)
 - **Isolated multi-account profiles** supporting both one-click browser OAuth 2.0 (PKCE) and headless Google Cloud Service Account JSON keys (stored in macOS Keychain)
 - **Dry-run review & opt-in Write Mode** before any local or remote writes occur
-- **Bidirectional Safety Gate** (mass-delete thresholds, top-level folders, Workspace stubs, ransomware extension-burst guard) & **30-day Holding area** (restore or confirmation-gated permanent delete)
-- **Google Workspace stubs** (`.gdoc`, `.gsheet`, `.gslides`, `.gshortcut`, etc.) with browser opening, account hints, and on-demand offline export (PDF, DOCX, XLSX, PPTX)
+- **Bidirectional Safety Gate** (mass-delete thresholds, top-level folders, Workspace stubs, ransomware extension-burst guard) & **30-day Holding area** (automatic purge of expired items is suspended while sync is paused or a Safety Gate hold waits for you; restore or confirmation-gated permanent delete)
+- **Google Workspace stubs** (`.gdoc`, `.gsheet`, `.gslides`, `.gdraw`, `.gform`, `.gsite`, `.gmap`, `.gshortcut`, `.glink`) with browser opening, account hints, and on-demand offline export (PDF, DOCX, XLSX, PPTX)
+- **Conflicts view** keeping both versions of a file changed on both sides, with **Open Both**, **Keep Both**, **Keep Remote**, **Keep Local** and, for edit-versus-delete, **Delete Again**
 - **Google Shared Drives** with isolated per-drive change feeds and adaptive quiet-drive polling
-- **Native macOS integration:** APFS atomic swaps & CoW snapshots, `NSFileCoordinator`, FSEvents, `NWPathMonitor` metered-network pause, battery-aware polling, `SMAppService` Login Item, and Finder Sync controller
+- **Native macOS integration:** APFS atomic swaps & CoW snapshots, `NSFileCoordinator`, FSEvents, `NWPathMonitor` metered-network pause, battery-aware polling, `SMAppService` Login Item, and a Finder Sync controller (extension packaging pending)
 
 > [!CAUTION]
 > **Early-stage software — test thoroughly before relying on it for important data.**
