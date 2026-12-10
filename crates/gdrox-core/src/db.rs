@@ -656,6 +656,37 @@ impl StateDb {
         Ok(())
     }
 
+    /// Sets (`Some`) or removes (`None`) several folders' rules in one transaction, so a failure
+    /// leaves every rule as it was (#189).
+    pub fn apply_selection_rules(
+        &self,
+        account_id: &AccountId,
+        changes: &[(FileId, Option<SelectionMode>)],
+    ) -> Result<(), DbError> {
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction()?;
+        {
+            let mut set = tx.prepare_cached(
+                "INSERT INTO selection_rule (account_id, folder_id, mode, detached_local_file_id)
+                 VALUES (?1, ?2, ?3, NULL)
+                 ON CONFLICT(account_id, folder_id) DO UPDATE SET
+                   mode = excluded.mode,
+                   detached_local_file_id = NULL",
+            )?;
+            let mut del = tx.prepare_cached(
+                "DELETE FROM selection_rule WHERE account_id = ?1 AND folder_id = ?2",
+            )?;
+            for (folder_id, mode) in changes {
+                match mode {
+                    Some(m) => set.execute(params![account_id.0, folder_id.0, m.as_str()])?,
+                    None => del.execute(params![account_id.0, folder_id.0])?,
+                };
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn clear_selection_rules(&self, account_id: &AccountId) -> Result<(), DbError> {
         self.lock_conn().execute(
             "DELETE FROM selection_rule WHERE account_id = ?1",
@@ -2276,6 +2307,41 @@ CREATE TABLE IF NOT EXISTS shared_drive (
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #189: a batch of rule changes is all or nothing.
+    #[test]
+    fn selection_rule_batch_is_all_or_nothing() {
+        let db = StateDb::open_in_memory().unwrap();
+        let acct = AccountId("a".into());
+        let id = |s: &str| FileId(s.into());
+        db.set_selection_rule(&acct, &id("f1"), SelectionMode::Exclude, None)
+            .unwrap();
+        db.lock_conn()
+            .execute_batch(
+                "CREATE TRIGGER fail_third BEFORE INSERT ON selection_rule
+                 WHEN NEW.folder_id = 'f3' BEGIN SELECT RAISE(ABORT, 'boom'); END;",
+            )
+            .unwrap();
+        let changes = [
+            (id("f1"), None),
+            (id("f2"), Some(SelectionMode::Include)),
+            (id("f3"), Some(SelectionMode::Exclude)),
+            (id("f4"), Some(SelectionMode::Include)),
+            (id("f5"), None),
+        ];
+        assert!(db.apply_selection_rules(&acct, &changes).is_err());
+        let rules = db.list_selection_rules(&acct).unwrap();
+        assert_eq!(rules.len(), 1, "{rules:?}");
+        assert_eq!(rules.get(&id("f1")), Some(&SelectionMode::Exclude));
+
+        db.lock_conn()
+            .execute_batch("DROP TRIGGER fail_third;")
+            .unwrap();
+        db.apply_selection_rules(&acct, &changes).unwrap();
+        let rules = db.list_selection_rules(&acct).unwrap();
+        assert_eq!(rules.len(), 3);
+        assert_eq!(rules.get(&id("f3")), Some(&SelectionMode::Exclude));
+    }
 
     fn rule_count(path: &Path) -> i64 {
         Connection::open(path)

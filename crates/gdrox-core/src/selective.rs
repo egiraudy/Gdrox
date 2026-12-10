@@ -1152,10 +1152,22 @@ pub fn apply_folder_selection_batch(
 
     // Phase 2: Commit ALL SQLite selection rules FIRST (invariant: crash afterwards never emits
     // remote deletes).
+    // One transaction: a failure part-way leaves every rule as it was (#189).
+    let rule_changes: Vec<(FileId, Option<SelectionMode>)> = changes
+        .iter()
+        .map(|ch| {
+            let mode = match ch.mode {
+                FolderSelectionChangeMode::Include => Some(SelectionMode::Include),
+                FolderSelectionChangeMode::Exclude => Some(SelectionMode::Exclude),
+                FolderSelectionChangeMode::Inherit => None,
+            };
+            (ch.folder_id.clone(), mode)
+        })
+        .collect();
+    db.apply_selection_rules(account_id, &rule_changes)?;
     for ch in changes {
         match ch.mode {
             FolderSelectionChangeMode::Include => {
-                db.set_selection_rule(account_id, &ch.folder_id, SelectionMode::Include, None)?;
                 let rel_path = if ch.folder_id.0 == ROOT_FILES_RULE_ID {
                     RelPath::root()
                 } else {
@@ -1176,12 +1188,7 @@ pub fn apply_folder_selection_batch(
                     Some("saved folder selection"),
                 )?;
             }
-            FolderSelectionChangeMode::Exclude => {
-                db.set_selection_rule(account_id, &ch.folder_id, SelectionMode::Exclude, None)?;
-            }
-            FolderSelectionChangeMode::Inherit => {
-                db.delete_selection_rule(account_id, &ch.folder_id)?;
-            }
+            FolderSelectionChangeMode::Exclude | FolderSelectionChangeMode::Inherit => {}
         }
     }
 
@@ -1270,17 +1277,15 @@ pub fn apply_folder_selection_batch(
 
     // Clean any remaining synced_node / staged journal rows for excluded subtrees, skipping
     // kept subtrees and bridge folder rows that remain on disk for kept descendants.
-    for (fid, keep_folder_itself) in folders_to_clean_synced {
-        remove_subtree_synced_rows_preserving(
-            account_id,
-            &fid,
-            keep_folder_itself,
-            &kept_folder_ids,
-            db,
-            fs,
-        )?;
-    }
-    drop_synced_rows(account_id, &root_files_to_clean, db, fs)?;
+    // Collected from the tables loaded above, then dropped in one pass (#189).
+    let mut to_remove = root_files_to_clean;
+    subtree_rows_to_drop(
+        &remote,
+        &folders_to_clean_synced,
+        &kept_folder_ids,
+        &mut to_remove,
+    );
+    drop_synced_rows(account_id, &to_remove, db, fs)?;
 
     Ok(ApplySelectionBatchOutcome::Applied {
         changes_applied: changes.len(),
@@ -1405,17 +1410,16 @@ fn check_entry_clean(
     synced_ids.push(synced.file_id.clone());
 }
 
-fn remove_subtree_synced_rows_preserving(
-    account_id: &AccountId,
-    folder_id: &FileId,
-    keep_folder_itself: bool,
+/// Adds to `to_remove` every item under the given excluded folders, skipping kept subtrees and
+/// the bridge folders above them, which stay on disk for their kept descendants.
+fn subtree_rows_to_drop(
+    remote: &[RemoteItem],
+    folders: &[(FileId, bool)],
     kept_folder_ids: &HashSet<FileId>,
-    db: &StateDb,
-    fs: &dyn LocalFs,
-) -> Result<u64, SelectiveError> {
-    let remote = db.list_remote_nodes(account_id)?;
+    to_remove: &mut HashSet<FileId>,
+) {
     let mut children_by_parent: HashMap<&FileId, Vec<&RemoteItem>> = HashMap::new();
-    for r in &remote {
+    for r in remote {
         if let Some(p) = &r.parent_id {
             children_by_parent.entry(p).or_default().push(r);
         }
@@ -1440,11 +1444,13 @@ fn remove_subtree_synced_rows_preserving(
         }
     }
 
-    let mut to_remove: HashSet<FileId> = HashSet::new();
-    if !keep_folder_itself && !kept_folder_ids.contains(folder_id) {
-        to_remove.insert(folder_id.clone());
+    let mut stack: Vec<&FileId> = Vec::new();
+    for (folder_id, keep_folder_itself) in folders {
+        if !keep_folder_itself && !kept_folder_ids.contains(folder_id) {
+            to_remove.insert(folder_id.clone());
+        }
+        stack.push(folder_id);
     }
-    let mut stack = vec![folder_id];
     while let Some(cur) = stack.pop() {
         if let Some(kids) = children_by_parent.get(cur) {
             for k in kids {
@@ -1461,8 +1467,6 @@ fn remove_subtree_synced_rows_preserving(
             }
         }
     }
-
-    drop_synced_rows(account_id, &to_remove, db, fs)
 }
 
 /// Drops pending downloads and `synced_node` rows for items leaving the selection, so crash
@@ -1495,14 +1499,8 @@ fn drop_synced_rows(
         }
     }
 
-    let synced = db.list_synced_nodes(account_id)?;
-    let ids_to_delete: Vec<FileId> = synced
-        .into_iter()
-        .filter(|s| to_remove.contains(&s.file_id))
-        .map(|s| s.file_id)
-        .collect();
-    let removed = db.delete_synced_nodes_batch(account_id, &ids_to_delete)? as u64;
-    Ok(removed)
+    let ids: Vec<FileId> = to_remove.iter().cloned().collect();
+    Ok(db.delete_synced_nodes_batch(account_id, &ids)? as u64)
 }
 
 #[cfg(test)]
