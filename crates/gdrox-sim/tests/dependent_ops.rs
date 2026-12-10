@@ -282,3 +282,42 @@ async fn a_file_created_after_the_scan_is_not_taken_for_a_new_folder() {
     assert_eq!(w.read(&conflicted(&w, "X")), Some(b"late".to_vec()));
     assert!(w.paths().contains(&"X".to_string()));
 }
+
+/// #168: a second edit-vs-edit conflict on the same file on the same day gets its own
+/// conflicted-copy name instead of failing the cycle on the first copy's name.
+#[tokio::test]
+async fn two_conflicts_on_one_file_on_one_day_keep_both_copies() {
+    let w = World::new();
+    w.remote
+        .put_file("f-a", "root", "a.txt", "r1", b"v1".to_vec(), t0());
+    w.cycle().await;
+    assert_eq!(w.read("a.txt"), Some(b"v1".to_vec()));
+
+    for (round, (local, drive, rev)) in [("local 1", "drive 2", "r2"), ("local 2", "drive 3", "r3")]
+        .into_iter()
+        .enumerate()
+    {
+        w.fs.edit_file_in_place(&rel("a.txt"), local.as_bytes().to_vec());
+        w.remote
+            .put_file("f-a", "root", "a.txt", rev, drive.as_bytes().to_vec(), t0());
+        let s = w.cycle().await;
+        assert_eq!(
+            s.conflicts_recorded,
+            1,
+            "round {round}: {s:?} {:?}",
+            w.paths()
+        );
+        assert_eq!(w.read("a.txt"), Some(drive.as_bytes().to_vec()));
+        w.cycle().await; // uploads the copy
+    }
+
+    let copies: Vec<String> = w
+        .paths()
+        .into_iter()
+        .filter(|p| p.contains("conflicted copy"))
+        .collect();
+    assert_eq!(copies.len(), 2, "{copies:?}");
+    let contents: Vec<Vec<u8>> = copies.iter().map(|p| w.read(p).unwrap()).collect();
+    assert!(contents.contains(&b"local 1".to_vec()) && contents.contains(&b"local 2".to_vec()));
+    assert!(copies.iter().any(|p| p.contains(", 2)")), "{copies:?}");
+}

@@ -1518,12 +1518,28 @@ pub fn conflicted_copy_path(
     now: DateTime<Utc>,
     max_name_bytes: usize,
 ) -> RelPath {
+    numbered_conflicted_copy_path(original, device_name, now, max_name_bytes, 1)
+}
+
+/// The `n`th conflicted-copy name for `original` on one day: `n` = 1 is the plain name, later
+/// ones end `…, <date>, <n>)` so a second conflict on the same day gets its own name (#168).
+pub fn numbered_conflicted_copy_path(
+    original: &RelPath,
+    device_name: &str,
+    now: DateTime<Utc>,
+    max_name_bytes: usize,
+    n: u32,
+) -> RelPath {
     let segs = original.segments();
     let Some((last, prefix)) = segs.split_last() else {
         return original.clone();
     };
     let date = now.format("%Y-%m-%d");
-    let suffix = format!(" (conflicted copy, {device_name}, {date})");
+    let suffix = if n <= 1 {
+        format!(" (conflicted copy, {device_name}, {date})")
+    } else {
+        format!(" (conflicted copy, {device_name}, {date}, {n})")
+    };
     let new_name = truncate_with_suffix(last, &suffix, max_name_bytes);
     let mut out = prefix.to_vec();
     out.push(new_name);
