@@ -13,7 +13,8 @@ Open `Gdrox.app` from `/Applications` (or `dist/Gdrox.app` if you [built it your
 
 - Launching `Gdrox.app` automatically starts the bundled background sync agent (`gdrox-agent`) for all configured profiles and opens the **Gdrox Dashboard** alongside the **Menu Bar** icon.
 - On startup, Gdrox immediately compares your local folders with Google Drive and displays live refresh progress in both the Menu Bar popover and the Dashboard header, where the current status appears just under the app name. Short confirmations (for example, after saving your folder selection) appear in the same place in green for a few seconds.
-- To run Gdrox automatically when you log in to macOS, enable **Start Gdrox Supervisor at Login** in the **Status & Queue** or **Settings** tab.
+- **First launch:** if no account is set up yet, the menu bar icon turns red. Click it and choose **Set Up Gdrox…**, or click **Add Account…** in the Dashboard.
+- To run Gdrox automatically when you log in to macOS, turn on **Start Gdrox Supervisor at Login** in the **Status & Queue** tab (or **Start Gdrox Supervisor automatically at Login** in **Settings**).
 
 ---
 
@@ -37,6 +38,8 @@ Click **Add Account** in the top-right corner of the Dashboard to add your first
 3. On the **Status & Queue** tab, click **Generate Dry-Run Report**. This scans Google Drive and can take a while on a large Drive.
 4. **No local or remote writes happen yet.** Review the report, click **Approve Read-Only** (or opt in to Write Mode later), then **Resume Sync**.
 
+Click **Done** to close the sheet. If you close it before choosing a folder, the account stays unfinished: the menu bar and the **Status & Queue** tab show **Finish Setup…** to pick up where you left off.
+
 ---
 
 ## 3. Menu Bar Popover
@@ -45,10 +48,11 @@ Click the Gdrox icon in the macOS menu bar at any time for a compact view of you
 
 ![Gdrox Menu Bar Popover](images/menu-bar.png)
 
+- **Red icon:** the menu bar icon turns red when Gdrox needs you, or when an account is not set up yet.
 - **Profile switcher** (top-right) lets you jump between multiple accounts.
 - **Live activity line** displays the current sync mode (`ReadOnly` or `ReadWrite`), active sync phase (`Refreshing status…`, `Comparing local files with Google Drive…`, `Syncing changes…`, or `Up to date`), and download/upload queue totals.
-- **Needs-you list** appears whenever something requires your decision: deletions waiting in the Safety Gate, an expired Google sign-in, a missing or unmounted sync folder, a full disk, or open conflicts. Click **Review** (or **Sign In**) on a line to open the Dashboard on the tab that resolves it. Gdrox also posts a macOS notification titled **Gdrox needs you · ‹profile›** for each new item, and withdraws it once the item is resolved.
-- **Quick actions:** **Pause** / **Resume**, **Sync Now**, **Dashboard…** (opens the Dashboard and closes the panel), **Refresh**, and **Quit Gdrox**.
+- **Needs-you list** appears whenever something requires your decision: deletions waiting in the Safety Gate, an expired Google sign-in, a missing or unmounted sync folder, a full disk, or open conflicts. Click **Review** (or **Sign In**) on a line to open the Dashboard on the tab that resolves it. The same list shows at the top of the Dashboard. Gdrox also posts a macOS notification titled **Gdrox needs you · ‹profile›** for each new item, and withdraws it once the item is resolved.
+- **Quick actions:** **Pause** / **Resume**, **Sync Now**, **Dashboard…** (opens the Dashboard and closes the panel), **Refresh**, and **Quit Gdrox**. An unfinished account shows **Finish Setup…** instead of Pause and Sync Now.
 
 ---
 
@@ -59,13 +63,14 @@ The **Status & Queue** tab provides a complete overview of the selected profile:
 ![Status and Queue tab](images/status-queue.png)
 
 - **Sync Mode:** New profiles start in `DryRunPendingReview`; click **Approve Read-Only** to start mirroring Google Drive → Mac only. Click **Enable Write Mode** to also upload local changes to Drive, or **Switch to Read-Only** to stop uploading again.
-- **Live Queue Counters:** Shows active transfers, queued downloads/uploads (item count and bytes), open conflicts, 30-day held items, and pending Safety Gate holds.
-- **Sync Workers:** One card per download and upload worker showing the file it is transferring (name, folder, and size), plus the current Drive API quota use.
+- **Profile & Queue:** Shows the account, sync folder, sync mode, current state (for example `Paused` or `Waiting for dry-run review`), last sync time, active transfers, queued downloads/uploads (item count and bytes), open conflicts, 30-day held items, and pending Safety Gate holds.
+- **Sync Workers:** One card per download and upload worker showing the file it is transferring (name, folder, and size), plus the current Drive API quota use. If Google asks Gdrox to slow down, it shows `Rate limited · retry in Ns`; transfers resume on their own.
 - **Controls:**
   - **Pause Sync / Resume Sync:** Immediately pauses transfers without discarding partial downloads or resumable upload sessions.
   - **Sync Now:** Triggers an immediate Drive check and comparison cycle.
   - **Generate Dry-Run Report** (before approval): scans Google Drive and the sync folder and shows the plan. **Approve Read-Only** appears once a report is shown.
   - **Dry-Run Diff Report** (after approval): computes a fresh read-only preview of pending changes without writing anything.
+- **Dry-Run Plan Report:** lists what the plan would do: identical files adopted, downloads, local-only files (uploaded only in Write Mode), conflicts, and renamed duplicates.
 
 ---
 
@@ -74,6 +79,8 @@ The **Status & Queue** tab provides a complete overview of the selected profile:
 The **Folders** tab lets you pick exactly which Google Drive folders—and nested subfolders—sync to your Mac.
 
 ![Folders selective sync treeview](images/folders.png)
+
+Type in **Filter folders or subdirectories…** to find a folder anywhere in the tree.
 
 ### 3-State Checkboxes
 
@@ -94,11 +101,12 @@ Checkbox colors and right-side badges show live sync activity rolled up from sub
 - **Green checkbox + `Synced`:** Selected and up to date.
 - **Blue checkbox + `Partial` / `N synced subfolders`:** Partially selected and up to date.
 - **Gray checkbox + `Excluded`:** Not synced locally.
+- **Gray checkbox + `Detached`:** Kept on your Mac but no longer synced in either direction (set with `gdrox select detach`).
 
 ### Staged Save & Cancel
 
 Checkbox changes are **not applied immediately**:
-- Modified folders display a purple **`Unsaved`** badge and a summary bar at the bottom.
+- Modified folders display a purple **`Unsaved`** badge, and the bar at the bottom says how many folders changed.
 - Click **Save** to apply all changes together as a single batch, or **Cancel** to discard your edits.
 - **Select All** / **Unselect All** stage every folder at once; they are applied on **Save** like any other edit.
 - Saving a large selection can take a moment while Gdrox checks the affected folders; the header shows progress and a green confirmation when it is done.
@@ -107,13 +115,13 @@ Checkbox changes are **not applied immediately**:
 - If the folder contains local edits that haven't uploaded yet, or lock files of documents that are still open, Gdrox refuses the Save and lists every blocking folder at once, so no work is ever lost.
 - Temporary and backup files (`*~`, `.swp`, `.tmp`, …) and symlinks, which Gdrox never uploads, don't block the Save: they are moved to the **Holding (30d)** area instead, where you can restore them.
 
-**Files at the top of My Drive:** the first row of the tree stands for the files that sit directly in My Drive, outside any folder. Uncheck it to stop syncing them while your folders keep syncing; it is saved and checked for unsynced edits like a folder, and the files stay on Google Drive. Files you create at the top of your sync folder still upload and keep syncing.
+**Files at the top of My Drive:** the first row of the tree (with a documents icon) stands for the files that sit directly in My Drive, outside any folder. Uncheck it to stop syncing them while your folders keep syncing; it is saved and checked for unsynced edits like a folder, and the files stay on Google Drive. Files you create at the top of your sync folder still upload and keep syncing.
 
 **Adding files to an excluded folder:** create (or move in) a local folder with the same name in the same place and put your files in it. Gdrox uploads them into the existing Drive folder and keeps the rest of that folder excluded, so nothing else downloads. The folder then shows as partially synced. If a file has the same name as one already in that Drive folder, both are kept on Drive and the Journal says so. A large batch (over 100 items or 5 GiB) waits in the **Safety Gate** for you to click **Allow Uploads**.
 
 **Including a folder** is refused if its download wouldn't fit on your Mac: Gdrox keeps 1 GiB spare and reports how much space the folders need versus how much is free.
 
-> **Shared Drives:** Google Shared Drives appear in a separate collapsible **Shared Drives** section at the top of the Folders tab (when available for your account) and default to excluded until you explicitly enable them.
+> **Shared Drives:** if your account has Google Shared Drives, a **Google Shared Drives** box appears at the top of the Folders tab. Each drive is off until you turn on its switch. **Poll Now** checks an enabled drive for changes right away; quiet drives are checked less often.
 
 ---
 
@@ -159,7 +167,12 @@ The top of the **Holding (30d)** tab shows how much space Holding uses on this M
 Held items you leave alone expire automatically after 30 days.
 
 ### Conflicts (`Conflicts` Tab)
-When the same file is modified on both your Mac and Google Drive simultaneously (or edited locally while deleted remotely), Gdrox never overwrites either version. Both copies are preserved (with your local edit saved as `name (conflicted copy, device, date).ext`), and you can resolve them from the **Conflicts** tab using **Keep Both**, **Keep Remote**, **Keep Local**, or **Delete Again**.
+When the same file is modified on both your Mac and Google Drive simultaneously (or edited locally while deleted remotely), Gdrox never overwrites either version. Both copies are preserved (with your local edit saved as `name (conflicted copy, device, date).ext`). Resolve them from the **Conflicts** tab:
+- **Open Both** opens the two copies so you can compare them.
+- **Keep Both**, **Keep Remote**, or **Keep Local** settle the conflict.
+- For a file edited on one side and deleted on the other: **Keep Edited File**, or **Delete Again** (the file goes to the Holding area and Drive Trash through the Safety Gate).
+
+A discarded copy is never deleted outright: it goes to the Holding area.
 
 ---
 
@@ -180,7 +193,9 @@ Google Docs, Sheets, Slides, Drawings, Forms, and Shortcuts appear on your Mac a
 
 - **Double-click** any stub file to open it directly in your browser with the correct Google account selected.
 - Deleting a stub locally is guarded by the Safety Gate so you don't accidentally trash a cloud document.
-- To save an offline snapshot (PDF, DOCX, XLSX, or PPTX), use **Save Offline Copy** from Finder integration or the `gdrox export` CLI command.
+- To save an offline snapshot (PDF, DOCX, XLSX, or PPTX), use **Save Offline Copy** in Finder or the `gdrox export` command.
+
+**Finder:** when the Gdrox Finder extension is installed, right-click an item in the sync folder for **Open in Google Drive**, **Copy Google Drive Link**, and **Save Offline Copy**.
 
 ---
 
@@ -190,7 +205,9 @@ Every sync operation—downloads, uploads, folder selection updates, conflicts, 
 
 ![Activity Journal tab](images/journal.png)
 
-Use the **Window** dropdown (`24h`, `7 days`, `45 days`), **Action** filter, and path/detail search box, then click **Filter** to audit exactly what happened to any file. Entries with an explanation show it under the path.
+- **Window** (`24h`, `7 days`, `30 days`, `45 days`) and **Action** apply as soon as you pick them.
+- Type in **Filter by path or detail…** and press Return or click **Filter**.
+- **Reset** clears all filters. Entries with an explanation show it under the path.
 
 **A file I deleted came back:** in Read-Only mode, Gdrox never changes Google Drive, so a synced file you delete on your Mac is downloaded again. The Journal lists it as **Restored after local delete** (`restore_deleted`) and says why. To move deletions to Drive Trash, enable Write Mode in **Settings**.
 
@@ -206,7 +223,7 @@ Use the **Window** dropdown (`24h`, `7 days`, `45 days`), **Action** filter, and
 - **Download / Upload Speed Limits:** Turn on **Limit download speed** or **Limit upload speed** and enter a cap in `KiB/s`. Unchecked means unlimited.
 - **Display Timezone:** Auto-detected from your Mac's current timezone during initial setup and configurable to any IANA timezone (or reset with **Use System**). Click **Apply Settings** to apply bandwidth, metered-pause, and timezone changes immediately to the running agent without restarting.
 - **macOS Login Item:** Toggle automatic startup of the Gdrox supervisor at macOS login.
-- **Signed Software Updates:** Click **Check for Updates** to verify signed release manifests over HTTPS.
+- **Signed Software Updates:** Click **Check for Updates** to verify signed release manifests over HTTPS. If a newer release exists, **Download Release** opens it.
 
 ---
 
@@ -218,12 +235,36 @@ Use the **Window** dropdown (`24h`, `7 days`, `45 days`), **Action** filter, and
 - **Disk full / paused:** If the Mac's disk fills up, Gdrox pauses syncing and shows it in the menu bar's needs-you list. Free up space, then click **Resume**.
 - **Sync folder missing / paused:** If the sync folder is moved, deleted, or on an unmounted volume, Gdrox pauses instead of treating its files as deleted. Restore or remount the folder, then click **Resume**.
 - **Large new folders take a while to appear on Drive:** Gdrox scans new local folders before uploading. Scans run in parallel and skip hashing new files that can't match anything already on Drive, but very large trees still take some time.
-- **Sign-in expired / paused (`invalid_grant`):** Gdrox automatically pauses syncing with zero deletions if Google revokes your token. Re-authenticate the profile via **Add Account** (using the same Profile ID) or `gdrox auth login --profile <name>`, then click **Resume**.
+- **Sign-in expired / paused (`invalid_grant`):** Gdrox automatically pauses syncing with zero deletions if Google revokes your token. Click **Sign In** on its line in the menu bar (it opens **Add Account** with the same Profile ID), or run `gdrox auth login --profile <name>`, then click **Resume**.
+- **"No Folders Cached" in the Folders tab:** Drive has not been indexed yet. Generate the dry-run report on the **Status & Queue** tab, then click **Refresh**.
 - **Multiple profiles overlap error:** Two profiles cannot share or nest inside the same local sync folder. Choose a separate top-level folder per Google account.
 
 ---
 
-## 13. Where Gdrox Stores Data
+## 13. Command Line (`gdrox`)
+
+The app bundles a `gdrox` command at `Gdrox.app/Contents/MacOS/gdrox`. Most commands take `--profile <name>`. Run `gdrox --help` or `gdrox <command> --help` for every option.
+
+| Task | Command |
+|---|---|
+| Sign in | `gdrox auth login --profile work` |
+| List profiles / remove one | `gdrox profile list`, `gdrox profile remove --profile work` |
+| Set the sync folder and make a dry-run report | `gdrox config --profile work --root ~/Drive` |
+| Show the report / approve it | `gdrox report`, `gdrox approve [--enable-write]` |
+| Switch Read-Only / Write Mode | `gdrox mode readonly`, `gdrox mode write` |
+| Pause / resume | `gdrox pause`, `gdrox resume` |
+| See folders with sizes and rules | `gdrox folders --sizes --tree` |
+| Exclude, detach, include a folder | `gdrox select exclude <id>`, `gdrox select detach <id>`, `gdrox select include <id> --apply` |
+| Queue and journal | `gdrox queue`, `gdrox log --days 7` |
+| Holding, Safety Gate, conflicts | `gdrox holding list`, `gdrox safety list`, `gdrox conflicts list` |
+| Shared Drives | `gdrox drives list`, `gdrox drives enable <id>` |
+| Export a Google Doc | `gdrox export <file-id> --format pdf --out ~/Desktop/doc.pdf` |
+
+`gdrox select detach` keeps the local copy and stops syncing that folder in both directions. `gdrox select include` without `--apply` only shows what would change.
+
+---
+
+## 14. Where Gdrox Stores Data
 
 Everything stays on your computer. On macOS:
 
