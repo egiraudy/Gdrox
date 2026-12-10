@@ -274,15 +274,17 @@ impl RemoteProvider for DriveProvider {
     }
 
     async fn revisions(&self, id: &FileId) -> Result<Vec<Revision>, RemoteError> {
-        let raw = self
-            .governor
-            .run_with_retry(
-                self.governor.config.cost_metadata,
-                PriorityLane::MetadataWrites,
-                5,
-                || self.client.list_revisions(&id.0),
-            )
-            .await?;
+        let raw = read_all_revision_pages(|pt| async move {
+            self.governor
+                .run_with_retry(
+                    self.governor.config.cost_metadata,
+                    PriorityLane::MetadataWrites,
+                    5,
+                    || self.client.list_revisions(&id.0, pt.as_deref()),
+                )
+                .await
+        })
+        .await?;
         Ok(raw
             .into_iter()
             .map(|r| Revision {
@@ -737,8 +739,48 @@ fn reset_staging_for_full_restart(fs: &dyn LocalFs, to: &Staged) -> Result<(), R
     Ok(())
 }
 
+/// Reads every page of `revisions.list`; the newest revisions are on the last page (#129).
+async fn read_all_revision_pages<F, Fut>(
+    mut fetch: F,
+) -> Result<Vec<crate::client::RawRevision>, RemoteError>
+where
+    F: FnMut(Option<String>) -> Fut,
+    Fut: std::future::Future<Output = Result<crate::client::RawRevisionList, RemoteError>>,
+{
+    let mut all = Vec::new();
+    let mut page_token = None;
+    loop {
+        let page = fetch(page_token).await?;
+        all.extend(page.revisions);
+        match page.next_page_token {
+            Some(next) => page_token = Some(next),
+            None => return Ok(all),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    /// #129: two pages, the newest revision only on the second; all of them come back.
+    #[tokio::test]
+    async fn revisions_read_every_page_newest_included() {
+        let pages = [
+            r#"{"revisions":[{"id":"r1"},{"id":"r2"}],"nextPageToken":"p2"}"#,
+            r#"{"revisions":[{"id":"r3-newest"}]}"#,
+        ];
+        let mut seen = Vec::new();
+        let revs = super::read_all_revision_pages(|pt| {
+            seen.push(pt.clone());
+            let body = pages[seen.len() - 1];
+            async move { Ok(serde_json::from_str(body).unwrap()) }
+        })
+        .await
+        .unwrap();
+        let ids: Vec<_> = revs.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, ["r1", "r2", "r3-newest"]);
+        assert_eq!(seen, [None, Some("p2".to_string())]);
+    }
+
     use super::*;
 
     #[test]
