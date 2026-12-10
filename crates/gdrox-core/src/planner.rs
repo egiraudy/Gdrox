@@ -302,6 +302,8 @@ struct ProjectedRemote {
     assigned: AssignedName,
     is_dir: bool,
     stub_kind: Option<StubKind>,
+    /// An excluded folder projected only because an included item lies below it.
+    is_bridge: bool,
 }
 
 /// Pure planning function: computes the ordered operation plan and dry-run diff report.
@@ -1140,6 +1142,11 @@ pub fn plan(ctx: &PlanContext, state: &TreeState) -> SyncPlan {
     let mut pending_new_dir_keys: HashSet<Vec<String>> = HashSet::new();
     // Excluded folder id -> index of its `MergeIntoExcluded` marker in `skips`.
     let mut merge_markers: HashMap<FileId, usize> = HashMap::new();
+    let bridges: HashSet<&FileId> = projected
+        .iter()
+        .filter(|p| p.is_bridge)
+        .map(|p| &p.item.id)
+        .collect();
 
     let mut local_only: Vec<&LocalNodeRow> = state
         .local
@@ -1190,6 +1197,19 @@ pub fn plan(ctx: &PlanContext, state: &TreeState) -> SyncPlan {
         }
 
         let parent_file_id = dir_id_by_path_key.get(&orig_parent_key).cloned();
+        // New items in a bridge still go into a folder the user unchecked: count them for the
+        // merge guard like the first merge was (#174).
+        if let Some(pid) = &parent_file_id
+            && bridges.contains(pid)
+            && !merge_markers.contains_key(pid)
+        {
+            merge_markers.insert(pid.clone(), skips.len());
+            skips.push(PlannedOp::MergeIntoExcluded {
+                rel_path: orig_parent_rel.clone(),
+                folder_id: pid.clone(),
+                same_name_files: 0,
+            });
+        }
         let parent_rel = orig_parent_rel;
         let local_name = loc.disk_name.clone();
         let rel_path = loc.rel_path.clone();
@@ -1476,6 +1496,7 @@ fn project_remote_tree(
                 assigned,
                 is_dir,
                 stub_kind,
+                is_bridge: is_dir && effective_mode == SelectionMode::Exclude,
             });
         }
     }
