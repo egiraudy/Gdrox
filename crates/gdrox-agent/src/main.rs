@@ -25,15 +25,14 @@ use chrono::{DateTime, Utc};
 use clap::Parser;
 use gdrox_core::{
     AccountId, ConflictResolution, DisplayTimeZone, EchoTracker, ExecOptions, ExportType, FeedId,
-    FileId, FolderPendingSnapshot, Host, LocalFs, MetadataChange, OpId, PlanContext, ProfileConfig,
-    ProfileId, ProfileSyncMode, RelPath, RemoteProvider, SafetyGate, SafetyHoldManifest,
-    SafetyPreconditions, StateDb, StubKind, SyncController, TreeState, append_google_url_hints,
-    build_folder_tree, compute_pending_by_folder, delete_held_item, detach_folder,
-    detect_system_timezone, empty_holding, execute_plan_with_options, local_name_to_drive_name,
-    name_key, plan, poll_feed_changes, purge_expired_held_items, rebuild_remote_index_no_deletes,
-    recheck_folder_preview, recover_on_launch, resolve_conflict, resolve_conflict_paths,
-    resolve_folder_rel_path, resolve_timezone, restore_held_item, should_poll_shared_drive,
-    sync_shared_drives_discovery, validate_timezone,
+    FileId, FolderPendingSnapshot, Host, LocalFs, OpId, PlanContext, ProfileConfig, ProfileId,
+    ProfileSyncMode, RelPath, RemoteProvider, SafetyGate, SafetyHoldManifest, SafetyPreconditions,
+    StateDb, StubKind, SyncController, TreeState, append_google_url_hints, build_folder_tree,
+    compute_pending_by_folder, delete_held_item, detach_folder, detect_system_timezone,
+    empty_holding, execute_plan_with_options, plan, poll_feed_changes, purge_expired_held_items,
+    rebuild_remote_index_no_deletes, recheck_folder_preview, recover_on_launch, resolve_conflict,
+    resolve_conflict_paths, resolve_folder_rel_path, resolve_timezone, restore_held_item,
+    should_poll_shared_drive, sync_shared_drives_discovery, validate_timezone,
 };
 use gdrox_drive::oauth::load_credentials;
 use gdrox_drive::{DriveClient, DriveProvider, QuotaConfig, QuotaGovernor};
@@ -697,10 +696,16 @@ async fn handle_ipc_connection(
     watcher: Option<Arc<MacOsWatcher>>,
 ) -> Result<()> {
     verify_peer_same_uid(&stream)?;
+    gdrox_ipc::set_no_sigpipe(&stream)?;
     let (read_half, mut write_half) = stream.into_split();
     let mut reader = BufReader::new(read_half);
 
-    let Some(env): Option<gdrox_ipc::protocol::RequestEnvelope> = read_frame(&mut reader).await?
+    // A client that connects and sends nothing must not hold a task forever (#197).
+    const REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(30);
+    let Some(env): Option<gdrox_ipc::protocol::RequestEnvelope> =
+        tokio::time::timeout(REQUEST_READ_TIMEOUT, read_frame(&mut reader))
+            .await
+            .context("IPC client sent no request in time")??
     else {
         return Ok(());
     };
@@ -1226,7 +1231,8 @@ async fn dispatch_request(
             Ok(Response::HoldingList { items })
         }
         Request::RestoreHolding { id } => {
-            let _preempt = PreemptGuard::acquire(state.clone(), false);
+            // The interrupted cycle runs again afterwards (#197).
+            let _preempt = PreemptGuard::acquire(state.clone(), true);
             let _guard = state.sync_lock.lock().await;
             let st = state.clone();
             let restored = tokio::task::spawn_blocking(move || -> Result<_> {
@@ -1242,7 +1248,8 @@ async fn dispatch_request(
             })
         }
         Request::DeleteHolding { id } => {
-            let _preempt = PreemptGuard::acquire(state.clone(), false);
+            // The interrupted cycle runs again afterwards (#197).
+            let _preempt = PreemptGuard::acquire(state.clone(), true);
             let _guard = state.sync_lock.lock().await;
             let st = state.clone();
             let deleted = tokio::task::spawn_blocking(move || -> Result<_> {
@@ -1258,7 +1265,8 @@ async fn dispatch_request(
             })
         }
         Request::EmptyHolding => {
-            let _preempt = PreemptGuard::acquire(state.clone(), false);
+            // The interrupted cycle runs again afterwards (#197).
+            let _preempt = PreemptGuard::acquire(state.clone(), true);
             let _guard = state.sync_lock.lock().await;
             let st = state.clone();
             let items = tokio::task::spawn_blocking(move || -> Result<_> {
@@ -1439,9 +1447,8 @@ async fn dispatch_request(
             let acct = cfg.account_id.clone().context("account_id missing")?;
             let root = cfg.sync_root.clone().context("sync_root missing")?;
             let fs = MacOsLocalFs::with_internal_dirs(root.clone())?;
-            let info = fs.probe(&root)?;
             let fid = FileId(file_id.clone());
-            let mut synced = state
+            let synced = state
                 .db
                 .get_synced_node(&acct, &fid)?
                 .with_context(|| format!("synced item '{file_id}' not found"))?;
@@ -1461,56 +1468,14 @@ async fn dispatch_request(
             let cur_entry = fs
                 .stat(&old_rel)?
                 .with_context(|| format!("local item '{old_rel}' not found on disk"))?;
-            let stub_kind = if synced.is_stub {
-                state
-                    .db
-                    .get_remote_node(&acct, &fid)?
-                    .and_then(|r| StubKind::from_mime_type(&r.mime_type))
-            } else {
-                None
-            };
-            let new_drive_name = local_name_to_drive_name(&trimmed, stub_kind, &info.volume_rules);
-            let new_nk = name_key(&trimmed, &info.volume_rules);
 
-            // Rename locally (exclusive, coordinated via NSFileCoordinator) and remotely on Drive.
+            // Only the local rename (exclusive, coordinated) happens here. The next cycle sees it
+            // like a rename in Finder and renames on Drive through the planner's rename path,
+            // which a crash can't leave half done (#197).
             fs.rename(&old_rel, &new_rel, &cur_entry.fingerprint)?;
-            if let Some(after) = fs.stat(&new_rel)? {
-                state.echo.record_local_write(&new_rel, &after.fingerprint);
+            if let Ok(mut baseline) = state.scan_baseline.lock() {
+                *baseline = None; // a full scan next cycle, so the rename can't be missed
             }
-            let updated_remote = match state
-                .provider
-                .update_metadata(
-                    &fid,
-                    &MetadataChange {
-                        name: Some(new_drive_name.clone()),
-                        add_parent: None,
-                        remove_parent: None,
-                    },
-                )
-                .await
-            {
-                Ok(item) => item,
-                Err(e) => {
-                    // Roll back local rename if remote Drive rename failed.
-                    if let Some(after) = fs.stat(&new_rel).ok().flatten() {
-                        let _ = fs.rename(&new_rel, &old_rel, &after.fingerprint);
-                    }
-                    return Err(e.into());
-                }
-            };
-            let feed = state.db.resolve_remote_feed_id(
-                &acct,
-                Some(&updated_remote.id),
-                updated_remote.parent_id.as_ref(),
-            )?;
-            state
-                .db
-                .upsert_remote_node(&acct, &feed, &updated_remote, None)?;
-            synced.agreed_drive_name = updated_remote.name.clone();
-            synced.agreed_local_name = trimmed.clone();
-            synced.name_key = new_nk;
-            synced.was_disambiguated = false;
-            state.db.upsert_synced_node(&synced)?;
             state.db.record_activity(
                 &acct,
                 Utc::now(),
@@ -1519,10 +1484,14 @@ async fn dispatch_request(
                 Some(&new_rel),
                 None,
                 "ok",
-                Some(&format!("renamed '{old_rel}' -> '{new_rel}'")),
+                Some(&format!(
+                    "renamed '{old_rel}' -> '{new_rel}' on this Mac; Google Drive follows"
+                )),
             )?;
             Ok(Response::Message {
-                text: format!("Renamed to '{trimmed}' on Mac and Google Drive."),
+                text: format!(
+                    "Renamed to '{trimmed}' on this Mac; Google Drive follows on the next sync."
+                ),
             })
         }
         Request::ListSharedDrives => {
@@ -2886,7 +2855,7 @@ mod tests {
             agreed_parent_file_id: Some(FileId("grandparent".into())),
             agreed_drive_name: "2026".into(),
             agreed_local_name: "2026".into(),
-            name_key: name_key("2026", &rules),
+            name_key: gdrox_core::name_key("2026", &rules),
             is_stub: false,
             was_disambiguated: false,
             content_sha256: None,
@@ -2904,7 +2873,7 @@ mod tests {
             agreed_parent_file_id: Some(FileId("parent".into())),
             agreed_drive_name: "spec.md".into(),
             agreed_local_name: "spec.md".into(),
-            name_key: name_key("spec.md", &rules),
+            name_key: gdrox_core::name_key("spec.md", &rules),
             is_stub: false,
             was_disambiguated: false,
             content_sha256: None,
@@ -2929,7 +2898,7 @@ mod tests {
             parent_local_id: None,
             rel_path: RelPath::new(vec!["CustomPath".into(), "spec.md".into()]),
             disk_name: "spec.md".into(),
-            name_key: name_key("spec.md", &rules),
+            name_key: gdrox_core::name_key("spec.md", &rules),
             kind: gdrox_core::EntryKind::File,
             size: 42,
             mtime_nanos: 1,
@@ -2953,7 +2922,7 @@ mod tests {
             agreed_parent_file_id: Some(FileId("cyc-a".into())),
             agreed_drive_name: "loop.txt".into(),
             agreed_local_name: "loop.txt".into(),
-            name_key: name_key("loop.txt", &rules),
+            name_key: gdrox_core::name_key("loop.txt", &rules),
             is_stub: false,
             was_disambiguated: false,
             content_sha256: None,

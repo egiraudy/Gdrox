@@ -90,6 +90,30 @@ pub fn verify_peer_same_uid(stream: &UnixStream) -> Result<(), IpcError> {
     }
 }
 
+/// Writing to a peer that hung up returns `EPIPE` instead of raising `SIGPIPE`, so a client
+/// that quits early can't kill a process that hasn't ignored the signal (#197).
+pub fn set_no_sigpipe(stream: &UnixStream) -> Result<(), IpcError> {
+    #[cfg(target_os = "macos")]
+    {
+        let on: libc::c_int = 1;
+        let rc = unsafe {
+            libc::setsockopt(
+                stream.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_NOSIGPIPE,
+                (&on as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        if rc != 0 {
+            return Err(IpcError::Io(std::io::Error::last_os_error()));
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = stream;
+    Ok(())
+}
+
 /// Writes a single newline-delimited JSON RPC frame.
 pub async fn write_frame<W, T>(writer: &mut W, msg: &T) -> Result<(), IpcError>
 where
@@ -123,7 +147,8 @@ where
     if n == 0 {
         return Ok(None);
     }
-    if line.len() > MAX_FRAME_BYTES {
+    // The limit is on the JSON; the writer adds a newline after it (#197).
+    if line.trim_end_matches('\n').len() > MAX_FRAME_BYTES {
         return Err(IpcError::Protocol("inbound IPC frame exceeds limit".into()));
     }
     let parsed =
@@ -146,6 +171,7 @@ pub async fn call_unix_socket(
         }
     })?;
     verify_peer_same_uid(&stream)?;
+    set_no_sigpipe(&stream)?;
     let (read_half, mut write_half) = stream.into_split();
     let env = RequestEnvelope {
         version: PROTOCOL_VERSION,
@@ -153,15 +179,91 @@ pub async fn call_unix_socket(
     };
     write_frame(&mut write_half, &env).await?;
     let mut reader = BufReader::new(read_half);
-    read_frame(&mut reader)
+    let resp: ResponseEnvelope = read_frame(&mut reader)
         .await?
-        .ok_or_else(|| IpcError::Protocol("agent closed connection without response".into()))
+        .ok_or_else(|| IpcError::Protocol("agent closed connection without response".into()))?;
+    check_version(resp.version)?;
+    Ok(resp)
+}
+
+/// An answer from an agent of another protocol version can't be trusted to mean the same.
+fn check_version(version: u32) -> Result<(), IpcError> {
+    if version != PROTOCOL_VERSION {
+        return Err(IpcError::Protocol(format!(
+            "agent speaks protocol version {version}, this client {PROTOCOL_VERSION}; restart the agent after updating"
+        )));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::protocol::{BadgeState, Response};
+
+    /// #197: a frame of exactly the limit is read (the newline isn't counted); one byte more
+    /// is refused.
+    #[tokio::test]
+    async fn frame_limit_counts_the_json_not_the_newline() {
+        let json_of_len = |n: usize| format!("\"{}\"\n", "a".repeat(n - 2));
+        let at_limit = json_of_len(MAX_FRAME_BYTES);
+        let mut reader = BufReader::new(at_limit.as_bytes());
+        let got: Option<String> = read_frame(&mut reader).await.unwrap();
+        assert_eq!(got.map(|s| s.len()), Some(MAX_FRAME_BYTES - 2));
+
+        let over = json_of_len(MAX_FRAME_BYTES + 1);
+        let mut reader = BufReader::new(over.as_bytes());
+        assert!(read_frame::<_, String>(&mut reader).await.is_err());
+    }
+
+    /// #197: an answer in another protocol version is refused, not misread.
+    #[tokio::test]
+    async fn an_answer_from_another_protocol_version_is_refused() {
+        let dir = std::env::temp_dir().join(format!("gdrox-ipc-197-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("a.sock");
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (r, mut w) = stream.into_split();
+            let mut r = BufReader::new(r);
+            let _: Option<RequestEnvelope> = read_frame(&mut r).await.unwrap();
+            let mut resp = ResponseEnvelope::ok(Response::Pong {
+                profile_id: "p".into(),
+            });
+            resp.version = PROTOCOL_VERSION + 1;
+            write_frame(&mut w, &resp).await.unwrap();
+        });
+        let err = call_unix_socket(&sock, Request::Ping).await.unwrap_err();
+        assert!(
+            matches!(err, IpcError::Protocol(ref m) if m.contains("protocol version")),
+            "{err}"
+        );
+        server.await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #197: IPC sockets report a hung-up peer as an error instead of raising SIGPIPE.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn sockets_never_raise_sigpipe() {
+        let (a, _b) = UnixStream::pair().unwrap();
+        set_no_sigpipe(&a).unwrap();
+        let mut on: libc::c_int = 0;
+        let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        let rc = unsafe {
+            libc::getsockopt(
+                a.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_NOSIGPIPE,
+                (&mut on as *mut libc::c_int).cast(),
+                &mut len,
+            )
+        };
+        assert_eq!(rc, 0);
+        assert_ne!(on, 0);
+    }
 
     #[tokio::test]
     async fn framed_rpc_roundtrips_over_duplex_stream() {
