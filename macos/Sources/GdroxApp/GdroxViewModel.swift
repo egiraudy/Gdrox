@@ -779,11 +779,7 @@ final class GdroxViewModel: ObservableObject {
                 var bodies: [Data] = []
                 for urlString in [manifestURLString, manifestURLString + ".sig"] {
                     let url = try UpdateManifestValidator.validateDownloadURL(urlString)
-                    let (data, response) = try await URLSession.shared.data(from: url)
-                    if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
-                        throw GdroxIPCError.ioFailed("release server returned HTTP \(http.statusCode)")
-                    }
-                    bodies.append(data)
+                    bodies.append(try await UpdateManifestValidator.fetch(url))
                 }
                 let upgrade = try UpdateManifestValidator.evaluateSigned(
                     currentVersion: currentVersion,
@@ -801,6 +797,37 @@ final class GdroxViewModel: ObservableObject {
             } catch {
                 await MainActor.run {
                     self.updateStatusMessage = "Update check failed: \(error.localizedDescription)"
+                }
+            }
+        }
+    }
+
+    /// Downloads the release named by the signed manifest, checks its SHA-256, and shows it in
+    /// Finder in ~/Downloads. Installing stays the user's step (#196).
+    func downloadUpdate(_ manifest: ReleaseManifestDTO) {
+        updateStatusMessage = "Downloading v\(manifest.version)…"
+        Task.detached { [manifest] in
+            do {
+                let url = try UpdateManifestValidator.validateDownloadURL(manifest.download_url)
+                let data = try await UpdateManifestValidator.fetch(url)
+                try UpdateManifestValidator.verifyArtifact(data, sha256: manifest.sha256)
+                let downloads = try FileManager.default.url(
+                    for: .downloadsDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
+                var dest = downloads.appendingPathComponent(url.lastPathComponent)
+                var n = 1
+                while FileManager.default.fileExists(atPath: dest.path) {
+                    n += 1
+                    let base = url.deletingPathExtension().lastPathComponent
+                    dest = downloads.appendingPathComponent("\(base) \(n).\(url.pathExtension)")
+                }
+                try data.write(to: dest, options: .withoutOverwriting)
+                await MainActor.run {
+                    self.updateStatusMessage = "Downloaded and verified v\(manifest.version): \(dest.lastPathComponent) in Downloads."
+                    NSWorkspace.shared.activateFileViewerSelecting([dest])
+                }
+            } catch {
+                await MainActor.run {
+                    self.updateStatusMessage = "Update download failed: \(error.localizedDescription)"
                 }
             }
         }
