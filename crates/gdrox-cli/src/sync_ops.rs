@@ -147,8 +147,18 @@ pub async fn handle_conflicts_resolve(
         .context("profile has no sync_root configured")?;
     let db = open_profile_db(profiles, &cfg.profile_id)?;
     let fs = MacOsLocalFs::with_internal_dirs(root.clone())?;
-    let msg =
-        resolve_conflict(acct, id, res, cfg.sync_mode, Utc::now(), &db, &fs, provider).await?;
+    let msg = resolve_conflict(
+        acct,
+        id,
+        res,
+        cfg.sync_mode,
+        gdrox_core::SafetyPreconditions::default(),
+        Utc::now(),
+        &db,
+        &fs,
+        provider,
+    )
+    .await?;
     println!("{msg}");
     Ok(())
 }

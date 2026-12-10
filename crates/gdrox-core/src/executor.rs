@@ -3326,7 +3326,8 @@ async fn run_journaled_upload_update<R: RemoteProvider>(
 
     // 4. Post-upload revision predecessor check.
     let conflicts_recorded = recover_missed_revisions(
-        ctx,
+        ctx.now,
+        ctx.volume_rules.max_name_bytes,
         account_id,
         file_id,
         rel_path,
@@ -3552,8 +3553,9 @@ async fn run_journaled_download<R: RemoteProvider>(
 /// uploaded revision, download it as a conflicted copy. Used by the normal path and by crash
 /// recovery (#138). Returns the number of conflicts recorded.
 #[allow(clippy::too_many_arguments)]
-async fn recover_missed_revisions<R: RemoteProvider>(
-    ctx: &PlanContext,
+pub(crate) async fn recover_missed_revisions<R: RemoteProvider>(
+    now: DateTime<Utc>,
+    max_name_bytes: usize,
     account_id: &AccountId,
     file_id: &FileId,
     rel_path: &RelPath,
@@ -3571,8 +3573,7 @@ async fn recover_missed_revisions<R: RemoteProvider>(
         && new_idx > base_idx + 1
     {
         for missed in &revs[base_idx + 1..new_idx] {
-            let race_path =
-                conflicted_copy_path(rel_path, "remote", ctx.now, ctx.volume_rules.max_name_bytes);
+            let race_path = conflicted_copy_path(rel_path, "remote", now, max_name_bytes);
             let race_op = OpId(db.next_op_id()? as u64);
             if let Ok(staged) = fs.open_staging(race_op) {
                 if remote
@@ -3591,11 +3592,11 @@ async fn recover_missed_revisions<R: RemoteProvider>(
                             Some(base_rev),
                             Some(new_rev),
                             Some(&missed.id),
-                            ctx.now,
+                            now,
                         );
                         let _ = db.record_activity(
                             account_id,
-                            ctx.now,
+                            now,
                             "conflict_revision_race",
                             Some(file_id),
                             Some(&race_path),
@@ -4250,7 +4251,8 @@ pub async fn recover_on_launch<R: RemoteProvider>(
                             ) =>
                     {
                         recover_missed_revisions(
-                            ctx,
+                            ctx.now,
+                            ctx.volume_rules.max_name_bytes,
                             account_id,
                             &pre.file_id,
                             &pre.rel_path,
@@ -4325,7 +4327,8 @@ pub async fn recover_on_launch<R: RemoteProvider>(
                             match remote.upload(&req, fs, Some(&resume), &journal).await {
                                 Ok(item) => {
                                     recover_missed_revisions(
-                                        ctx,
+                                        ctx.now,
+                                        ctx.volume_rules.max_name_bytes,
                                         account_id,
                                         &pre.file_id,
                                         &pre.rel_path,
