@@ -20,6 +20,7 @@ use gdrox_core::{
     AccountId, FeedId, FileId, PlanContext, ProfileSyncMode, RelPath, StateDb, SyncController,
     TreeState, VolumeRules, execute_plan, plan,
 };
+use gdrox_core::{ExecOptions, execute_plan_with_options};
 use gdrox_sim::{SimFs, SimRemote};
 
 fn t0() -> DateTime<Utc> {
@@ -876,4 +877,79 @@ async fn two_identical_candidates_fall_back_to_trash_and_upload() {
         .map(|r| &r.name)
         .collect();
     assert_eq!(live.len(), 2, "{live:?}");
+}
+
+/// #193: a package (`Report.pages`) edited, added to and trimmed here goes to Drive in one
+/// slice, even when the slice budget is used up after the first op: someone opening it
+/// elsewhere never sees it half updated.
+#[tokio::test]
+async fn package_changes_never_straddle_a_slice() {
+    let w = World::new();
+    w.remote.put_folder("d-pkg", "root", "Report.pages", t0());
+    w.remote.put_folder("d-data", "d-pkg", "Data", t0());
+    w.remote
+        .put_file("f-index", "d-pkg", "Index.xml", "r1", b"v1".to_vec(), t0());
+    w.remote.put_file(
+        "f-prev",
+        "d-pkg",
+        "preview.jpg",
+        "r1",
+        b"jpg".to_vec(),
+        t0(),
+    );
+    w.remote
+        .put_file("f-x", "d-pkg", "x.txt", "r1", b"x".to_vec(), t0());
+    w.remote
+        .put_file("f-y", "d-pkg", "y.txt", "r1", b"y".to_vec(), t0());
+    w.cycle().await;
+
+    let pkg = |p: &[&str]| {
+        let mut segs = vec!["Report.pages".to_string()];
+        segs.extend(p.iter().map(|s| s.to_string()));
+        RelPath::new(segs)
+    };
+    w.fs.seed_file(pkg(&["Index.xml"]), b"v2 edited".to_vec());
+    w.fs.seed_file(pkg(&["Data", "new.png"]), b"png".to_vec());
+    w.fs.user_delete(&pkg(&["preview.jpg"]));
+    // Renames go to Drive one op at a time, outside the transfer batches.
+    w.fs.user_rename(&pkg(&["x.txt"]), &pkg(&["x2.txt"]));
+    w.fs.user_rename(&pkg(&["y.txt"]), &pkg(&["y2.txt"]));
+    // Drive work outside the package, so the slice has somewhere to stop.
+    w.remote
+        .put_file("f-out", "root", "outside.txt", "r1", b"out".to_vec(), t0());
+
+    for item in w.remote.all_items() {
+        w.db.upsert_remote_node(&w.acct, &FeedId::MyDrive, &item, None)
+            .unwrap();
+    }
+    let state = TreeState {
+        remote: w.db.list_remote_nodes(&w.acct).unwrap(),
+        local: w.fs.snapshot_local_rows(&w.acct, 1),
+        synced: w.db.list_synced_nodes(&w.acct).unwrap(),
+        selection_rules: w.db.list_selection_rules(&w.acct).unwrap(),
+    };
+    let p = plan(&w.ctx, &state);
+    let opts = ExecOptions {
+        yield_after: Some(std::time::Duration::ZERO),
+        ..ExecOptions::default()
+    };
+    execute_plan_with_options(&w.ctx, &w.acct, &p, &w.db, &w.fs, &w.remote, &w.ctrl, &opts)
+        .await
+        .unwrap();
+
+    let items = w.remote.all_items();
+    let trashed = items.iter().find(|r| r.id.0 == "f-prev").unwrap().trashed;
+    let edited = items
+        .iter()
+        .find(|r| r.id.0 == "f-index")
+        .is_some_and(|r| r.size == Some(9));
+    let added = items.iter().any(|r| r.name == "new.png" && !r.trashed);
+    let renamed = |id: &str, to: &str| items.iter().any(|r| r.id.0 == id && r.name == to);
+    let (rx, ry) = (renamed("f-x", "x2.txt"), renamed("f-y", "y2.txt"));
+    let done = [trashed, edited, added, rx, ry];
+    assert!(
+        done.iter().all(|d| *d) || done.iter().all(|d| !*d),
+        "package half applied: trash/edit/add/rename x/rename y = {done:?}\nplan: {:#?}",
+        p.ops
+    );
 }
