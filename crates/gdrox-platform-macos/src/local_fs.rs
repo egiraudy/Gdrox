@@ -703,6 +703,11 @@ impl LocalFs for MacOsLocalFs {
     fn stat(&self, path: &RelPath) -> Result<Option<Entry>, FsError> {
         let abs = self.resolve(path)?;
         match fs::symlink_metadata(&abs) {
+            // Like the scan, treat named pipes, sockets and devices as absent: Gdrox never syncs
+            // them, and the partial rescan builds rows from `stat` (#146).
+            Ok(meta) if !(meta.is_file() || meta.is_dir() || meta.file_type().is_symlink()) => {
+                Ok(None)
+            }
             Ok(meta) => {
                 let kind = classify_metadata(&abs, &meta);
                 Ok(Some(Entry {
@@ -1684,7 +1689,8 @@ mod tests {
             let fs = MacOsLocalFs::with_internal_dirs(root.clone()).unwrap();
             let scan = fs.scan(&RelPath::root(), Depth::Infinite).unwrap();
             let hashed = hash_file_dual(&root.join("pipe"));
-            let _ = tx.send((scan, hashed.is_err()));
+            let stat = fs.stat(&RelPath::new(vec!["pipe".into()])).unwrap();
+            let _ = tx.send((scan, hashed.is_err() && stat.is_none()));
         });
         let (scan, hash_refused) = rx
             .recv_timeout(std::time::Duration::from_secs(5))
