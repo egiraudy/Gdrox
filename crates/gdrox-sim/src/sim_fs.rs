@@ -59,6 +59,8 @@ struct Inner {
     /// Optional fault: `replace` on this path swaps, then fails before the displaced file reaches
     /// the holding area, leaving it at the staged path (a crash between the two renames).
     crash_after_swap_on_replace: Option<RelPath>,
+    /// Optional fault: `purge` of this held path fails with `PermissionDenied`.
+    fail_purge: Option<PathBuf>,
 }
 
 pub struct SimFs {
@@ -85,6 +87,7 @@ impl SimFs {
                 partial_next_replace: false,
                 last_prepared_mtime: None,
                 crash_after_swap_on_replace: None,
+                fail_purge: None,
             }),
         }
     }
@@ -119,6 +122,10 @@ impl SimFs {
 
     pub fn inject_edit_before_next_hold(&self, path: RelPath, bytes: Vec<u8>) {
         self.inner.lock().unwrap().edit_before_hold = Some((path, bytes));
+    }
+
+    pub fn inject_purge_failure(&self, held_path: PathBuf) {
+        self.inner.lock().unwrap().fail_purge = Some(held_path);
     }
 
     pub fn inject_crash_after_swap(&self, path: RelPath) {
@@ -778,6 +785,9 @@ impl LocalFs for SimFs {
 
     fn purge(&self, held: &Held, _permit: PurgePermit) -> Result<(), FsError> {
         let mut g = self.inner.lock().unwrap();
+        if g.fail_purge.as_ref() == Some(&held.path) {
+            return Err(FsError::PermissionDenied);
+        }
         g.held.remove(&held.path);
         g.held_entries.remove(&held.path);
         g.staged.remove(&held.path);

@@ -2214,7 +2214,7 @@ async fn run_sync_cycle(
         let purge_db = state.db.clone();
         let purge_root = root.clone();
         let is_paused = state.controller.is_paused();
-        let _ = tokio::task::spawn_blocking(move || -> Result<_> {
+        let purge = tokio::task::spawn_blocking(move || -> Result<_> {
             let pfs = MacOsLocalFs::with_internal_dirs(purge_root)?;
             Ok(purge_expired_held_items(
                 &purge_acct,
@@ -2224,7 +2224,12 @@ async fn run_sync_cycle(
                 &pfs,
             )?)
         })
-        .await??;
+        .await?;
+        // Housekeeping only: a stuck Holding item is retried next time and must not fail a
+        // cycle whose sync work already finished (#169).
+        if let Err(e) = purge {
+            warn!(error = %e, "Holding expiry purge left items behind");
+        }
         *state.last_sync.lock().await = Some(Utc::now());
     }
     Ok(SyncCycleOutcome::IdleOrComplete)

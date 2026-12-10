@@ -152,6 +152,9 @@ pub fn empty_holding(
 /// Purges holding-area items older than 30 days through [`SafetyGate`].
 ///
 /// Invariant: purges ZERO items while `paused == true` or while any pending `safety_hold` exists.
+///
+/// An item already gone from disk counts as purged. One that can't be removed stays listed and
+/// doesn't stop the others; the first such error is returned after the pass (#169).
 pub fn purge_expired_held_items(
     account_id: &AccountId,
     paused: bool,
@@ -165,6 +168,7 @@ pub fn purge_expired_held_items(
 
     let expired = db.list_expired_held_items(account_id, now)?;
     let mut purged = 0u64;
+    let mut first_error = None;
     for row in expired {
         let Some(permit) = SafetyGate::mint_for_expired_holding(db, account_id, &row, paused, now)?
         else {
@@ -175,7 +179,13 @@ pub fn purge_expired_held_items(
             path: PathBuf::from(&row.held_path),
             original_path: row.original_rel_path.clone(),
         };
-        fs.purge(&held, permit)?;
+        match fs.purge(&held, permit) {
+            Ok(()) | Err(FsError::NotFound) => {}
+            Err(e) => {
+                first_error.get_or_insert(e);
+                continue;
+            }
+        }
         db.delete_held_item(row.id)?;
         db.append_audit_log(
             account_id,
@@ -188,7 +198,10 @@ pub fn purge_expired_held_items(
         purged += 1;
     }
 
-    Ok(purged)
+    match first_error {
+        Some(e) => Err(HoldingError::Fs(e)),
+        None => Ok(purged),
+    }
 }
 
 fn choose_non_clobbering_dest(

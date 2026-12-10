@@ -1453,3 +1453,42 @@ async fn scenario_one_folder_select_uses_the_checked_batch_path() {
         "a refused inherit keeps the exclude rule"
     );
 }
+
+/// #169: one expired Holding item that can't be removed doesn't stop the others; it stays
+/// listed for the next pass, and the error is still reported.
+#[tokio::test]
+async fn holding_expiry_purge_goes_past_a_stuck_item() {
+    let acct = AccountId("acct1".into());
+    let db = StateDb::open_in_memory().unwrap();
+    let fs = SimFs::new(VolumeRules::macos_apfs_default());
+    let now = ts(1_800_000_000);
+
+    let mut held_paths = Vec::new();
+    for (i, name) in ["a.txt", "b.txt", "c.txt"].iter().enumerate() {
+        let path = RelPath::new(vec![name.to_string()]);
+        fs.seed_file(path.clone(), b"x".to_vec());
+        let held = fs.hold(&path, gdrox_core::OpId(i as u64 + 1)).unwrap();
+        db.record_held_item(&gdrox_core::HeldItemRow {
+            id: 0,
+            account_id: acct.clone(),
+            file_id: Some(FileId(format!("f{i}"))),
+            original_rel_path: path,
+            held_path: held.path.display().to_string(),
+            reason: "remote_deleted".into(),
+            size_bytes: 1,
+            held_at: now - Duration::days(40 - i as i64),
+            expires_at: now - Duration::days(10 - i as i64),
+        })
+        .unwrap();
+        held_paths.push(held.path);
+    }
+    // Held items are listed newest first, so the last one recorded is tried first.
+    fs.inject_purge_failure(held_paths[2].clone());
+
+    let err = purge_expired_held_items(&acct, false, now, &db, &fs).unwrap_err();
+    assert!(err.to_string().contains("permission denied"), "{err}");
+    assert_eq!(fs.held_count(), 1, "the other two are purged");
+    let left = db.list_expired_held_items(&acct, now).unwrap();
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].held_path, held_paths[2].display().to_string());
+}
