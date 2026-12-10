@@ -491,3 +491,92 @@ async fn a_drive_move_after_planning_is_not_overwritten() {
         w.paths()
     );
 }
+
+/// #173: a file deleted on this Mac while it was edited on Drive. The edit wins and the file
+/// comes back, with one edit-vs-delete conflict whose "Delete again" moves it to Drive Trash.
+#[tokio::test]
+async fn local_delete_vs_drive_edit_restores_with_a_conflict() {
+    let w = World::new();
+    w.remote
+        .put_file("f-a", "root", "a.txt", "r1", b"A".to_vec(), t0());
+    w.cycle().await;
+
+    w.fs.user_delete(&rel("a.txt"));
+    w.remote
+        .put_file("f-a", "root", "a.txt", "r2", b"A edited".to_vec(), t0());
+    w.cycle().await;
+    assert_eq!(
+        w.read("a.txt").as_deref(),
+        Some(&b"A edited"[..]),
+        "edit wins"
+    );
+    let open = w.db.list_conflicts(&w.acct, Some("open")).unwrap();
+    assert_eq!(open.len(), 1, "{open:?}");
+    assert_eq!(open[0].kind, "edit_vs_delete");
+
+    // A quiet cycle records nothing more.
+    w.cycle().await;
+    assert_eq!(w.db.list_conflicts(&w.acct, Some("open")).unwrap().len(), 1);
+
+    gdrox_core::resolve_conflict(
+        &w.acct,
+        open[0].id,
+        gdrox_core::ConflictResolution::DeleteAgain,
+        ProfileSyncMode::ReadWrite,
+        gdrox_core::SafetyPreconditions::default(),
+        t0(),
+        &w.db,
+        &w.fs,
+        &w.remote,
+    )
+    .await
+    .unwrap();
+    assert!(w.read("a.txt").is_none());
+    let item = w
+        .remote
+        .all_items()
+        .into_iter()
+        .find(|r| r.id.0 == "f-a")
+        .unwrap();
+    assert!(item.trashed, "Delete again moves it to Drive Trash");
+    w.cycle().await;
+    assert!(w.read("a.txt").is_none(), "stays deleted");
+}
+
+/// #173: deleted on this Mac with no Drive edit, in Read Only mode: restored, but that's not
+/// a conflict (nothing to choose; the restore note explains it).
+#[tokio::test]
+async fn read_only_restore_without_a_drive_edit_is_not_a_conflict() {
+    let mut w = World::new();
+    w.ctx.sync_mode = ProfileSyncMode::ReadOnly;
+    w.remote
+        .put_file("f-a", "root", "a.txt", "r1", b"A".to_vec(), t0());
+    w.cycle().await;
+    w.fs.user_delete(&rel("a.txt"));
+    w.cycle().await;
+    assert_eq!(w.read("a.txt").as_deref(), Some(&b"A"[..]));
+    assert!(
+        w.db.list_conflicts(&w.acct, Some("open"))
+            .unwrap()
+            .is_empty()
+    );
+}
+
+/// #173: in Write Mode, a deleted file that isn't yours to trash and wasn't edited on Drive is
+/// restored without a conflict: only a Drive edit makes it one.
+#[tokio::test]
+async fn restore_of_an_unedited_file_not_yours_is_not_a_conflict() {
+    let w = World::new();
+    w.remote
+        .put_file("f-a", "root", "a.txt", "r1", b"A".to_vec(), t0());
+    w.remote.mark_not_owned("f-a");
+    w.cycle().await;
+    w.fs.user_delete(&rel("a.txt"));
+    w.cycle().await;
+    assert_eq!(w.read("a.txt").as_deref(), Some(&b"A"[..]));
+    assert!(
+        w.db.list_conflicts(&w.acct, Some("open"))
+            .unwrap()
+            .is_empty()
+    );
+}

@@ -167,7 +167,7 @@ Every cycle runs observe → plan → safety gate → execute → commit. Events
 | --- | --- | --- |
 | Edit | Edit, different hash | Remote keeps the name; local becomes `name (conflicted copy, device, date).ext` and uploads as a new file. If that name is taken (an earlier conflict the same day), the next free `name (conflicted copy, device, date, 2).ext`, `…, 3).ext` is used, chosen just before the rename (#168) |
 | Same hash | Same hash | Record as synced, transfer nothing |
-| Delete | Edit | Edit wins: download again |
+| Delete | Edit | Edit wins: download again and record an `edit_vs_delete` conflict, whose **Delete again** holds the restored file and moves it to Drive Trash through the Safety Gate (#173). A restore with no Drive edit (Read Only, or not yours to trash) is not a conflict; the activity note explains it |
 | Edit | Delete | Edit wins: upload as a new file, tell the user. "Deleted" includes trashed or unshared on Drive through any parent folder, and a file an app re-saved under a new inode at the same path (#148) |
 | Move / rename | Different move / rename | Remote wins; local item follows. This holds when Drive's move lands after the plan was made too: a planned Drive move or rename first checks the file's current Drive name and parent, and is deferred to the next cycle if either changed (#172) |
 | Move | Edit | Apply both |
