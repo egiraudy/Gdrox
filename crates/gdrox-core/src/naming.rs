@@ -335,6 +335,11 @@ pub enum IgnoreKind {
     TempOrInternal,
 }
 
+/// Prefix of the temporary names the planner uses to untangle local rename cycles. A name left
+/// by a crash is never uploaded, and a synced file found under one is moved on, not renamed on
+/// Drive (#170).
+pub const CYCLE_TEMP_PREFIX: &str = ".gdrox-cycle-";
+
 pub fn classify_ignore(name: &str) -> IgnoreKind {
     if name == ".DS_Store"
         || name.starts_with("._")
@@ -347,6 +352,7 @@ pub fn classify_ignore(name: &str) -> IgnoreKind {
 
     if name == ".gdrox-internal"
         || name == ".gdrox-marker"
+        || name.starts_with(CYCLE_TEMP_PREFIX)
         || name.starts_with("~$")
         || name.starts_with(".~lock.")
         || name.starts_with(".#")
@@ -523,6 +529,10 @@ mod tests {
         assert_eq!(classify_ignore("~$Budget.xlsx"), IgnoreKind::TempOrInternal);
         assert_eq!(
             classify_ignore(".gdrox-internal"),
+            IgnoreKind::TempOrInternal
+        );
+        assert_eq!(
+            classify_ignore(".gdrox-cycle-0-abc"),
             IgnoreKind::TempOrInternal
         );
         assert_eq!(classify_ignore("report.pdf"), IgnoreKind::NotIgnored);

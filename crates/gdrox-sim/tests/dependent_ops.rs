@@ -321,3 +321,80 @@ async fn two_conflicts_on_one_file_on_one_day_keep_both_copies() {
     assert!(contents.contains(&b"local 1".to_vec()) && contents.contains(&b"local 2".to_vec()));
     assert!(copies.iter().any(|p| p.contains(", 2)")), "{copies:?}");
 }
+
+/// #170: a crash in the middle of untangling a rename cycle leaves a synced file under its
+/// `.gdrox-cycle-*` temporary name. The next cycle puts it where Drive says, and never pushes
+/// the temporary name to Drive.
+#[tokio::test]
+async fn a_leftover_cycle_temp_name_is_finished_not_uploaded() {
+    let w = World::new();
+    w.remote
+        .put_file("f-a", "root", "a.txt", "r1", b"A".to_vec(), t0());
+    w.remote
+        .put_file("f-b", "root", "b.txt", "r1", b"B".to_vec(), t0());
+    w.cycle().await;
+
+    // Drive swaps the names; the crash came right after a.txt moved to its temp name.
+    w.remote
+        .put_file("f-a", "root", "b.txt", "r1", b"A".to_vec(), t0());
+    w.remote
+        .put_file("f-b", "root", "a.txt", "r1", b"B".to_vec(), t0());
+    w.fs.user_rename(&rel("a.txt"), &rel(".gdrox-cycle-0-f-a"));
+    w.cycle().await;
+    w.cycle().await;
+
+    assert_eq!(w.paths(), vec!["a.txt", "b.txt"], "{:?}", w.paths());
+    assert_eq!(w.read("a.txt"), Some(b"B".to_vec()));
+    assert_eq!(w.read("b.txt"), Some(b"A".to_vec()));
+    let names: Vec<String> = w
+        .remote
+        .all_items()
+        .iter()
+        .map(|r| r.name.clone())
+        .collect();
+    assert!(
+        !names.iter().any(|n| n.starts_with(".gdrox-cycle-")),
+        "{names:?}"
+    );
+}
+
+/// #170: same, with no change on Drive: the file goes back to its agreed name.
+#[tokio::test]
+async fn a_leftover_cycle_temp_name_goes_back_when_drive_is_unchanged() {
+    let w = World::new();
+    w.remote
+        .put_file("f-a", "root", "a.txt", "r1", b"A".to_vec(), t0());
+    w.cycle().await;
+    w.fs.user_rename(&rel("a.txt"), &rel(".gdrox-cycle-2-f-a"));
+    w.cycle().await;
+    w.cycle().await;
+
+    assert_eq!(w.paths(), vec!["a.txt"], "{:?}", w.paths());
+    let names: Vec<String> = w
+        .remote
+        .all_items()
+        .iter()
+        .map(|r| r.name.clone())
+        .collect();
+    assert_eq!(names, vec!["a.txt"]);
+}
+
+/// #170: a temp name with no synced file behind it (its row lost) is never uploaded.
+#[tokio::test]
+async fn an_unsynced_cycle_temp_file_is_not_uploaded() {
+    let w = World::new();
+    w.cycle().await;
+    w.fs.seed_file(rel(".gdrox-cycle-1-gone"), b"x".to_vec());
+    w.cycle().await;
+    assert!(
+        w.remote
+            .all_items()
+            .iter()
+            .all(|r| !r.name.starts_with(".gdrox-cycle-"))
+    );
+    assert_eq!(
+        w.read(".gdrox-cycle-1-gone"),
+        Some(b"x".to_vec()),
+        "left alone, not deleted"
+    );
+}

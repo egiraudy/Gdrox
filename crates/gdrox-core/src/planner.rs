@@ -26,8 +26,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::db::{LocalNodeRow, SelectionMode, SyncedNodeRow};
 use crate::naming::{
-    AssignedName, IgnoreKind, SiblingCandidate, classify_ignore, local_name_to_drive_name,
-    name_key, resolve_sibling_names, truncate_with_suffix,
+    AssignedName, CYCLE_TEMP_PREFIX, IgnoreKind, SiblingCandidate, classify_ignore,
+    local_name_to_drive_name, name_key, resolve_sibling_names, truncate_with_suffix,
 };
 use crate::profile::ProfileSyncMode;
 use crate::stubs::{StubKind, is_drive_folder};
@@ -463,7 +463,10 @@ pub fn plan(ctx: &PlanContext, state: &TreeState) -> SyncPlan {
                 let loc_path_key = normalized_path_key(&loc.rel_path, &ctx.volume_rules);
                 let moved_into_detached = is_under_prefix(&loc_path_key, &detached_prefixes);
 
-                if remote_moved {
+                // A cycle-breaking temp name left by a crash is our own half-done rename, not
+                // the user's: finish it toward Drive's path instead of pushing it to Drive (#170).
+                let in_cycle_temp = loc.disk_name.starts_with(CYCLE_TEMP_PREFIX);
+                if remote_moved || in_cycle_temp {
                     // Remote wins move-vs-move (or remote-only move).
                     if loc_path_key != path_key || loc.disk_name != node.assigned.local_name {
                         renames.push(PlannedOp::RenameLocal {
@@ -1658,7 +1661,7 @@ fn break_local_rename_cycles(renames: Vec<PlannedOp>, rules: &VolumeRules) -> Ve
             let to_key = normalized_path_key(&to, rules);
             let from_key = normalized_path_key(&from, rules);
             if to_key != from_key && from_keys.contains(&to_key) {
-                let tmp_name = format!(".gdrox-cycle-{idx}-{}", file_id.0);
+                let tmp_name = format!("{CYCLE_TEMP_PREFIX}{idx}-{}", file_id.0);
                 let tmp_nk = name_key(&tmp_name, rules);
                 let mut tmp_segs = from
                     .parent()
