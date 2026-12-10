@@ -219,6 +219,27 @@ impl SimFs {
         g.entries.insert(new_key, entry);
     }
 
+    /// Renames a folder and everything under it, as Finder does (`user_rename` moves one entry).
+    pub fn user_rename_tree(&self, from: &RelPath, to: &RelPath) {
+        let mut g = self.inner.lock().unwrap();
+        let from_key = norm_key(from, &g.rules);
+        let moved: Vec<_> = g
+            .entries
+            .keys()
+            .filter(|k| k.starts_with(&from_key))
+            .cloned()
+            .collect();
+        assert!(!moved.is_empty(), "source must exist");
+        for key in moved {
+            let mut entry = g.entries.remove(&key).unwrap();
+            let mut segs = to.segments().to_vec();
+            segs.extend_from_slice(&entry.rel_path.segments()[from.segments().len()..]);
+            entry.rel_path = RelPath::new(segs);
+            let new_key = norm_key(&entry.rel_path, &g.rules);
+            g.entries.insert(new_key, entry);
+        }
+    }
+
     pub fn user_delete(&self, path: &RelPath) {
         let mut g = self.inner.lock().unwrap();
         let key = norm_key(path, &g.rules);
