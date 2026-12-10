@@ -1113,3 +1113,61 @@ import Testing
     #expect(flock(holder, LOCK_EX | LOCK_NB) == 0, "the probe released the lock")
     #expect(GdroxAgentFiles.lockIsHeld(at: url))
 }
+
+/// #196: a reply with no newline is cut off at the agent's 32 MiB frame cap instead of
+/// growing without bound.
+@Test func replyOverTheFrameCapIsRefused() throws {
+    var pair: [Int32] = [-1, -1]
+    #expect(socketpair(AF_UNIX, SOCK_STREAM, 0, &pair) == 0)
+    GdroxIPCClient.configureSocketOptions(pair[0], timeoutSecs: 10)
+    GdroxIPCClient.configureSocketOptions(pair[1], timeoutSecs: 10)
+    let peer = pair[1]
+    let writer = Thread {
+        let block = [UInt8](repeating: 0x41, count: 1 << 20)
+        // Stops when the client closes its end (EPIPE; SO_NOSIGPIPE keeps the test alive).
+        for _ in 0..<40 {
+            if block.withUnsafeBytes({ Darwin.write(peer, $0.baseAddress!, $0.count) }) <= 0 { break }
+        }
+    }
+    writer.start()
+    #expect {
+        _ = try GdroxIPCClient.exchangeConnectedSocket(fd: pair[0], requestData: Data("{}\n".utf8))
+    } throws: { error in
+        error.localizedDescription.contains("32 MiB")
+    }
+    Darwin.close(pair[0])
+    while writer.isExecuting { Thread.sleep(forTimeInterval: 0.01) }
+    Darwin.close(pair[1])
+}
+
+/// #196: requests that wait on the sync lock, a scan or Drive get the long timeout.
+@Test func slowRequestsGetTheLongTimeout() {
+    for op in ["report", "export_offline_copy", "list_shared_drives"] {
+        #expect(GdroxIPCClient.syncLockedOps.contains(op), "\(op)")
+    }
+}
+
+/// #196: the report keeps the time it was generated.
+@Test func reportKeepsGeneratedAt() throws {
+    let json = Data("""
+    {"kind":"report","generated_at":"2026-05-01T10:00:00Z","adopt_count":1,"download_count":2,
+     "download_bytes":3,"upload_count":4,"upload_bytes":5,"conflict_count":0,
+     "disambiguation_count":0,"skipped_count":0}
+    """.utf8)
+    let payload = try JSONDecoder().decode(ResponsePayloadDTO.self, from: json)
+    #expect(payload.asReport()?.generated_at == "2026-05-01T10:00:00Z")
+}
+
+/// #196: removing a profile withdraws its delivered notifications, and only its own.
+@Test func forgettingAProfileWithdrawsItsNotifications() {
+    var t = AttentionTracker()
+    let item = { (pid: String, kind: AttentionItem.Kind) in
+        AttentionItem(profileID: pid, kind: kind, count: 1, message: "m")
+    }
+    _ = t.update(profileID: "p", current: [item("p", .conflicts), item("p", .safetyHold)])
+    _ = t.update(profileID: "other", current: [item("other", .conflicts)])
+    #expect(t.forget(profileID: "p") == ["p.conflicts", "p.safetyHold"])
+    #expect(t.forget(profileID: "p").isEmpty)
+    // The other profile is untouched: an unchanged item is not posted again.
+    #expect(t.update(profileID: "other", current: [item("other", .conflicts)]).post.isEmpty)
+}

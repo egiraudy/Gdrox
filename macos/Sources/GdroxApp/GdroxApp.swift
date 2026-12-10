@@ -24,8 +24,6 @@ extension Notification.Name {
 
 @MainActor
 final class GdroxAppDelegate: NSObject, NSApplicationDelegate {
-    var onWillTerminate: (@MainActor () -> Void)?
-
     func applicationWillFinishLaunching(_ notification: Notification) {
         // Before launch completes, so a click on a notification that launched the app is delivered.
         AttentionNotifier.shared.install()
@@ -60,10 +58,6 @@ final class GdroxAppDelegate: NSObject, NSApplicationDelegate {
         if let icon = GdroxAppIcon.load() {
             NSApp.applicationIconImage = icon
         }
-    }
-
-    func applicationWillTerminate(_ notification: Notification) {
-        onWillTerminate?()
     }
 
     func application(_ application: NSApplication, open urls: [URL]) {
@@ -298,10 +292,6 @@ struct GdroxApp: App {
                 .padding(12)
                 .opaquePanelBackground()
                 .onAppear {
-                    let viewModel = vm
-                    appDelegate.onWillTerminate = { [weak viewModel] in
-                        viewModel?.stopManagedAgentsIfNotSupervised()
-                    }
                     if vm.isDashboardVisible {
                         vm.refreshAll()
                     } else {
@@ -318,10 +308,6 @@ struct GdroxApp: App {
                 .frame(minWidth: 780, minHeight: 540)
                 .opaquePanelBackground()
                 .onAppear {
-                    let viewModel = vm
-                    appDelegate.onWillTerminate = { [weak viewModel] in
-                        viewModel?.stopManagedAgentsIfNotSupervised()
-                    }
                     vm.isDashboardVisible = true
                     vm.refreshAll()
                 }
