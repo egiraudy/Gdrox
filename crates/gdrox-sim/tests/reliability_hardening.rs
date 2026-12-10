@@ -2325,3 +2325,103 @@ async fn scenario_read_only_restore_of_a_local_delete_is_explained() {
         .unwrap();
     assert_eq!(first.len(), 1, "the first download stays a plain download");
 }
+
+/// #160: an approved delete hold survives a sync slice that yields on earlier ops before any of
+/// its deletes run, instead of being used up and reopened with a doubled delete count.
+#[tokio::test]
+async fn scenario_approved_hold_survives_a_slice_that_yields_before_its_deletes() {
+    use gdrox_core::SafetyGate;
+    let acct = AccountId("acct-hold-yield".into());
+    let db = StateDb::open_in_memory().unwrap();
+    let fs = SimFs::new(VolumeRules::macos_apfs_default());
+    let remote = SimRemote::new();
+    let ctrl = SyncController::new();
+    let ctx = make_ctx(ProfileSyncMode::ReadWrite);
+    let t = base_time();
+    for i in 0..105 {
+        remote.put_file(
+            &format!("f-{i}"),
+            "root",
+            &format!("p{i}.jpg"),
+            "r1",
+            b"x".to_vec(),
+            t,
+        );
+    }
+    for name in ["a.txt", "b.txt"] {
+        remote.put_file(&format!("f-{name}"), "root", name, "r1", b"y".to_vec(), t);
+    }
+    sync_remote_into_db(&db, &acct, &remote);
+    let p0 = plan(&ctx, &build_state(&db, &acct, &fs));
+    execute_plan(&ctx, &acct, &p0, &db, &fs, &remote, &ctrl, None)
+        .await
+        .unwrap();
+
+    // 105 local deletes trip the 100-item limit; the user approves the hold.
+    for i in 0..105 {
+        fs.user_delete(&RelPath::new(vec![format!("p{i}.jpg")]));
+    }
+    let p1 = plan(&ctx, &build_state(&db, &acct, &fs));
+    let held = execute_plan(&ctx, &acct, &p1, &db, &fs, &remote, &ctrl, None)
+        .await
+        .unwrap();
+    let hold_id = held.safety_hold_id.expect("105 deletes are held");
+    SafetyGate::approve_hold(&db, &acct, hold_id, t).unwrap();
+
+    // Renames queued ahead of the trashes; the slice yields after the first op.
+    for name in ["a", "b"] {
+        fs.user_rename(
+            &RelPath::new(vec![format!("{name}.txt")]),
+            &RelPath::new(vec![format!("{name}2.txt")]),
+        );
+    }
+    let p2 = plan(&ctx, &build_state(&db, &acct, &fs));
+    let first_trash = p2
+        .ops
+        .iter()
+        .position(|op| matches!(op, PlannedOp::TrashRemote { .. }))
+        .unwrap();
+    assert!(
+        first_trash > 0,
+        "the plan must have work before the trashes"
+    );
+    let opts = ExecOptions {
+        yield_after: Some(std::time::Duration::ZERO),
+        ..ExecOptions::default()
+    };
+    let s2 = execute_plan_with_options(&ctx, &acct, &p2, &db, &fs, &remote, &ctrl, &opts)
+        .await
+        .unwrap();
+    assert!(s2.yielded_for_refresh);
+    let trashed = || remote.all_items().iter().filter(|r| r.trashed).count();
+    assert_eq!(trashed(), 0, "the slice ended before any trash");
+    assert_eq!(
+        db.get_safety_hold(hold_id).unwrap().unwrap().status,
+        "approved"
+    );
+    let since = t - chrono::Duration::hours(1);
+    assert_eq!(
+        db.sum_delete_ledger(&acct, "local_to_remote", since)
+            .unwrap()
+            .0,
+        0
+    );
+
+    // The next run trashes everything under the same approval, with no new hold.
+    let p3 = plan(&ctx, &build_state(&db, &acct, &fs));
+    let s3 = execute_plan(&ctx, &acct, &p3, &db, &fs, &remote, &ctrl, None)
+        .await
+        .unwrap();
+    assert_eq!(s3.safety_hold_id, None, "no new hold");
+    assert_eq!(trashed(), 105);
+    assert_eq!(
+        db.get_safety_hold(hold_id).unwrap().unwrap().status,
+        "executed"
+    );
+    assert_eq!(
+        db.sum_delete_ledger(&acct, "local_to_remote", since)
+            .unwrap()
+            .0,
+        105
+    );
+}

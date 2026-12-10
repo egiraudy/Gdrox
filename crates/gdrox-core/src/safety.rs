@@ -136,6 +136,40 @@ pub struct GateDecision {
     /// Database ID of the pending `safety_hold` if deletes were paused.
     pub hold_id: Option<i64>,
     pub hold_reason: Option<String>,
+    /// Delete batches in `allowed_ops`, not yet counted: call [`AllowedDeletes::commit`] when
+    /// the first delete of that direction runs.
+    pub allowed_deletes: Vec<AllowedDeletes>,
+}
+
+/// A delete batch the gate allowed. Marking its approval executed and adding it to the rolling
+/// ledger wait until a delete actually runs, so a slice that yields first leaves both as they
+/// were and the next plan is allowed again (#160).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AllowedDeletes {
+    pub direction: DeleteDirection,
+    approved_hold: Option<i64>,
+    items: u64,
+    bytes: u64,
+}
+
+impl AllowedDeletes {
+    pub fn commit(
+        &self,
+        db: &StateDb,
+        account_id: &AccountId,
+        now: DateTime<Utc>,
+    ) -> Result<(), DbError> {
+        if let Some(id) = self.approved_hold {
+            db.update_safety_hold_status(id, "executed")?;
+        }
+        db.record_delete_ledger(
+            account_id,
+            self.direction.as_str(),
+            now,
+            self.items,
+            self.bytes,
+        )
+    }
 }
 
 #[derive(Default)]
@@ -182,6 +216,7 @@ impl SafetyGate {
         let mut ext_change_count = 0u64;
         let mut ext_change_ids = BTreeSet::new();
         let mut ext_change_samples = Vec::new();
+        let mut allowed_deletes = Vec::new();
 
         for (idx, op) in ops.iter().enumerate() {
             match op {
@@ -267,8 +302,9 @@ impl SafetyGate {
                 direction,
                 &batch_ops,
             )? {
-                DirectionOutcome::Allowed => {
+                DirectionOutcome::Allowed(commit) => {
                     allowed.extend(batch);
+                    allowed_deletes.push(commit);
                 }
                 DirectionOutcome::Held { hold_id, reason } => {
                     if first_hold_id.is_none() {
@@ -287,6 +323,7 @@ impl SafetyGate {
             held_delete_ops,
             hold_id: first_hold_id,
             hold_reason: first_hold_reason,
+            allowed_deletes,
         })
     }
 
@@ -413,9 +450,12 @@ impl SafetyGate {
 
         // 2. Check if the user explicitly approved THIS EXACT manifest already.
         if let Some(approved_id) = find_approved_manifest(db, account_id, dir, &manifest)? {
-            db.update_safety_hold_status(approved_id, "executed")?;
-            db.record_delete_ledger(account_id, dir, now, batch_items, batch_bytes)?;
-            return Ok(DirectionOutcome::Allowed);
+            return Ok(DirectionOutcome::Allowed(AllowedDeletes {
+                direction,
+                approved_hold: Some(approved_id),
+                items: batch_items,
+                bytes: batch_bytes,
+            }));
         }
 
         // 3. Evaluate thresholds against rolling 10-minute and 24-hour persisted ledgers.
@@ -486,9 +526,13 @@ impl SafetyGate {
             return Ok(DirectionOutcome::Held { hold_id, reason });
         }
 
-        // Within thresholds: record in rolling ledger and allow.
-        db.record_delete_ledger(account_id, dir, now, batch_items, batch_bytes)?;
-        Ok(DirectionOutcome::Allowed)
+        // Within thresholds: allow; the ledger entry is written when the deletes run.
+        Ok(DirectionOutcome::Allowed(AllowedDeletes {
+            direction,
+            approved_hold: None,
+            items: batch_items,
+            bytes: batch_bytes,
+        }))
     }
 
     /// Approves a specific pending safety hold so its exact manifest executes on the next sync.
@@ -681,7 +725,7 @@ impl SafetyGate {
 }
 
 enum DirectionOutcome {
-    Allowed,
+    Allowed(AllowedDeletes),
     Held { hold_id: i64, reason: String },
 }
 

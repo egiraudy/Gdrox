@@ -274,6 +274,10 @@ fn gate_remote_trash(
     let decision =
         SafetyGate::default().evaluate_plan(db, account_id, now, preconditions, &[op])?;
     if decision.held_delete_ops.is_empty() {
+        // The trash follows within this resolution, so count it now.
+        for allowed in &decision.allowed_deletes {
+            allowed.commit(db, account_id, now)?;
+        }
         Ok(())
     } else {
         Err(ConflictError::HeldBySafetyGate {
