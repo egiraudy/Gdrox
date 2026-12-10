@@ -966,7 +966,32 @@ pub fn plan(ctx: &PlanContext, state: &TreeState) -> SyncPlan {
     // 3. Plan HoldLocal OR ResolveEditVsDelete for synced items that disappeared / were trashed / excluded remotely.
     for synced in &state.synced {
         if !projected_by_id.contains_key(&synced.file_id) {
-            if let Some(local) = local_by_id.get(&synced.local_file_id) {
+            // Save-by-rename: the old inode is gone but an unclaimed file sits where this one was
+            // (its synced parent's local path + agreed name), so it is the same file (#148).
+            let saved_by_rename = || {
+                let parent_path = match &synced.agreed_parent_file_id {
+                    Some(p) if *p == ctx.root_folder_id => RelPath::root(),
+                    Some(p) => {
+                        let parent = synced_by_file.get(p)?;
+                        local_by_id.get(&parent.local_file_id)?.rel_path.clone()
+                    }
+                    None => RelPath::root(),
+                };
+                let key = normalized_path_key(
+                    &parent_path.join(&synced.agreed_local_name),
+                    &ctx.volume_rules,
+                );
+                local_by_key_path.get(&key).copied().filter(|c| {
+                    c.kind == EntryKind::File
+                        && !synced_by_local.contains_key(&c.local_file_id)
+                        && !matched_local_ids.contains(&c.local_file_id)
+                })
+            };
+            if let Some(local) = local_by_id
+                .get(&synced.local_file_id)
+                .copied()
+                .or_else(saved_by_rename)
+            {
                 // Mark as matched so Step 4 never treats a remotely-trashed/excluded synced item
                 // (or one waiting on Safety Gate review) as a brand-new local file/folder to re-upload.
                 matched_local_ids.insert(local.local_file_id.clone());
@@ -974,10 +999,8 @@ pub fn plan(ctx: &PlanContext, state: &TreeState) -> SyncPlan {
                 if is_under_prefix(&loc_path_key, &detached_prefixes) {
                     continue;
                 }
-                let remotely_trashed_or_gone = remote_by_id
-                    .get(&synced.file_id)
-                    .map(|r| r.trashed)
-                    .unwrap_or(true);
+                let remotely_trashed_or_gone =
+                    trashed_or_gone(&remote_by_id, &synced.file_id, &ctx.root_folder_id);
                 let locally_edited = local.kind == EntryKind::File
                     && !synced.is_stub
                     && local_content_differs_from_synced(local, synced);
@@ -987,10 +1010,15 @@ pub fn plan(ctx: &PlanContext, state: &TreeState) -> SyncPlan {
                     // and record conflict so user knows edit won and can delete again if desired.
                     let parent_rel = local.rel_path.parent().unwrap_or_else(RelPath::root);
                     let parent_key = normalized_path_key(&parent_rel, &ctx.volume_rules);
-                    let parent_file_id = dir_id_by_path_key
-                        .get(&parent_key)
-                        .cloned()
-                        .or_else(|| synced.agreed_parent_file_id.clone());
+                    // A parent trashed on Drive is created again in step 4; the executor then
+                    // finds it by path.
+                    let parent_file_id =
+                        dir_id_by_path_key.get(&parent_key).cloned().or_else(|| {
+                            synced
+                                .agreed_parent_file_id
+                                .clone()
+                                .filter(|p| !trashed_or_gone(&remote_by_id, p, &ctx.root_folder_id))
+                        });
                     let drive_name =
                         local_name_to_drive_name(&local.disk_name, None, &ctx.volume_rules);
                     uploads.push(PlannedOp::ResolveEditVsDelete {
@@ -1035,6 +1063,42 @@ pub fn plan(ctx: &PlanContext, state: &TreeState) -> SyncPlan {
             }
         }
     }
+    // A folder on the way to an edit-vs-delete conflict stays on this Mac and is created again on
+    // Drive by step 4, so the winning edit isn't swept into Holding with it (#148).
+    let conflict_keys: Vec<Vec<String>> = uploads
+        .iter()
+        .filter_map(|op| match op {
+            PlannedOp::ResolveEditVsDelete { rel_path, .. } => {
+                Some(normalized_path_key(rel_path, &ctx.volume_rules))
+            }
+            _ => None,
+        })
+        .collect();
+    holds.retain(|op| {
+        let PlannedOp::HoldLocal {
+            file_id,
+            rel_path,
+            is_dir: true,
+            ..
+        } = op
+        else {
+            return true;
+        };
+        let key = normalized_path_key(rel_path, &ctx.volume_rules);
+        if !conflict_keys
+            .iter()
+            .any(|c| c.len() > key.len() && c.starts_with(&key))
+        {
+            return true;
+        }
+        if let Some(loc) = local_by_key_path.get(&key) {
+            matched_local_ids.remove(&loc.local_file_id);
+        }
+        adoptions.push(PlannedOp::PruneOrphanSynced {
+            file_id: file_id.clone(),
+        });
+        false
+    });
     // Sort holds bottom-up (deepest path first).
     holds.sort_by(|a, b| {
         let da = op_depth(a);
@@ -1417,6 +1481,34 @@ fn local_content_differs_from_synced(local: &LocalNodeRow, synced: &SyncedNodeRo
     local.size != synced.size || local.mtime_nanos != synced.mtime_nanos
 }
 
+/// True if the item or any folder above it is trashed or gone from the remote index (trashed or
+/// unshared on Drive): trashing a folder is one change event, its children keep their own rows
+/// (#148).
+fn trashed_or_gone(
+    remote_by_id: &HashMap<&FileId, &RemoteItem>,
+    file_id: &FileId,
+    root_id: &FileId,
+) -> bool {
+    let mut id = file_id;
+    // The depth bound stops a parent cycle in corrupt metadata.
+    for _ in 0..4096 {
+        if id == root_id {
+            return false;
+        }
+        let Some(item) = remote_by_id.get(id) else {
+            return true;
+        };
+        if item.trashed {
+            return true;
+        }
+        match &item.parent_id {
+            Some(parent) => id = parent,
+            None => return false,
+        }
+    }
+    false
+}
+
 fn is_under_prefix(path_key: &[String], prefixes: &[Vec<String>]) -> bool {
     prefixes
         .iter()
@@ -1622,6 +1714,120 @@ mod tests {
             last_scan_gen: 1,
             disappeared_at: None,
         }
+    }
+
+    /// #148: trashing a folder on Drive is one change event; its children keep their own rows.
+    /// An edited child (also one re-saved under a new inode) becomes an edit-vs-delete conflict,
+    /// an unedited child is held as before.
+    #[test]
+    fn edited_child_of_a_folder_trashed_on_drive_is_an_edit_vs_delete_conflict() {
+        let mut work = remote_file("dir-w", "root", "Work", "", 0);
+        work.mime_type = crate::stubs::FOLDER_MIME_TYPE.into();
+        work.trashed = true;
+        let mut dir = local_file(1, &["Work"], "", 0);
+        dir.kind = EntryKind::Directory;
+        dir.sha256 = None;
+        let synced =
+            |fid: &str, local: u8, parent: &str, name: &str, sha: Option<&str>| SyncedNodeRow {
+                account_id: AccountId("a1".into()),
+                file_id: FileId(fid.into()),
+                local_file_id: LocalFileId(vec![local]),
+                agreed_parent_file_id: Some(FileId(parent.into())),
+                agreed_drive_name: name.into(),
+                agreed_local_name: name.into(),
+                name_key: name.to_lowercase(),
+                is_stub: false,
+                was_disambiguated: false,
+                content_sha256: sha.map(Into::into),
+                content_md5: None,
+                revision_id: Some(RevisionId("r1".into())),
+                size: 3,
+                mtime_nanos: 1000,
+            };
+        let state = TreeState {
+            remote: vec![
+                work,
+                remote_file("f-edit", "dir-w", "edit.txt", "old", 3),
+                remote_file("f-same", "dir-w", "same.txt", "same", 3),
+                remote_file("f-saved", "dir-w", "saved.txt", "old", 3),
+            ],
+            local: vec![
+                dir,
+                local_file(2, &["Work", "edit.txt"], "new", 3),
+                local_file(3, &["Work", "same.txt"], "same", 3),
+                // Re-saved by an app: new inode 4, the synced inode 9 is gone.
+                local_file(4, &["Work", "saved.txt"], "new", 3),
+            ],
+            synced: vec![
+                synced("dir-w", 1, "root", "Work", None),
+                synced("f-edit", 2, "dir-w", "edit.txt", Some("old")),
+                synced("f-same", 3, "dir-w", "same.txt", Some("same")),
+                synced("f-saved", 9, "dir-w", "saved.txt", Some("old")),
+            ],
+            selection_rules: HashMap::new(),
+        };
+        let p = plan(&ctx(ProfileSyncMode::ReadWrite), &state);
+
+        let conflicts: Vec<(&str, &LocalFileId)> = p
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                PlannedOp::ResolveEditVsDelete {
+                    original_file_id,
+                    local_file_id,
+                    ..
+                } => Some((original_file_id.0.as_str(), local_file_id)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            conflicts,
+            vec![
+                ("f-edit", &LocalFileId(vec![2])),
+                ("f-saved", &LocalFileId(vec![4]))
+            ],
+            "{:?}",
+            p.ops
+        );
+        let held: Vec<&str> = p
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                PlannedOp::HoldLocal { file_id, .. } => Some(file_id.0.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(held, vec!["f-same"], "the folder holding the edits stays");
+        let pruned: Vec<&str> = p
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                PlannedOp::PruneOrphanSynced { file_id } => Some(file_id.0.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            pruned,
+            vec!["dir-w"],
+            "the re-saved file is matched, not pruned"
+        );
+        // The trashed folder is created again and the edits upload into it, not into the Trash.
+        let created = p.ops.iter().position(|op| {
+            matches!(op, PlannedOp::CreateRemoteDir { rel_path, parent_file_id, .. }
+                if rel_path.to_string() == "Work" && *parent_file_id == Some(FileId("root".into())))
+        });
+        let first_conflict = p
+            .ops
+            .iter()
+            .position(|op| matches!(op, PlannedOp::ResolveEditVsDelete { .. }));
+        assert!(created.unwrap() < first_conflict.unwrap());
+        assert!(p.ops.iter().all(|op| !matches!(
+            op,
+            PlannedOp::ResolveEditVsDelete {
+                parent_file_id: Some(_),
+                ..
+            }
+        )));
     }
 
     #[test]
