@@ -95,6 +95,9 @@ pub enum PlannedOp {
         local_name: String,
         name_key: String,
         was_disambiguated: bool,
+        /// An unsynced local item already at `rel_path` moves here first; Drive keeps the
+        /// name (#151).
+        conflicted_copy_path: Option<RelPath>,
     },
     WriteLocalStub {
         file_id: FileId,
@@ -108,6 +111,8 @@ pub enum PlannedOp {
         resource_key: Option<String>,
         shortcut_target_id: Option<FileId>,
         replacing_existing: bool,
+        /// As for `CreateLocalDir`.
+        conflicted_copy_path: Option<RelPath>,
     },
     DownloadNew {
         file_id: FileId,
@@ -562,6 +567,7 @@ pub fn plan(ctx: &PlanContext, state: &TreeState) -> SyncPlan {
                             local_name: node.assigned.local_name.clone(),
                             name_key: node.assigned.name_key.clone(),
                             was_disambiguated: node.assigned.was_disambiguated,
+                            conflicted_copy_path: None,
                         });
                         report.download_count += 1;
                     }
@@ -625,6 +631,7 @@ pub fn plan(ctx: &PlanContext, state: &TreeState) -> SyncPlan {
                                 resource_key: node.item.resource_key.clone(),
                                 shortcut_target_id: node.item.shortcut_target_id.clone(),
                                 replacing_existing: current_local.is_some(),
+                                conflicted_copy_path: None,
                             });
                             report.download_count += 1;
                         }
@@ -910,7 +917,20 @@ pub fn plan(ctx: &PlanContext, state: &TreeState) -> SyncPlan {
             }
         }
 
-        // Fresh remote item not on local disk.
+        // Fresh remote item. An unsynced local item still at its path here is a folder-vs-file
+        // or Google-file-vs-file clash: it moves to a conflicted copy and Drive keeps the name,
+        // as for two files (#151).
+        let conflicted_copy = local_by_key_path.contains_key(&path_key).then(|| {
+            conflicted_copy_path(
+                &node.rel_path,
+                &ctx.device_name,
+                ctx.now,
+                ctx.volume_rules.max_name_bytes,
+            )
+        });
+        if conflicted_copy.is_some() {
+            report.conflict_count += 1;
+        }
         if node.is_dir {
             dir_creates.push(PlannedOp::CreateLocalDir {
                 file_id: node.item.id.clone(),
@@ -920,6 +940,7 @@ pub fn plan(ctx: &PlanContext, state: &TreeState) -> SyncPlan {
                 local_name: node.assigned.local_name.clone(),
                 name_key: node.assigned.name_key.clone(),
                 was_disambiguated: node.assigned.was_disambiguated,
+                conflicted_copy_path: conflicted_copy,
             });
             report.download_count += 1;
         } else if let Some(stub_kind) = node.stub_kind {
@@ -935,6 +956,7 @@ pub fn plan(ctx: &PlanContext, state: &TreeState) -> SyncPlan {
                 resource_key: node.item.resource_key.clone(),
                 shortcut_target_id: node.item.shortcut_target_id.clone(),
                 replacing_existing: false,
+                conflicted_copy_path: conflicted_copy,
             });
             report.download_count += 1;
         } else {
@@ -1241,7 +1263,42 @@ pub fn plan(ctx: &PlanContext, state: &TreeState) -> SyncPlan {
     transfers.sort_by_key(package_group_key);
     uploads.sort_by_key(package_group_key);
     remote_trashes.sort_by_key(|a| std::cmp::Reverse(op_depth(a)));
-    let renames = break_local_rename_cycles(renames, &ctx.volume_rules);
+    let renames = rebase_nested_renames(
+        break_local_rename_cycles(renames, &ctx.volume_rules),
+        &ctx.volume_rules,
+    );
+    // A hold that frees a rename's target runs just before that rename; other holds stay after
+    // the renames, so a held folder never sweeps up a child that is being moved out (#151).
+    let rename_targets: HashSet<Vec<String>> = renames
+        .iter()
+        .filter_map(|op| match op {
+            PlannedOp::RenameLocal { to, .. } => Some(normalized_path_key(to, &ctx.volume_rules)),
+            _ => None,
+        })
+        .collect();
+    let (freeing_holds, holds): (Vec<PlannedOp>, Vec<PlannedOp>) =
+        holds.into_iter().partition(|op| match op {
+            PlannedOp::HoldLocal { rel_path, .. } => {
+                rename_targets.contains(&normalized_path_key(rel_path, &ctx.volume_rules))
+            }
+            _ => false,
+        });
+    let freed: HashSet<Vec<String>> = freeing_holds
+        .iter()
+        .filter_map(|op| match op {
+            PlannedOp::HoldLocal { rel_path, .. } => {
+                Some(normalized_path_key(rel_path, &ctx.volume_rules))
+            }
+            _ => None,
+        })
+        .collect();
+    let (renames_into_freed, renames): (Vec<PlannedOp>, Vec<PlannedOp>) =
+        renames.into_iter().partition(|op| match op {
+            PlannedOp::RenameLocal { to, .. } => {
+                freed.contains(&normalized_path_key(to, &ctx.volume_rules))
+            }
+            _ => false,
+        });
 
     let mut ops = Vec::with_capacity(
         dir_creates.len()
@@ -1258,6 +1315,8 @@ pub fn plan(ctx: &PlanContext, state: &TreeState) -> SyncPlan {
     ops.extend(dir_creates);
     ops.extend(adoptions);
     ops.extend(renames);
+    ops.extend(freeing_holds);
+    ops.extend(renames_into_freed);
     ops.extend(remote_dir_creates);
     ops.extend(remote_moves);
     ops.extend(holds);
@@ -1633,6 +1692,57 @@ fn break_local_rename_cycles(renames: Vec<PlannedOp>, rules: &VolumeRules) -> Ve
     out
 }
 
+/// Rewrites local rename paths so each op is valid when it runs: a `from` under a folder renamed
+/// earlier follows that folder, and a `to` under a folder renamed later points at that folder's
+/// current place (the later rename then carries it) (#151).
+fn rebase_nested_renames(mut ops: Vec<PlannedOp>, rules: &VolumeRules) -> Vec<PlannedOp> {
+    fn paths(op: &mut PlannedOp) -> Option<(&mut RelPath, &mut RelPath)> {
+        match op {
+            PlannedOp::RenameLocal { from, to, .. } => Some((from, to)),
+            _ => None,
+        }
+    }
+    // `path` moved from under `old` to under `new`, or None if it isn't strictly under `old`.
+    let rebase = |path: &RelPath, old: &RelPath, new: &RelPath| -> Option<RelPath> {
+        let (pk, ok) = (
+            normalized_path_key(path, rules),
+            normalized_path_key(old, rules),
+        );
+        (pk.len() > ok.len() && pk.starts_with(&ok)).then(|| {
+            let mut segs = new.segments().to_vec();
+            segs.extend_from_slice(&path.segments()[old.segments().len()..]);
+            RelPath::new(segs)
+        })
+    };
+    // shortcut: O(n^2) in local renames per plan; fine for the few a cycle carries, revisit if
+    // a plan ever holds tens of thousands of them.
+    for j in 0..ops.len() {
+        for i in 0..j {
+            let Some((ifrom, ito)) = paths(&mut ops[i]).map(|(f, t)| (f.clone(), t.clone())) else {
+                continue;
+            };
+            if let Some((from, _)) = paths(&mut ops[j])
+                && let Some(moved) = rebase(from, &ifrom, &ito)
+            {
+                *from = moved;
+            }
+        }
+    }
+    for j in (0..ops.len()).rev() {
+        for i in j + 1..ops.len() {
+            let Some((ifrom, ito)) = paths(&mut ops[i]).map(|(f, t)| (f.clone(), t.clone())) else {
+                continue;
+            };
+            if let Some((_, to)) = paths(&mut ops[j])
+                && let Some(current) = rebase(to, &ito, &ifrom)
+            {
+                *to = current;
+            }
+        }
+    }
+    ops
+}
+
 fn op_depth(op: &PlannedOp) -> usize {
     match op {
         PlannedOp::CreateLocalDir { rel_path, .. }
@@ -1714,6 +1824,43 @@ mod tests {
             last_scan_gen: 1,
             disappeared_at: None,
         }
+    }
+
+    /// #151: each local rename stays valid at the moment it runs, whichever of a folder and its
+    /// child is renamed first.
+    #[test]
+    fn nested_local_renames_are_rebased_to_run_in_any_order() {
+        let r = |id: &str, from: &[&str], to: &[&str]| PlannedOp::RenameLocal {
+            file_id: FileId(id.into()),
+            parent_file_id: None,
+            from: RelPath::new(from.iter().map(|s| s.to_string()).collect()),
+            to: RelPath::new(to.iter().map(|s| s.to_string()).collect()),
+            drive_name: String::new(),
+            local_name: String::new(),
+            name_key: String::new(),
+            was_disambiguated: false,
+        };
+        let paths = |ops: Vec<PlannedOp>| -> Vec<(String, String)> {
+            ops.into_iter()
+                .map(|op| match op {
+                    PlannedOp::RenameLocal { from, to, .. } => (from.to_string(), to.to_string()),
+                    _ => unreachable!(),
+                })
+                .collect()
+        };
+        let rules = VolumeRules::macos_apfs_default();
+        // Folder first: the child's source has already moved with it.
+        let parent_first = vec![r("p", &["P"], &["P2"]), r("c", &["P", "c"], &["P2", "c2"])];
+        assert_eq!(
+            paths(rebase_nested_renames(parent_first, &rules)),
+            [("P".into(), "P2".into()), ("P2/c".into(), "P2/c2".into())]
+        );
+        // Child first: it renames inside the old folder, which the folder rename then carries.
+        let child_first = vec![r("c", &["P", "c"], &["P2", "c2"]), r("p", &["P"], &["P2"])];
+        assert_eq!(
+            paths(rebase_nested_renames(child_first, &rules)),
+            [("P/c".into(), "P/c2".into()), ("P".into(), "P2".into())]
+        );
     }
 
     /// #148: trashing a folder on Drive is one change event; its children keep their own rows.

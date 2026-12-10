@@ -1,0 +1,284 @@
+// Copyright 2026 The Gdrox Contributors
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! #151: Drive-side changes whose ops depend on each other complete in one sync cycle.
+
+use chrono::{DateTime, Utc};
+use gdrox_core::{
+    AccountId, FeedId, FileId, PlanContext, ProfileSyncMode, RelPath, StateDb, SyncController,
+    TreeState, VolumeRules, execute_plan, plan,
+};
+use gdrox_sim::{SimFs, SimRemote};
+
+fn t0() -> DateTime<Utc> {
+    DateTime::from_timestamp(1_796_400_000, 0).unwrap()
+}
+
+struct World {
+    acct: AccountId,
+    db: StateDb,
+    fs: SimFs,
+    remote: SimRemote,
+    ctrl: std::sync::Arc<SyncController>,
+    ctx: PlanContext,
+}
+
+impl World {
+    fn new() -> Self {
+        Self {
+            acct: AccountId("acct-deps".into()),
+            db: StateDb::open_in_memory().unwrap(),
+            fs: SimFs::new(VolumeRules::macos_apfs_default()),
+            remote: SimRemote::new(),
+            ctrl: SyncController::new(),
+            ctx: PlanContext {
+                now: t0(),
+                device_name: "MacBook".into(),
+                account_email: "user@example.com".into(),
+                volume_rules: VolumeRules::macos_apfs_default(),
+                sync_mode: ProfileSyncMode::ReadWrite,
+                root_folder_id: FileId("root".into()),
+            },
+        }
+    }
+
+    /// Indexes Drive as it is now, plans and executes one cycle; panics if the cycle errors.
+    async fn cycle(&self) -> gdrox_core::ExecutionSummary {
+        for item in self.remote.all_items() {
+            self.db
+                .upsert_remote_node(&self.acct, &FeedId::MyDrive, &item, None)
+                .unwrap();
+        }
+        let state = TreeState {
+            remote: self.db.list_remote_nodes(&self.acct).unwrap(),
+            local: self.fs.snapshot_local_rows(&self.acct, 1),
+            synced: self.db.list_synced_nodes(&self.acct).unwrap(),
+            selection_rules: self.db.list_selection_rules(&self.acct).unwrap(),
+        };
+        let p = plan(&self.ctx, &state);
+        execute_plan(
+            &self.ctx,
+            &self.acct,
+            &p,
+            &self.db,
+            &self.fs,
+            &self.remote,
+            &self.ctrl,
+            None,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("cycle failed: {e}\nplan: {:#?}", p.ops))
+    }
+
+    fn paths(&self) -> Vec<String> {
+        let mut v: Vec<String> = self.fs.all_paths().iter().map(|p| p.to_string()).collect();
+        v.sort();
+        v
+    }
+
+    fn read(&self, path: &str) -> Option<Vec<u8>> {
+        self.fs
+            .read_file(&RelPath::new(path.split('/').map(String::from).collect()))
+    }
+}
+
+/// Drive renames `OldDir` to `NewDir` and adds `NewDir/Sub/new.txt`.
+#[tokio::test]
+async fn renamed_folder_with_a_new_subfolder_syncs_in_one_cycle() {
+    let w = World::new();
+    w.remote.put_folder("d-old", "root", "OldDir", t0());
+    w.remote
+        .put_file("f-a", "d-old", "a.txt", "r1", b"a".to_vec(), t0());
+    w.cycle().await;
+
+    w.remote.put_folder("d-old", "root", "NewDir", t0());
+    w.remote.put_folder("d-sub", "d-old", "Sub", t0());
+    w.remote
+        .put_file("f-new", "d-sub", "new.txt", "r1", b"n".to_vec(), t0());
+    let s = w.cycle().await;
+
+    assert_eq!(
+        w.paths(),
+        ["NewDir", "NewDir/Sub", "NewDir/Sub/new.txt", "NewDir/a.txt"],
+        "{s:?}"
+    );
+}
+
+/// Drive trashes `A.txt` and renames `B.txt` to `A.txt`.
+#[tokio::test]
+async fn rename_into_a_name_freed_by_a_delete_syncs_in_one_cycle() {
+    let w = World::new();
+    w.remote
+        .put_file("f-a", "root", "A.txt", "r1", b"old A".to_vec(), t0());
+    w.remote
+        .put_file("f-b", "root", "B.txt", "r1", b"B".to_vec(), t0());
+    w.cycle().await;
+
+    w.remote.mark_trashed_remotely("f-a");
+    w.remote
+        .put_file("f-b", "root", "A.txt", "r1", b"B".to_vec(), t0());
+    let s = w.cycle().await;
+
+    assert_eq!(w.paths(), ["A.txt"], "{s:?}");
+    assert_eq!(w.read("A.txt"), Some(b"B".to_vec()));
+    assert_eq!(
+        w.db.list_held_items(&w.acct).unwrap().len(),
+        1,
+        "old A is held"
+    );
+}
+
+/// Drive renames folder `P` to `P2` and the file inside it from `c.txt` to `c2.txt`.
+#[tokio::test]
+async fn parent_and_child_renamed_together_sync_in_one_cycle() {
+    let w = World::new();
+    w.remote.put_folder("d-p", "root", "P", t0());
+    w.remote
+        .put_file("f-c", "d-p", "c.txt", "r1", b"c".to_vec(), t0());
+    w.cycle().await;
+
+    w.remote.put_folder("d-p", "root", "P2", t0());
+    w.remote
+        .put_file("f-c", "d-p", "c2.txt", "r1", b"c".to_vec(), t0());
+    let s = w.cycle().await;
+
+    assert_eq!(w.paths(), ["P2", "P2/c2.txt"], "{s:?}");
+}
+
+fn rel(path: &str) -> RelPath {
+    RelPath::new(path.split('/').map(String::from).collect())
+}
+
+/// Path of the one local item whose name contains "conflicted copy" and starts with `stem`.
+fn conflicted(w: &World, stem: &str) -> String {
+    let hits: Vec<String> = w
+        .paths()
+        .into_iter()
+        .filter(|p| p.starts_with(stem) && p.contains("conflicted copy") && !p.contains('/'))
+        .collect();
+    assert_eq!(hits.len(), 1, "{:?}", w.paths());
+    hits[0].clone()
+}
+
+/// A new Google Doc on Drive named `Notes` (its local stub is `Notes.gdoc`) meets a new real
+/// `Notes.gdoc` file on this Mac. Drive keeps the name: the local file moves to a conflicted copy
+/// in the same cycle, nothing is lost, and the copy uploads on the next cycle.
+#[tokio::test]
+async fn new_drive_doc_and_new_local_gdoc_file_both_survive() {
+    let w = World::new();
+    w.cycle().await;
+    w.remote.put_stub(
+        "doc-1",
+        "root",
+        "Notes",
+        "application/vnd.google-apps.document",
+        None,
+        t0(),
+    );
+    w.fs.seed_file(rel("Notes.gdoc"), b"my own bytes".to_vec());
+    let s = w.cycle().await;
+
+    assert_eq!(s.conflicts_recorded, 1, "{s:?}");
+    let copy = conflicted(&w, "Notes");
+    assert_eq!(w.read(&copy), Some(b"my own bytes".to_vec()));
+    assert_ne!(
+        w.read("Notes.gdoc"),
+        Some(b"my own bytes".to_vec()),
+        "the stub took the name"
+    );
+    assert_eq!(w.paths().len(), 2, "{:?}", w.paths());
+
+    w.cycle().await;
+    let names: Vec<String> = w
+        .remote
+        .all_items()
+        .iter()
+        .map(|r| r.name.clone())
+        .collect();
+    assert!(names.contains(&copy), "the copy is uploaded: {names:?}");
+}
+
+/// A new Drive folder `X` meets a new local file `X`, and a new Drive file `Y` meets a new local
+/// folder `Y`. Drive keeps both names, both local items move to conflicted copies in the same
+/// cycle with their contents, and they upload on the next cycle.
+#[tokio::test]
+async fn new_file_versus_new_folder_with_the_same_name_both_survive() {
+    let w = World::new();
+    w.cycle().await;
+    w.remote.put_folder("d-x", "root", "X", t0());
+    w.remote
+        .put_file("f-in-x", "d-x", "inner.txt", "r1", b"i".to_vec(), t0());
+    w.remote
+        .put_file("f-y", "root", "Y", "r1", b"drive Y".to_vec(), t0());
+    w.fs.seed_file(rel("X"), b"local X".to_vec());
+    w.fs.seed_dir(rel("Y"));
+    w.fs.seed_file(rel("Y/local.txt"), b"l".to_vec());
+    let s = w.cycle().await;
+
+    assert_eq!(s.conflicts_recorded, 2, "{s:?} {:?}", w.paths());
+    assert_eq!(w.read("X/inner.txt"), Some(b"i".to_vec()));
+    assert_eq!(w.read("Y"), Some(b"drive Y".to_vec()));
+    let x_copy = conflicted(&w, "X");
+    let y_copy = conflicted(&w, "Y");
+    assert_eq!(w.read(&x_copy), Some(b"local X".to_vec()));
+    assert_eq!(w.read(&format!("{y_copy}/local.txt")), Some(b"l".to_vec()));
+
+    w.cycle().await;
+    let names: Vec<String> = w
+        .remote
+        .all_items()
+        .iter()
+        .map(|r| r.name.clone())
+        .collect();
+    assert!(
+        names.contains(&x_copy) && names.contains(&y_copy),
+        "{names:?}"
+    );
+    assert!(names.contains(&"local.txt".to_string()), "{names:?}");
+}
+
+/// A local file created at a new Drive folder's path after the scan is never taken for the
+/// folder: that cycle defers the folder, and the next one keeps the file as a conflicted copy.
+#[tokio::test]
+async fn a_file_created_after_the_scan_is_not_taken_for_a_new_folder() {
+    let w = World::new();
+    w.cycle().await;
+    w.remote.put_folder("d-x", "root", "X", t0());
+    for item in w.remote.all_items() {
+        w.db.upsert_remote_node(&w.acct, &FeedId::MyDrive, &item, None)
+            .unwrap();
+    }
+    let state = TreeState {
+        remote: w.db.list_remote_nodes(&w.acct).unwrap(),
+        local: w.fs.snapshot_local_rows(&w.acct, 1),
+        synced: w.db.list_synced_nodes(&w.acct).unwrap(),
+        selection_rules: w.db.list_selection_rules(&w.acct).unwrap(),
+    };
+    let p = plan(&w.ctx, &state);
+    w.fs.seed_file(rel("X"), b"late".to_vec());
+    execute_plan(&w.ctx, &w.acct, &p, &w.db, &w.fs, &w.remote, &w.ctrl, None)
+        .await
+        .unwrap();
+    assert_eq!(w.read("X"), Some(b"late".to_vec()), "the file is untouched");
+    assert!(
+        w.db.get_synced_node(&w.acct, &FileId("d-x".into()))
+            .unwrap()
+            .is_none()
+    );
+
+    w.cycle().await;
+    assert_eq!(w.read(&conflicted(&w, "X")), Some(b"late".to_vec()));
+    assert!(w.paths().contains(&"X".to_string()));
+}
