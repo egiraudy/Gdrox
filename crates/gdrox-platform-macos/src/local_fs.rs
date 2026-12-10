@@ -315,18 +315,18 @@ impl MacOsLocalFs {
             account_id.0
         );
 
-        // Refuse if any ancestor directory already contains a Gdrox marker (nested roots).
-        if let Ok(canon) = fs::canonicalize(&self.root) {
-            let mut cur = canon.parent();
-            while let Some(dir) = cur {
-                if dir.join(".gdrox-marker").exists() {
-                    return Err(FsError::Unsupported(format!(
-                        "sync root cannot be nested inside another Gdrox root ({})",
-                        dir.display()
-                    )));
-                }
-                cur = dir.parent();
+        // Refuse if any ancestor directory already contains a Gdrox marker (nested roots). A root
+        // that can't be resolved can't be checked, so it is refused (#145).
+        let canon = fs::canonicalize(&self.root).map_err(map_io_err)?;
+        let mut cur = canon.parent();
+        while let Some(dir) = cur {
+            if dir.join(".gdrox-marker").exists() {
+                return Err(FsError::Unsupported(format!(
+                    "sync root cannot be nested inside another Gdrox root ({})",
+                    dir.display()
+                )));
             }
+            cur = dir.parent();
         }
 
         let marker = self.root.join(".gdrox-marker");

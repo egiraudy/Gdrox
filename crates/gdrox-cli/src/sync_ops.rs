@@ -274,6 +274,14 @@ pub async fn configure_profile(
         .context("profile has no verified account_id; re-run `gdrox auth login`")?;
     let email = cfg.account_email.clone().unwrap_or_default();
 
+    if let Some((other, their_root)) = profiles.overlapping_root(&cfg.profile_id, root_path)? {
+        anyhow::bail!(
+            "{} overlaps the sync folder of account '{}' ({}); choose a folder outside it",
+            root_path.display(),
+            other.as_str(),
+            their_root.display()
+        );
+    }
     let fs = MacOsLocalFs::with_internal_dirs(root_path.to_path_buf())?;
     let root_info = fs.probe(root_path).context("probing local sync root")?;
     fs.claim_or_verify_marker(&cfg.profile_id, &account_id)
