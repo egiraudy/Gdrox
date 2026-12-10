@@ -1010,10 +1010,15 @@ pub fn plan(ctx: &PlanContext, state: &TreeState) -> SyncPlan {
                     // and record conflict so user knows edit won and can delete again if desired.
                     let parent_rel = local.rel_path.parent().unwrap_or_else(RelPath::root);
                     let parent_key = normalized_path_key(&parent_rel, &ctx.volume_rules);
-                    let parent_file_id = dir_id_by_path_key
-                        .get(&parent_key)
-                        .cloned()
-                        .or_else(|| synced.agreed_parent_file_id.clone());
+                    // A parent trashed on Drive is created again in step 4; the executor then
+                    // finds it by path.
+                    let parent_file_id =
+                        dir_id_by_path_key.get(&parent_key).cloned().or_else(|| {
+                            synced
+                                .agreed_parent_file_id
+                                .clone()
+                                .filter(|p| !trashed_or_gone(&remote_by_id, p, &ctx.root_folder_id))
+                        });
                     let drive_name =
                         local_name_to_drive_name(&local.disk_name, None, &ctx.volume_rules);
                     uploads.push(PlannedOp::ResolveEditVsDelete {
@@ -1058,6 +1063,42 @@ pub fn plan(ctx: &PlanContext, state: &TreeState) -> SyncPlan {
             }
         }
     }
+    // A folder on the way to an edit-vs-delete conflict stays on this Mac and is created again on
+    // Drive by step 4, so the winning edit isn't swept into Holding with it (#148).
+    let conflict_keys: Vec<Vec<String>> = uploads
+        .iter()
+        .filter_map(|op| match op {
+            PlannedOp::ResolveEditVsDelete { rel_path, .. } => {
+                Some(normalized_path_key(rel_path, &ctx.volume_rules))
+            }
+            _ => None,
+        })
+        .collect();
+    holds.retain(|op| {
+        let PlannedOp::HoldLocal {
+            file_id,
+            rel_path,
+            is_dir: true,
+            ..
+        } = op
+        else {
+            return true;
+        };
+        let key = normalized_path_key(rel_path, &ctx.volume_rules);
+        if !conflict_keys
+            .iter()
+            .any(|c| c.len() > key.len() && c.starts_with(&key))
+        {
+            return true;
+        }
+        if let Some(loc) = local_by_key_path.get(&key) {
+            matched_local_ids.remove(&loc.local_file_id);
+        }
+        adoptions.push(PlannedOp::PruneOrphanSynced {
+            file_id: file_id.clone(),
+        });
+        false
+    });
     // Sort holds bottom-up (deepest path first).
     holds.sort_by(|a, b| {
         let da = op_depth(a);
@@ -1756,17 +1797,37 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert!(
-            held.contains(&"f-same") && held.contains(&"dir-w"),
-            "{held:?}"
-        );
-        assert!(!held.contains(&"f-edit") && !held.contains(&"f-saved"));
-        assert!(
-            !p.ops
-                .iter()
-                .any(|op| matches!(op, PlannedOp::PruneOrphanSynced { .. })),
+        assert_eq!(held, vec!["f-same"], "the folder holding the edits stays");
+        let pruned: Vec<&str> = p
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                PlannedOp::PruneOrphanSynced { file_id } => Some(file_id.0.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            pruned,
+            vec!["dir-w"],
             "the re-saved file is matched, not pruned"
         );
+        // The trashed folder is created again and the edits upload into it, not into the Trash.
+        let created = p.ops.iter().position(|op| {
+            matches!(op, PlannedOp::CreateRemoteDir { rel_path, parent_file_id, .. }
+                if rel_path.to_string() == "Work" && *parent_file_id == Some(FileId("root".into())))
+        });
+        let first_conflict = p
+            .ops
+            .iter()
+            .position(|op| matches!(op, PlannedOp::ResolveEditVsDelete { .. }));
+        assert!(created.unwrap() < first_conflict.unwrap());
+        assert!(p.ops.iter().all(|op| !matches!(
+            op,
+            PlannedOp::ResolveEditVsDelete {
+                parent_file_id: Some(_),
+                ..
+            }
+        )));
     }
 
     #[test]

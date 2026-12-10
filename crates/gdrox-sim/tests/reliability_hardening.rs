@@ -2425,3 +2425,68 @@ async fn scenario_approved_hold_survives_a_slice_that_yields_before_its_deletes(
         105
     );
 }
+
+/// #148 end to end: a folder trashed on Drive (one change event; its children keep untrashed
+/// rows) with a file edited on this Mac. The edit wins: the folder is created again on Drive,
+/// the edited file is uploaded into it and recorded as a conflict; the unedited file is held.
+#[tokio::test]
+async fn scenario_edit_inside_a_folder_trashed_on_drive_wins() {
+    let acct = AccountId("acct-trashed-parent".into());
+    let db = StateDb::open_in_memory().unwrap();
+    let fs = SimFs::new(VolumeRules::macos_apfs_default());
+    let remote = SimRemote::new();
+    let ctrl = SyncController::new();
+    let ctx = make_ctx(ProfileSyncMode::ReadWrite);
+    let t = base_time();
+    remote.put_folder("dir-w", "root", "Work", t);
+    remote.put_file("f-edit", "dir-w", "edit.txt", "r1", b"old".to_vec(), t);
+    remote.put_file("f-same", "dir-w", "same.txt", "r1", b"same".to_vec(), t);
+    sync_remote_into_db(&db, &acct, &remote);
+    let p0 = plan(&ctx, &build_state(&db, &acct, &fs));
+    execute_plan(&ctx, &acct, &p0, &db, &fs, &remote, &ctrl, None)
+        .await
+        .unwrap();
+
+    let edit = RelPath::new(vec!["Work".into(), "edit.txt".into()]);
+    let same = RelPath::new(vec!["Work".into(), "same.txt".into()]);
+    fs.edit_file_in_place(&edit, b"my edit".to_vec());
+    remote
+        .set_trashed(&FileId("dir-w".into()), true)
+        .await
+        .unwrap();
+    let mut folder = db
+        .list_remote_nodes(&acct)
+        .unwrap()
+        .into_iter()
+        .find(|r| r.id.0 == "dir-w")
+        .unwrap();
+    folder.trashed = true;
+    db.upsert_remote_node(&acct, &FeedId::MyDrive, &folder, None)
+        .unwrap();
+
+    let p1 = plan(&ctx, &build_state(&db, &acct, &fs));
+    let s1 = execute_plan(&ctx, &acct, &p1, &db, &fs, &remote, &ctrl, None)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        fs.read_file(&edit),
+        Some(b"my edit".to_vec()),
+        "the edit stays"
+    );
+    assert_eq!(fs.read_file(&same), None, "the unedited file is held");
+    assert_eq!(s1.conflicts_recorded, 1);
+    let items = remote.all_items();
+    let new_folder = items
+        .iter()
+        .find(|r| r.name == "Work" && !r.trashed && r.id.0 != "dir-w")
+        .expect("Work is created again on Drive");
+    assert!(
+        items.iter().any(|r| r.name == "edit.txt"
+            && !r.trashed
+            && r.id.0 != "f-edit"
+            && r.parent_id.as_ref() == Some(&new_folder.id)),
+        "the edit is uploaded into the new folder"
+    );
+    assert_eq!(db.list_held_items(&acct).unwrap().len(), 1);
+}
