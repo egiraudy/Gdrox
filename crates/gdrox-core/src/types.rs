@@ -179,7 +179,17 @@ pub struct VolumeRules {
     pub case_sensitivity: CaseSensitivity,
     pub normalization: Normalization,
     pub max_name_bytes: usize,
+    /// Windows device names, `<>"\\|?*` and trailing spaces or dots are made safe.
     pub disallow_windows_reserved: bool,
+    /// A Drive `/` is stored as `:` on disk (Finder shows it as `/`), and a local `:` goes back to
+    /// Drive as `/`: the macOS convention. Elsewhere a `/` becomes `_`. Separate from
+    /// `disallow_windows_reserved`, which used to stand in for "not macOS" (#197).
+    #[serde(default = "default_true")]
+    pub slash_maps_to_colon: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

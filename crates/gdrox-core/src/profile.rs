@@ -62,6 +62,11 @@ pub struct ProfileConfig {
     /// upload session URIs redacted) at debug level (#196).
     #[serde(default)]
     pub debug_api_logging: bool,
+    /// Also make local names Windows-safe (device names, `<>"\\|?*`, trailing dots or spaces),
+    /// for a sync folder that may be copied to Windows. Choose it before the first sync:
+    /// turning it on later gives existing items with such names new local names (#197).
+    #[serde(default)]
+    pub portable_strict_names: bool,
     /// Cached Google Drive "My Drive" root folder ID so `gdrox-agent` can start offline
     /// without making a blocking HTTPS call before binding its IPC socket.
     #[serde(default)]
@@ -71,6 +76,15 @@ pub struct ProfileConfig {
 }
 
 impl ProfileConfig {
+    /// The naming rules for this profile: the volume's, plus `portable_strict_names`.
+    pub fn volume_rules(&self, probed: crate::VolumeRules) -> crate::VolumeRules {
+        crate::VolumeRules {
+            disallow_windows_reserved: probed.disallow_windows_reserved
+                || self.portable_strict_names,
+            ..probed
+        }
+    }
+
     pub fn new(profile_id: ProfileId) -> Self {
         let now = Utc::now();
         Self {
@@ -87,6 +101,7 @@ impl ProfileConfig {
             max_upload_bytes_per_sec: None,
             timezone: Some(crate::timezone::detect_system_timezone()),
             debug_api_logging: false,
+            portable_strict_names: false,
             root_folder_id: None,
             created_at: now,
             updated_at: now,
@@ -110,5 +125,22 @@ mod tests {
         let legacy = json.replace(r#","root_folder_id":"0ABRootId123""#, "");
         let parsed_legacy: ProfileConfig = serde_json::from_str(&legacy).unwrap();
         assert_eq!(parsed_legacy.root_folder_id, None);
+    }
+}
+
+#[cfg(test)]
+mod portable_names_tests {
+    use super::*;
+
+    /// #197: `portable_strict_names` adds Windows-safe names to whatever the volume reports.
+    #[test]
+    fn portable_strict_names_adds_windows_rules() {
+        let mut cfg = ProfileConfig::new(ProfileId::new("p").unwrap());
+        let mac = crate::VolumeRules::macos_apfs_default();
+        assert_eq!(cfg.volume_rules(mac.clone()), mac);
+        cfg.portable_strict_names = true;
+        let rules = cfg.volume_rules(mac.clone());
+        assert!(rules.disallow_windows_reserved);
+        assert_eq!(rules.case_sensitivity, mac.case_sensitivity);
     }
 }

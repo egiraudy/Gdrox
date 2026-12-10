@@ -1112,7 +1112,7 @@ async fn dispatch_request(
                             now,
                             device_name: gdrox_platform_macos::device_name(),
                             account_email: cfg.account_email.clone().unwrap_or_default(),
-                            volume_rules: info.volume_rules,
+                            volume_rules: cfg.volume_rules(info.volume_rules.clone()),
                             sync_mode: ProfileSyncMode::DryRunPendingReview,
                             root_folder_id: st.root_folder_id(),
                         };
@@ -2016,7 +2016,7 @@ async fn run_sync_cycle(
         now: Utc::now(),
         device_name: gdrox_platform_macos::device_name(),
         account_email: email,
-        volume_rules: info.volume_rules.clone(),
+        volume_rules: cfg.volume_rules(info.volume_rules.clone()),
         sync_mode: cfg.sync_mode,
         root_folder_id: resolved_root_id.clone(),
     };
@@ -2633,7 +2633,7 @@ fn compute_plan_cached(
         now: Utc::now(),
         device_name: gdrox_platform_macos::device_name(),
         account_email: cfg.account_email.clone().unwrap_or_default(),
-        volume_rules: info.volume_rules.clone(),
+        volume_rules: cfg.volume_rules(info.volume_rules.clone()),
         sync_mode: cfg.sync_mode,
         root_folder_id: root_folder_id.clone(),
     };
