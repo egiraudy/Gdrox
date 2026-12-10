@@ -872,7 +872,18 @@ final class GdroxViewModel: ObservableObject {
                 if !trimmedSubject.isEmpty {
                     args.append(contentsOf: ["--subject", trimmedSubject])
                 }
-                let output = try Self.runGdroxCLI(args: args)
+                // The CLI needs the agent lock to save the key (#152): stop the agent, then start
+                // it again and resume it if the old sign-in had been revoked.
+                let wasRunning = GdroxIPCClient(profileID: pid).ping()
+                let output = try await Self.runGdroxCLIWithAgentStopped(profileID: pid, args: args)
+                if wasRunning {
+                    await MainActor.run { self.startAgentIfNotRunning(profileID: pid, showFeedback: false) }
+                    await Self.waitForAgent(profileID: pid)
+                    let client = GdroxIPCClient(profileID: pid)
+                    if let st = try? client.status(), st.pause_reason == "auth_revoked_paused" {
+                        _ = try? client.resume()
+                    }
+                }
                 await MainActor.run {
                     self.onboardingBusy = false
                     self.onboardingLog = output.isEmpty ? "Signed in as profile '\(pid)' via Service Account." : output
@@ -932,11 +943,7 @@ final class GdroxViewModel: ObservableObject {
                 _ = try await Self.runGdroxCLIWithAgentStopped(
                     profileID: pid, args: ["config", "--profile", pid, "--root", root])
                 await MainActor.run { self.startAgentIfNotRunning(profileID: pid, showFeedback: false) }
-                // Agent start can take a while (Keychain access); wait up to a minute.
-                for _ in 0..<120 {
-                    if GdroxIPCClient(profileID: pid).ping() { break }
-                    try await Task.sleep(nanoseconds: 500_000_000)
-                }
+                await Self.waitForAgent(profileID: pid)
                 await MainActor.run {
                     self.busyProfiles.remove(pid)
                     self.refreshAll()
@@ -1007,6 +1014,9 @@ final class GdroxViewModel: ObservableObject {
     /// Runs a `gdrox` command that needs the profile lock, which a running agent holds: asks the
     /// agent to exit, then retries while it releases the lock.
     private nonisolated static func runGdroxCLIWithAgentStopped(profileID pid: String, args: [String]) async throws -> String {
+        // Keeps the Supervisor from starting the agent again while the command runs (#152).
+        GdroxAgentFiles.beginMaintenance(profileID: pid)
+        defer { GdroxAgentFiles.endMaintenance(profileID: pid) }
         let client = GdroxIPCClient(profileID: pid)
         if client.ping() {
             try? client.shutdown()
@@ -1020,6 +1030,14 @@ final class GdroxViewModel: ObservableObject {
             }
         }
         throw GdroxIPCError.ioFailed("profile '\(pid)' stayed locked by its agent")
+    }
+
+    /// Agent start can take a while (Keychain access); waits up to a minute for its socket.
+    private nonisolated static func waitForAgent(profileID pid: String) async {
+        for _ in 0..<120 {
+            if GdroxIPCClient(profileID: pid).ping() { return }
+            try? await Task.sleep(nanoseconds: 500_000_000)
+        }
     }
 
     private nonisolated static func findBinary(_ name: String) -> URL? {
@@ -1069,21 +1087,9 @@ final class GdroxViewModel: ObservableObject {
         proc.executableURL = bin
         proc.arguments = ["--profile", profileID]
 
-        // Route agent logs to ~/Library/Logs/Gdrox/agent-<profile>.log for easy troubleshooting.
-        let logsDir = URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Logs/Gdrox")
-        try? FileManager.default.createDirectory(at: logsDir, withIntermediateDirectories: true)
-        let logFile = logsDir.appendingPathComponent("agent-\(profileID).log")
-        if !FileManager.default.fileExists(atPath: logFile.path) {
-            FileManager.default.createFile(atPath: logFile.path, contents: nil)
-        }
-        if let fh = try? FileHandle(forWritingTo: logFile) {
-            _ = try? fh.seekToEnd()
-            proc.standardOutput = fh
-            proc.standardError = fh
-        } else {
-            proc.standardOutput = FileHandle.nullDevice
-            proc.standardError = FileHandle.nullDevice
-        }
+        let log = GdroxAgentFiles.openAgentLog(profileID: profileID)
+        proc.standardOutput = log ?? FileHandle.nullDevice
+        proc.standardError = log ?? FileHandle.nullDevice
         try proc.run()
         return proc
     }

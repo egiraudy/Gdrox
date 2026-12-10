@@ -21,7 +21,9 @@ import GdroxIPC
 ///
 /// Spawns and monitors one isolated `gdrox-agent --profile <id>` child process per
 /// configured profile, terminates children cleanly on `SIGTERM`/`SIGINT`, stops agents
-/// for removed profiles, and backs off on rapid crash loops.
+/// for removed profiles, and backs off on rapid crash loops. It leaves a profile alone while
+/// another agent (the app's own) or a `gdrox` command holds its lock, or while the app has
+/// stopped the agent to run a `gdrox` command (#152).
 @main
 struct GdroxSupervisorMain {
     static func main() {
@@ -84,10 +86,20 @@ struct GdroxSupervisorMain {
                 if let earliest = nextAllowedRestart[pid], now < earliest {
                     continue
                 }
+                if GdroxAgentFiles.isUnderMaintenance(profileID: pid, now: now) {
+                    continue
+                }
+                // Another agent (the app's own) or an offline `gdrox` command holds the profile.
+                if GdroxAgentFiles.isProfileLocked(profileID: pid) {
+                    continue
+                }
 
                 let proc = Process()
                 proc.executableURL = URL(fileURLWithPath: agentBinary)
                 proc.arguments = ["--profile", pid]
+                let log = GdroxAgentFiles.openAgentLog(profileID: pid)
+                proc.standardOutput = log ?? FileHandle.nullDevice
+                proc.standardError = log ?? FileHandle.nullDevice
                 do {
                     try proc.run()
                     children[pid] = proc
@@ -111,6 +123,9 @@ struct GdroxSupervisorMain {
         let deadline = Date().addingTimeInterval(3.0)
         while Date() < deadline && children.values.contains(where: \.isRunning) {
             Thread.sleep(forTimeInterval: 0.1)
+        }
+        for (_, proc) in children where proc.isRunning {
+            kill(proc.processIdentifier, SIGKILL)
         }
         termSource.cancel()
         intSource.cancel()

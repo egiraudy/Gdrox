@@ -1087,3 +1087,29 @@ import Testing
     #expect(GdroxIPCClient.syncLockedOps.contains("apply_folder_selections"))
     #expect(!GdroxIPCClient.syncLockedOps.contains("status"))
 }
+
+@Test func maintenanceSentinelHoldsTheSupervisorOffUntilStale() throws {
+    let url = FileManager.default.temporaryDirectory
+        .appendingPathComponent("gdrox-sentinel-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: url) }
+    #expect(!GdroxAgentFiles.sentinelIsFresh(at: url, now: Date()))
+    FileManager.default.createFile(atPath: url.path, contents: nil)
+    #expect(GdroxAgentFiles.sentinelIsFresh(at: url, now: Date()))
+    // Left over from a crashed app: ignored, so the Supervisor isn't blocked for good.
+    let later = Date().addingTimeInterval(GdroxAgentFiles.maintenanceMaxAge + 1)
+    #expect(!GdroxAgentFiles.sentinelIsFresh(at: url, now: later))
+}
+
+@Test func lockProbeSeesAHeldProfileLockAndReleasesAFreeOne() throws {
+    let url = FileManager.default.temporaryDirectory
+        .appendingPathComponent("gdrox-lock-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: url) }
+    #expect(!GdroxAgentFiles.lockIsHeld(at: url), "no lock file: nobody holds it")
+    FileManager.default.createFile(atPath: url.path, contents: nil)
+    #expect(!GdroxAgentFiles.lockIsHeld(at: url))
+    // Held like `ProfileLock` holds it (flock on its own open file).
+    let holder = open(url.path, O_RDWR)
+    defer { close(holder) }
+    #expect(flock(holder, LOCK_EX | LOCK_NB) == 0, "the probe released the lock")
+    #expect(GdroxAgentFiles.lockIsHeld(at: url))
+}
