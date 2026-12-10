@@ -111,18 +111,17 @@ impl TokenBucket {
                 Duration::from_secs_f64(((-self.tokens) / self.refill_per_sec).max(0.01))
             }
         } else {
-            // A request larger than the space above the floor lowers the floor (or, above the
-            // whole capacity, takes a full bucket) so it can still succeed (#149).
-            let needed = needed.min(self.capacity);
-            let floor = reserve_floor.min(self.capacity - needed);
-            if self.tokens - floor >= needed {
+            // Tokens needed before taking: floor + cost, but never more than a full bucket, so a
+            // request bigger than the space above the floor still succeeds and is charged in
+            // full (going into debt, like the high-priority lanes) (#149).
+            let target = (reserve_floor + needed).min(self.capacity);
+            if self.tokens >= target {
                 self.tokens -= needed;
                 Duration::ZERO
             } else {
                 // Sleep through the whole gap, including any debt high-priority lanes left
                 // below the floor, instead of waking up again and again (#149).
-                let deficit = floor + needed - self.tokens;
-                Duration::from_secs_f64((deficit / self.refill_per_sec).max(0.01))
+                Duration::from_secs_f64(((target - self.tokens) / self.refill_per_sec).max(0.01))
             }
         }
     }
@@ -478,9 +477,10 @@ mod tests {
         // 580 units > capacity - floor (540): a full bucket serves it.
         let mut b = TokenBucket::new(600);
         assert_eq!(b.take_or_wait(580, floor), Duration::ZERO);
-        // Larger than the whole bucket: completes once the bucket is full.
+        // Larger than the whole bucket: completes once the bucket is full and is charged in full.
         let mut b = TokenBucket::new(600);
         assert_eq!(b.take_or_wait(900, floor), Duration::ZERO);
+        assert!(b.tokens <= -299.0, "{}", b.tokens);
     }
 
     #[test]
