@@ -2276,3 +2276,52 @@ async fn scenario_keep_local_works_on_a_revision_race_conflict() {
         b"theirs"
     );
 }
+
+/// A file deleted on this Mac in Read Only mode is downloaded again; the activity entry says
+/// why instead of looking like an ordinary new download.
+#[tokio::test]
+async fn scenario_read_only_restore_of_a_local_delete_is_explained() {
+    let acct = AccountId("acct-ro-note".into());
+    let db = StateDb::open_in_memory().unwrap();
+    let fs = SimFs::new(VolumeRules::macos_apfs_default());
+    let remote = SimRemote::new();
+    let ctrl = SyncController::new();
+    let ctx = make_ctx(ProfileSyncMode::ReadOnly);
+    remote.put_file(
+        "f-pdf",
+        "root",
+        "minutes.pdf",
+        "r1",
+        b"pdf".to_vec(),
+        base_time(),
+    );
+    sync_remote_into_db(&db, &acct, &remote);
+    let p0 = plan(&ctx, &build_state(&db, &acct, &fs));
+    execute_plan(&ctx, &acct, &p0, &db, &fs, &remote, &ctrl, None)
+        .await
+        .unwrap();
+
+    let path = RelPath::new(vec!["minutes.pdf".into()]);
+    fs.user_delete(&path);
+    let p1 = plan(&ctx, &build_state(&db, &acct, &fs));
+    execute_plan(&ctx, &acct, &p1, &db, &fs, &remote, &ctrl, None)
+        .await
+        .unwrap();
+
+    assert_eq!(fs.read_file(&path).unwrap(), b"pdf");
+    let restored = db
+        .query_activity(&acct, None, Some("restore_deleted"), 10)
+        .unwrap();
+    assert_eq!(restored.len(), 1);
+    assert!(
+        restored[0]
+            .detail
+            .as_deref()
+            .unwrap_or("")
+            .contains("Read Only")
+    );
+    let first = db
+        .query_activity(&acct, None, Some("download_new"), 10)
+        .unwrap();
+    assert_eq!(first.len(), 1, "the first download stays a plain download");
+}

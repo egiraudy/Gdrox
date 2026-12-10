@@ -1336,6 +1336,11 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                 if let Some(echo) = opts.echo {
                     echo.record_local_write(rel_path, &fp);
                 }
+                let restored = if *replacing_existing {
+                    None
+                } else {
+                    restore_note(ctx, account_id, file_id, db)?
+                };
                 db.upsert_synced_node(&SyncedNodeRow {
                     account_id: account_id.clone(),
                     file_id: file_id.clone(),
@@ -1355,12 +1360,16 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                 db.record_activity(
                     account_id,
                     ctx.now,
-                    "write_stub",
+                    if restored.is_some() {
+                        "restore_deleted"
+                    } else {
+                        "write_stub"
+                    },
                     Some(file_id),
                     Some(rel_path),
                     Some(fp.size),
                     "ok",
-                    None,
+                    restored,
                 )?;
                 queue.queued_downloads = queue.queued_downloads.saturating_sub(1);
                 controller.set_snapshot(queue.clone());
@@ -3894,6 +3903,26 @@ fn recover_interrupted_swap(
     Ok(true)
 }
 
+/// When a download or stub write puts back a synced file that was deleted on this Mac, the
+/// activity entry says why, so a file that "came back" explains itself.
+fn restore_note(
+    ctx: &PlanContext,
+    account_id: &AccountId,
+    file_id: &FileId,
+    db: &StateDb,
+) -> Result<Option<&'static str>, ExecError> {
+    if db.get_synced_node(account_id, file_id)?.is_none() {
+        return Ok(None);
+    }
+    Ok(Some(if ctx.sync_mode == ProfileSyncMode::ReadOnly {
+        "deleted on this Mac and downloaded again: Read Only mode never changes Google Drive. \
+         Enable Write Mode to move deletions to Drive Trash."
+    } else {
+        "deleted on this Mac and downloaded again: Gdrox can't move it to Drive Trash \
+         (not yours to trash, or edited on Drive)."
+    }))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn commit_download_synced(
     ctx: &PlanContext,
@@ -3906,6 +3935,11 @@ fn commit_download_synced(
     op_id_num: i64,
     db: &StateDb,
 ) -> Result<(), ExecError> {
+    let restored = if pre.is_replace {
+        None
+    } else {
+        restore_note(ctx, account_id, &pre.file_id, db)?
+    };
     db.commit_synced_and_finish_op(
         &SyncedNodeRow {
             account_id: account_id.clone(),
@@ -3928,16 +3962,16 @@ fn commit_download_synced(
     db.record_activity(
         account_id,
         ctx.now,
-        if pre.is_replace {
-            "download_replace"
-        } else {
-            "download_new"
+        match (pre.is_replace, restored) {
+            (true, _) => "download_replace",
+            (false, Some(_)) => "restore_deleted",
+            (false, None) => "download_new",
         },
         Some(&pre.file_id),
         Some(&pre.rel_path),
         Some(size),
         "ok",
-        None,
+        restored,
     )?;
     Ok(())
 }
