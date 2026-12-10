@@ -24,7 +24,7 @@
 //! - Exclusively mints [`PurgePermit`] for verified clean selective-sync unchecks and
 //!   non-paused 30-day holding-area expirations.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
@@ -215,11 +215,17 @@ impl AllowedDeletes {
 #[derive(Default)]
 pub struct SafetyGate {
     pub thresholds: SafetyThresholds,
+    /// Files about to be re-uploaded whose new content looks encrypted ([`looks_scrambled`]);
+    /// the executor fills this in, since the gate itself reads no files (#187).
+    pub scrambled_rewrites: HashSet<FileId>,
 }
 
 impl SafetyGate {
     pub fn new(thresholds: SafetyThresholds) -> Self {
-        Self { thresholds }
+        Self {
+            thresholds,
+            scrambled_rewrites: HashSet::new(),
+        }
     }
 
     /// Evaluates planned operations through preconditions, persisted rolling thresholds,
@@ -259,6 +265,23 @@ impl SafetyGate {
         let mut ext_change_ids = BTreeSet::new();
         let mut ext_change_samples = Vec::new();
         let mut allowed_deletes = Vec::new();
+        let burst = self.thresholds.ransomware_ext_change_burst;
+        let new_uploads = ops
+            .iter()
+            .filter(|op| matches!(op, PlannedOp::UploadNew { .. }))
+            .count() as u64;
+        let vanished = if burst > 0 && new_uploads >= burst {
+            vanished_synced_names(db, account_id)?
+        } else {
+            VanishedNames::default()
+        };
+        let mut suspicious = |id: String, rel_path: &crate::types::RelPath| {
+            ext_change_count += 1;
+            ext_change_ids.insert(id);
+            if ext_change_samples.len() < 10 {
+                ext_change_samples.push(rel_path.to_string());
+            }
+        };
 
         for (idx, op) in ops.iter().enumerate() {
             match op {
@@ -272,17 +295,32 @@ impl SafetyGate {
                     ..
                 } => {
                     if file_extension_changed(old_drive_name, new_drive_name) {
-                        ext_change_count += 1;
-                        ext_change_ids.insert(file_id.0.clone());
-                        if ext_change_samples.len() < 10 {
-                            ext_change_samples.push(rel_path.to_string());
-                        }
+                        suspicious(file_id.0.clone(), rel_path);
                     }
                     upload_ops.push((idx, op.clone()));
                 }
-                PlannedOp::UploadNew { .. } | PlannedOp::UploadUpdate { .. } => {
+                // A new file named after a synced file that vanished from disk, with an extension
+                // added or swapped (`doc.pdf` -> `doc.pdf.locked`): an encrypted copy replacing it.
+                PlannedOp::UploadNew {
+                    rel_path,
+                    parent_file_id: Some(parent),
+                    drive_name,
+                    ..
+                } => {
+                    if vanished.replaced_by(parent, drive_name) {
+                        suspicious(format!("new:{rel_path}"), rel_path);
+                    }
                     upload_ops.push((idx, op.clone()));
                 }
+                PlannedOp::UploadUpdate {
+                    file_id, rel_path, ..
+                } => {
+                    if self.scrambled_rewrites.contains(file_id) {
+                        suspicious(file_id.0.clone(), rel_path);
+                    }
+                    upload_ops.push((idx, op.clone()));
+                }
+                PlannedOp::UploadNew { .. } => upload_ops.push((idx, op.clone())),
                 _ => allowed.push((idx, op.clone())),
             }
         }
@@ -307,9 +345,10 @@ impl SafetyGate {
             {
                 // The user chose "Keep Paused" for exactly these files: stay paused quietly (#125).
                 held_delete_ops.extend(upload_ops.into_iter().map(|(_, op)| op));
+                held_delete_ops.extend(local_to_remote_deletes.drain(..).map(|(_, op)| op));
             } else {
                 let reason = format!(
-                    "burst of {ext_change_count} file extension changes detected (possible ransomware); uploads paused"
+                    "burst of {ext_change_count} suspicious changes (extensions changed, files replaced by renamed copies, or rewritten with unreadable content): possible ransomware; uploads paused"
                 );
                 let hold_id = create_or_reuse_hold(
                     db,
@@ -326,6 +365,9 @@ impl SafetyGate {
                     first_hold_reason = Some(reason);
                 }
                 held_delete_ops.extend(upload_ops.into_iter().map(|(_, op)| op));
+                // Trashing the vanished originals would end the match that holds their encrypted
+                // copies, and they would then upload: Drive keeps the originals until approval.
+                held_delete_ops.extend(local_to_remote_deletes.drain(..).map(|(_, op)| op));
             }
         } else {
             allowed.extend(upload_ops);
@@ -778,6 +820,114 @@ impl SafetyGate {
 enum DirectionOutcome {
     Allowed(AllowedDeletes),
     Held { hold_id: i64, reason: String },
+}
+
+/// Synced files whose local copy is gone, by `(parent, lowercased name)` and by stem.
+#[derive(Default)]
+struct VanishedNames {
+    names: HashSet<(FileId, String)>,
+    stems: HashSet<(FileId, String)>,
+}
+
+impl VanishedNames {
+    fn replaced_by(&self, parent: &FileId, new_name: &str) -> bool {
+        let lower = new_name.to_lowercase();
+        if self.names.contains(&(parent.clone(), lower.clone())) {
+            return false; // the same name back: a re-save, not a renamed copy
+        }
+        let Some((stem, ext)) = lower.rsplit_once('.') else {
+            return false;
+        };
+        if stem.is_empty() || ext.is_empty() || ext.len() > 16 {
+            return false;
+        }
+        let key = (parent.clone(), stem.to_string());
+        self.names.contains(&key) || self.stems.contains(&key)
+    }
+}
+
+fn vanished_synced_names(db: &StateDb, account_id: &AccountId) -> Result<VanishedNames, DbError> {
+    // Only a recorded disappearance counts: a missing row says nothing.
+    let gone: HashSet<_> = db
+        .list_local_nodes(account_id)?
+        .into_iter()
+        .filter(|l| l.disappeared_at.is_some())
+        .map(|l| l.local_file_id)
+        .collect();
+    let mut out = VanishedNames::default();
+    for s in db.list_synced_nodes(account_id)? {
+        if !gone.contains(&s.local_file_id) {
+            continue;
+        }
+        let (Some(parent), name) = (s.agreed_parent_file_id, s.agreed_drive_name.to_lowercase())
+        else {
+            continue;
+        };
+        if let Some((stem, _)) = name.rsplit_once('.').filter(|(st, _)| !st.is_empty()) {
+            out.stems.insert((parent.clone(), stem.to_string()));
+        }
+        out.names.insert((parent, name));
+    }
+    Ok(out)
+}
+
+/// Whether the start of a file looks encrypted: near-random bytes with no known file signature.
+/// Compressed formats (zip-based documents, images, video, archives) are random-looking too, but
+/// they start with a signature; files under 1 KiB are never judged (#187).
+pub fn looks_scrambled(head: &[u8]) -> bool {
+    const SIGNATURES: &[&[u8]] = &[
+        b"%PDF",
+        b"\x89PNG",
+        b"\xFF\xD8\xFF",
+        b"GIF8",
+        b"PK\x03\x04",
+        b"PK\x05\x06",
+        b"\x1F\x8B",
+        b"BZh",
+        b"7z\xBC\xAF",
+        b"Rar!",
+        b"\xFD7zXZ",
+        b"\x28\xB5\x2F\xFD",
+        b"RIFF",
+        b"OggS",
+        b"ID3",
+        b"fLaC",
+        b"SQLite format 3",
+        b"bplist",
+        b"%!PS",
+        b"{\\rtf",
+        b"8BPS",
+        b"II*\0",
+        b"MM\0*",
+        b"wOFF",
+        b"wOF2",
+        b"\xCF\xFA\xED\xFE",
+        b"\xCA\xFE\xBA\xBE",
+        b"\x1A\x45\xDF\xA3",
+        b"\xD0\xCF\x11\xE0",
+        b"BM",
+        b"\0\0\x01\0",
+    ];
+    if head.len() < 1024
+        || SIGNATURES.iter().any(|sig| head.starts_with(sig))
+        || head.get(4..8) == Some(b"ftyp")
+    {
+        return false;
+    }
+    let mut counts = [0u32; 256];
+    for &b in head {
+        counts[b as usize] += 1;
+    }
+    let n = head.len() as f64;
+    let entropy: f64 = counts
+        .iter()
+        .filter(|&&c| c > 0)
+        .map(|&c| {
+            let p = c as f64 / n;
+            -p * p.log2()
+        })
+        .sum();
+    entropy > 7.5
 }
 
 fn file_extension_changed(old_name: &str, new_name: &str) -> bool {

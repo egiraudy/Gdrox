@@ -891,6 +891,20 @@ impl LocalFs for MacOsLocalFs {
         hash_file_dual(&snapshot.path)
     }
 
+    fn read_head(&self, path: &RelPath, max_len: usize) -> Result<Vec<u8>, FsError> {
+        let abs = self.resolve(path)?;
+        if !fs::symlink_metadata(&abs).map_err(map_io_err)?.is_file() {
+            return Err(FsError::NotFound);
+        }
+        let mut buf = Vec::with_capacity(max_len);
+        File::open(&abs)
+            .map_err(map_io_err)?
+            .take(max_len as u64)
+            .read_to_end(&mut buf)
+            .map_err(map_io_err)?;
+        Ok(buf)
+    }
+
     fn read_snapshot_range(
         &self,
         snapshot: &Snapshot,
@@ -1523,6 +1537,26 @@ mod tests {
         assert!(row("same.txt").sha256.is_some() && row("same.txt").md5.is_some());
         assert!(row("unique.txt").sha256.is_none() && row("unique.txt").md5.is_none());
         assert_eq!(out.hashed, 1);
+    }
+
+    /// #187: the ransomware guard reads the start of regular files only.
+    #[test]
+    fn read_head_reads_the_start_of_a_file_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fs = MacOsLocalFs::with_internal_dirs(tmp.path().to_path_buf()).unwrap();
+        std::fs::write(tmp.path().join("a.bin"), [7u8; 10_000]).unwrap();
+        std::fs::create_dir(tmp.path().join("Dir")).unwrap();
+        std::os::unix::fs::symlink(tmp.path().join("a.bin"), tmp.path().join("link")).unwrap();
+        let head = fs
+            .read_head(&RelPath::new(vec!["a.bin".into()]), 4096)
+            .unwrap();
+        assert_eq!(head.len(), 4096);
+        assert!(fs.read_head(&RelPath::new(vec!["Dir".into()]), 16).is_err());
+        assert!(
+            fs.read_head(&RelPath::new(vec!["link".into()]), 16)
+                .is_err(),
+            "no symlinks"
+        );
     }
 
     #[test]

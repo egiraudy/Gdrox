@@ -41,7 +41,7 @@
 - As a user, I want signed and notarized macOS releases with an in-app and CLI update checker that validates HTTPS release manifests against strict host/repository/redirect allowlists, enforces SemVer 2.0.0 ordering (skipping prereleases for stable installs and blocking downgrades), and verifies SHA-256 checksums before downloading an update.
 
 ### Safety Gate & Deletion Protection
-- As a user, I want destructive changes in either direction—large deletions, top-level folder disappearances, or ransomware-like mass extension rewrites—to pause automatically in a **Safety Gate** review screen while non-destructive sync continues.
+- As a user, I want destructive changes in either direction—large deletions, top-level folder disappearances, or ransomware-like mass changes (extension rewrites, files replaced by renamed copies, or files encrypted in place)—to pause automatically in a **Safety Gate** review screen while non-destructive sync continues.
   - Each safety hold clearly shows its direction (`Mac → Google Drive Trash` vs `Google Drive → Local Holding`), reason, item count, total byte size, and sample paths.
   - Approving a `Mac → Google Drive Trash` hold moves only those exact items to Google Drive Trash (never permanently deleting them, and never trashing a remote folder containing excluded or detached subfolders).
   - Rejecting / Restoring a hold cancels the deletion and keeps or re-downloads the files.

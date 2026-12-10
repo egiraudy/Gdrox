@@ -731,7 +731,10 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
 
     // Unbypassable safety gate: evaluates all destructive ops against preconditions & thresholds.
     // Non-destructive ops proceed normally even if deletes are paused awaiting user approval.
-    let gate = SafetyGate::default();
+    let gate = SafetyGate {
+        scrambled_rewrites: scrambled_rewrites(fs, &plan.ops),
+        ..SafetyGate::default()
+    };
     let decision = gate.evaluate_plan(db, account_id, ctx.now, opts.preconditions, &plan.ops)?;
     let mut uncommitted_deletes = decision.allowed_deletes.clone();
     let mut uncommitted_uploads = decision.approved_uploads.clone();
@@ -3920,6 +3923,32 @@ fn recover_install(
     commit_download_synced(
         ctx, account_id, &pre, installed, size, sha256, md5, row.op_id, db,
     )
+}
+
+/// Files about to be re-uploaded whose content looks encrypted, for the ransomware guard (#187).
+/// Read only when there are enough re-uploads to reach the guard's threshold.
+fn scrambled_rewrites(fs: &dyn LocalFs, ops: &[PlannedOp]) -> HashSet<FileId> {
+    let burst = SafetyGate::default().thresholds.ransomware_ext_change_burst;
+    let updates: Vec<(&FileId, &RelPath)> = ops
+        .iter()
+        .filter_map(|op| match op {
+            PlannedOp::UploadUpdate {
+                file_id, rel_path, ..
+            } => Some((file_id, rel_path)),
+            _ => None,
+        })
+        .collect();
+    if burst == 0 || (updates.len() as u64) < burst {
+        return HashSet::new();
+    }
+    updates
+        .into_iter()
+        .filter(|(_, path)| {
+            fs.read_head(path, 4096)
+                .is_ok_and(|head| crate::safety::looks_scrambled(&head))
+        })
+        .map(|(id, _)| id.clone())
+        .collect()
 }
 
 fn is_retryable_remote_err(err: &RemoteError) -> bool {
