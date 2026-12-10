@@ -2247,6 +2247,9 @@ enum BatchControl {
 /// Keeps a slice from ending inside a macOS package (#193): once one of a package's ops has
 /// started, no yield until every op of that package has been reached and every one queued for a
 /// transfer batch has been dispatched.
+/// shortcut: other ops planned between a package's phases (say, downloads between its trash and
+/// its upload) run in the same slice too; pause and UI preemption still stop at once. Group a
+/// package's ops in the planner if long unyielding slices show up.
 #[derive(Default)]
 struct PackageTracker {
     /// Package root -> (ops not yet reached, ops queued but not dispatched, started).
