@@ -1903,8 +1903,122 @@ pub(crate) fn op_package_root(op: &PlannedOp) -> Option<String> {
     op_rel_path(op).and_then(package_root)
 }
 
+/// Human-readable size: `512 B`, `1.5 KiB`, `2.00 MiB`, `1.00 GiB`.
+pub fn format_bytes(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = KIB * 1024.0;
+    const GIB: f64 = MIB * 1024.0;
+    let b = bytes as f64;
+    if b >= GIB {
+        format!("{:.2} GiB", b / GIB)
+    } else if b >= MIB {
+        format!("{:.2} MiB", b / MIB)
+    } else if b >= KIB {
+        format!("{:.1} KiB", b / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+impl PlannedOp {
+    /// One line of a dry-run report, the same in the CLI and the app (#196).
+    pub fn describe(&self) -> String {
+        match self {
+            PlannedOp::AdoptDir { rel_path, .. } => format!("[ADOPT DIR]  {rel_path}"),
+            PlannedOp::AdoptFile { rel_path, size, .. } => {
+                format!("[ADOPT]      {rel_path} ({})", format_bytes(*size))
+            }
+            PlannedOp::CreateLocalDir { rel_path, .. } => format!("[MKDIR]      {rel_path}"),
+            PlannedOp::WriteLocalStub { rel_path, .. } => format!("[STUB]       {rel_path}"),
+            PlannedOp::DownloadNew { rel_path, size, .. } => {
+                format!("[DOWNLOAD]   {rel_path} ({})", format_bytes(*size))
+            }
+            PlannedOp::DownloadReplace { rel_path, size, .. } => {
+                format!("[UPDATE]     {rel_path} ({})", format_bytes(*size))
+            }
+            PlannedOp::ResolveInitialConflict {
+                rel_path,
+                conflicted_copy_path,
+                ..
+            } => format!("[CONFLICT]   {rel_path} (local kept as {conflicted_copy_path})"),
+            PlannedOp::RenameLocal { from, to, .. } => {
+                format!("[RENAME]     {from} -> {to}")
+            }
+            PlannedOp::HoldLocal { rel_path, .. } => {
+                format!("[HOLD 30d]   {rel_path}")
+            }
+            PlannedOp::TrashRemote { rel_path, .. } => {
+                format!("[TRASH REM*] {rel_path} (move to Google Drive Trash)")
+            }
+            PlannedOp::CreateRemoteDir { rel_path, .. } => {
+                format!("[MKDIR REM*] {rel_path}")
+            }
+            PlannedOp::UploadNew { rel_path, size, .. } => {
+                format!("[UPLOAD*]    {rel_path} ({})", format_bytes(*size))
+            }
+            PlannedOp::UploadUpdate { rel_path, size, .. } => {
+                format!("[UP-EDIT*]   {rel_path} ({})", format_bytes(*size))
+            }
+            PlannedOp::MoveOrRenameRemote {
+                rel_path,
+                old_drive_name,
+                new_drive_name,
+                ..
+            } => {
+                format!("[MV REM*]    {rel_path} ({old_drive_name} -> {new_drive_name})")
+            }
+            PlannedOp::ResolveEditConflict {
+                rel_path,
+                conflicted_copy_path,
+                ..
+            } => format!(
+                "[CONFLICT]   {rel_path} (both edited; local kept as {conflicted_copy_path})"
+            ),
+            PlannedOp::ResolveEditVsDelete { rel_path, .. } => {
+                format!("[EDIT>DEL*]  {rel_path} (local edit wins over remote delete)")
+            }
+            PlannedOp::SkipSymlink { rel_path } => format!("[SKIP LINK]  {rel_path}"),
+            PlannedOp::MergeIntoExcluded {
+                rel_path,
+                same_name_files,
+                ..
+            } => format!(
+                "[MERGE]      {rel_path} (into excluded Drive folder; {same_name_files} same-name file(s))"
+            ),
+            PlannedOp::PruneOrphanSynced { file_id } => {
+                format!("[PRUNE DB]   stale synced record {}", file_id.0)
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+
+    /// #196: the CLI and the app's detailed report share these lines.
+    #[test]
+    fn report_lines_name_action_path_and_size() {
+        let rel = |p: &str| RelPath::new(p.split('/').map(String::from).collect());
+        let hold = PlannedOp::HoldLocal {
+            file_id: FileId("h".into()),
+            rel_path: rel("Docs/a.pdf"),
+            size: 3 * 1024 * 1024,
+            is_dir: false,
+            reason: "remote_deleted".into(),
+        };
+        assert_eq!(hold.describe(), "[HOLD 30d]   Docs/a.pdf");
+        let trash = PlannedOp::TrashRemote {
+            file_id: FileId("t".into()),
+            rel_path: rel("Old"),
+            size: 0,
+            is_dir: true,
+            is_stub: false,
+        };
+        assert!(trash.describe().starts_with("[TRASH REM*] Old"));
+        assert_eq!(format_bytes(1536), "1.5 KiB");
+        assert_eq!(format_bytes(512), "512 B");
+    }
+
     use super::*;
     use crate::types::{AccountId, VolumeId};
 

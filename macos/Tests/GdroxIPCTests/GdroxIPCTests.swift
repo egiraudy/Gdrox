@@ -1253,3 +1253,30 @@ import Testing
     }
     #expect(offline.absoluteString.hasPrefix("https://docs.google.com/document/d/abc/edit"))
 }
+
+/// #196: the detailed report's action lines and the Debug API Logging setting decode, and
+/// agents from before #196 (without them) still decode.
+@Test func decodesReportActionsAndDebugLoggingSetting() throws {
+    let report = try JSONDecoder().decode(ResponsePayloadDTO.self, from: Data("""
+    {"kind":"report","adopt_count":0,"download_count":1,
+     "download_bytes":5,"upload_count":0,"upload_bytes":0,"conflict_count":0,
+     "disambiguation_count":0,"skipped_count":0,"action_count":3,
+     "actions":["[DOWNLOAD]   a.txt (5 B)","[MKDIR]      d"]}
+    """.utf8)).asReport()
+    #expect(report?.action_count == 3)
+    #expect(report?.actions.first == "[DOWNLOAD]   a.txt (5 B)")
+
+    let old = try JSONDecoder().decode(ResponsePayloadDTO.self, from: Data("""
+    {"kind":"report","adopt_count":0,"download_count":0,
+     "download_bytes":0,"upload_count":0,"upload_bytes":0,"conflict_count":0,
+     "disambiguation_count":0,"skipped_count":0}
+    """.utf8)).asReport()
+    #expect(old?.actions == [])
+
+    let settings = try JSONDecoder().decode(ResponsePayloadDTO.self, from: Data("""
+    {"kind":"settings","pause_on_metered":false,
+     "max_download_bytes_per_sec":null,"max_upload_bytes_per_sec":null,"timezone":"UTC",
+     "debug_api_logging":true}
+    """.utf8)).asSettings()
+    #expect(settings?.debug_api_logging == true)
+}

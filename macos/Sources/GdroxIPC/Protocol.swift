@@ -201,6 +201,8 @@ public struct ProfileSettingsDTO: Codable, Sendable, Equatable {
     public let max_download_bytes_per_sec: UInt64?
     public let max_upload_bytes_per_sec: UInt64?
     public let timezone: String?
+    /// Absent from agents older than #196.
+    public let debug_api_logging: Bool?
 }
 
 public struct DisambiguatedItemDTO: Codable, Sendable, Identifiable, Equatable {
@@ -240,6 +242,9 @@ public struct SyncPlanReportDTO: Codable, Sendable, Equatable {
     public let conflict_count: UInt64
     public let disambiguation_count: UInt64
     public let skipped_count: UInt64
+    /// All planned actions, and the first ones as report lines (empty from agents before #196).
+    public var action_count: UInt64 = 0
+    public var actions: [String] = []
 }
 
 public struct ActivityItemDTO: Codable, Sendable, Identifiable, Equatable {
@@ -753,6 +758,7 @@ public struct ResponsePayloadDTO: Codable, Sendable {
     public let max_download_bytes_per_sec: UInt64?
     public let max_upload_bytes_per_sec: UInt64?
     public let timezone: String?
+    public let debug_api_logging: Bool?
     public let generated_at: String?
     public let adopt_count: UInt64?
     public let download_count: UInt64?
@@ -762,6 +768,8 @@ public struct ResponsePayloadDTO: Codable, Sendable {
     public let conflict_count: UInt64?
     public let disambiguation_count: UInt64?
     public let skipped_count: UInt64?
+    public let action_count: UInt64?
+    public let actions: [String]?
 
     private enum CodingKeys: String, CodingKey {
         case kind, profile_id, state, url, text, entries, nodes, items, holds, conflicts, drives
@@ -769,9 +777,9 @@ public struct ResponsePayloadDTO: Codable, Sendable {
         case account_email, sync_root, sync_mode, paused, last_sync_pst, queue
         case open_conflicts, held_count, pending_safety_holds, disambiguated_count
         case pause_on_metered, network_online, network_metered, on_battery, sync_phase, pause_reason
-        case max_download_bytes_per_sec, max_upload_bytes_per_sec, timezone
+        case max_download_bytes_per_sec, max_upload_bytes_per_sec, timezone, debug_api_logging
         case generated_at, adopt_count, download_count, download_bytes, upload_count, upload_bytes
-        case conflict_count, disambiguation_count, skipped_count
+        case conflict_count, disambiguation_count, skipped_count, action_count, actions
     }
 
     public init(from decoder: Decoder) throws {
@@ -814,6 +822,7 @@ public struct ResponsePayloadDTO: Codable, Sendable {
         max_download_bytes_per_sec = try c.decodeIfPresent(UInt64.self, forKey: .max_download_bytes_per_sec)
         max_upload_bytes_per_sec = try c.decodeIfPresent(UInt64.self, forKey: .max_upload_bytes_per_sec)
         timezone = try c.decodeIfPresent(String.self, forKey: .timezone)
+        debug_api_logging = try c.decodeIfPresent(Bool.self, forKey: .debug_api_logging)
         generated_at = try c.decodeIfPresent(String.self, forKey: .generated_at)
         adopt_count = try c.decodeIfPresent(UInt64.self, forKey: .adopt_count)
         download_count = try c.decodeIfPresent(UInt64.self, forKey: .download_count)
@@ -823,6 +832,8 @@ public struct ResponsePayloadDTO: Codable, Sendable {
         conflict_count = try c.decodeIfPresent(UInt64.self, forKey: .conflict_count)
         disambiguation_count = try c.decodeIfPresent(UInt64.self, forKey: .disambiguation_count)
         skipped_count = try c.decodeIfPresent(UInt64.self, forKey: .skipped_count)
+        action_count = try c.decodeIfPresent(UInt64.self, forKey: .action_count)
+        actions = try c.decodeIfPresent([String].self, forKey: .actions)
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -868,7 +879,8 @@ public struct ResponsePayloadDTO: Codable, Sendable {
             pause_on_metered: pause_on_metered,
             max_download_bytes_per_sec: max_download_bytes_per_sec,
             max_upload_bytes_per_sec: max_upload_bytes_per_sec,
-            timezone: timezone
+            timezone: timezone,
+            debug_api_logging: debug_api_logging
         )
     }
 
@@ -900,7 +912,9 @@ public struct ResponsePayloadDTO: Codable, Sendable {
             upload_bytes: upload_bytes,
             conflict_count: conflict_count,
             disambiguation_count: disambiguation_count,
-            skipped_count: skipped_count
+            skipped_count: skipped_count,
+            action_count: action_count ?? 0,
+            actions: actions ?? []
         )
     }
 }
