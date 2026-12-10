@@ -139,6 +139,46 @@ pub struct GateDecision {
     /// Delete batches in `allowed_ops`, not yet counted: call [`AllowedDeletes::commit`] when
     /// the first delete of that direction runs.
     pub allowed_deletes: Vec<AllowedDeletes>,
+    /// Approved upload-guard holds whose ops are in `allowed_ops`: call
+    /// [`ApprovedUploads::commit`] when the first op it covers runs.
+    pub approved_uploads: Vec<ApprovedUploads>,
+}
+
+/// An approved `upload_ransomware_guard` or `upload_merge_guard` hold. Like [`AllowedDeletes`],
+/// it is marked executed only when its first guarded op runs, so a slice that ends before the
+/// uploads leaves the approval in place for the next plan (#175).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApprovedUploads {
+    hold_id: i64,
+    /// `None`: every upload or remote rename (ransomware guard). `Some`: only uploads and folder
+    /// creations under these merge markers (merge guard).
+    merge_prefixes: Option<Vec<Vec<String>>>,
+}
+
+impl ApprovedUploads {
+    pub fn covers(&self, op: &PlannedOp) -> bool {
+        match &self.merge_prefixes {
+            None => matches!(
+                op,
+                PlannedOp::UploadNew { .. }
+                    | PlannedOp::UploadUpdate { .. }
+                    | PlannedOp::MoveOrRenameRemote { .. }
+            ),
+            Some(prefixes) => match op {
+                PlannedOp::UploadNew { rel_path, .. }
+                | PlannedOp::CreateRemoteDir { rel_path, .. }
+                | PlannedOp::MergeIntoExcluded { rel_path, .. } => {
+                    let path = rel_path.segments();
+                    prefixes.iter().any(|m| path.starts_with(m))
+                }
+                _ => false,
+            },
+        }
+    }
+
+    pub fn commit(&self, db: &StateDb) -> Result<(), DbError> {
+        db.update_safety_hold_status(self.hold_id, "executed")
+    }
 }
 
 /// A delete batch the gate allowed. Marking its approval executed and adding it to the rolling
@@ -195,6 +235,7 @@ impl SafetyGate {
         let mut held_delete_ops = Vec::new();
         let mut first_hold_id = None;
         let mut first_hold_reason = None;
+        let mut approved_uploads = Vec::new();
 
         // #81: a large upload into an excluded Drive folder (a merge, #79) waits for review.
         let (merge_ops, ops) = self.hold_large_merges(
@@ -204,6 +245,7 @@ impl SafetyGate {
             ops,
             &mut first_hold_id,
             &mut first_hold_reason,
+            &mut approved_uploads,
         )?;
         held_delete_ops.extend(merge_ops);
 
@@ -255,7 +297,10 @@ impl SafetyGate {
             };
             let dir = "upload_ransomware_guard";
             if let Some(approved_id) = find_approved_manifest(db, account_id, dir, &manifest)? {
-                db.update_safety_hold_status(approved_id, "executed")?;
+                approved_uploads.push(ApprovedUploads {
+                    hold_id: approved_id,
+                    merge_prefixes: None,
+                });
                 allowed.extend(upload_ops);
             } else if find_manifest_with_status(db, account_id, dir, &manifest, "restored")?
                 .is_some()
@@ -324,12 +369,14 @@ impl SafetyGate {
             hold_id: first_hold_id,
             hold_reason: first_hold_reason,
             allowed_deletes,
+            approved_uploads,
         })
     }
 
     /// Splits off the uploads under `MergeIntoExcluded` markers when they exceed the 10-minute
     /// item or byte limits and the user hasn't approved that exact set of folders yet.
     /// Returns (held ops, ops left to evaluate).
+    #[allow(clippy::too_many_arguments)]
     fn hold_large_merges(
         &self,
         db: &StateDb,
@@ -338,6 +385,7 @@ impl SafetyGate {
         ops: &[PlannedOp],
         first_hold_id: &mut Option<i64>,
         first_hold_reason: &mut Option<String>,
+        approved_uploads: &mut Vec<ApprovedUploads>,
     ) -> Result<(Vec<PlannedOp>, Vec<PlannedOp>), DbError> {
         let mut merges = Vec::new();
         let mut same_name = 0u64;
@@ -390,7 +438,10 @@ impl SafetyGate {
         };
         let dir = "upload_merge_guard";
         if let Some(approved_id) = find_approved_manifest(db, account_id, dir, &manifest)? {
-            db.update_safety_hold_status(approved_id, "executed")?;
+            approved_uploads.push(ApprovedUploads {
+                hold_id: approved_id,
+                merge_prefixes: Some(merges.iter().map(|(m, _, _)| m.to_vec()).collect()),
+            });
             return Ok((Vec::new(), ops.to_vec()));
         }
         if find_manifest_with_status(db, account_id, dir, &manifest, "restored")?.is_some() {
