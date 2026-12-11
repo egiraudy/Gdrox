@@ -544,6 +544,29 @@ async fn md5_only_file_edited_after_the_swap_is_not_committed() {
     assert_eq!(w.synced_rev("f-a"), None);
 }
 
+/// With no checksum from Drive, only the size tells an edit after the swap apart.
+#[tokio::test]
+async fn unhashed_file_resized_after_the_swap_is_not_committed() {
+    let w = World::new();
+    w.remote
+        .put_unhashed_file("f-a", "root", "a.txt", "r1", DRIVE.to_vec(), t0());
+    w.crash(CrashPoint::AfterSwapBeforeDbCommit).await;
+    w.fs.edit_file_in_place(&rel("a.txt"), b"longer local edit".to_vec());
+    assert_eq!(w.recover().await.unwrap(), 1);
+    assert_eq!(w.synced_rev("f-a"), None);
+    assert!(w.logged("download_recovery_mismatch"));
+}
+
+#[tokio::test]
+async fn unhashed_swapped_download_is_committed() {
+    let w = World::new();
+    w.remote
+        .put_unhashed_file("f-a", "root", "a.txt", "r1", DRIVE.to_vec(), t0());
+    w.crash(CrashPoint::AfterSwapBeforeDbCommit).await;
+    assert_eq!(w.recover().await.unwrap(), 1);
+    assert_eq!(w.synced_rev("f-a"), Some(RevisionId("r1".into())));
+}
+
 /// A replacement of a synced file stopped midway, leaving a "partial" row.
 async fn partial_replace() -> World {
     let w = World::new();

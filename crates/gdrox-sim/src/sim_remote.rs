@@ -306,6 +306,23 @@ impl SimRemote {
         item
     }
 
+    /// Simulates a Drive file that exposes no checksum at all, only its size.
+    pub fn put_unhashed_file(
+        &self,
+        id: &str,
+        parent: &str,
+        name: &str,
+        rev_id: &str,
+        bytes: Vec<u8>,
+        created_at: DateTime<Utc>,
+    ) -> RemoteItem {
+        self.put_md5_only_file(id, parent, name, rev_id, bytes, created_at);
+        let mut g = self.inner.lock().unwrap();
+        let rec = g.files.get_mut(&FileId(id.into())).unwrap();
+        rec.item.md5 = None;
+        rec.item.clone()
+    }
+
     pub fn put_stub(
         &self,
         id: &str,
