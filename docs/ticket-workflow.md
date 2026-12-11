@@ -2,7 +2,7 @@
 
 How Gdrox issues move from "reported" to "released", written so that a person or any AI agent can follow it. Labels are the single source of truth for a ticket's state, so every tool (the `gh` CLI, GitHub Actions, any agent) can read and change them.
 
-Status: **phase 0 applied** (#266): labels exist (`scripts/labels.sh`), issue forms and the PR template are in `.github/`, and every open issue is labeled. Phases 1–5 are next; see [Implementation plan](#implementation-plan) and [Decisions needed](#decisions-needed).
+Status: **phase 0 applied** (#266); **phase 1 in trial** (#268): the `triage`, `work-next` and `review-pr` skills are in `.claude/skills/`, the repo rules in `AGENTS.md`, and triage posts its summary on the pinned #269. Phases 2–5 come after the trial; see [Implementation plan](#implementation-plan) and [Decisions needed](#decisions-needed).
 
 ## What the history says (144 issues, 117 PRs, as of 2026-12-11)
 
@@ -21,7 +21,7 @@ Status: **phase 0 applied** (#266): labels exist (`scripts/labels.sh`), issue fo
 
 ## Labels
 
-Each label belongs to one group. A ticket carries **exactly one** label from `type:`, `status:` and `lane:`, at most one from `sev:`, and one or more `area:` labels.
+Each label belongs to one group. A ticket carries **exactly one** label from `type:`, `status:` and `lane:` (the pinned "Status: ticket queue" tracker, #269, has no `status:`), at most one from `sev:`, and one or more `area:` labels.
 
 ### `type:` (what kind of work)
 | Label | Meaning |
@@ -63,7 +63,7 @@ Each label belongs to one group. A ticket carries **exactly one** label from `ty
 ### `lane:` (how much an AI may do on its own)
 | Label | The agent may | A person must | Used for |
 |---|---|---|---|
-| `lane:auto` | Claim, build, review, and merge once every gate passes. | Nothing, except watch the daily summary. | `type:docs`, `type:test`, `type:chore` outside data-safety areas; `area:mac-app` UI-only changes. **Only after CI is on.** |
+| `lane:auto` | Claim, build, review, and merge once every gate passes. | Nothing, except watch the daily summary. | `type:docs`, `type:test`, `type:chore` outside data-safety areas; UI-only `area:mac-app` fixes (features are always `lane:agent-pr`). **Only after CI is on.** |
 | `lane:agent-pr` | Claim, build, review, open the PR. | Approve the merge. | Any data-safety area, `drive-api`, auth, IPC protocol, updater, security. Every `sev:P0`/`P1`. |
 | `lane:human` | Prepare: gather facts, draft steps, propose options. | Do the work or decide. | `type:manual-check`, `type:release` signing steps, `status:needs-decision`, anything needing credentials or real accounts. |
 
@@ -145,7 +145,7 @@ Each role is a skill in `.claude/skills/` (`triage`, `work-next`, `review-pr`, `
 | Phase | What ships | Done when | Needs |
 |---|---|---|---|
 | **0. Taxonomy** ✅ #266 | `scripts/labels.sh` (creates or updates every label, safe to rerun); issue forms in `.github/ISSUE_TEMPLATE/` (bug, feature, test/chore, manual check, audit); `.github/pull_request_template.md` with the `Fixes`, `Specs` and test lines; this doc; the 32 open issues labeled as in the [table below](#validation-the-32-open-issues); #226 closed with its link list | Every open issue has `type`, `status`, `lane` and `area` | Nothing |
-| **1. Skills, run by hand** | `.claude/skills/triage`, `work-next`, `review-pr`; a pinned "Status" issue for the daily summary | A week of running "triage", then "work next", then "review" from the desktop without a person editing labels | CI is on (#262) |
+| **1. Skills, run by hand** (in trial, #268) | `.claude/skills/triage`, `work-next`, `review-pr`; a pinned "Status" issue for the daily summary | A week of running "triage", then "work next", then "review" from the desktop without a person editing labels | CI is on (#262) |
 | **2. Cheap, AI-free automation** | A GitHub Action that: sets `status:in-review` when a linked PR opens; fails a PR without `Fixes`/`Part of` or a `Specs:` line; checks the title format; re-adds `status:triage` to unlabeled issues | The checks show on every PR | CI on |
 | **3. Scheduled agents** | A daily cloud task: triage, then work-next for `lane:auto` and the top `lane:agent-pr` ticket; the reviewer runs on PR events | Tickets move without anyone asking | Decision 2 (where agents run) |
 | **4. Auto-merge for `lane:auto`** | Branch protection on `main` requiring the CI and gate checks; auto-merge allowed only on PRs whose issue is `lane:auto` | A docs or test ticket goes from ready to merged with no person | Decision 3 |
