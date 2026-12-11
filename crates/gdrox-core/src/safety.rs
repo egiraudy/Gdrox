@@ -235,6 +235,20 @@ impl SafetyGate {
 
     /// Evaluates planned operations through preconditions, persisted rolling thresholds,
     /// and exact-manifest approval checks for BOTH directions (`RemoteToLocal` and `LocalToRemote`).
+    /// A rename that changes the extension, or a rewrite whose content looks encrypted: the
+    /// two kinds of existing-file change that count toward the ransomware burst.
+    fn suspicious_edit(&self, op: &PlannedOp) -> bool {
+        match op {
+            PlannedOp::MoveOrRenameRemote {
+                old_drive_name,
+                new_drive_name,
+                ..
+            } => file_extension_changed(old_drive_name, new_drive_name),
+            PlannedOp::UploadUpdate { file_id, .. } => self.scrambled_rewrites.contains(file_id),
+            _ => false,
+        }
+    }
+
     pub fn evaluate_plan(
         &self,
         db: &StateDb,
@@ -275,7 +289,10 @@ impl SafetyGate {
             .iter()
             .filter(|op| matches!(op, PlannedOp::UploadNew { .. }))
             .count() as u64;
-        let vanished = if burst > 0 && new_uploads >= burst {
+        // Renames and rewrites count toward the same burst, so look for renamed copies whenever
+        // the two together could reach it; the lookup reads every row, so skip it otherwise (#241).
+        let other_suspicious = ops.iter().filter(|op| self.suspicious_edit(op)).count() as u64;
+        let vanished = if burst > 0 && new_uploads > 0 && new_uploads + other_suspicious >= burst {
             vanished_synced_names(db, account_id)?
         } else {
             VanishedNames::default()
@@ -291,13 +308,9 @@ impl SafetyGate {
                 PlannedOp::HoldLocal { .. } => remote_to_local_deletes.push((idx, op.clone())),
                 PlannedOp::TrashRemote { .. } => local_to_remote_deletes.push((idx, op.clone())),
                 PlannedOp::MoveOrRenameRemote {
-                    file_id,
-                    rel_path,
-                    old_drive_name,
-                    new_drive_name,
-                    ..
+                    file_id, rel_path, ..
                 } => {
-                    if file_extension_changed(old_drive_name, new_drive_name) {
+                    if self.suspicious_edit(op) {
                         suspicious(file_id.0.clone(), rel_path);
                     }
                     upload_ops.push((idx, op.clone()));
@@ -318,7 +331,7 @@ impl SafetyGate {
                 PlannedOp::UploadUpdate {
                     file_id, rel_path, ..
                 } => {
-                    if self.scrambled_rewrites.contains(file_id) {
+                    if self.suspicious_edit(op) {
                         suspicious(file_id.0.clone(), rel_path);
                     }
                     upload_ops.push((idx, op.clone()));
