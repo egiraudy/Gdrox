@@ -3758,6 +3758,15 @@ async fn run_journaled_download<R: RemoteProvider>(
     remote: &R,
     opts: &ExecOptions<'_>,
 ) -> Result<ExecutionSummary, ExecError> {
+    // A new file's path still occupied (e.g. by an item whose rename or hold waits): wait without
+    // transferring, so a blocked download isn't fetched again every cycle (#274). The install
+    // step below still defers if something takes the path during the transfer.
+    if !pre.is_replace && fs.stat(&pre.rel_path)?.is_some() {
+        return Ok(ExecutionSummary {
+            deferred_ops: 1,
+            ..ExecutionSummary::default()
+        });
+    }
     let crash_at = opts.crash_at;
     let op_id_num = db.next_op_id()?;
     let op_id = OpId(op_id_num as u64);
