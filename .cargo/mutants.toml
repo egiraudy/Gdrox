@@ -1,0 +1,6 @@
+# cargo-mutants: `cargo mutants -p gdrox-core -j 4` (see docs/development.md).
+# Most of gdrox-core's tests live in the simulator crate, so run both for every mutant;
+# with gdrox-core's own tests alone nearly every mutant would look untested.
+test_package = ["gdrox-core", "gdrox-sim"]
+# Logging and Debug output carry no behavior worth a test.
+exclude_re = ["impl Debug", "impl Display"]

@@ -12,3 +12,7 @@ macos/.swiftpm
 *.pem
 *.p12
 specs/.scratch*
+
+# cargo-mutants output
+mutants.out/
+mutants.out.old/
