@@ -913,7 +913,13 @@ pub fn plan(ctx: &PlanContext, state: &TreeState) -> SyncPlan {
         }
 
         // Not yet in `synced_node`: check if an existing file/dir already lives at this path (non-empty local dir!).
-        if let Some(existing_local) = local_by_key_path.get(&path_key).copied() {
+        // A local entry a synced item still owns is not a candidate: Drive renamed that item and
+        // reused its old name, and the rename below frees the path (#244).
+        let unowned_local = local_by_key_path
+            .get(&path_key)
+            .copied()
+            .filter(|l| !synced_by_local.contains_key(&l.local_file_id));
+        if let Some(existing_local) = unowned_local {
             matched_local_ids.insert(existing_local.local_file_id.clone());
             if node.is_dir && is_dir_like(existing_local.kind) {
                 adoptions.push(PlannedOp::AdoptDir {
@@ -993,7 +999,7 @@ pub fn plan(ctx: &PlanContext, state: &TreeState) -> SyncPlan {
         // Fresh remote item. An unsynced local item still at its path here is a folder-vs-file
         // or Google-file-vs-file clash: it moves to a conflicted copy and Drive keeps the name,
         // as for two files (#151).
-        let conflicted_copy = local_by_key_path.contains_key(&path_key).then(|| {
+        let conflicted_copy = unowned_local.is_some().then(|| {
             conflicted_copy_path(
                 &node.rel_path,
                 &ctx.device_name,

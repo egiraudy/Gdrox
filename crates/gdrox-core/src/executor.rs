@@ -1348,6 +1348,18 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                             summary.deferred_ops += 1;
                             continue;
                         }
+                        // A folder another synced item still owns is not ours: Drive renamed it
+                        // and reused its name. Its rename, later in this plan, frees the path (#244).
+                        if db
+                            .get_synced_node_by_local_id(
+                                account_id,
+                                &existing.fingerprint.local_file_id,
+                            )?
+                            .is_some_and(|s| &s.file_id != file_id)
+                        {
+                            summary.deferred_ops += 1;
+                            continue;
+                        }
                         crate::types::Installed {
                             fingerprint: existing.fingerprint,
                         }
