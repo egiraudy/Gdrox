@@ -2010,6 +2010,10 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                     ctx.volume_rules.max_name_bytes,
                 )?;
                 let mut conflicted_local_id = None;
+                // The moved file is no longer `file_id`'s: drop its row first, so a download
+                // that fails below never leaves the row on the copy, which the next plan would
+                // read as a rename of the Drive file to the conflicted-copy name (#245).
+                db.delete_synced_node(account_id, file_id)?;
                 if let Some(existing) = fs.stat(rel_path)? {
                     fs.rename(rel_path, conflict_path, &existing.fingerprint)?;
                     conflicted_local_id = Some(existing.fingerprint.local_file_id);
@@ -3570,6 +3574,10 @@ async fn run_journaled_upload_update<R: RemoteProvider>(
             .last()
             .cloned()
             .unwrap_or_else(|| local_name.to_string());
+        // The moved file is no longer `file_id`'s: drop its row first, or the next plan reads
+        // the move as a rename and gives the Drive file the conflicted-copy name (#245).
+        // Without a row, Drive's version downloads to `rel_path` next cycle.
+        db.delete_synced_node(account_id, file_id)?;
         if let Some(cur) = fs.stat(rel_path)? {
             fs.rename(rel_path, &conflict_path, &cur.fingerprint)?;
         }
