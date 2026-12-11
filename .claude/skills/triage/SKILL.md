@@ -59,7 +59,7 @@ When the report gives a severity (an audit's P0–P3), check it against these de
 **Lane** decides how much an agent may do alone. Pick the strictest that applies:
 - `lane:human`: `type:manual-check`; anything that needs real accounts, credentials, signing or notarization; anything waiting on an owner decision.
 - `lane:agent-pr`: any data-safety area (`planner`, `executor`, `safety`, `selective`, `conflicts`, `db`); `drive-api`, `agent`, IPC protocol, auth, updater or other security work; every `sev:P0` and `sev:P1`; `type:feature`.
-- `lane:auto`: everything else, which in practice means `type:docs`, `type:test`, `type:chore` outside the areas above, and UI-only `area:mac-app` changes.
+- `lane:auto`: everything else, which in practice means `type:docs`, `type:test`, `type:chore` outside the areas above, and UI-only `area:mac-app` fixes.
 
 Never lower a lane a person set. Raising it is always fine.
 

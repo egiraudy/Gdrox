@@ -63,7 +63,7 @@ Each label belongs to one group. A ticket carries **exactly one** label from `ty
 ### `lane:` (how much an AI may do on its own)
 | Label | The agent may | A person must | Used for |
 |---|---|---|---|
-| `lane:auto` | Claim, build, review, and merge once every gate passes. | Nothing, except watch the daily summary. | `type:docs`, `type:test`, `type:chore` outside data-safety areas; `area:mac-app` UI-only changes. **Only after CI is on.** |
+| `lane:auto` | Claim, build, review, and merge once every gate passes. | Nothing, except watch the daily summary. | `type:docs`, `type:test`, `type:chore` outside data-safety areas; UI-only `area:mac-app` fixes (features are always `lane:agent-pr`). **Only after CI is on.** |
 | `lane:agent-pr` | Claim, build, review, open the PR. | Approve the merge. | Any data-safety area, `drive-api`, auth, IPC protocol, updater, security. Every `sev:P0`/`P1`. |
 | `lane:human` | Prepare: gather facts, draft steps, propose options. | Do the work or decide. | `type:manual-check`, `type:release` signing steps, `status:needs-decision`, anything needing credentials or real accounts. |
 

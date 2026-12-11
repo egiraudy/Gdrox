@@ -54,7 +54,7 @@ The branch prefix comes from the type: `fix/` for bugs, `feat/` for features, `t
    cargo deny check                     # when Cargo.toml or Cargo.lock changed
    ```
    - **`macos/` changed:** `cd macos && swift build && swift test`. Without Xcode, use the Command Line Tools variant in `docs/development.md` (section 7). Say so if you couldn't run it; CI will.
-   - **Data-safety areas:** `cargo mutants -p gdrox-core --in-diff <(git diff main) -j 3 --minimum-test-timeout 120`. Every new missed mutant needs a test, or a line in the PR saying why it is equivalent.
+   - **Data-safety areas:** `git fetch && cargo mutants -p gdrox-core --in-diff <(git diff origin/main...HEAD) -j 3 --minimum-test-timeout 120` (the same diff the reviewer measures). Every new missed mutant needs a test, or a line in the PR saying why it is equivalent.
 5. **Commit** with a `type: summary (#N)` message, plus the attribution lines your session's instructions ask for.
 
 ## 5. Open the PR

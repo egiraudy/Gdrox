@@ -35,8 +35,9 @@ Each failed gate is a **Must fix** finding:
 3. **A `Specs:` line** names the spec sections changed, or says `n/a` with a reason that holds. A change to behavior a user can see with `Specs: n/a` fails.
 4. **Bug fixes add a test that fails without the fix.** Check it, don't trust the PR text:
    ```bash
-   # put the non-test source files back to main's version (xargs: zsh doesn't split variables)
-   git diff --name-only origin/main...HEAD | grep -E '^crates/.*/src/.*\.rs$|^macos/Sources/' \
+   # put the modified non-test source files back to main's version; files the PR adds
+   # (--diff-filter=M skips them) don't exist on main. xargs: zsh doesn't split variables.
+   git diff --name-only --diff-filter=M origin/main...HEAD | grep -E '^crates/.*/src/.*\.rs$|^macos/Sources/' \
      | xargs git checkout origin/main --
    cargo test <the named test>                       # must FAIL here
    git checkout HEAD -- .                            # restore the PR's version
