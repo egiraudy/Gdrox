@@ -1,0 +1,23 @@
+name: Manual check
+description: Something only a person can check (real Drive, real account, real hardware).
+labels: ["type:manual-check", "lane:human", "status:triage"]
+body:
+  - type: textarea
+    id: check
+    attributes:
+      label: What to check and why
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps
+      description: Exact steps, including what account or setup is needed. Never paste credentials.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected result
+    validations:
+      required: true

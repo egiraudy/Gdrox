@@ -1,0 +1,72 @@
+#!/usr/bin/env bash
+# Creates or updates every issue label of the ticket workflow (docs/ticket-workflow.md).
+# Safe to rerun. Needs the `gh` CLI, signed in with write access to the repository.
+# Usage: scripts/labels.sh [owner/repo]
+set -euo pipefail
+repo="${1:-$(gh repo view --json nameWithOwner --jq .nameWithOwner)}"
+
+label() { gh label create "$1" --repo "$repo" --color "$2" --description "$3" --force >/dev/null; echo "  $1"; }
+
+# Old labels renamed in place, so closed issues keep them under the new name.
+rename() {
+  if gh label list --repo "$repo" --limit 200 --json name --jq '.[].name' | grep -qx "$1"; then
+    gh label edit "$1" --repo "$repo" --name "$2" >/dev/null && echo "  renamed $1 -> $2"
+  fi
+}
+rename bug type:bug
+rename enhancement type:feature
+rename documentation type:docs
+for unused in "help wanted" "good first issue" "question"; do
+  gh label delete "$unused" --repo "$repo" --yes >/dev/null 2>&1 && echo "  deleted $unused" || true
+done
+
+echo "type:"
+label type:bug          d73a4a "Gdrox does something wrong"
+label type:feature      a2eeef "New behavior a user can see"
+label type:test         bfd4f2 "Tests only: coverage, mutation gaps, simulator scenarios"
+label type:chore        c5def5 "Dependencies, tooling, refactors, cleanup"
+label type:docs         0075ca "Docs and specs only"
+label type:audit        5319e7 "Outside report: triaged into child tickets, never worked directly"
+label type:manual-check fef2c0 "Only a person can check it (real Drive, account or hardware)"
+label type:release      0e8a16 "Release process and release tasks"
+
+echo "sev: (bugs only)"
+label sev:P0 b60205 "Data loss, a wrong change on Drive, or sync stops for good"
+label sev:P1 d93f0b "Wrong result the user notices; files at risk but recoverable"
+label sev:P2 fbca04 "Degraded behavior, edge case, noise, or caught by a safety net"
+label sev:P3 fef2c0 "Hygiene: logs, wording, dead code, small leaks"
+
+echo "area:"
+for a in planner:"Sync planner" executor:"Executor and launch recovery" safety:"Safety Gate and Holding" \
+         selective:"Selective sync" conflicts:"Conflict handling" db:"State database" \
+         drive-api:"Drive client, quota, OAuth" agent:"Agent daemon and IPC" cli:"Command-line shell" \
+         mac-app:"SwiftUI app, Supervisor, Finder" fs:"macOS file layer and watcher" docs:"Docs and specs" \
+         release:"Build, signing, updater" tooling:"CI, mutants, deny, scripts"; do
+  label "area:${a%%:*}" ededed "${a#*:}"
+done
+
+echo "status:"
+label status:triage         fbca04 "New, not checked yet"
+label status:needs-info     f9d0c4 "Something required is missing; see the latest comment"
+label status:needs-decision d876e3 "Waiting for an owner decision"
+label status:ready          0e8a16 "Can be picked up"
+label status:in-progress    1d76db "Claimed; a branch exists"
+label status:in-review      5319e7 "A linked PR is open"
+label status:blocked        b60205 "Waiting on another ticket (Blocked by #N)"
+
+echo "lane:"
+label lane:auto     c2e0c6 "An agent may build and merge once every gate passes"
+label lane:agent-pr bfdadc "An agent builds; a person merges"
+label lane:human    e99695 "A person does it or decides"
+
+echo "size:"
+label size:S c2e0c6 "Under 150 changed lines"
+label size:M fef2c0 "Under 600 changed lines"
+label size:L f9d0c4 "Bigger: split before it is ready"
+
+echo "other:"
+label breaking         b60205 "Changes a stored format, IPC protocol or CLI flag"
+label source:user      ededed "Asked for by the owner"
+label source:mutants   ededed "Found by a mutation run"
+label source:audit-117 ededed "From audit #117"
+label source:audit-226 ededed "From audit #226"
