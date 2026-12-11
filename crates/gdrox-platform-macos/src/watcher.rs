@@ -539,7 +539,8 @@ mod tests {
         let root = tmp.path().join("parent/Gdrox");
         std::fs::create_dir_all(&root).unwrap();
         let watcher = MacOsWatcher::start(&root, None).expect("watcher start");
-        std::thread::sleep(std::time::Duration::from_millis(500));
+        // FSEvents can take over a second to start reporting on a loaded CI runner.
+        std::thread::sleep(std::time::Duration::from_millis(2000));
 
         std::fs::rename(tmp.path().join("parent"), tmp.path().join("moved")).unwrap();
 
