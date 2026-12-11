@@ -47,6 +47,7 @@ fn sync_remote_into_db(db: &StateDb, acct: &AccountId, remote: &SimRemote) {
 
 fn build_state(db: &StateDb, acct: &AccountId, fs: &SimFs) -> TreeState {
     TreeState {
+        shared_drive_items: Default::default(),
         remote: db.list_remote_nodes(acct).unwrap(),
         local: fs.snapshot_local_rows(acct, 1),
         synced: db.list_synced_nodes(acct).unwrap(),

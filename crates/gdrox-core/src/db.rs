@@ -905,6 +905,23 @@ impl StateDb {
     }
 
     /// Returns the stored `FeedId` for `file_id`, if present in `remote_node`.
+    /// IDs of the indexed items that live in a Shared Drive, for `TreeState`.
+    pub fn list_shared_drive_item_ids(
+        &self,
+        account_id: &AccountId,
+    ) -> Result<std::collections::HashSet<FileId>, DbError> {
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare(
+            "SELECT file_id FROM remote_node WHERE account_id = ?1 AND feed_id LIKE 'shared:%'",
+        )?;
+        let ids = stmt
+            .query_map(params![account_id.0], |row| {
+                row.get::<_, String>(0).map(FileId)
+            })?
+            .collect::<Result<_, _>>()?;
+        Ok(ids)
+    }
+
     pub fn get_remote_feed_id(
         &self,
         account_id: &AccountId,

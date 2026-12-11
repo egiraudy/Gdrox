@@ -63,6 +63,7 @@ impl World {
                 .unwrap();
         }
         let state = TreeState {
+            shared_drive_items: Default::default(),
             remote: self.db.list_remote_nodes(&self.acct).unwrap(),
             local: self.fs.snapshot_local_rows(&self.acct, 1),
             synced: self.db.list_synced_nodes(&self.acct).unwrap(),
@@ -262,6 +263,7 @@ async fn a_file_created_after_the_scan_is_not_taken_for_a_new_folder() {
             .unwrap();
     }
     let state = TreeState {
+        shared_drive_items: Default::default(),
         remote: w.db.list_remote_nodes(&w.acct).unwrap(),
         local: w.fs.snapshot_local_rows(&w.acct, 1),
         synced: w.db.list_synced_nodes(&w.acct).unwrap(),
@@ -416,6 +418,7 @@ async fn a_drive_rename_after_planning_is_not_overwritten() {
             .unwrap();
     }
     let state = TreeState {
+        shared_drive_items: Default::default(),
         remote: w.db.list_remote_nodes(&w.acct).unwrap(),
         local: w.fs.snapshot_local_rows(&w.acct, 1),
         synced: w.db.list_synced_nodes(&w.acct).unwrap(),
@@ -463,6 +466,7 @@ async fn a_drive_move_after_planning_is_not_overwritten() {
             .unwrap();
     }
     let state = TreeState {
+        shared_drive_items: Default::default(),
         remote: w.db.list_remote_nodes(&w.acct).unwrap(),
         local: w.fs.snapshot_local_rows(&w.acct, 1),
         synced: w.db.list_synced_nodes(&w.acct).unwrap(),
@@ -756,6 +760,7 @@ async fn crash_after_hold_is_recorded_by_recovery() {
             .unwrap();
     }
     let state = TreeState {
+        shared_drive_items: Default::default(),
         remote: w.db.list_remote_nodes(&w.acct).unwrap(),
         local: w.fs.snapshot_local_rows(&w.acct, 1),
         synced: w.db.list_synced_nodes(&w.acct).unwrap(),
@@ -923,6 +928,7 @@ async fn package_changes_never_straddle_a_slice() {
             .unwrap();
     }
     let state = TreeState {
+        shared_drive_items: Default::default(),
         remote: w.db.list_remote_nodes(&w.acct).unwrap(),
         local: w.fs.snapshot_local_rows(&w.acct, 1),
         synced: w.db.list_synced_nodes(&w.acct).unwrap(),

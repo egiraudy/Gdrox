@@ -56,6 +56,9 @@ pub struct TreeState {
     pub local: Vec<LocalNodeRow>,
     pub synced: Vec<SyncedNodeRow>,
     pub selection_rules: HashMap<FileId, SelectionMode>,
+    /// Items in a Shared Drive (`StateDb::list_shared_drive_item_ids`); everything else is My
+    /// Drive. Who may trash an item depends on it (#246).
+    pub shared_drive_items: HashSet<FileId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -602,10 +605,15 @@ pub fn plan(ctx: &PlanContext, state: &TreeState) -> SyncPlan {
             }
 
             // Determine remote vs local content edits for files, and handle missing/replaced items.
-            // A first pass: the executor applies the exact rule (owner in My Drive, canTrash in a
-            // Shared Drive) on live metadata and restores the file locally if it may not (#197).
+            // Only the owner may trash a My Drive item; in a Shared Drive nobody owns it and
+            // canTrash decides. The executor applies the same rule to live metadata (#197, #246);
+            // an item that may not be trashed is restored locally instead.
             let can_trash_remotely = ctx.sync_mode == ProfileSyncMode::ReadWrite
-                && (node.item.owned_by_me || node.item.can_trash);
+                && if state.shared_drive_items.contains(&node.item.id) {
+                    node.item.can_trash
+                } else {
+                    node.item.owned_by_me
+                };
             let disappearance_pending = ctx.sync_mode == ProfileSyncMode::ReadWrite
                 && disappeared_by_id
                     .get(&synced.local_file_id)
@@ -2150,6 +2158,7 @@ mod tests {
                 mtime_nanos: 1000,
             };
         let state = TreeState {
+            shared_drive_items: Default::default(),
             remote: vec![
                 work,
                 remote_file("f-edit", "dir-w", "edit.txt", "old", 3),
@@ -2238,6 +2247,7 @@ mod tests {
     #[test]
     fn non_empty_local_dir_dry_run_adopts_identical_conflicts_differing_and_reports_uploads() {
         let state = TreeState {
+            shared_drive_items: Default::default(),
             remote: vec![
                 remote_file("f-same", "root", "same.txt", "sha-same", 100),
                 remote_file("f-diff", "root", "notes.txt", "sha-remote", 200),
@@ -2272,6 +2282,7 @@ mod tests {
         other_dir.mime_type = crate::stubs::FOLDER_MIME_TYPE.into();
 
         let state = TreeState {
+            shared_drive_items: Default::default(),
             remote: vec![
                 remote_file("f-root-loose", "root", "loose-at-root.pdf", "sha0", 999),
                 work_dir,

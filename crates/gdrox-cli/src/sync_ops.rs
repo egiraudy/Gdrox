@@ -437,6 +437,7 @@ fn compute_plan_with_local(
         local: local_rows,
         synced: db.list_synced_nodes(&account_id)?,
         selection_rules: db.list_selection_rules(&account_id)?,
+        shared_drive_items: db.list_shared_drive_item_ids(&account_id)?,
     };
 
     let ctx = PlanContext {

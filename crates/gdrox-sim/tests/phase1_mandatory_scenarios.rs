@@ -84,6 +84,7 @@ async fn scenario_non_empty_local_dir_dry_run_blocks_all_writes_until_approved()
     );
 
     let state = TreeState {
+        shared_drive_items: Default::default(),
         remote: remote.all_items(),
         local: fs.snapshot_local_rows(&acct, 1),
         synced: db.list_synced_nodes(&acct).unwrap(),
@@ -185,6 +186,7 @@ async fn scenario_crash_during_download_resumes_from_staging_with_destination_un
     remote.set_disconnect_after_bytes(Some(5));
 
     let state = TreeState {
+        shared_drive_items: Default::default(),
         remote: remote.all_items(),
         local: fs.snapshot_local_rows(&acct, 2),
         synced: db.list_synced_nodes(&acct).unwrap(),
@@ -253,6 +255,7 @@ async fn scenario_crash_after_swap_before_db_commit_recovers_and_preserves_race_
     );
 
     let state = TreeState {
+        shared_drive_items: Default::default(),
         remote: remote.all_items(),
         local: fs.snapshot_local_rows(&acct, 2),
         synced: db.list_synced_nodes(&acct).unwrap(),
@@ -339,6 +342,7 @@ async fn scenario_app_saves_during_download_swap_preserves_both_versions() {
     );
 
     let state = TreeState {
+        shared_drive_items: Default::default(),
         remote: remote.all_items(),
         local: fs.snapshot_local_rows(&acct, 2),
         synced: db.list_synced_nodes(&acct).unwrap(),
@@ -397,6 +401,7 @@ async fn scenario_disk_fills_during_download_leaves_existing_file_intact() {
     remote.put_file("f1", "root", "big.dat", "r2", vec![42u8; 100], ts(50));
 
     let state = TreeState {
+        shared_drive_items: Default::default(),
         remote: remote.all_items(),
         local: fs.snapshot_local_rows(&acct, 2),
         synced: db.list_synced_nodes(&acct).unwrap(),
@@ -450,6 +455,7 @@ async fn scenario_duplicate_and_normalization_colliding_names_both_exist_without
     );
 
     let state = TreeState {
+        shared_drive_items: Default::default(),
         remote: remote.all_items(),
         local: fs.snapshot_local_rows(&acct, 1),
         synced: db.list_synced_nodes(&acct).unwrap(),
@@ -515,6 +521,7 @@ async fn scenario_pause_halts_execution_cleanly_and_resume_completes() {
     remote.put_file("f2", "root", "b.txt", "r1", b"bbb".to_vec(), ts(20));
 
     let state = TreeState {
+        shared_drive_items: Default::default(),
         remote: remote.all_items(),
         local: vec![],
         synced: vec![],
@@ -554,6 +561,7 @@ async fn scenario_md5_only_legacy_drive_file_and_full_staged_recovery_avoids_416
     remote.put_md5_only_file("f-legacy", "root", "old.pdf", "r1", payload.clone(), ts(10));
 
     let state = TreeState {
+        shared_drive_items: Default::default(),
         remote: remote.all_items(),
         local: vec![],
         synced: vec![],
@@ -615,6 +623,7 @@ async fn scenario_local_edit_after_swap_crash_is_never_overwritten() {
     db.upsert_remote_node(&acct, &FeedId::MyDrive, &v1, None)
         .unwrap();
     let state = |db: &StateDb| TreeState {
+        shared_drive_items: Default::default(),
         remote: db.list_remote_nodes(&acct).unwrap(),
         local: fs.snapshot_local_rows(&acct, 2),
         synced: db.list_synced_nodes(&acct).unwrap(),
