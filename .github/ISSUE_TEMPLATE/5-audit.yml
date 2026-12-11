@@ -1,0 +1,17 @@
+name: Audit report
+description: An outside review. It is triaged into child tickets, never worked on directly.
+labels: ["type:audit", "lane:human", "status:triage"]
+body:
+  - type: input
+    id: commit
+    attributes:
+      label: Commit audited
+    validations:
+      required: true
+  - type: textarea
+    id: report
+    attributes:
+      label: Report
+      description: The findings, ideally numbered with a severity (P0–P3) and file references.
+    validations:
+      required: true

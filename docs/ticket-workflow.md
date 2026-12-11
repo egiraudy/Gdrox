@@ -1,0 +1,204 @@
+# Ticket workflow
+
+How Gdrox issues move from "reported" to "released", written so that a person or any AI agent can follow it. Labels are the single source of truth for a ticket's state, so every tool (the `gh` CLI, GitHub Actions, any agent) can read and change them.
+
+Status: **phase 0 applied** (#266): labels exist (`scripts/labels.sh`), issue forms and the PR template are in `.github/`, and every open issue is labeled. Phases 1–5 are next; see [Implementation plan](#implementation-plan) and [Decisions needed](#decisions-needed).
+
+## What the history says (144 issues, 117 PRs, as of 2026-12-11)
+
+| Finding | Number | What it means for the design |
+|---|---|---|
+| Open issues with any label | **0 of 32** | Labels stopped at #176. Labeling must be done by automation, not by memory. |
+| Closed issues not linked to a PR | 12 of 112 | Require `Fixes #N` in every PR, checked automatically. |
+| PRs with a posted review verdict | 35 of 117 | "Review each PR" must be a check that blocks merge, not a habit. |
+| PRs touching data-safety code (planner, executor, safety, selective, conflicts, holding) | **56 of 117 (48%)** | About half the work must keep a human merge. |
+| PRs touching only docs, tests, config or the Mac UI | 28 of 117 (24%) | That's the share that could later merge on its own. |
+| PRs that also updated `specs/` | 81 of 117 | The spec rule mostly holds. Make it a PR checklist line. |
+| Issues that came from audits (#117, #226, mutation runs) | 72 of 144 | Audits need their own intake: verify first, then file children. In #226, 2 of the 14 P1s I checked did not reproduce. |
+| PR titles in `type: summary` form | 108 of 117 | Release notes can be generated from PR titles. |
+| Median time from opening an issue to closing it | 1.3 h (p90 13.5 h) | Building fixes is fast. Human review and merge is the bottleneck, so the design batches merge decisions. |
+| Issues describing a regression or an incomplete fix | 12 | Every bug fix needs a test that fails before the fix. |
+
+## Labels
+
+Each label belongs to one group. A ticket carries **exactly one** label from `type:`, `status:` and `lane:`, at most one from `sev:`, and one or more `area:` labels.
+
+### `type:` (what kind of work)
+| Label | Meaning |
+|---|---|
+| `type:bug` | Gdrox does something wrong. |
+| `type:feature` | New behavior a user can see. |
+| `type:test` | Tests only (coverage, mutation gaps, simulator scenarios). |
+| `type:chore` | Dependencies, tooling, refactors, cleanup. |
+| `type:docs` | Docs and specs only. |
+| `type:audit` | An outside report. Never worked on directly: it's triaged into child tickets. |
+| `type:manual-check` | Something only a person can check (real Drive, real account, real hardware). |
+| `type:release` | Release process and release tasks. |
+
+### `sev:` (bugs only: how bad it is for the user)
+| Label | Gdrox meaning | Example |
+|---|---|---|
+| `sev:P0` | Data loss, a wrong change written to Drive, or sync stops for good. | #244, #245 |
+| `sev:P1` | A wrong result the user will notice. Files at risk but recoverable, or stuck until someone acts. | #247, #248, #256 |
+| `sev:P2` | Degraded behavior, edge cases, extra noise, a safety net that catches it. | #249, #257 |
+| `sev:P3` | Hygiene: logs, wording, dead code, small leaks. | #261 |
+
+### `area:` (where the change lands; picks the lane and the reviewers)
+`area:planner`, `area:executor`, `area:safety` (Safety Gate, Holding), `area:selective`, `area:conflicts`, `area:drive-api` (client, quota, OAuth), `area:agent` (daemon, IPC), `area:cli`, `area:mac-app` (SwiftUI, Supervisor, Finder), `area:fs` (macOS file layer, watcher), `area:db`, `area:docs`, `area:release` (build, signing, updater), `area:tooling` (CI, mutants, deny).
+
+**Data-safety areas:** `planner`, `executor`, `safety`, `selective`, `conflicts`, `db`, and `drive-api` when a write path changes.
+
+### `status:` (where the ticket is in its life)
+| Label | Meaning | Who moves it here |
+|---|---|---|
+| `status:triage` | New, not checked yet. | Issue forms add it; so does anyone filing a ticket. |
+| `status:needs-info` | Something required is missing (see [Ready](#definition-of-ready)). | Triage agent, with a comment saying what's missing. |
+| `status:needs-decision` | A product or design choice only the owner can make. | Triage or worker agent, with the question in a comment. |
+| `status:ready` | Can be picked up. | Triage agent, once [Ready](#definition-of-ready) holds. |
+| `status:in-progress` | Claimed. A branch exists. | The worker that claims it. |
+| `status:in-review` | A PR is open and linked. | Automation, when a PR with `Fixes #N` opens. |
+| `status:blocked` | Waiting on another ticket (named in a comment, `Blocked by #N`). | Anyone. |
+| *(closed)* | Done, or rejected with a reason. | The merge, via `Fixes #N`; or a person. |
+
+### `lane:` (how much an AI may do on its own)
+| Label | The agent may | A person must | Used for |
+|---|---|---|---|
+| `lane:auto` | Claim, build, review, and merge once every gate passes. | Nothing, except watch the daily summary. | `type:docs`, `type:test`, `type:chore` outside data-safety areas; `area:mac-app` UI-only changes. **Only after CI is on.** |
+| `lane:agent-pr` | Claim, build, review, open the PR. | Approve the merge. | Any data-safety area, `drive-api`, auth, IPC protocol, updater, security. Every `sev:P0`/`P1`. |
+| `lane:human` | Prepare: gather facts, draft steps, propose options. | Do the work or decide. | `type:manual-check`, `type:release` signing steps, `status:needs-decision`, anything needing credentials or real accounts. |
+
+The triage agent sets the lane by the rule above. A person may raise a ticket to a stricter lane at any time; only a person may lower it.
+
+### Other labels
+- `source:audit-<N>`: which audit produced it (`source:audit-226`); `source:mutants` for mutation runs; `source:user` for what the owner asked for.
+- `size:S` / `size:M` / `size:L`: S is under 150 changed lines (today's median PR is 146), M is under 600, L is anything bigger. An L must be split before it's `status:ready`.
+- `breaking`: changes a stored format, IPC protocol or CLI flag. Goes into release notes.
+- `accessibility` stays as a cross-cutting tag. `duplicate`, `wontfix` and `invalid` are kept only as close reasons. `help wanted`, `good first issue` and `question` were unused and are deleted; `bug`, `enhancement` and `documentation` were renamed to `type:bug`, `type:feature` and `type:docs`, so closed issues keep them.
+
+## Lifecycle
+
+```
+            ┌───────────── needs-info ◄──┐
+            ▼                            │
+new ──► triage ──► ready ──► in-progress ──► in-review ──► closed (merged)
+            │        ▲  ▲           │              │
+            │        │  └─ stale ───┘              │
+            └─► needs-decision ─(owner answers)────┘ (changes requested → in-progress)
+   any state ──► blocked ──► back to where it was, once the blocker closes
+```
+
+| Step | Who | Entry check | Exit |
+|---|---|---|---|
+| Triage | Triage agent | `status:triage` | Labels set, duplicates closed, audit claims verified (repro or code read), then `ready`, `needs-info` or `needs-decision`. |
+| Pick up | Worker agent | `status:ready`, a lane it may work, unassigned | Assigned, `status:in-progress`, a comment saying who claimed it, branch `<type>/<N>-<slug>`. |
+| Build | Worker agent | Claimed | Failing test first for bugs, then the fix, then specs and docs. Opens the PR with `Fixes #N`. |
+| Review | Review agent, never the agent that built it | PR open | Posts a `/ponytail-review` comment ending in `Verdict: Ship.` or `Verdict: fix …`. Fixes go back to the builder. |
+| Merge | `lane:auto`: automation once gates pass. Otherwise a person. | [Gates](#merge-gates) green | Merged; the issue closes through `Fixes #N`. |
+| Stale | Triage agent | `in-progress` with no push for 24 h, or `in-review` with no activity for 72 h | Unassigned and back to `ready`, with a comment; or pinged to the owner. |
+
+**Choosing the next ticket:** `sev:P0` first, then `P1`; among equals, a ticket that unblocks others first, then the oldest. Never more than one open PR per data-safety area at a time: those files conflict, and the owner reviews them one by one.
+
+### Definition of Ready
+The triage agent checks these and lists any that are missing:
+1. One `type:`, at least one `area:`, a `sev:` for bugs, and a `lane:`.
+2. The body has **What happens** (or **Goal** for features), **Fix** (or a proposal), and **Done when**. These are the sections today's best tickets already use (48 have **Fix**, 45 have **Done when**).
+3. Bugs in data-safety areas have a repro: a simulator test, or exact steps.
+4. `size:S` or `size:M`.
+5. No open `Blocked by #N`, and no question waiting for the owner.
+
+### Merge gates
+All of these must pass before a merge, by a person or by automation:
+1. CI is green: fmt, clippy, Rust tests, Swift tests.
+2. A review comment from someone other than the builder ends in `Verdict: Ship.`
+3. The PR body has `Fixes #N` (or `Part of #N` for a step of a bigger ticket).
+4. The PR body has a `Specs:` line, either naming the spec sections changed or saying `n/a` with a reason.
+5. Bug fixes add a test that fails without the fix.
+6. Data-safety areas: `cargo mutants --in-diff` on the changed functions leaves no new missed mutant, or the PR lists the ones it accepts and why.
+7. Merge rights: a person for `lane:agent-pr`, automation for `lane:auto`.
+
+### Audits and other big reports
+1. File the report as one `type:audit` issue.
+2. The triage agent checks every claim against `main` (a repro where it can, otherwise code reading). It posts a verdict table as it did on #226: confirmed, not reproduced, already fixed or not checked.
+3. It files each confirmed finding as a child ticket (a GitHub sub-issue) with `source:audit-<N>`, adds to an existing ticket when that fits better, then closes the audit with a link list.
+
+## Agents and where they run
+
+Four roles. One AI can play several, but never builder and reviewer on the same PR.
+
+| Role | Trigger | Does | Never does |
+|---|---|---|---|
+| **Triage** | New issue; a daily run | Labels, readiness, duplicates, audit checks, stale claims, daily summary comment on a pinned "Status" issue | Write code, merge |
+| **Worker** | Daily run, or the owner says "work on #N" | Claims the top ticket in its lanes, builds, opens the PR | Merge `lane:agent-pr`; touch `lane:human` |
+| **Reviewer** | A PR opens or changes | Posts `/ponytail-review`; checks the gates and comments on what's missing | Review its own PR; approve a gate that failed |
+| **Release** (phase 4) | A milestone has no open P0 or P1 | Drafts the release PR and notes | Sign, notarize or publish without a person |
+
+Each role is a skill in `.claude/skills/` (`triage`, `work-next`, `review-pr`, `release`), so the same instructions run in a desktop session, a scheduled cloud task, or a GitHub Action. They also carry the rules that today live only in the owner's private `CLAUDE.md` (review every PR, log every change, keep specs current), so any AI working on the repo sees them.
+
+## Release readiness (the later goal)
+- One milestone per version (`v0.2.0`). Triage puts every `sev:P0`/`P1` in the next milestone.
+- Release notes come from merged PR titles, grouped by type (`feat` → New, `fix` → Fixed, `perf` → Faster), plus `breaking` PRs on top.
+- A release is ready when its milestone has no open P0 or P1 and CI on `main` is green.
+- The Release agent then opens a PR that bumps versions, writes the changelog and updates `dist/update-manifest.json`. A person builds, signs, notarizes and publishes. That is #77; #78 (installing updates) comes after.
+
+## Implementation plan
+
+| Phase | What ships | Done when | Needs |
+|---|---|---|---|
+| **0. Taxonomy** ✅ #266 | `scripts/labels.sh` (creates or updates every label, safe to rerun); issue forms in `.github/ISSUE_TEMPLATE/` (bug, feature, test/chore, manual check, audit); `.github/pull_request_template.md` with the `Fixes`, `Specs` and test lines; this doc; the 32 open issues labeled as in the [table below](#validation-the-32-open-issues); #226 closed with its link list | Every open issue has `type`, `status`, `lane` and `area` | Nothing |
+| **1. Skills, run by hand** | `.claude/skills/triage`, `work-next`, `review-pr`; a pinned "Status" issue for the daily summary | A week of running "triage", then "work next", then "review" from the desktop without a person editing labels | CI is on (#262) |
+| **2. Cheap, AI-free automation** | A GitHub Action that: sets `status:in-review` when a linked PR opens; fails a PR without `Fixes`/`Part of` or a `Specs:` line; checks the title format; re-adds `status:triage` to unlabeled issues | The checks show on every PR | CI on |
+| **3. Scheduled agents** | A daily cloud task: triage, then work-next for `lane:auto` and the top `lane:agent-pr` ticket; the reviewer runs on PR events | Tickets move without anyone asking | Decision 2 (where agents run) |
+| **4. Auto-merge for `lane:auto`** | Branch protection on `main` requiring the CI and gate checks; auto-merge allowed only on PRs whose issue is `lane:auto` | A docs or test ticket goes from ready to merged with no person | Decision 3 |
+| **5. Releases** | The `release` skill, milestones, generated notes, and a release PR template | v0.2.0 cut through it | #77 |
+
+## Validation: the open issues (as labeled in phase 0)
+Every open ticket fits the scheme without a new label. `size:L` tickets are `status:needs-info` until they're split into sub-issues:
+
+| # | type | sev | area | lane | status | note |
+|---|---|---|---|---|---|---|
+| 244 | bug | P0 | planner | agent-pr | ready | repro in ticket |
+| 245 | bug | P0 | executor | agent-pr | ready | repro in ticket |
+| 246 | bug | P1 | planner, executor | agent-pr | ready | Downgraded from P0: it may not happen on real Drive. |
+| 247 | bug | P1 | planner | agent-pr | ready | |
+| 248 | bug | P1 | planner | agent-pr | ready | |
+| 256 | bug | P1 | selective | agent-pr | ready | |
+| 249 | bug | P2 | selective | agent-pr | ready | |
+| 250 | bug | P2 | executor | agent-pr | ready | |
+| 251 | bug | P2 | executor | agent-pr | ready | |
+| 252 | bug | P2 | safety | agent-pr | ready | |
+| 254 | bug | P2 | drive-api | agent-pr | ready | |
+| 255 | bug | P2 | drive-api | agent-pr | ready | |
+| 257 | bug | P2 | executor, conflicts | agent-pr | ready | |
+| 258 | bug | P2 | executor, conflicts | agent-pr | ready | |
+| 259 | bug | P2 | drive-api, cli | agent-pr | ready | |
+| 260 | bug | P2 | cli, mac-app | agent-pr | ready | |
+| 221 | bug | P1 | selective | agent-pr | needs-info | Not rechecked since #226; triage should repro it first. |
+| 253 | bug | P3 | conflicts | agent-pr | ready | |
+| 261 | chore | P3 | docs, db, mac-app, drive-api | agent-pr | ready | Mixed areas: split the docs and help-text part off as `lane:auto`. |
+| 222 | docs | | docs | auto | ready | |
+| 236 | test | | safety, selective, conflicts | auto | ready | Tests only. |
+| 237 | test | | planner | auto | ready | |
+| 238 | test | | executor | auto | ready | |
+| 239 | test | | db | auto | ready | |
+| 224 | test | | tooling | agent-pr | needs-info | size:L; split into three tickets (invariant simulator, kill -9 tests, wire tests). |
+| 232 | chore | | db, tooling | agent-pr | needs-info | size:L, touches every timestamp: split first. |
+| 235 | feature | | mac-app, agent | agent-pr | ready | Adds an IPC field, so a person merges it. |
+| 223 | feature | | mac-app | human | needs-decision | Sandbox and signing choices. |
+| 225 | manual-check | | drive-api | human | ready | Needs a real Drive account. |
+| 77 | release | | release | human | needs-decision | Versioning and signing choices; prerequisite for phase 5. |
+| 78 | feature | | release | human | needs-decision | Installing updates is security work; after #77. |
+| 264 | feature | | mac-app, agent | agent-pr | needs-info | Localization; size:L, split first. |
+| 265 | feature | | planner, executor, db, drive-api, agent, cli, mac-app | agent-pr | needs-info | Other providers; size:L, split first (design note is the first child). |
+| 226 | audit | | | human | closed | Every finding filed (#244–#261). |
+
+Resulting work queue: 2 P0, 4 P1 (+1 needing info), 10 P2, 2 P3. Five tickets could run fully alone once CI is on. Four wait on the owner.
+
+**Against the closed tickets:** all 112 closed issues fit the same `type`/`area` groups. The only new kinds compared with the old `bug`/`enhancement` labels are `type:test` (the #228 mutation work), `type:audit` (#117, #226) and `type:manual-check` (#225). With today's merged PRs, the lanes would have split as 48% `agent-pr` (data-safety), 28% other production code (also `agent-pr`, because of Drive API, IPC and agent) and 24% `auto`.
+
+## Decisions needed
+1. ~~**Turn CI back on.**~~ Done in #262: CI runs on every PR and every push to `main`.
+2. **Where agents run:**
+   - **(a)** Desktop sessions you start, then scheduled cloud tasks. No secrets in GitHub; uses your plan. Recommended.
+   - **(b)** GitHub Actions with an API key stored as a repo secret. Runs on events, billed per use.
+3. **Auto-merge for `lane:auto`:** yes or no. If no, everything stays `agent-pr` and you merge in batches.
+4. **Bundles:** allow one PR to close several small tickets (6 PRs did so far), or keep one ticket per PR.

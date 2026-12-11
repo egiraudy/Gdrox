@@ -170,3 +170,7 @@ git diff main > /tmp/branch.diff && cargo mutants -p gdrox-core --in-diff /tmp/b
 ```
 
 Results land in `mutants.out/` (`missed.txt` lists the edits no test caught).
+
+## 8. Tickets, pull requests and CI
+
+Issues and pull requests follow [the ticket workflow](ticket-workflow.md): every issue carries a `type:`, `status:`, `lane:` and `area:` label (plus `sev:` for bugs), and every PR uses the template in `.github/pull_request_template.md` (`Fixes #N`, a `Specs:` line, and a test that fails without the fix for bug fixes). `scripts/labels.sh` creates or updates the labels and is safe to rerun. CI (`.github/workflows/ci.yml`) runs on every PR and every push to `main`, with the Rust version pinned in `rust-toolchain.toml`.

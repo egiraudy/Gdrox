@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Ticket workflow
+    url: https://github.com/egiraudy/Gdrox/blob/main/docs/ticket-workflow.md
+    about: How tickets are labeled, picked up, reviewed and merged.

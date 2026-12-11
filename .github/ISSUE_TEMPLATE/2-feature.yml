@@ -1,0 +1,33 @@
+name: Feature
+description: New behavior a user can see.
+labels: ["type:feature", "status:triage"]
+body:
+  - type: textarea
+    id: goal
+    attributes:
+      label: Goal
+      description: What a user can do afterwards, and why it matters.
+    validations:
+      required: true
+  - type: textarea
+    id: today
+    attributes:
+      label: Today
+      description: How it works now, and the code or spec it touches.
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposal
+    validations:
+      required: true
+  - type: textarea
+    id: out
+    attributes:
+      label: Out of scope
+  - type: textarea
+    id: done
+    attributes:
+      label: Done when
+      description: Including the user stories and architecture spec updates.
+    validations:
+      required: true

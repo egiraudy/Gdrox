@@ -1,0 +1,23 @@
+name: Task (tests, chore, docs)
+description: Tests, dependencies, tooling, refactoring or docs work with no user-visible change.
+labels: ["status:triage"]
+body:
+  - type: dropdown
+    id: kind
+    attributes:
+      label: Kind
+      options: [Tests, Chore (deps, tooling, refactor), Docs]
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What and why
+    validations:
+      required: true
+  - type: textarea
+    id: done
+    attributes:
+      label: Done when
+    validations:
+      required: true
