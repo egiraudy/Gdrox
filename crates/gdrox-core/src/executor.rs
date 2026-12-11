@@ -1464,16 +1464,23 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                 fs.make_durable(&[DurableItem::Staged(staged.path.clone())])?;
                 let fp = if replacing_existing {
                     let cur = fs.stat(rel_path)?.ok_or(FsError::NotFound)?;
-                    // Replace only this item's own shortcut (or our crash leftover). When Drive
-                    // renamed it and the local rename waits, another file holds the path (#273).
-                    if !own_leftover
-                        && db
-                            .get_synced_node_by_local_id(
-                                account_id,
-                                &cur.fingerprint.local_file_id,
-                            )?
-                            .is_none_or(|s| &s.file_id != file_id)
+                    // Replace only this item's own shortcut: the file it owns, or an unowned one
+                    // (rewritten by an editor, or our crash leftover) at its agreed place. When
+                    // Drive renamed it and the local rename waits, another file holds the new
+                    // name: wait for the rename instead of overwriting that file (#273).
+                    let not_ours = match db
+                        .get_synced_node_by_local_id(account_id, &cur.fingerprint.local_file_id)?
                     {
+                        Some(owner) => &owner.file_id != file_id,
+                        None => {
+                            !own_leftover
+                                && !db.get_synced_node(account_id, file_id)?.is_some_and(|s| {
+                                    &s.agreed_parent_file_id == parent_file_id
+                                        && &s.agreed_local_name == local_name
+                                })
+                        }
+                    };
+                    if not_ours {
                         let _ = fs.discard_staged(&staged);
                         summary.deferred_ops += 1;
                         continue;

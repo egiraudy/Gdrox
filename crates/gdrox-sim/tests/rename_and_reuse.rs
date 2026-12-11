@@ -81,10 +81,15 @@ impl World {
     async fn cycle_with_summary(&mut self) -> Result<(SyncPlan, ExecutionSummary), ExecError> {
         self.ctx.now += chrono::Duration::seconds(60);
         let p = self.plan();
+        let summary = self.execute(&p).await?;
+        Ok((p, summary))
+    }
+
+    async fn execute(&self, p: &SyncPlan) -> Result<ExecutionSummary, ExecError> {
         execute_plan(
             &self.ctx,
             &self.acct,
-            &p,
+            p,
             &self.db,
             &self.fs,
             &self.remote,
@@ -92,7 +97,6 @@ impl World {
             None,
         )
         .await
-        .map(|summary| (p, summary))
     }
 
     /// Runs cycles until a plan is empty; every cycle must succeed.
@@ -314,6 +318,48 @@ async fn doc_renamed_on_drive_never_overwrites_a_local_file_with_its_new_name() 
     assert_eq!(first.deferred_ops, 2);
     assert_eq!(w.fs.read_file(&rel(&["Doc2.gdoc"])).unwrap(), b"mine");
     w.converge().await;
+    assert!(
+        contents(&w).contains(&b"mine".to_vec()),
+        "the local file is kept"
+    );
+}
+
+/// #273's check still lets a shortcut rewritten as a new file at its own place be repaired.
+#[tokio::test]
+async fn doc_shortcut_rewritten_as_a_new_file_is_still_repaired() {
+    let mut w = World::new();
+    let doc = "application/vnd.google-apps.document";
+    w.remote.put_stub("d1", "root", "Doc", doc, None, t0());
+    w.converge().await;
+
+    w.fs.user_delete(&rel(&["Doc.gdoc"]));
+    w.fs.seed_file(rel(&["Doc.gdoc"]), b"{\"edited\":true}".to_vec());
+    w.converge().await;
+
+    let head = w.fs.read_file(&rel(&["Doc.gdoc"])).unwrap();
+    assert!(String::from_utf8_lossy(&head).contains("\"doc_id\": \"d1\""));
+}
+
+/// A file appears at a new folder's path after the plan was made: the folder and everything
+/// planned inside it wait, and the next plan moves the file to a conflicted copy (#151, #244).
+#[tokio::test]
+async fn file_appearing_at_a_new_folders_path_defers_the_folder_and_its_contents() {
+    let mut w = World::new();
+    w.converge().await;
+    w.remote.put_folder("n", "root", "N", t0());
+    w.remote.put_folder("s", "n", "S", t0());
+    w.remote
+        .put_file("y", "s", "y.txt", "r1", b"y".to_vec(), t0());
+
+    w.ctx.now += chrono::Duration::seconds(60);
+    let p = w.plan();
+    w.fs.seed_file(rel(&["N"]), b"mine".to_vec());
+    let first = w.execute(&p).await.unwrap();
+    assert_eq!(first.deferred_ops, 3, "N, S and y.txt wait");
+    assert_eq!(w.paths(), ["N"]);
+
+    w.converge().await;
+    assert!(w.paths().contains(&"N/S/y.txt".to_string()));
     assert!(
         contents(&w).contains(&b"mine".to_vec()),
         "the local file is kept"
