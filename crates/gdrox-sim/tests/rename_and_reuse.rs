@@ -172,6 +172,9 @@ async fn new_folder_under_the_reused_name_keeps_its_contents_on_drive() {
     w.remote.put_folder("sub", "f2", "S", t0());
     w.remote
         .put_file("y", "sub", "y.txt", "r1", b"y".to_vec(), t0());
+    // First cycle: the new folder, S inside it and y.txt inside S all wait for the rename.
+    let (_, first) = w.cycle_with_summary().await.unwrap();
+    assert_eq!(first.deferred_ops, 3);
     w.converge().await;
 
     assert_eq!(w.paths(), ["A", "A/S", "A/S/y.txt", "B", "B/x.txt"]);
@@ -255,6 +258,9 @@ async fn new_file_waits_while_the_renamed_files_new_name_is_taken_locally() {
         .put_file("f1", "root", "b.txt", "r1", b"old".to_vec(), t0());
     w.remote
         .put_file("f2", "root", "a.txt", "r1", b"new".to_vec(), t0());
+    // First cycle: the rename and the new file's download wait.
+    let (_, first) = w.cycle_with_summary().await.unwrap();
+    assert_eq!(first.deferred_ops, 2);
     w.converge().await;
 
     assert_eq!(w.fs.read_file(&rel(&["a.txt"])).unwrap(), b"new");
@@ -278,6 +284,9 @@ async fn new_doc_waits_while_the_renamed_docs_new_name_is_taken_locally() {
     w.fs.seed_file(rel(&["Doc2.gdoc"]), b"mine".to_vec());
     w.remote.put_stub("d1", "root", "Doc2", doc, None, t0());
     w.remote.put_stub("d2", "root", "Doc", doc, None, t0());
+    // First cycle: the rename, d1's rewrite and d2's write wait.
+    let (_, first) = w.cycle_with_summary().await.unwrap();
+    assert_eq!(first.deferred_ops, 3);
     w.converge().await;
 
     let synced = w.db.list_synced_nodes(&w.acct).unwrap();
@@ -300,7 +309,9 @@ async fn doc_renamed_on_drive_never_overwrites_a_local_file_with_its_new_name() 
 
     w.fs.seed_file(rel(&["Doc2.gdoc"]), b"mine".to_vec());
     w.remote.put_stub("d1", "root", "Doc2", doc, None, t0());
-    w.cycle().await.unwrap();
+    // First cycle: the rename and the shortcut rewrite wait; the local file is untouched.
+    let (_, first) = w.cycle_with_summary().await.unwrap();
+    assert_eq!(first.deferred_ops, 2);
     assert_eq!(w.fs.read_file(&rel(&["Doc2.gdoc"])).unwrap(), b"mine");
     w.converge().await;
     assert!(
