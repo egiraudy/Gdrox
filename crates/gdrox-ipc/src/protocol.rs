@@ -18,6 +18,23 @@ use serde::{Deserialize, Serialize};
 
 pub const PROTOCOL_VERSION: u32 = 1;
 
+/// The Gdrox version, shared by every crate (the workspace version).
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// The build number from `scripts/build-number.sh` (#272): `139` for a build of a commit on
+/// `main`, which every merged PR raises by one, `138-dev.1a2b3c4` for any other build, or
+/// `0-unknown` outside git. The app compares it with the agent's to spot an agent left running
+/// from another build.
+pub const BUILD: &str = env!("GDROX_BUILD");
+
+/// `0.1.0 (build 139)`, for `--version`.
+pub const VERSION_LINE: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    " (build ",
+    env!("GDROX_BUILD"),
+    ")"
+);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BadgeState {
@@ -188,6 +205,11 @@ pub struct ProfileStatusDto {
     pub on_battery: bool,
     #[serde(default)]
     pub sync_phase: Option<String>,
+    /// The agent's [`VERSION`] and [`BUILD`] (#272). Absent from agents older than that.
+    #[serde(default)]
+    pub agent_version: Option<String>,
+    #[serde(default)]
+    pub agent_build: Option<String>,
 }
 
 fn default_true() -> bool {

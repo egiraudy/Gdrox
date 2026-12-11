@@ -664,6 +664,25 @@ struct DashboardView: View {
                     .padding(.bottom, 4)
             }
 
+            // An agent left running from another build (#272).
+            if let warning = vm.agentBuildWarning {
+                HStack(spacing: 8) {
+                    Image(systemName: "arrow.triangle.2.circlepath").foregroundStyle(.orange)
+                    Text(warning)
+                        .font(.caption)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer()
+                    Button("Restart agent") { vm.restartAgent() }
+                        .controlSize(.small)
+                        .disabled(vm.isStartingAgent)
+                }
+                .padding(8)
+                .background(Color.orange.opacity(0.12))
+                .clipShape(RoundedRectangle(cornerRadius: 6))
+                .padding(.horizontal)
+                .padding(.bottom, 6)
+            }
+
             let profileAttention = vm.attention.filter { $0.profileID == vm.selectedProfileID }
             if !profileAttention.isEmpty {
                 VStack(alignment: .leading, spacing: 6) {

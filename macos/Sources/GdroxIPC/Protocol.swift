@@ -158,6 +158,9 @@ public struct ProfileStatusDTO: Codable, Sendable, Equatable {
     public let sync_phase: String?
     /// Why the agent paused itself, e.g. `auth_revoked_paused`; nil when user-paused or running.
     public var pause_reason: String? = nil
+    /// The agent's version and build number (#272); nil from agents older than that.
+    public var agent_version: String? = nil
+    public var agent_build: String? = nil
 
     /// Signed in, but no sync folder chosen yet: the agent skips every cycle until setup finishes.
     public var isSetupUnfinished: Bool { sync_mode == "Unconfigured" }
@@ -755,6 +758,8 @@ public struct ResponsePayloadDTO: Codable, Sendable {
     public let on_battery: Bool?
     public let sync_phase: String?
     public let pause_reason: String?
+    public let agent_version: String?
+    public let agent_build: String?
     public let max_download_bytes_per_sec: UInt64?
     public let max_upload_bytes_per_sec: UInt64?
     public let timezone: String?
@@ -777,6 +782,7 @@ public struct ResponsePayloadDTO: Codable, Sendable {
         case account_email, sync_root, sync_mode, paused, last_sync_pst, queue
         case open_conflicts, held_count, pending_safety_holds, disambiguated_count
         case pause_on_metered, network_online, network_metered, on_battery, sync_phase, pause_reason
+        case agent_version, agent_build
         case max_download_bytes_per_sec, max_upload_bytes_per_sec, timezone, debug_api_logging
         case generated_at, adopt_count, download_count, download_bytes, upload_count, upload_bytes
         case conflict_count, disambiguation_count, skipped_count, action_count, actions
@@ -819,6 +825,8 @@ public struct ResponsePayloadDTO: Codable, Sendable {
         on_battery = try c.decodeIfPresent(Bool.self, forKey: .on_battery)
         sync_phase = try c.decodeIfPresent(String.self, forKey: .sync_phase)
         pause_reason = try c.decodeIfPresent(String.self, forKey: .pause_reason)
+        agent_version = try c.decodeIfPresent(String.self, forKey: .agent_version)
+        agent_build = try c.decodeIfPresent(String.self, forKey: .agent_build)
         max_download_bytes_per_sec = try c.decodeIfPresent(UInt64.self, forKey: .max_download_bytes_per_sec)
         max_upload_bytes_per_sec = try c.decodeIfPresent(UInt64.self, forKey: .max_upload_bytes_per_sec)
         timezone = try c.decodeIfPresent(String.self, forKey: .timezone)
@@ -869,7 +877,9 @@ public struct ResponsePayloadDTO: Codable, Sendable {
             network_metered: network_metered ?? false,
             on_battery: on_battery ?? false,
             sync_phase: sync_phase,
-            pause_reason: pause_reason
+            pause_reason: pause_reason,
+            agent_version: agent_version,
+            agent_build: agent_build
         )
     }
 

@@ -35,7 +35,11 @@ use gdrox_drive::{
 use gdrox_platform_macos::{MacOsHost, MacOsLocalFs, ProfileLock, ProfileStore};
 
 #[derive(Debug, Parser)]
-#[command(name = "gdrox", version, about = "Gdrox — Google Drive sync client")]
+#[command(
+    name = "gdrox",
+    version = gdrox_ipc::VERSION_LINE,
+    about = "Gdrox — Google Drive sync client"
+)]
 struct Cli {
     /// Enable debug logging (logs every Google Drive API request and response, redacting tokens)
     #[arg(long, short = 'd', global = true)]
@@ -1606,6 +1610,7 @@ async fn main() -> Result<()> {
                         );
                         println!("  Open conflicts:    {}", st.open_conflicts);
                         println!("  Held items (30d):  {}", st.held_count);
+                        println!("  {}", agent_build_line(&st));
                     }
                     other => print_agent_response(other)?,
                 }
@@ -2090,6 +2095,21 @@ async fn agent_or_offline(
     }
 }
 
+/// `Agent: 0.1.0 (build 139)`, flagged when it differs from this CLI's build (#272).
+fn agent_build_line(st: &gdrox_ipc::ProfileStatusDto) -> String {
+    match (&st.agent_version, &st.agent_build) {
+        (Some(v), Some(b)) if b == gdrox_ipc::BUILD => format!("Agent: {v} (build {b})"),
+        (Some(v), Some(b)) => format!(
+            "Agent: {v} (build {b}); this gdrox is build {}: restart the agent to finish updating",
+            gdrox_ipc::BUILD
+        ),
+        _ => format!(
+            "Agent: an older build; this gdrox is build {}: restart the agent to finish updating",
+            gdrox_ipc::BUILD
+        ),
+    }
+}
+
 fn print_agent_response(resp: gdrox_ipc::Response) -> Result<()> {
     match resp {
         gdrox_ipc::Response::Message { text } => println!("{text}"),
@@ -2102,6 +2122,7 @@ fn print_agent_response(resp: gdrox_ipc::Response) -> Result<()> {
                 st.queue.queued_downloads,
                 st.queue.queued_uploads
             );
+            println!("{}", agent_build_line(&st));
         }
         other => println!(
             "{}",
@@ -2220,6 +2241,34 @@ fn acquire_cli_lock(profiles: &ProfileStore, profile_id: &ProfileId) -> Result<P
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn status_from(
+        agent_version: Option<&str>,
+        agent_build: Option<&str>,
+    ) -> gdrox_ipc::ProfileStatusDto {
+        serde_json::from_value(serde_json::json!({
+            "profile_id": "p", "account_email": null, "sync_root": null, "sync_mode": "ReadOnly",
+            "paused": false, "last_sync_pst": null,
+            "queue": gdrox_core::QueueSnapshot::default(),
+            "open_conflicts": 0, "held_count": 0, "pending_safety_holds": 0,
+            "agent_version": agent_version, "agent_build": agent_build,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn agent_build_line_flags_another_build() {
+        let same = status_from(Some("0.1.0"), Some(gdrox_ipc::BUILD));
+        assert_eq!(
+            agent_build_line(&same),
+            format!("Agent: 0.1.0 (build {})", gdrox_ipc::BUILD)
+        );
+        let other = agent_build_line(&status_from(Some("0.1.0"), Some("1-dev.abcdef0")));
+        assert!(other.starts_with("Agent: 0.1.0 (build 1-dev.abcdef0); this gdrox is build"));
+        assert!(other.ends_with("restart the agent to finish updating"));
+        let older = agent_build_line(&status_from(None, None));
+        assert!(older.starts_with("Agent: an older build;"), "{older}");
+    }
 
     /// #191: only "no agent" falls back to offline; an agent that fails to answer is an error.
     #[tokio::test]

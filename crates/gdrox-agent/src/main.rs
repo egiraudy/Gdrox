@@ -54,7 +54,7 @@ use tracing::{debug, error, info, warn};
 #[derive(Debug, Parser)]
 #[command(
     name = "gdrox-agent",
-    version,
+    version = gdrox_ipc::VERSION_LINE,
     about = "Per-profile Gdrox background sync daemon"
 )]
 struct Args {
@@ -2445,6 +2445,8 @@ async fn build_status_dto(state: &Arc<AgentState>) -> Result<ProfileStatusDto> {
             network_metered: cond.network_metered,
             on_battery: cond.on_battery,
             sync_phase,
+            agent_version: Some(gdrox_ipc::VERSION.to_string()),
+            agent_build: Some(gdrox_ipc::BUILD.to_string()),
         })
     })
     .await?

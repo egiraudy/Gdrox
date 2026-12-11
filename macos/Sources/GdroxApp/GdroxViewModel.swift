@@ -210,6 +210,46 @@ final class GdroxViewModel: ObservableObject {
         startAgentIfNotRunning(profileID: pid, showFeedback: true)
     }
 
+    /// This app's version and build, read once from its Info.plist (#272).
+    let buildInfo = GdroxBuildInfo.main
+
+    /// Set when the selected profile's agent is another build than this app (#272).
+    var agentBuildWarning: String? {
+        guard let status else { return nil }
+        return buildInfo.agentBuildWarning(agentBuild: status.agent_build)
+    }
+
+    /// Stops the selected profile's agent and starts this app's build of it (#272). With the
+    /// Supervisor running, it may start the agent first; either way the lock keeps it to one.
+    func restartAgent() {
+        let pid = selectedProfileID
+        isStartingAgent = true
+        lastError = nil
+        bannerMessage = "Restarting gdrox-agent for '\(pid)'…"
+        Task.detached { [weak self, pid] in
+            let client = GdroxIPCClient(profileID: pid)
+            try? client.shutdown()
+            // Stopping can wait on a running scan, so give it a minute; starting while the old
+            // agent still runs would only report "already running" and leave none once it exits.
+            var stopped = false
+            for _ in 0..<240 {
+                let managedRunning = await MainActor.run { self?.managedAgents[pid]?.isRunning ?? false }
+                if !client.ping() && !managedRunning { stopped = true; break }
+                try? await Task.sleep(nanoseconds: 250_000_000)
+            }
+            guard stopped else {
+                await MainActor.run {
+                    guard let self else { return }
+                    self.isStartingAgent = false
+                    self.bannerMessage = nil
+                    self.lastError = "The agent for '\(pid)' didn't stop within a minute. Try Restart agent again, or quit and reopen Gdrox."
+                }
+                return
+            }
+            await MainActor.run { self?.startAgentIfNotRunning(profileID: pid, showFeedback: true) }
+        }
+    }
+
     private func startAgentIfNotRunning(profileID pid: String, showFeedback: Bool) {
         if let existing = managedAgents[pid], existing.isRunning {
             if showFeedback {
