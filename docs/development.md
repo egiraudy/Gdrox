@@ -154,6 +154,14 @@ cd macos && swift test
 plutil -lint macos/Packaging/*.plist macos/Packaging/*.entitlements
 ```
 
+`swift test` needs XCTest and Swift Testing, which ship with Xcode. On a Mac with only the Command Line Tools, point it at their copies:
+
+```zsh
+F=/Library/Developer/CommandLineTools/Library/Developer/Frameworks
+L=/Library/Developer/CommandLineTools/Library/Developer/usr/lib
+cd macos && swift test -Xswiftc -F -Xswiftc "$F" -Xlinker -rpath -Xlinker "$F" -Xlinker -rpath -Xlinker "$L"
+```
+
 ### Dependency and test-quality checks
 
 Install once with `cargo install --locked cargo-deny cargo-mutants`.

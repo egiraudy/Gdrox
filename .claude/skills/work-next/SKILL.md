@@ -1,0 +1,83 @@
+---
+name: work-next
+description: Pick up and build the next Gdrox ticket under the ticket workflow. Chooses the highest-priority ready issue an agent may work on, claims it, writes the failing test first for bugs, makes the smallest complete fix, updates specs, runs the local gates, and opens a linked PR. Use it when asked to "work next", "pick up a ticket", "take the next issue", "work on #N" or "fix #N", or to work through the queue, even without the word "ticket". It never merges a lane:agent-pr PR and never touches lane:human work.
+---
+
+# Work next
+
+You turn one `status:ready` issue into a reviewed-ready pull request. The rules live in `docs/ticket-workflow.md` and the repo rules in `AGENTS.md`; read both before your first ticket in a session. This skill is the procedure.
+
+Gdrox syncs people's files with Google Drive, so a wrong fix in the sync engine can delete or overwrite real data. That's why bugs start with a failing test, why the data-safety areas get a mutation check, and why a person merges anything outside `lane:auto`.
+
+## 1. Choose
+
+If the user named an issue, take that one, but check it's `status:ready` and not `lane:human`. If it isn't ready, say what's missing instead of starting.
+
+Otherwise pick it yourself:
+
+```bash
+gh issue list --state open --label status:ready --limit 200 --json number,title,labels,assignees,createdAt
+```
+
+1. Keep issues with no assignee and `lane:auto` or `lane:agent-pr`. Skip `size:L` (it must be split first).
+2. Skip any issue whose data-safety area (`planner`, `executor`, `safety`, `selective`, `conflicts`, `db`) already has an open PR (`gh pr list --state open`). Those files conflict, and the owner reviews them one at a time.
+3. Order the rest by `sev:P0`, `P1`, `P2`, `P3`, then no severity. Among equals, prefer a ticket other tickets wait on (`Blocked by #N` points to it), then the oldest.
+
+Say which ticket you picked and why, in one line.
+
+## 2. Claim
+
+```bash
+gh issue edit N --add-assignee @me --remove-label status:ready --add-label status:in-progress
+gh issue comment N --body "Claimed: working on it in branch <branch>."
+git checkout main && git pull && git checkout -b <type>/<N>-<short-slug>
+```
+
+The branch prefix comes from the type: `fix/` for bugs, `feat/` for features, `test/`, `chore/` and `docs/`. Never commit to `main`.
+
+## 3. Understand
+
+- Read the issue, its comments and every issue it links. A repro test in the issue is the starting point.
+- Read the code the fix touches and grep every caller of anything you'll change. A change can break code it doesn't touch.
+- If the fix needs a product or design choice the issue doesn't settle, stop. Set `status:needs-decision`, put the question with its options in a comment, unassign yourself, and pick another ticket.
+
+## 4. Build
+
+1. **Bugs: the failing test first.** Put the repro in the right place: a simulator test in `crates/gdrox-sim/tests/` for sync behavior, or a unit test next to the code. Run it and see it fail for the reason the issue describes. If it passes on `main`, the bug isn't what the issue says: comment with what you found and set `status:needs-info`.
+2. **The fix:** the smallest change that fully fixes the root cause, in the shared code rather than in one caller. No options, abstractions or extra features the ticket didn't ask for. Keep the error handling and checks that prevent data loss.
+3. **Specs and docs:** if behavior a user can see changed, update `specs/Gdrox user stories.md`. If the design changed, update `specs/Gdrox architecture.md`. If a command or setting changed, update `docs/`. Keeping specs current is a standing rule here, not a nice-to-have.
+4. **Local gates:** all must pass before you open the PR.
+   ```bash
+   cargo fmt --all -- --check
+   cargo clippy --workspace --all-targets -- -D warnings
+   cargo test --workspace
+   cargo deny check                     # when Cargo.toml or Cargo.lock changed
+   ```
+   - **`macos/` changed:** `cd macos && swift build && swift test`. Without Xcode, use the Command Line Tools variant in `docs/development.md` (section 7). Say so if you couldn't run it; CI will.
+   - **Data-safety areas:** `cargo mutants -p gdrox-core --in-diff <(git diff main) -j 3 --minimum-test-timeout 120`. Every new missed mutant needs a test, or a line in the PR saying why it is equivalent.
+5. **Commit** with a `type: summary (#N)` message, plus the attribution lines your session's instructions ask for.
+
+## 5. Open the PR
+
+Push the branch, then open the PR from `.github/pull_request_template.md`:
+- the title is `type: summary` (it becomes the release note);
+- the body starts with `Fixes #N`;
+- the **Tests** line names the test that fails without the fix;
+- the **Specs** line names the sections changed, or says `n/a` and why;
+- for data-safety areas, the mutation result.
+
+```bash
+gh issue edit N --remove-label status:in-progress --add-label status:in-review
+```
+
+Then ask for a review by another agent, using the `review-pr` skill in a fresh session. Never review your own PR. Merging:
+- **`lane:agent-pr`:** a person merges. Stop here and tell them the PR is ready.
+- **`lane:auto`:** may merge once CI is green and a review from someone else ends in `Verdict: Ship.` Until phase 4 of the workflow is on, a person merges these too.
+
+## 6. Review feedback
+
+When the review asks for fixes, fix them on the same branch, rerun the gates, push, and reply on the PR with what changed. If you disagree with a finding, say why in a reply rather than ignoring it.
+
+## When you finish
+
+Report the issue, the PR link, what changed, what the gates showed, and anything you couldn't verify (for example, Swift tests without Xcode). Don't call it done while a gate is red.
