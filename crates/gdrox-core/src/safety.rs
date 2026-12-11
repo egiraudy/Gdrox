@@ -1698,4 +1698,240 @@ mod tests {
         );
         assert_eq!(dec_file.allowed_ops.len(), 1);
     }
+
+    // ---- #236: merges, the disabled burst check, kept-paused holds, inherited rules -------
+
+    fn rel(segs: &[&str]) -> RelPath {
+        RelPath::new(segs.iter().map(|s| s.to_string()).collect())
+    }
+
+    fn upload(path: &[&str], size: u64) -> PlannedOp {
+        PlannedOp::UploadNew {
+            rel_path: rel(path),
+            local_file_id: crate::types::LocalFileId(path.join("/").into_bytes()),
+            parent_file_id: Some(FileId("parent".into())),
+            parent_rel_path: rel(&path[..path.len() - 1]),
+            drive_name: path[path.len() - 1].into(),
+            local_name: path[path.len() - 1].into(),
+            name_key: path[path.len() - 1].to_lowercase(),
+            size,
+            is_dir: false,
+        }
+    }
+
+    fn mkdir(path: &[&str]) -> PlannedOp {
+        PlannedOp::CreateRemoteDir {
+            rel_path: rel(path),
+            local_file_id: crate::types::LocalFileId(path.join("/").into_bytes()),
+            parent_file_id: Some(FileId("parent".into())),
+            parent_rel_path: rel(&path[..path.len() - 1]),
+            drive_name: path[path.len() - 1].into(),
+            local_name: path[path.len() - 1].into(),
+            name_key: path[path.len() - 1].to_lowercase(),
+        }
+    }
+
+    fn merge(same_name_files: u64) -> PlannedOp {
+        PlannedOp::MergeIntoExcluded {
+            rel_path: rel(&["Archive"]),
+            folder_id: FileId("archive".into()),
+            same_name_files,
+        }
+    }
+
+    fn evaluate(limits: SafetyThresholds, ops: &[PlannedOp]) -> GateDecision {
+        let db = StateDb::open_in_memory().unwrap();
+        let acct = AccountId("acct-1".into());
+        let now = DateTime::from_timestamp(1_796_400_000, 0).unwrap();
+        SafetyGate::new(limits)
+            .evaluate_plan(&db, &acct, now, ready(), ops)
+            .unwrap()
+    }
+
+    /// A merge into an excluded folder counts its uploads and its new folders against the
+    /// 10-minute item limit (5 here); the hold names same-name files only when there are some.
+    #[test]
+    fn merge_counts_uploads_and_folders() {
+        let mut five = vec![merge(0)];
+        five.extend((0..3).map(|i| upload(&["Archive", &format!("f{i}")], 1)));
+        five.extend((0..2).map(|i| mkdir(&["Archive", &format!("d{i}")])));
+        assert_eq!(evaluate(small_limits(), &five).hold_reason, None);
+
+        let mut six = five.clone();
+        six.push(mkdir(&["Archive", "d2"]));
+        let reason = evaluate(small_limits(), &six).hold_reason.unwrap();
+        assert!(reason.contains("6 item(s)"), "{reason}");
+        assert!(!reason.contains("share a name"), "{reason}");
+
+        let big = [
+            merge(0),
+            upload(&["Archive", "a"], 600),
+            upload(&["Archive", "b"], 600),
+        ];
+        let reason = evaluate(small_limits(), &big).hold_reason.unwrap();
+        assert!(reason.contains("(1200 B)"), "bytes count too: {reason}");
+
+        let mut uploads = vec![merge(2)];
+        uploads.extend((0..6).map(|i| upload(&["Archive", &format!("f{i}")], 1)));
+        let reason = evaluate(small_limits(), &uploads).hold_reason.unwrap();
+        assert!(reason.contains("2 file(s) share a name"), "{reason}");
+    }
+
+    /// A burst limit of 0 turns the ransomware check off, whatever is renamed.
+    #[test]
+    fn ext_change_burst_of_zero_is_off() {
+        let rename = PlannedOp::MoveOrRenameRemote {
+            file_id: FileId("f1".into()),
+            rel_path: rel(&["a.docx.locked"]),
+            local_file_id: crate::types::LocalFileId(vec![1]),
+            old_parent_file_id: None,
+            new_parent_file_id: None,
+            new_parent_rel_path: RelPath::root(),
+            old_drive_name: "a.docx".into(),
+            new_drive_name: "a.docx.locked".into(),
+            new_local_name: "a.docx.locked".into(),
+            name_key: "a.docx.locked".into(),
+            is_stub: false,
+            is_case_only: false,
+        };
+        let off = SafetyThresholds {
+            ransomware_ext_change_burst: 0,
+            ..small_limits()
+        };
+        assert_eq!(
+            evaluate(off, std::slice::from_ref(&rename)).hold_reason,
+            None
+        );
+        let one = SafetyThresholds {
+            ransomware_ext_change_burst: 1,
+            ..small_limits()
+        };
+        let mut orphan = upload(&["New", "n.txt"], 1);
+        if let PlannedOp::UploadNew { parent_file_id, .. } = &mut orphan {
+            *parent_file_id = None; // its folder isn't on Drive yet
+        }
+        let decision = evaluate(one, &[rename, upload(&["new.txt"], 1), orphan]);
+        assert!(decision.hold_reason.is_some());
+        assert!(
+            decision.allowed_ops.is_empty(),
+            "new uploads wait with the renames: {:?}",
+            decision.allowed_ops
+        );
+    }
+
+    /// Only a kept-paused upload hold can be allowed later; a kept-paused delete hold can't.
+    #[test]
+    fn kept_paused_delete_hold_cannot_be_approved() {
+        let db = StateDb::open_in_memory().unwrap();
+        let acct = AccountId("acct-1".into());
+        let now = DateTime::from_timestamp(1_796_400_000, 0).unwrap();
+        let manifest = SafetyHoldManifest {
+            file_ids: vec!["a".into()],
+            sample_paths: vec!["a".into()],
+        };
+        for (dir, approvable) in [("remote_to_local", false), ("upload_merge_guard", true)] {
+            let id = create_or_reuse_hold(&db, &acct, dir, "r", 1, 1, &manifest, now).unwrap();
+            db.update_safety_hold_status(id, "restored").unwrap();
+            assert_eq!(
+                SafetyGate::approve_hold(&db, &acct, id, now).is_ok(),
+                approvable,
+                "{dir}"
+            );
+        }
+    }
+
+    /// An Exclude inherited through parent folders is found up to 128 levels up, not beyond.
+    #[test]
+    fn inherited_exclude_is_found_up_to_128_levels_up() {
+        use crate::db::SelectionMode;
+        let permit = |levels: usize| {
+            let db = StateDb::open_in_memory().unwrap();
+            let acct = AccountId("acct-1".into());
+            for i in 1..=levels {
+                let item = crate::types::RemoteItem {
+                    id: FileId(format!("d{i}")),
+                    parent_id: Some(FileId(format!("d{}", i - 1))),
+                    name: format!("d{i}"),
+                    mime_type: crate::stubs::FOLDER_MIME_TYPE.into(),
+                    size: None,
+                    sha256: None,
+                    md5: None,
+                    head_revision_id: None,
+                    version: Some(1),
+                    trashed: false,
+                    created_time: None,
+                    modified_time: None,
+                    can_trash: true,
+                    can_edit: true,
+                    owned_by_me: true,
+                    resource_key: None,
+                    shortcut_target_id: None,
+                };
+                db.upsert_remote_node(&acct, &crate::types::FeedId::MyDrive, &item, None)
+                    .unwrap();
+            }
+            db.set_selection_rule(&acct, &FileId("d0".into()), SelectionMode::Exclude, None)
+                .unwrap();
+            SafetyGate::mint_for_verified_uncheck(
+                &db,
+                &acct,
+                &FileId(format!("d{levels}")),
+                None,
+                true,
+            )
+            .unwrap()
+            .is_some()
+        };
+        assert!(permit(1));
+        assert!(permit(128), "d0 is 128 levels above d128");
+        assert!(!permit(129), "too deep: treated as not excluded");
+    }
+
+    /// A new file named after a vanished one with an extension added or swapped is a renamed
+    /// copy; the same name back, an empty stem or extension, or a 17-character one is not.
+    #[test]
+    fn vanished_name_replacement_rules() {
+        let p = FileId("p".into());
+        let mut v = VanishedNames::default();
+        v.names.insert((p.clone(), "report.docx".into()));
+        v.stems.insert((p.clone(), "report".into()));
+        assert!(!v.replaced_by(&p, "Report.docx"), "the same name back");
+        assert!(v.replaced_by(&p, "report.docx.locked"), "extension added");
+        assert!(v.replaced_by(&p, "report.enc"), "extension swapped");
+        assert!(!v.replaced_by(&p, ".enc"), "empty stem");
+        assert!(!v.replaced_by(&p, "report."), "empty extension");
+        assert!(
+            v.replaced_by(&p, "report.abcdefghijklmnop"),
+            "16 characters"
+        );
+        assert!(
+            !v.replaced_by(&p, "report.abcdefghijklmnopq"),
+            "17 characters"
+        );
+        assert!(
+            !v.replaced_by(&FileId("q".into()), "report.enc"),
+            "other folder"
+        );
+    }
+
+    /// Random bytes look scrambled from 1024 bytes on; known file signatures never do.
+    #[test]
+    fn scrambled_head_needs_1024_random_bytes() {
+        let mut x = 0x2545_F491_4F6C_DD1Du64;
+        let random: Vec<u8> = (0..4096)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                (x >> 24) as u8
+            })
+            .collect();
+        assert!(looks_scrambled(&random));
+        assert!(looks_scrambled(&random[..1024]));
+        assert!(!looks_scrambled(&random[..1023]));
+        let mut pdf = random.clone();
+        pdf[..4].copy_from_slice(b"%PDF");
+        assert!(!looks_scrambled(&pdf));
+        assert!(!looks_scrambled(&[b'a'; 4096]));
+    }
 }
