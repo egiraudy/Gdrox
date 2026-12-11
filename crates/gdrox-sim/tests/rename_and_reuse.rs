@@ -126,6 +126,14 @@ impl World {
     }
 }
 
+/// The bytes of every local file.
+fn contents(w: &World) -> Vec<Vec<u8>> {
+    w.paths()
+        .iter()
+        .filter_map(|p| w.fs.read_file(&rel(&p.split('/').collect::<Vec<_>>())))
+        .collect()
+}
+
 #[tokio::test]
 async fn folder_renamed_on_drive_and_a_new_folder_takes_its_old_name() {
     let mut w = World::new();
@@ -149,6 +157,39 @@ async fn folder_renamed_on_drive_and_a_new_folder_takes_its_old_name() {
     assert_eq!(synced.len(), 3, "f1, f2 and x each own one local entry");
     let f1 = synced.iter().find(|s| s.file_id.0 == "f1").unwrap();
     assert_eq!(f1.agreed_local_name, "B");
+}
+
+#[tokio::test]
+async fn new_folder_under_the_reused_name_keeps_its_contents_on_drive() {
+    let mut w = World::new();
+    w.remote.put_folder("f1", "root", "A", t0());
+    w.remote
+        .put_file("x", "f1", "x.txt", "r1", b"x".to_vec(), t0());
+    w.converge().await;
+
+    w.remote.put_folder("f1", "root", "B", t0());
+    w.remote.put_folder("f2", "root", "A", t0());
+    w.remote.put_folder("sub", "f2", "S", t0());
+    w.remote
+        .put_file("y", "sub", "y.txt", "r1", b"y".to_vec(), t0());
+    w.converge().await;
+
+    assert_eq!(w.paths(), ["A", "A/S", "A/S/y.txt", "B", "B/x.txt"]);
+    let parent_of = |id: &str| {
+        w.remote
+            .all_items()
+            .into_iter()
+            .find(|i| i.id.0 == id)
+            .and_then(|i| i.parent_id)
+            .map(|p| p.0)
+    };
+    assert_eq!(
+        parent_of("sub").as_deref(),
+        Some("f2"),
+        "S never moves on Drive"
+    );
+    assert_eq!(parent_of("y").as_deref(), Some("sub"));
+    assert_eq!(w.open_conflicts(), 0);
 }
 
 #[tokio::test]
@@ -198,4 +239,72 @@ async fn file_renamed_on_drive_and_a_new_file_with_other_bytes_takes_its_old_nam
     assert_eq!(w.fs.read_file(&rel(&["a.txt"])).unwrap(), b"new");
     assert_eq!(w.fs.read_file(&rel(&["b.txt"])).unwrap(), b"old");
     assert_eq!(w.open_conflicts(), 0, "a rename is not a conflict");
+}
+
+/// The renamed item's new name is taken by an unsynced local file, so its rename waits. The new
+/// item under the old name waits too, instead of failing every cycle on the occupied path.
+#[tokio::test]
+async fn new_file_waits_while_the_renamed_files_new_name_is_taken_locally() {
+    let mut w = World::new();
+    w.remote
+        .put_file("f1", "root", "a.txt", "r1", b"old".to_vec(), t0());
+    w.converge().await;
+
+    w.fs.seed_file(rel(&["b.txt"]), b"mine".to_vec());
+    w.remote
+        .put_file("f1", "root", "b.txt", "r1", b"old".to_vec(), t0());
+    w.remote
+        .put_file("f2", "root", "a.txt", "r1", b"new".to_vec(), t0());
+    w.converge().await;
+
+    assert_eq!(w.fs.read_file(&rel(&["a.txt"])).unwrap(), b"new");
+    assert!(
+        contents(&w).contains(&b"old".to_vec()),
+        "the renamed file is kept"
+    );
+    assert!(
+        contents(&w).contains(&b"mine".to_vec()),
+        "the local file is kept"
+    );
+}
+
+#[tokio::test]
+async fn new_doc_waits_while_the_renamed_docs_new_name_is_taken_locally() {
+    let mut w = World::new();
+    let doc = "application/vnd.google-apps.document";
+    w.remote.put_stub("d1", "root", "Doc", doc, None, t0());
+    w.converge().await;
+
+    w.fs.seed_file(rel(&["Doc2.gdoc"]), b"mine".to_vec());
+    w.remote.put_stub("d1", "root", "Doc2", doc, None, t0());
+    w.remote.put_stub("d2", "root", "Doc", doc, None, t0());
+    w.converge().await;
+
+    let synced = w.db.list_synced_nodes(&w.acct).unwrap();
+    assert!(synced.iter().any(|s| s.file_id.0 == "d1"));
+    assert!(synced.iter().any(|s| s.file_id.0 == "d2"));
+    assert!(
+        contents(&w).contains(&b"mine".to_vec()),
+        "the local file is kept"
+    );
+}
+
+/// #273: a Doc renamed on Drive to a name an unsynced local file already has must not overwrite
+/// that file while its own local rename waits.
+#[tokio::test]
+async fn doc_renamed_on_drive_never_overwrites_a_local_file_with_its_new_name() {
+    let mut w = World::new();
+    let doc = "application/vnd.google-apps.document";
+    w.remote.put_stub("d1", "root", "Doc", doc, None, t0());
+    w.converge().await;
+
+    w.fs.seed_file(rel(&["Doc2.gdoc"]), b"mine".to_vec());
+    w.remote.put_stub("d1", "root", "Doc2", doc, None, t0());
+    w.cycle().await.unwrap();
+    assert_eq!(w.fs.read_file(&rel(&["Doc2.gdoc"])).unwrap(), b"mine");
+    w.converge().await;
+    assert!(
+        contents(&w).contains(&b"mine".to_vec()),
+        "the local file is kept"
+    );
 }

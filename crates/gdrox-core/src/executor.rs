@@ -903,6 +903,9 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
         };
     }
 
+    // Folders whose create was deferred this run; everything planned inside them waits too, or
+    // it would land in whatever still occupies the folder's path (#244).
+    let mut deferred_dirs: HashSet<FileId> = HashSet::new();
     for (op, op_folder_id) in decision.allowed_ops.iter().zip(allowed_op_folders.iter()) {
         // Whether a package was mid-way before this op; this op may itself open one.
         let package_open = {
@@ -917,6 +920,21 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
             && let Some(i) = uncommitted_uploads.iter().position(|a| a.covers(op))
         {
             uncommitted_uploads.swap_remove(i).commit(db)?;
+        }
+        let (parent, own_dir) = match op {
+            PlannedOp::CreateLocalDir {
+                file_id,
+                parent_file_id,
+                ..
+            } => (parent_file_id.as_ref(), Some(file_id)),
+            PlannedOp::DownloadNew { parent_file_id, .. }
+            | PlannedOp::WriteLocalStub { parent_file_id, .. } => (parent_file_id.as_ref(), None),
+            _ => (None, None),
+        };
+        if parent.is_some_and(|p| deferred_dirs.contains(p)) {
+            deferred_dirs.extend(own_dir.cloned());
+            summary.deferred_ops += 1;
+            continue;
         }
         // Collect consecutive AdoptDir/AdoptFile, DownloadNew/DownloadReplace, and
         // UploadNew/UploadUpdate runs so each kind executes with its optimal batching/concurrency.
@@ -1345,6 +1363,7 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                         // A file that appeared after the scan is never taken for the folder; the
                         // next plan moves it to a conflicted copy (#151).
                         if !matches!(existing.kind, EntryKind::Directory | EntryKind::Package) {
+                            deferred_dirs.insert(file_id.clone());
                             summary.deferred_ops += 1;
                             continue;
                         }
@@ -1357,6 +1376,7 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                             )?
                             .is_some_and(|s| &s.file_id != file_id)
                         {
+                            deferred_dirs.insert(file_id.clone());
                             summary.deferred_ops += 1;
                             continue;
                         }
@@ -1444,6 +1464,20 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                 fs.make_durable(&[DurableItem::Staged(staged.path.clone())])?;
                 let fp = if replacing_existing {
                     let cur = fs.stat(rel_path)?.ok_or(FsError::NotFound)?;
+                    // Replace only this item's own shortcut (or our crash leftover). When Drive
+                    // renamed it and the local rename waits, another file holds the path (#273).
+                    if !own_leftover
+                        && db
+                            .get_synced_node_by_local_id(
+                                account_id,
+                                &cur.fingerprint.local_file_id,
+                            )?
+                            .is_none_or(|s| &s.file_id != file_id)
+                    {
+                        let _ = fs.discard_staged(&staged);
+                        summary.deferred_ops += 1;
+                        continue;
+                    }
                     match fs.replace(&staged, rel_path, &cur.fingerprint)? {
                         Replaced::Done { new, .. } => new,
                         Replaced::Stale | Replaced::Busy | Replaced::Partial { .. } => {
@@ -1455,7 +1489,17 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                         }
                     }
                 } else {
-                    fs.create(&staged, rel_path)?.fingerprint
+                    match fs.create(&staged, rel_path) {
+                        Ok(i) => i.fingerprint,
+                        // Still occupied, e.g. by an item renamed on Drive whose own rename
+                        // waits: try again next cycle instead of failing every cycle (#244).
+                        Err(FsError::AlreadyExists) => {
+                            let _ = fs.discard_staged(&staged);
+                            summary.deferred_ops += 1;
+                            continue;
+                        }
+                        Err(e) => return Err(e.into()),
+                    }
                 };
                 // Tag the stub with its canonical Drive file ID (xattr on macOS) so identity
                 // comes from DB + item tag, never solely from user-editable JSON.
@@ -3834,7 +3878,18 @@ async fn run_journaled_download<R: RemoteProvider>(
             fs.create(&staged, &pre.rel_path)?.fingerprint
         }
     } else {
-        let installed = fs.create(&staged, &pre.rel_path)?;
+        let installed = match fs.create(&staged, &pre.rel_path) {
+            Ok(i) => i,
+            // Still occupied, e.g. by an item renamed on Drive whose own rename waits: try again
+            // next cycle instead of failing every cycle (#244).
+            Err(FsError::AlreadyExists) => {
+                fs.discard_staged(&staged)?;
+                db.remove_journal_op(op_id_num)?;
+                summary.deferred_ops += 1;
+                return Ok(summary);
+            }
+            Err(e) => return Err(e.into()),
+        };
         journal_row.state = "swapped".into();
         db.insert_journal_op(&journal_row)?;
         if crash_at == Some(CrashPoint::AfterSwapBeforeDbCommit) {
