@@ -19,7 +19,7 @@
 use chrono::{DateTime, Utc};
 use gdrox_core::{
     AccountId, ExecError, ExecutionSummary, FeedId, FileId, PlanContext, ProfileSyncMode, RelPath,
-    StateDb, SyncController, SyncPlan, TreeState, VolumeRules, execute_plan, plan,
+    SafetyGate, StateDb, SyncController, SyncPlan, TreeState, VolumeRules, execute_plan, plan,
 };
 use gdrox_sim::{SimFs, SimRemote};
 
@@ -364,4 +364,42 @@ async fn file_appearing_at_a_new_folders_path_defers_the_folder_and_its_contents
         contents(&w).contains(&b"mine".to_vec()),
         "the local file is kept"
     );
+}
+
+/// #274: a new file whose path stays occupied (the trashed folder there waits in the Safety Gate)
+/// is not downloaded again every cycle while it waits, and is installed once the path is free.
+#[tokio::test]
+async fn blocked_new_download_is_not_fetched_while_its_path_stays_occupied() {
+    let mut w = World::new();
+    w.remote.put_folder("f1", "root", "A", t0());
+    w.remote
+        .put_file("x", "f1", "x.txt", "r1", b"x".to_vec(), t0());
+    w.converge().await;
+
+    w.remote.mark_trashed_remotely("f1");
+    w.remote.mark_trashed_remotely("x");
+    w.remote
+        .put_file("f2", "root", "A", "r1", b"new".to_vec(), t0());
+    let before = w.remote.download_calls();
+    for _ in 0..3 {
+        let (_, s) = w.cycle_with_summary().await.unwrap();
+        assert_eq!(
+            s.deferred_ops, 1,
+            "the download waits for the folder's hold"
+        );
+    }
+    assert_eq!(
+        w.remote.download_calls(),
+        before,
+        "nothing is downloaded while the path is occupied"
+    );
+    assert_eq!(w.paths(), ["A", "A/x.txt"]);
+
+    let holds = w.db.list_safety_holds(&w.acct, Some("pending")).unwrap();
+    assert_eq!(holds.len(), 1);
+    SafetyGate::approve_hold(&w.db, &w.acct, holds[0].id, w.ctx.now).unwrap();
+    w.converge().await;
+    assert_eq!(w.remote.download_calls(), before + 1);
+    assert_eq!(w.paths(), ["A"]);
+    assert_eq!(w.fs.read_file(&rel(&["A"])).unwrap(), b"new");
 }
