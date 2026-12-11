@@ -89,6 +89,8 @@ pub enum RemoteErrorKind {
     InvalidChangeToken,
     Transport(String),
     NotFound,
+    /// The call was cut short by a pause or preemption.
+    Interrupted,
 }
 
 pub struct SimRemote {
@@ -433,6 +435,7 @@ impl SimRemote {
             RemoteErrorKind::InvalidChangeToken => RemoteError::InvalidChangeToken,
             RemoteErrorKind::Transport(msg) => RemoteError::Transport(msg),
             RemoteErrorKind::NotFound => RemoteError::NotFound("injected".into()),
+            RemoteErrorKind::Interrupted => RemoteError::Interrupted,
         }
     }
 }

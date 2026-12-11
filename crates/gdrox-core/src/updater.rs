@@ -337,6 +337,48 @@ pub fn verify_artifact_sha256(bytes: &[u8], expected_sha256: &str) -> Result<(),
 mod tests {
     use super::*;
 
+    /// #228: the download URL rules a signed manifest must still meet.
+    #[test]
+    fn update_url_rejects_credentials_and_other_ports() {
+        let hosts = DEFAULT_ALLOWED_UPDATE_HOSTS;
+        let ok = "https://releases.gdrox.app/Gdrox-1.2.3.zip";
+        assert!(validate_update_url(ok, hosts).is_ok());
+        assert!(validate_update_url("https://releases.gdrox.app:443/Gdrox.zip", hosts).is_ok());
+        for bad in [
+            "https://user@releases.gdrox.app/Gdrox.zip",
+            "https://:secret@releases.gdrox.app/Gdrox.zip",
+            "https://releases.gdrox.app:8443/Gdrox.zip",
+        ] {
+            assert!(validate_update_url(bad, hosts).is_err(), "{bad}");
+        }
+    }
+
+    /// #228: a checksum must be 64 hex digits, so 64 characters of something else are refused.
+    #[test]
+    fn checksums_must_be_64_hex_digits() {
+        let not_hex = "g".repeat(64);
+        assert!(matches!(
+            verify_artifact_sha256(b"x", &not_hex),
+            Err(UpdateError::InvalidChecksum(_))
+        ));
+        let manifest = format!(
+            r#"{{"version":"9.9.9","download_url":"https://releases.gdrox.app/Gdrox.zip","sha256":"{not_hex}","release_notes":""}}"#
+        );
+        assert!(matches!(
+            evaluate_release_manifest("1.0.0", &manifest, None),
+            Err(UpdateError::InvalidChecksum(_))
+        ));
+    }
+
+    /// #228: prerelease identifiers are compared one by one until they differ.
+    #[test]
+    fn prerelease_precedence_compares_each_identifier() {
+        let v = |s: &str| SemVer::parse(s).unwrap();
+        assert!(v("1.0.0-alpha") < v("1.0.0-beta"));
+        assert!(v("1.0.0-alpha.1") < v("1.0.0-alpha.2"));
+        assert!(v("1.0.0-rc.1") < v("1.0.0"));
+    }
+
     /// #197: only real SemVer 2.0 parses; malformed versions are refused, not guessed.
     #[test]
     fn semver_parse_is_strict() {
