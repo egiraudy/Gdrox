@@ -671,6 +671,51 @@ async fn scenario_apply_folder_selection_batch_preserves_kept_subfolders_and_is_
         0,
         "selective sync must never touch Google Drive"
     );
+
+    // #236: what left the selection is no longer synced, so the next plan can't read its
+    // absence from disk as a local delete; the kept folder and its parent stay synced.
+    let summary = applied.summary();
+    assert!(
+        summary.starts_with("Saved 3 folder selection change(s)."),
+        "{summary}"
+    );
+    assert!(summary.contains("clean local item(s)"), "{summary}");
+    assert!(!summary.contains("Holding"), "{summary}");
+    let synced: std::collections::HashSet<String> = db
+        .list_synced_nodes(&acct)
+        .unwrap()
+        .into_iter()
+        .map(|s| s.file_id.0)
+        .collect();
+    for gone in [
+        "f-drop",
+        "f-loose",
+        "f-nested-stale",
+        "dir-archive",
+        "dir-active-old",
+    ] {
+        assert!(!synced.contains(gone), "{gone} still synced: {synced:?}");
+    }
+    for kept in ["f-keep", "dir-active", "dir-work", "f-clean", "f-dirty"] {
+        assert!(synced.contains(kept), "{kept} dropped: {synced:?}");
+    }
+    let next = plan(
+        &ctx,
+        &TreeState {
+            remote: db.list_remote_nodes(&acct).unwrap(),
+            local: fs.snapshot_local_rows(&acct, 2),
+            synced: db.list_synced_nodes(&acct).unwrap(),
+            selection_rules: db.list_selection_rules(&acct).unwrap(),
+        },
+    );
+    assert!(
+        !next
+            .ops
+            .iter()
+            .any(|op| matches!(op, gdrox_core::PlannedOp::TrashRemote { .. })),
+        "{:#?}",
+        next.ops
+    );
 }
 
 #[tokio::test]

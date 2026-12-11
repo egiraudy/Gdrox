@@ -967,4 +967,23 @@ mod tests {
             "resolve_conflict_paths must not perform a full tree scan when local_node + stat resolve both IDs"
         );
     }
+
+    /// #236: every resolution parses from both spellings and back from its stored name.
+    #[test]
+    fn resolution_names_round_trip() {
+        for r in [
+            ConflictResolution::KeepBoth,
+            ConflictResolution::KeepRemote,
+            ConflictResolution::KeepLocal,
+            ConflictResolution::DeleteAgain,
+        ] {
+            assert_eq!(ConflictResolution::parse(r.as_str()), Some(r));
+            assert_eq!(
+                ConflictResolution::parse(&r.as_str().replace('_', "-")),
+                Some(r)
+            );
+        }
+        assert_eq!(ConflictResolution::KeepBoth.as_str(), "keep_both");
+        assert_eq!(ConflictResolution::parse("keep"), None);
+    }
 }

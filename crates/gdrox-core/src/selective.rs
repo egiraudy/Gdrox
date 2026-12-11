@@ -1622,4 +1622,142 @@ mod tests {
         assert_eq!(names(&dirty), ["~$report.docx"]);
         assert!(ids.is_empty());
     }
+
+    // ---- #236: path resolver, summaries, leftover synced rows -------------------------------
+
+    fn chain(n: usize) -> Vec<RemoteItem> {
+        (1..=n)
+            .map(|i| {
+                let parent = if i == 1 {
+                    "root".into()
+                } else {
+                    format!("d{}", i - 1)
+                };
+                folder(&format!("d{i}"), &parent, &format!("d{i}"))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn folder_path_prefers_the_synced_name_and_stops_at_256_levels() {
+        let remote = chain(3);
+        let synced = vec![crate::db::SyncedNodeRow {
+            account_id: AccountId("a".into()),
+            file_id: FileId("d2".into()),
+            local_file_id: crate::types::LocalFileId(vec![2]),
+            agreed_parent_file_id: Some(FileId("d1".into())),
+            agreed_drive_name: "d2".into(),
+            agreed_local_name: "Local d2".into(),
+            name_key: "local d2".into(),
+            is_stub: false,
+            was_disambiguated: false,
+            content_sha256: None,
+            content_md5: None,
+            revision_id: None,
+            size: 0,
+            mtime_nanos: 0,
+        }];
+        let root = FileId("root".into());
+        assert_eq!(
+            resolve_folder_rel_path(&remote, &synced, &root, &FileId("d3".into()))
+                .unwrap()
+                .to_string(),
+            "d1/Local d2/d3"
+        );
+        let deep = chain(257);
+        let at = |n: usize| resolve_folder_rel_path(&deep, &[], &root, &FileId(format!("d{n}")));
+        assert_eq!(at(256).unwrap().segments().len(), 256);
+        assert_eq!(at(257), None, "too deep");
+    }
+
+    #[test]
+    fn summaries_mention_only_what_happened() {
+        let applied = |purged_items, held_items| {
+            ApplySelectionBatchOutcome::Applied {
+                changes_applied: 1,
+                purged_items,
+                held_items,
+            }
+            .summary()
+        };
+        assert_eq!(applied(0, 0), "Saved 1 folder selection change(s).");
+        assert!(applied(2, 0).contains("Purged 2 clean local item(s)."));
+        assert!(applied(0, 1).contains("Moved 1 never-uploaded"));
+        let blocked = |n: usize| {
+            ApplySelectionBatchOutcome::BlockedDirty {
+                blocked: vec![BlockedFolder {
+                    folder_name: "Work".into(),
+                    dirty_paths: (0..n)
+                        .map(|i| RelPath::new(vec![format!("f{i}")]))
+                        .collect(),
+                }],
+            }
+            .summary()
+        };
+        assert!(blocked(3).contains("'Work': f0, f1, f2."), "{}", blocked(3));
+        assert!(blocked(5).contains("f2 (+2 more)"), "{}", blocked(5));
+    }
+
+    #[test]
+    fn space_error_shows_gigabytes() {
+        let e = SelectiveError::InsufficientSpace {
+            needed: 5_000_000_000,
+            available: 1_250_000_000,
+        };
+        let msg = e.to_string();
+        assert!(msg.contains("about 5.0 GB"), "{msg}");
+        assert!(msg.contains("only 1.2 GB is free"), "{msg}");
+        assert!(msg.contains("keeping 1.1 GB spare"), "{msg}");
+    }
+
+    /// Rows left after a batch: everything under an unchecked folder except kept folders and
+    /// the folders leading to them, which stay on disk as their parents.
+    #[test]
+    fn leftover_rows_spare_kept_folders_and_their_parents() {
+        let drop = |remote: &[RemoteItem], folders: &[(&str, bool)], kept: &[&str]| {
+            let folders: Vec<_> = folders
+                .iter()
+                .map(|(id, keep)| (FileId((*id).into()), *keep))
+                .collect();
+            let kept: HashSet<FileId> = kept.iter().map(|k| FileId((*k).into())).collect();
+            let mut out = HashSet::new();
+            subtree_rows_to_drop(remote, &folders, &kept, &mut out);
+            let mut ids: Vec<String> = out.into_iter().map(|f| f.0).collect();
+            ids.sort();
+            ids
+        };
+        let remote = vec![
+            folder("work", "root", "Work"),
+            folder("active", "work", "Active"),
+            folder("deep", "active", "Deep"),
+            folder("kept", "deep", "Kept"),
+            file("in-kept", "kept", "k.txt", 1),
+            folder("plain", "work", "Plain"),
+            file("in-plain", "plain", "p.txt", 1),
+            file("loose", "work", "l.txt", 1),
+            file("in-active", "active", "a.txt", 1),
+        ];
+        assert_eq!(
+            drop(&remote, &[("work", true)], &["kept"]),
+            ["in-active", "in-plain", "loose", "plain"]
+        );
+        assert_eq!(
+            drop(&remote, &[("work", false)], &["kept"]),
+            ["in-active", "in-plain", "loose", "plain", "work"]
+        );
+        let empty = [folder("empty", "root", "Empty")];
+        assert_eq!(
+            drop(&empty, &[("empty", false)], &["empty"]),
+            Vec::<String>::new(),
+            "a kept folder is never dropped"
+        );
+
+        // Parents are spared up to 128 levels above a kept folder.
+        let mut deep = chain(130);
+        deep.push(file("x", "d1", "x.txt", 1));
+        let ids = drop(&deep, &[("d1", true)], &["d130"]);
+        assert_eq!(ids, ["x"], "d2..d129 lead to the kept folder");
+        let ids = drop(&deep[..], &[("d1", true)], &["d131"]);
+        assert!(ids.contains(&"d2".to_string()), "nothing kept below");
+    }
 }
