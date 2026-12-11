@@ -1159,6 +1159,315 @@ mod tests {
     use super::*;
     use crate::types::{FileId, RelPath};
 
+    // ---- #228: rolling windows, approval scope, expiry permit, extension check -------------
+
+    fn ready() -> SafetyPreconditions {
+        SafetyPreconditions {
+            root_verified: true,
+            scan_complete: true,
+            account_matches: true,
+            rebuild_in_progress: false,
+        }
+    }
+
+    /// `n` nested local deletes (never a top-level folder) of `size` bytes each.
+    fn deletes(n: usize, size: u64) -> Vec<PlannedOp> {
+        (0..n)
+            .map(|i| PlannedOp::HoldLocal {
+                file_id: FileId(format!("del-{i}")),
+                rel_path: RelPath::new(vec!["Work".into(), format!("f{i}.txt")]),
+                size,
+                is_dir: false,
+                reason: "remote_deleted_or_excluded".into(),
+            })
+            .collect()
+    }
+
+    fn add_synced(db: &StateDb, acct: &AccountId, n: usize) {
+        for i in 0..n {
+            db.upsert_synced_node(&crate::db::SyncedNodeRow {
+                account_id: acct.clone(),
+                file_id: FileId(format!("s{i}")),
+                local_file_id: crate::types::LocalFileId(vec![i as u8, (i >> 8) as u8]),
+                agreed_parent_file_id: Some(FileId("root".into())),
+                agreed_drive_name: format!("s{i}"),
+                agreed_local_name: format!("s{i}"),
+                name_key: format!("s{i}"),
+                is_stub: false,
+                was_disambiguated: false,
+                content_sha256: None,
+                content_md5: None,
+                revision_id: None,
+                size: 1,
+                mtime_nanos: 0,
+            })
+            .unwrap();
+        }
+    }
+
+    fn small_limits() -> SafetyThresholds {
+        SafetyThresholds {
+            window_10m_max_items: 5,
+            window_10m_max_bytes: 1000,
+            window_10m_max_percent: 30,
+            window_10m_min_percent_items: 3,
+            window_24h_max_items: 8,
+            window_24h_max_percent: 100,
+            pause_on_top_level_folder: true,
+            ransomware_ext_change_burst: 20,
+        }
+    }
+
+    /// Earlier deletes `(minutes ago, items, bytes)`, `synced` synced items, then a batch:
+    /// the hold reason, or `None` when the batch is allowed.
+    fn verdict(
+        limits: SafetyThresholds,
+        synced: usize,
+        earlier: &[(i64, u64, u64)],
+        batch: &[PlannedOp],
+    ) -> Option<String> {
+        let db = StateDb::open_in_memory().unwrap();
+        let acct = AccountId("acct-1".into());
+        let now = DateTime::from_timestamp(1_796_400_000, 0).unwrap();
+        add_synced(&db, &acct, synced);
+        for &(ago, items, bytes) in earlier {
+            db.record_delete_ledger(
+                &acct,
+                "remote_to_local",
+                now - Duration::minutes(ago),
+                items,
+                bytes,
+            )
+            .unwrap();
+        }
+        SafetyGate::new(limits)
+            .evaluate_plan(&db, &acct, now, ready(), batch)
+            .unwrap()
+            .hold_reason
+    }
+
+    /// Deletes spread over earlier cycles count toward the 10-minute item limit; a batch that
+    /// reaches it exactly passes and one more is held. Older deletes don't count.
+    #[test]
+    fn ten_minute_item_window_adds_up_earlier_cycles() {
+        let lim = small_limits;
+        assert_eq!(verdict(lim(), 100, &[(5, 3, 0)], &deletes(2, 1)), None);
+        let r = verdict(lim(), 100, &[(5, 3, 0)], &deletes(3, 1)).unwrap();
+        assert!(r.starts_with("10-minute delete count (6)"), "{r}");
+        assert_eq!(
+            verdict(lim(), 100, &[(11, 3, 0)], &deletes(3, 1)),
+            None,
+            "deletes older than 10 minutes don't count"
+        );
+    }
+
+    #[test]
+    fn ten_minute_byte_window_adds_up_earlier_cycles() {
+        let lim = small_limits;
+        assert_eq!(verdict(lim(), 100, &[(5, 1, 900)], &deletes(1, 100)), None);
+        let r = verdict(lim(), 100, &[(5, 1, 900)], &deletes(1, 101)).unwrap();
+        assert!(r.starts_with("10-minute delete volume (1001 B)"), "{r}");
+    }
+
+    /// The share of synced items deleted in 10 minutes: at most 30% passes, more is held, and
+    /// below the 3-item floor the share isn't checked.
+    #[test]
+    fn ten_minute_ratio_window() {
+        let lim = small_limits;
+        assert_eq!(
+            verdict(lim(), 10, &[(5, 1, 0)], &deletes(2, 1)),
+            None,
+            "3/10 = 30%"
+        );
+        let r = verdict(lim(), 10, &[(5, 1, 0)], &deletes(3, 1)).unwrap();
+        assert!(r.starts_with("10-minute delete ratio (4/10)"), "{r}");
+        assert_eq!(
+            verdict(lim(), 3, &[], &deletes(2, 1)),
+            None,
+            "2 items: under the floor"
+        );
+        let r = verdict(lim(), 3, &[], &deletes(3, 1)).unwrap();
+        assert!(r.starts_with("10-minute delete ratio (3/3)"), "{r}");
+    }
+
+    /// Deletes earlier in the day, outside the 10-minute window, count toward the 24-hour
+    /// limit; ones older than a day don't.
+    #[test]
+    fn day_item_window_adds_up_earlier_cycles() {
+        let lim = small_limits;
+        assert_eq!(verdict(lim(), 100, &[(120, 6, 0)], &deletes(2, 1)), None);
+        let r = verdict(lim(), 100, &[(120, 6, 0)], &deletes(3, 1)).unwrap();
+        assert!(r.starts_with("24-hour delete count (9)"), "{r}");
+        assert_eq!(
+            verdict(lim(), 100, &[(25 * 60, 6, 0)], &deletes(3, 1)),
+            None,
+            "deletes older than a day don't count"
+        );
+    }
+
+    #[test]
+    fn day_ratio_window() {
+        let lim = || SafetyThresholds {
+            window_24h_max_items: 1000,
+            window_24h_max_percent: 50,
+            ..small_limits()
+        };
+        assert_eq!(
+            verdict(lim(), 20, &[(120, 8, 0)], &deletes(2, 1)),
+            None,
+            "10/20 = 50%"
+        );
+        let r = verdict(lim(), 20, &[(120, 8, 0)], &deletes(3, 1)).unwrap();
+        assert!(r.starts_with("24-hour delete ratio (11/20)"), "{r}");
+        assert_eq!(
+            verdict(lim(), 2, &[], &deletes(2, 1)),
+            None,
+            "2 items: under the floor"
+        );
+    }
+
+    /// An approved ransomware-guard hold covers every upload or remote rename; an approved
+    /// merge-guard hold only uploads and folder creations under its merged folders.
+    #[test]
+    fn approved_uploads_cover_only_their_scope() {
+        use crate::types::LocalFileId;
+        let p = |segs: &[&str]| RelPath::new(segs.iter().map(|s| s.to_string()).collect());
+        let upload_new = |path: &[&str]| PlannedOp::UploadNew {
+            rel_path: p(path),
+            local_file_id: LocalFileId(vec![1]),
+            parent_file_id: None,
+            parent_rel_path: p(&path[..path.len() - 1]),
+            drive_name: path[path.len() - 1].into(),
+            local_name: path[path.len() - 1].into(),
+            name_key: path[path.len() - 1].into(),
+            size: 1,
+            is_dir: false,
+        };
+        let create_dir = |path: &[&str]| PlannedOp::CreateRemoteDir {
+            rel_path: p(path),
+            local_file_id: LocalFileId(vec![2]),
+            parent_file_id: None,
+            parent_rel_path: p(&path[..path.len() - 1]),
+            drive_name: path[path.len() - 1].into(),
+            local_name: path[path.len() - 1].into(),
+            name_key: path[path.len() - 1].into(),
+        };
+        let merge = |path: &[&str]| PlannedOp::MergeIntoExcluded {
+            rel_path: p(path),
+            folder_id: FileId("x".into()),
+            same_name_files: 0,
+        };
+        let upload_update = PlannedOp::UploadUpdate {
+            file_id: FileId("u".into()),
+            parent_file_id: None,
+            rel_path: p(&["Merged", "a.txt"]),
+            local_file_id: LocalFileId(vec![3]),
+            drive_name: "a.txt".into(),
+            local_name: "a.txt".into(),
+            name_key: "a.txt".into(),
+            was_disambiguated: false,
+            base_revision_id: None,
+            size: 1,
+        };
+        let download = deletes(1, 1).pop().unwrap();
+
+        let ransomware = ApprovedUploads {
+            hold_id: 1,
+            merge_prefixes: None,
+        };
+        assert!(ransomware.covers(&upload_new(&["a.txt"])));
+        assert!(ransomware.covers(&upload_update));
+        assert!(!ransomware.covers(&create_dir(&["New"])));
+        assert!(
+            !ransomware.covers(&download),
+            "a local delete is not an upload"
+        );
+
+        let merged = ApprovedUploads {
+            hold_id: 2,
+            merge_prefixes: Some(vec![vec!["Merged".into()]]),
+        };
+        assert!(merged.covers(&upload_new(&["Merged", "a.txt"])));
+        assert!(merged.covers(&create_dir(&["Merged", "Sub"])));
+        assert!(merged.covers(&merge(&["Merged"])));
+        assert!(!merged.covers(&upload_new(&["Elsewhere", "a.txt"])));
+        assert!(!merged.covers(&create_dir(&["Elsewhere"])));
+        assert!(
+            !merged.covers(&upload_update),
+            "an update is not part of a merge"
+        );
+    }
+
+    /// The gate's own expiry permit refuses while paused, while a hold waits, and before the
+    /// item expires, whatever its caller already filtered.
+    #[test]
+    fn expiry_permit_checks_for_itself() {
+        let db = StateDb::open_in_memory().unwrap();
+        let acct = AccountId("acct-1".into());
+        let now = DateTime::from_timestamp(1_796_400_000, 0).unwrap();
+        let item = |expires_at| crate::db::HeldItemRow {
+            id: 1,
+            account_id: acct.clone(),
+            file_id: None,
+            original_rel_path: RelPath::new(vec!["a.txt".into()]),
+            held_path: "h".into(),
+            reason: "r".into(),
+            size_bytes: 1,
+            held_at: now - Duration::days(31),
+            expires_at,
+        };
+        let mint = |it: &crate::db::HeldItemRow, paused| {
+            SafetyGate::mint_for_expired_holding(&db, &acct, it, paused, now)
+                .unwrap()
+                .is_some()
+        };
+        assert!(mint(&item(now), false), "expires now");
+        assert!(mint(&item(now - Duration::days(1)), false));
+        assert!(
+            !mint(&item(now + Duration::seconds(1)), false),
+            "not yet expired"
+        );
+        assert!(!mint(&item(now - Duration::days(1)), true), "paused");
+        create_or_reuse_hold(
+            &db,
+            &acct,
+            "remote_to_local",
+            "test",
+            1,
+            1,
+            &summarize_delete_ops(&deletes(1, 1)).4,
+            now,
+        )
+        .unwrap();
+        assert!(!mint(&item(now - Duration::days(1)), false), "a hold waits");
+    }
+
+    #[test]
+    fn extension_change_means_a_new_extension() {
+        assert!(file_extension_changed("report.docx", "report.docx.locked"));
+        assert!(file_extension_changed("notes", "notes.enc"));
+        assert!(
+            !file_extension_changed("report.docx", "Report v2.docx"),
+            "same extension"
+        );
+        assert!(
+            !file_extension_changed("report.docx", "report.DOCX"),
+            "case only"
+        );
+        assert!(
+            !file_extension_changed("report.docx", "report"),
+            "extension removed"
+        );
+        assert!(
+            !file_extension_changed("report.docx", "report."),
+            "empty extension"
+        );
+        assert!(
+            !file_extension_changed("report.docx", "report.abcdefghijklmnopq"),
+            "over 16 characters is not an extension"
+        );
+    }
+
     /// #123: the root-files row with no rule of its own inherits the root's Exclude.
     #[test]
     fn root_files_permit_follows_an_excluded_root() {

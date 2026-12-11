@@ -530,8 +530,57 @@ mod tests {
         assert!(doc.local_name.ends_with(").gdoc"));
     }
 
+    /// #228: duplicates get different suffixes of the requested length.
+    #[test]
+    fn short_id_hashes_differ_per_file() {
+        let a = short_id_hash(&FileId("file-a".into()), 4);
+        let b = short_id_hash(&FileId("file-b".into()), 4);
+        assert_eq!(a.len(), 4);
+        assert!(a.bytes().all(|c| c.is_ascii_hexdigit()));
+        assert_ne!(a, b);
+        assert_eq!(short_id_hash(&FileId("file-a".into()), 8).len(), 8);
+    }
+
     #[test]
     fn ignore_classification_separates_os_junk_from_temp_files() {
+        // #228: every pattern on its own.
+        for os in [
+            "Icon\r",
+            "Thumbs.db",
+            "THUMBS.DB",
+            "desktop.ini",
+            "Desktop.ini",
+        ] {
+            assert_eq!(
+                classify_ignore(os),
+                IgnoreKind::DisposableOsMetadata,
+                "{os:?}"
+            );
+        }
+        for temp in [
+            ".gdrox-internal",
+            ".gdrox-marker",
+            "~$report.docx",
+            ".~lock.sheet.ods#",
+            ".#notes.txt",
+            "notes.txt.swp",
+            "notes.txt.swo",
+            "upload.tmp",
+            "video.mp4.part",
+            "video.mp4.crdownload",
+            "notes.txt~",
+        ] {
+            assert_eq!(
+                classify_ignore(temp),
+                IgnoreKind::TempOrInternal,
+                "{temp:?}"
+            );
+        }
+        assert_ne!(
+            classify_ignore("~"),
+            IgnoreKind::TempOrInternal,
+            "a file named ~"
+        );
         assert_eq!(
             classify_ignore(".DS_Store"),
             IgnoreKind::DisposableOsMetadata
