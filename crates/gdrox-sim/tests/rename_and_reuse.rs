@@ -18,8 +18,8 @@
 
 use chrono::{DateTime, Utc};
 use gdrox_core::{
-    AccountId, ExecError, FeedId, FileId, PlanContext, ProfileSyncMode, RelPath, StateDb,
-    SyncController, SyncPlan, TreeState, VolumeRules, execute_plan, plan,
+    AccountId, ExecError, ExecutionSummary, FeedId, FileId, PlanContext, ProfileSyncMode, RelPath,
+    StateDb, SyncController, SyncPlan, TreeState, VolumeRules, execute_plan, plan,
 };
 use gdrox_sim::{SimFs, SimRemote};
 
@@ -75,6 +75,10 @@ impl World {
     }
 
     async fn cycle(&mut self) -> Result<SyncPlan, ExecError> {
+        self.cycle_with_summary().await.map(|(p, _)| p)
+    }
+
+    async fn cycle_with_summary(&mut self) -> Result<(SyncPlan, ExecutionSummary), ExecError> {
         self.ctx.now += chrono::Duration::seconds(60);
         let p = self.plan();
         execute_plan(
@@ -88,7 +92,7 @@ impl World {
             None,
         )
         .await
-        .map(|_| p)
+        .map(|summary| (p, summary))
     }
 
     /// Runs cycles until a plan is empty; every cycle must succeed.
@@ -132,6 +136,10 @@ async fn folder_renamed_on_drive_and_a_new_folder_takes_its_old_name() {
 
     w.remote.put_folder("f1", "root", "B", t0());
     w.remote.put_folder("f2", "root", "A", t0());
+    // First cycle: the new folder waits (counted as deferred) while f1 is renamed out of the way.
+    let (_, first) = w.cycle_with_summary().await.unwrap();
+    assert_eq!(first.deferred_ops, 1);
+    assert_eq!(w.paths(), ["B", "B/x.txt"]);
     w.converge().await;
 
     assert_eq!(w.paths(), ["A", "B", "B/x.txt"]);
