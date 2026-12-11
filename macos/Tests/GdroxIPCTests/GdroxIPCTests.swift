@@ -57,6 +57,53 @@ import Testing
     #expect(status?.queue.queued_downloads == 3)
     #expect(status?.pending_safety_holds == 1)
     #expect(status?.sync_phase == "Comparing local files with Google Drive…")
+    // An agent older than build numbers (#272) sends neither field.
+    #expect(status?.agent_version == nil)
+    #expect(status?.agent_build == nil)
+}
+
+@Test func decodesAgentVersionAndBuildFromStatus() throws {
+    let json = """
+    {"version": 1, "ok": true, "payload": {"kind": "status", "profile_id": "p",
+      "sync_mode": "ReadOnly", "paused": false,
+      "queue": {"paused": false, "queued_downloads": 0, "queued_download_bytes": 0,
+        "queued_uploads": 0, "queued_upload_bytes": 0, "queued_metadata_ops": 0,
+        "active_transfers": 0, "bytes_per_sec_down": 0, "bytes_per_sec_up": 0},
+      "open_conflicts": 0, "held_count": 0, "pending_safety_holds": 0,
+      "agent_version": "0.1.0", "agent_build": "139-dev.1a2b3c4"}}
+    """
+    let status = try JSONDecoder().decode(ResponseEnvelopeDTO.self, from: Data(json.utf8)).payload?.asStatus()
+    #expect(status?.agent_version == "0.1.0")
+    #expect(status?.agent_build == "139-dev.1a2b3c4")
+}
+
+@Test func buildInfoReadsTheBundleOnceAndSaysUnknown() {
+    let info = GdroxBuildInfo(infoDictionary: [
+        "CFBundleShortVersionString": "0.1.0", "CFBundleVersion": "139", "GdroxBuild": "139",
+    ])
+    #expect(info.displayText == "0.1.0 (build 139)")
+    // No made-up numbers: a missing or empty value is "unknown", and CFBundleVersion isn't used.
+    let bare = GdroxBuildInfo(infoDictionary: ["CFBundleShortVersionString": "", "CFBundleVersion": "1"])
+    #expect(bare.version == nil && bare.build == nil)
+    #expect(bare.displayText == "unknown (build unknown)")
+    #expect(GdroxBuildInfo(infoDictionary: nil).displayText == "unknown (build unknown)")
+}
+
+@Test func agentBuildWarningComparesWholeBuildStrings() {
+    let app = GdroxBuildInfo(version: "0.1.0", build: "139")
+    #expect(app.agentBuildWarning(agentBuild: "139") == nil)
+    #expect(app.agentBuildWarning(agentBuild: "136")
+        == "The agent is build 136; this app is build 139. Restart the agent to finish updating.")
+    // Dev builds compare the full string: same number, other commit, is another build.
+    let dev = GdroxBuildInfo(version: "0.1.0", build: "139-dev.1a2b3c4")
+    #expect(dev.agentBuildWarning(agentBuild: "139-dev.1a2b3c4") == nil)
+    #expect(dev.agentBuildWarning(agentBuild: "139-dev.9f8e7d6") != nil)
+    #expect(dev.agentBuildWarning(agentBuild: "139") != nil)
+    // An agent that reports no build predates build numbers.
+    #expect(app.agentBuildWarning(agentBuild: nil)
+        == "The agent is an older build; this app is build 139. Restart the agent to finish updating.")
+    // An app that doesn't know its own build (an unbundled run) never warns.
+    #expect(GdroxBuildInfo(version: nil, build: nil).agentBuildWarning(agentBuild: "136") == nil)
 }
 
 @Test func socketPathRespectsMacOSSunPathLimit() throws {

@@ -32,8 +32,10 @@ set -euo pipefail
 #                               Keychain "Always Allow" across rebuilds; ad-hoc signing resets it.
 #                               Create once: Keychain Access > Certificate Assistant > Create a
 #                               Certificate, name "Gdrox Local Signing", type "Code Signing".
-#   GDROX_BUILD_NUMBER        - CFBundleVersion (default: MAJOR.MINOR.PATCH of the version). Set a
-#                               higher one to ship a rebuild or a prerelease of the same version.
+#   GDROX_BUILD_NUMBER        - build number for the agent, the CLI and the app (default: from
+#                               scripts/build-number.sh, #272: main's first-parent commit count, or
+#                               <n>-dev.<sha> off main). Also used as is for CFBundleVersion, which
+#                               otherwise gets the number's integer part.
 #   GDROX_FINDERSYNC_APPEX    - optional path to a pre-built GdroxFinderSync.appex to embed & sign
 #   GDROX_NOTARY_PROFILE      - `xcrun notarytool` keychain profile name for Apple notarization
 #   GDROX_RELEASE_BASE_URL    - HTTPS base URL for `update-manifest.json` download_url
@@ -112,12 +114,18 @@ main() {
     echo "warning: no GDROX_OAUTH_CLIENT_ID (env or .env.local); in-app Google sign-in will not work. See docs/oauth-setup.md." >&2
   fi
 
+  # One build number for the agent, the CLI and the app (#272): computed once here and passed to
+  # cargo, so the bundled agent always reports the build the app's Info.plist says.
+  local BUILD_STRING
+  BUILD_STRING="$("${ROOT_DIR}/scripts/build-number.sh")"
+  echo "==> Build ${BUILD_STRING}"
+
   echo "==> Building Rust binaries (${BUILD_PROFILE})..."
   local CARGO_FLAGS=()
   if [[ "${BUILD_PROFILE}" == "release" ]]; then
     CARGO_FLAGS+=(--release)
   fi
-  (cd "${ROOT_DIR}" && cargo build "${CARGO_FLAGS[@]}" -p gdrox-agent -p gdrox-cli)
+  (cd "${ROOT_DIR}" && GDROX_BUILD_NUMBER="${BUILD_STRING}" cargo build "${CARGO_FLAGS[@]}" -p gdrox-agent -p gdrox-cli)
 
   echo "==> Building Swift macOS targets (${BUILD_PROFILE})..."
   local SWIFT_CONFIG="release"
@@ -163,14 +171,20 @@ main() {
      "${APP_BUNDLE}/Contents/Library/LaunchAgents/com.gdrox.supervisor.plist"
 
   # Stamp the version and build number into the app and the extension; macOS and Gatekeeper
-  # compare CFBundleVersion, which used to stay at 1 (#197).
+  # compare CFBundleVersion, which used to stay at 1 (#197). It takes integers only, so it gets the
+  # build number's integer part (139 for 139 or 139-dev.1a2b3c4); the full build goes in GdroxBuild,
+  # which the app compares with the agent's (#272).
   local BUILD_NUMBER
-  BUILD_NUMBER="${GDROX_BUILD_NUMBER:-$(bundle_build_version "${VERSION}")}" || return 1
+  BUILD_NUMBER="${GDROX_BUILD_NUMBER:-${BUILD_STRING%%-*}}"
+  if [[ ! "${BUILD_NUMBER}" =~ ^[0-9]+(\.[0-9]+){0,2}$ || "${BUILD_NUMBER}" == "0" ]]; then
+    BUILD_NUMBER="$(bundle_build_version "${VERSION}")" || return 1
+  fi
   local plist
   for plist in "${APP_BUNDLE}/Contents/Info.plist" ${EMBEDDED_APPEX:+"${EMBEDDED_APPEX}/Contents/Info.plist"}; do
     /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${VERSION}" "${plist}" >/dev/null
     /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${BUILD_NUMBER}" "${plist}" >/dev/null
   done
+  /usr/libexec/PlistBuddy -c "Set :GdroxBuild ${BUILD_STRING}" "${APP_BUNDLE}/Contents/Info.plist" >/dev/null
 
   if [[ -n "${GDROX_CODESIGN_IDENTITY:-}" ]]; then
     local TEAM_ID="${GDROX_TEAM_ID:-}"
@@ -274,6 +288,7 @@ main() {
   cat > "${DIST_DIR}/update-manifest.json" <<EOF
 {
   "version": "${VERSION}",
+  "build": "${BUILD_STRING}",
   "download_url": "${RELEASE_BASE}/${ZIP_NAME}",
   "sha256": "${SHA256}",
   "published_at": "${PUBLISHED_AT}",

@@ -142,6 +142,15 @@ GDROX_CREATE_DMG=1 \
 ./scripts/build-macos-app.sh
 ```
 
+**Build numbers (#272).** Every build carries a build number from `scripts/build-number.sh`, the one source for the agent, the CLI and the app:
+
+- **A clean checkout of a commit on `main`:** the count of `main`'s first-parent commits, for example `140`. Every merged PR adds one, and every checkout of the same commit gets the same number.
+- **Anything else** (a branch, or local changes to tracked files): `<n>-dev.<short-sha>`, where `<n>` is the newest `main` commit the build contains. A branch build never claims a number a later `main` build will use.
+- **No `main` ref, or a shallow clone:** `0-dev.<short-sha>`. **Not a git checkout:** `0-unknown`.
+- **`GDROX_BUILD_NUMBER`,** when set, is used as is (release builds).
+
+`gdrox --version` and `gdrox-agent --version` print `0.1.0 (build 140)`. `build-macos-app.sh` computes the number once and passes it to `cargo build`, so the bundled agent always reports the build in the app's `Info.plist`. It puts the full string in `GdroxBuild` and its integer part in `CFBundleVersion` (macOS takes integers only), and adds `build` to `update-manifest.json`. The app shows a **Restart agent** banner when the connected agent reports another build. A plain `cargo build` refreshes the number when `HEAD`, `main` or the git index moves; local edits that aren't staged yet only show once the index changes.
+
 ---
 
 ## 7. Testing & Verification
