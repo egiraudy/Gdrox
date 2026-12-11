@@ -275,7 +275,23 @@ impl SafetyGate {
             .iter()
             .filter(|op| matches!(op, PlannedOp::UploadNew { .. }))
             .count() as u64;
-        let vanished = if burst > 0 && new_uploads >= burst {
+        // Renames and rewrites count toward the same burst, so look for renamed copies whenever
+        // the two together could reach it; the lookup reads every row, so skip it otherwise (#241).
+        let other_suspicious = ops
+            .iter()
+            .filter(|op| match op {
+                PlannedOp::MoveOrRenameRemote {
+                    old_drive_name,
+                    new_drive_name,
+                    ..
+                } => file_extension_changed(old_drive_name, new_drive_name),
+                PlannedOp::UploadUpdate { file_id, .. } => {
+                    self.scrambled_rewrites.contains(file_id)
+                }
+                _ => false,
+            })
+            .count() as u64;
+        let vanished = if burst > 0 && new_uploads > 0 && new_uploads + other_suspicious >= burst {
             vanished_synced_names(db, account_id)?
         } else {
             VanishedNames::default()

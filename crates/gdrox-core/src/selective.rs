@@ -1445,6 +1445,7 @@ fn subtree_rows_to_drop(
     }
 
     let mut stack: Vec<&FileId> = Vec::new();
+    let mut visited_bridges: HashSet<&FileId> = HashSet::new();
     for (folder_id, keep_folder_itself) in folders {
         if !keep_folder_itself && !kept_folder_ids.contains(folder_id) {
             to_remove.insert(folder_id.clone());
@@ -1458,7 +1459,11 @@ fn subtree_rows_to_drop(
                     continue;
                 }
                 if is_drive_folder(&k.mime_type) && bridge_ancestors.contains(&k.id) {
-                    stack.push(&k.id);
+                    // Bridge folders aren't in `to_remove`, so they need their own visited set
+                    // or a parent loop in the index would never end (#240).
+                    if visited_bridges.insert(&k.id) {
+                        stack.push(&k.id);
+                    }
                     continue;
                 }
                 if to_remove.insert(k.id.clone()) {
@@ -1759,5 +1764,13 @@ mod tests {
         assert_eq!(ids, ["x"], "d2..d129 lead to the kept folder");
         let ids = drop(&deep[..], &[("d1", true)], &["d131"]);
         assert!(ids.contains(&"d2".to_string()), "nothing kept below");
+
+        // #240: a parent loop (never on Drive, but the index could briefly hold one) still ends.
+        let looped = [
+            folder("a", "b", "A"),
+            folder("b", "a", "B"),
+            folder("k", "a", "K"),
+        ];
+        assert_eq!(drop(&looped, &[("b", true)], &["k"]), Vec::<String>::new());
     }
 }

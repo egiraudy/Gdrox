@@ -190,6 +190,32 @@ async fn files_replaced_by_renamed_copies_wait_in_the_safety_gate() {
     assert!(w.remote.all_items().iter().all(|r| !r.trashed));
 }
 
+/// #241: half the files renamed to a new extension, half replaced by renamed copies. Neither
+/// kind reaches the burst alone, together they do.
+#[tokio::test]
+async fn renames_and_renamed_copies_add_up_to_a_burst() {
+    let w = World::with_synced_files().await;
+    for i in 0..N {
+        if i % 2 == 0 {
+            w.fs.user_rename(
+                &rel(&format!("doc{i}.txt")),
+                &rel(&format!("doc{i}.locked")),
+            );
+        } else {
+            w.fs.user_delete(&rel(&format!("doc{i}.txt")));
+            w.fs.seed_file(rel(&format!("doc{i}.txt.locked")), noise(i as u64, 4096));
+        }
+    }
+    let writes = w.remote.write_calls();
+    w.cycle().await;
+    assert_eq!(w.ransomware_holds(), 1);
+    assert_eq!(
+        w.remote.write_calls(),
+        writes,
+        "nothing changes on Drive before approval"
+    );
+}
+
 #[tokio::test]
 async fn new_files_next_to_files_still_on_disk_upload() {
     let w = World::with_synced_files().await;
