@@ -1350,6 +1350,30 @@ import Testing
     #expect(BandwidthCapInput.invalid.kbps == nil)
 }
 
+@Test func aboutAgentStateComesFromTheStatusOutcome() throws {
+    // Only a failed connection is "not running".
+    #expect(AgentVersionState.from(.failure(GdroxIPCError.connectFailed("Connection refused"))) == .notRunning)
+    #expect(AgentVersionState.from(.failure(GdroxIPCError.socketPathTooLong("/x", 200))) == .notRunning)
+    // Connected but stuck, refusing, or answering badly is "not reachable" (review of PR 280).
+    #expect(AgentVersionState.from(.failure(GdroxIPCError.ioFailed("Resource temporarily unavailable")))
+        == .notReachable)
+    #expect(AgentVersionState.from(.failure(GdroxIPCError.agentError("busy"))) == .notReachable)
+    #expect(AgentVersionState.from(.failure(GdroxIPCError.invalidResponse("expected status payload")))
+        == .notReachable)
+    let json = """
+    {"version": 1, "ok": true, "payload": {"kind": "status", "profile_id": "p",
+      "sync_mode": "ReadOnly", "paused": false,
+      "queue": {"paused": false, "queued_downloads": 0, "queued_download_bytes": 0,
+        "queued_uploads": 0, "queued_upload_bytes": 0, "queued_metadata_ops": 0,
+        "active_transfers": 0, "bytes_per_sec_down": 0, "bytes_per_sec_up": 0},
+      "open_conflicts": 0, "held_count": 0, "pending_safety_holds": 0,
+      "agent_version": "0.1.0", "agent_build": "140"}}
+    """
+    let status = try #require(
+        try JSONDecoder().decode(ResponseEnvelopeDTO.self, from: Data(json.utf8)).payload?.asStatus())
+    #expect(AgentVersionState.from(.success(status)) == .running(version: "0.1.0", build: "140"))
+}
+
 @Test func aboutAgentStatesReadPlainly() {
     #expect(AgentVersionState.notRunning.displayText == "not running")
     #expect(AgentVersionState.notReachable.displayText == "not reachable")

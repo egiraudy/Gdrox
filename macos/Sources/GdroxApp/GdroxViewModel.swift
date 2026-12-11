@@ -216,21 +216,13 @@ final class GdroxViewModel: ObservableObject {
     /// The selected profile's agent as the About tab last saw it (#235).
     @Published var aboutAgent: AgentVersionState = .checking
 
-    /// Asks the selected profile's agent for its version: nothing on the socket is "not running",
-    /// a ping without a status is "not reachable" (#235).
+    /// Asks the selected profile's agent for its version: no connection is "not running", a
+    /// connection without a good status reply is "not reachable" (#235).
     func refreshAboutAgent() {
         let pid = selectedProfileID
         aboutAgent = .checking
         Task.detached { [weak self, pid] in
-            let client = GdroxIPCClient(profileID: pid)
-            let state: AgentVersionState
-            if !client.ping() {
-                state = .notRunning
-            } else if let st = try? client.status() {
-                state = .running(version: st.agent_version, build: st.agent_build)
-            } else {
-                state = .notReachable
-            }
+            let state = AgentVersionState.from(Result { try GdroxIPCClient(profileID: pid).status() })
             await MainActor.run {
                 guard let self, self.selectedProfileID == pid else { return }
                 self.aboutAgent = state

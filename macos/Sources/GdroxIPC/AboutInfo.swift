@@ -19,12 +19,27 @@ import Foundation
 public enum AgentVersionState: Sendable, Equatable {
     /// Not asked yet.
     case checking
-    /// Nothing answers on the profile's socket.
+    /// Nothing accepts a connection on the profile's socket.
     case notRunning
-    /// Something answers a ping, but not a status request.
+    /// The agent accepts the connection but doesn't answer a status request in time, or answers
+    /// with an error or a bad reply.
     case notReachable
     /// The agent answered; both are nil for an agent older than build numbers (#272).
     case running(version: String?, build: String?)
+
+    /// Reads a status request's outcome. Only a failed connection means nothing is running, as
+    /// for the stub opener; an agent that connects but times out or answers badly is there but
+    /// not reachable.
+    public static func from(_ result: Result<ProfileStatusDTO, Error>) -> AgentVersionState {
+        switch result {
+        case let .success(status):
+            return .running(version: status.agent_version, build: status.agent_build)
+        case .failure(GdroxIPCError.connectFailed), .failure(GdroxIPCError.socketPathTooLong):
+            return .notRunning
+        case .failure:
+            return .notReachable
+        }
+    }
 
     public var displayText: String {
         switch self {
