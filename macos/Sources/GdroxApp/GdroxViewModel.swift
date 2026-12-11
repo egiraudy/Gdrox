@@ -19,7 +19,7 @@ import ServiceManagement
 import SwiftUI
 
 enum DashboardTab: Hashable {
-    case status, folders, conflicts, duplicates, journal, holding, safetyGate, settings
+    case status, folders, conflicts, duplicates, journal, holding, safetyGate, settings, about
 }
 
 @MainActor
@@ -213,6 +213,31 @@ final class GdroxViewModel: ObservableObject {
     /// This app's version and build, read once from its Info.plist (#272).
     let buildInfo = GdroxBuildInfo.main
 
+    /// The selected profile's agent as the About tab last saw it (#235).
+    @Published var aboutAgent: AgentVersionState = .checking
+
+    /// Asks the selected profile's agent for its version: nothing on the socket is "not running",
+    /// a ping without a status is "not reachable" (#235).
+    func refreshAboutAgent() {
+        let pid = selectedProfileID
+        aboutAgent = .checking
+        Task.detached { [weak self, pid] in
+            let client = GdroxIPCClient(profileID: pid)
+            let state: AgentVersionState
+            if !client.ping() {
+                state = .notRunning
+            } else if let st = try? client.status() {
+                state = .running(version: st.agent_version, build: st.agent_build)
+            } else {
+                state = .notReachable
+            }
+            await MainActor.run {
+                guard let self, self.selectedProfileID == pid else { return }
+                self.aboutAgent = state
+            }
+        }
+    }
+
     /// Set when the selected profile's agent is another build than this app (#272).
     var agentBuildWarning: String? {
         guard let status else { return nil }
@@ -235,6 +260,8 @@ final class GdroxViewModel: ObservableObject {
                 try? await Task.sleep(nanoseconds: 250_000_000)
             }
             await MainActor.run { self?.startAgentIfNotRunning(profileID: pid, showFeedback: true) }
+            await Self.waitForAgent(profileID: pid)
+            await MainActor.run { self?.refreshAboutAgent() }
         }
     }
 
@@ -802,7 +829,11 @@ final class GdroxViewModel: ObservableObject {
     func checkForUpdates(
         manifestURLString: String = "https://github.com/egiraudy/Gdrox/releases/latest/download/update-manifest.json"
     ) {
-        let currentVersion = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.1.0"
+        // No made-up version: an unbundled build doesn't know its own, so it can't compare (#235).
+        guard let currentVersion = buildInfo.version else {
+            updateStatusMessage = "This build has no version, so it can't check for updates."
+            return
+        }
         updateStatusMessage = "Checking signed release manifest…"
         availableUpdate = nil
         Task.detached { [manifestURLString, currentVersion] in

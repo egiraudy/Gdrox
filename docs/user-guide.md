@@ -231,7 +231,19 @@ Every sync operation—downloads, uploads, folder selection updates, conflicts, 
 
 ---
 
-## 12. Troubleshooting
+## 12. About (`About` Tab)
+
+The last tab says what you are running, for a bug report:
+
+- **Versions:** the app's version and build number (for example `0.1.0 (build 140)`), the selected account's agent (or **not running** / **not reachable**), the IPC protocol version, and your macOS version and architecture. A value the app can't know says **unknown**.
+- **Another build:** if the agent still running is from another build than the app, for example after an update, it says so. Click **Restart agent** to finish updating. The same message appears above the Dashboard tabs.
+- **Copy diagnostics:** copies those versions as plain text to paste into an issue. It never includes your account email or any file paths.
+- **Links:** the project repository, this user guide, and **Report an issue**.
+- **Legal:** copyright, the Apache License 2.0, the NOTICE and trademark policy, and the licenses Gdrox's third-party components use.
+
+---
+
+## 13. Troubleshooting
 
 - **App says "Refreshing initial status…" on startup:** Gdrox runs an initial Drive/local comparison as soon as it launches. Large folders may take a moment to finish scanning before transfers start; live progress appears in the header pill and **Status & Queue** tab.
 - **Excluding a folder is blocked:** Gdrox found local edits that haven't uploaded yet, or lock files of documents that are still open. The message lists every blocking folder. Close those documents, wait for uploads to finish (check **Status & Queue** / **Folders**), then save the exclusion again.
@@ -245,7 +257,7 @@ Every sync operation—downloads, uploads, folder selection updates, conflicts, 
 
 ---
 
-## 13. Command Line (`gdrox`)
+## 14. Command Line (`gdrox`)
 
 The app bundles a `gdrox` command at `Gdrox.app/Contents/MacOS/gdrox`. Most commands take `--profile <name>`; without it, Gdrox uses the profile named `default`. Run `gdrox --help` or `gdrox <command> --help` for every option.
 
@@ -271,7 +283,7 @@ The app bundles a `gdrox` command at `Gdrox.app/Contents/MacOS/gdrox`. Most comm
 
 ---
 
-## 14. Where Gdrox Stores Data
+## 15. Where Gdrox Stores Data
 
 Everything stays on your computer. On macOS:
 

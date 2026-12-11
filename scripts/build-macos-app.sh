@@ -167,6 +167,8 @@ main() {
 
   cp "${ROOT_DIR}/macos/Packaging/Info.plist" "${APP_BUNDLE}/Contents/Info.plist"
   cp "${ROOT_DIR}/macos/Packaging/AppIcon.icns" "${APP_BUNDLE}/Contents/Resources/AppIcon.icns"
+  # Shown in the About tab (#235).
+  cp "${ROOT_DIR}/NOTICE" "${ROOT_DIR}/TRADEMARKS.md" "${ROOT_DIR}/LICENSE" "${APP_BUNDLE}/Contents/Resources/"
   cp "${ROOT_DIR}/macos/Packaging/com.gdrox.supervisor.plist" \
      "${APP_BUNDLE}/Contents/Library/LaunchAgents/com.gdrox.supervisor.plist"
 
