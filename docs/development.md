@@ -153,3 +153,20 @@ cargo test --workspace
 cd macos && swift test
 plutil -lint macos/Packaging/*.plist macos/Packaging/*.entitlements
 ```
+
+### Dependency and test-quality checks
+
+Install once with `cargo install --locked cargo-deny cargo-mutants`.
+
+```zsh
+# Known vulnerabilities, unmaintained or yanked crates, licenses, sources (deny.toml)
+cargo deny check
+
+# Mutation testing: changes gdrox-core's code one small edit at a time and reports each edit
+# no test notices. Runs the core and simulator tests (.cargo/mutants.toml); a full run takes
+# hours, so narrow it while working, e.g. to one file or to your branch's changes:
+cargo mutants -p gdrox-core -j 4 --file crates/gdrox-core/src/safety.rs
+git diff main > /tmp/branch.diff && cargo mutants -p gdrox-core --in-diff /tmp/branch.diff
+```
+
+Results land in `mutants.out/` (`missed.txt` lists the edits no test caught).
