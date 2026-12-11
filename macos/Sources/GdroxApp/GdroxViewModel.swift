@@ -254,10 +254,22 @@ final class GdroxViewModel: ObservableObject {
         Task.detached { [weak self, pid] in
             let client = GdroxIPCClient(profileID: pid)
             try? client.shutdown()
-            for _ in 0..<40 {
+            // Stopping can wait on a running scan, so give it a minute; starting while the old
+            // agent still runs would only report "already running" and leave none once it exits.
+            var stopped = false
+            for _ in 0..<240 {
                 let managedRunning = await MainActor.run { self?.managedAgents[pid]?.isRunning ?? false }
-                if !client.ping() && !managedRunning { break }
+                if !client.ping() && !managedRunning { stopped = true; break }
                 try? await Task.sleep(nanoseconds: 250_000_000)
+            }
+            guard stopped else {
+                await MainActor.run {
+                    guard let self else { return }
+                    self.isStartingAgent = false
+                    self.bannerMessage = nil
+                    self.lastError = "The agent for '\(pid)' didn't stop within a minute. Try Restart agent again, or quit and reopen Gdrox."
+                }
+                return
             }
             await MainActor.run { self?.startAgentIfNotRunning(profileID: pid, showFeedback: true) }
             await Self.waitForAgent(profileID: pid)

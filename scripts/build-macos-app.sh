@@ -34,8 +34,8 @@ set -euo pipefail
 #                               Certificate, name "Gdrox Local Signing", type "Code Signing".
 #   GDROX_BUILD_NUMBER        - build number for the agent, the CLI and the app (default: from
 #                               scripts/build-number.sh, #272: main's first-parent commit count, or
-#                               <n>-dev.<sha> off main). Also used as is for CFBundleVersion, which
-#                               otherwise gets the number's integer part.
+#                               <n>-dev.<sha> off main). CFBundleVersion gets its leading integer
+#                               part (141-rc1 stamps 141).
 #   GDROX_FINDERSYNC_APPEX    - optional path to a pre-built GdroxFinderSync.appex to embed & sign
 #   GDROX_NOTARY_PROFILE      - `xcrun notarytool` keychain profile name for Apple notarization
 #   GDROX_RELEASE_BASE_URL    - HTTPS base URL for `update-manifest.json` download_url
@@ -177,7 +177,8 @@ main() {
   # build number's integer part (139 for 139 or 139-dev.1a2b3c4); the full build goes in GdroxBuild,
   # which the app compares with the agent's (#272).
   local BUILD_NUMBER
-  BUILD_NUMBER="${GDROX_BUILD_NUMBER:-${BUILD_STRING%%-*}}"
+  # BUILD_STRING already honours GDROX_BUILD_NUMBER; an override like 141-rc1 stamps 141.
+  BUILD_NUMBER="${BUILD_STRING%%-*}"
   if [[ ! "${BUILD_NUMBER}" =~ ^[0-9]+(\.[0-9]+){0,2}$ || "${BUILD_NUMBER}" == "0" ]]; then
     BUILD_NUMBER="$(bundle_build_version "${VERSION}")" || return 1
   fi
