@@ -1,0 +1,5 @@
+# CI and local builds use the same Rust, so a new release can't add clippy lints overnight.
+# Bump in its own PR (and `rust-version` in Cargo.toml with it).
+[toolchain]
+channel = "1.100.1"
+components = ["rustfmt", "clippy"]
