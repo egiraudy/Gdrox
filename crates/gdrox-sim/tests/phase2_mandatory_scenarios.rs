@@ -64,6 +64,7 @@ async fn scenario_large_remote_deletion_held_by_safety_gate_while_non_destructiv
     }
 
     let state1 = TreeState {
+        shared_drive_items: Default::default(),
         remote: remote.all_items(),
         local: fs.snapshot_local_rows(&acct, 1),
         synced: db.list_synced_nodes(&acct).unwrap(),
@@ -89,6 +90,7 @@ async fn scenario_large_remote_deletion_held_by_safety_gate_while_non_destructiv
     );
 
     let state2 = TreeState {
+        shared_drive_items: Default::default(),
         remote: remote.all_items(),
         local: fs.snapshot_local_rows(&acct, 2),
         synced: db.list_synced_nodes(&acct).unwrap(),
@@ -121,6 +123,7 @@ async fn scenario_large_remote_deletion_held_by_safety_gate_while_non_destructiv
     // Explicitly approve this exact hold -> next cycle moves those 110 files to 30-day holding area!
     SafetyGate::approve_hold(&db, &acct, hold_id, now).unwrap();
     let state3 = TreeState {
+        shared_drive_items: Default::default(),
         remote: remote.all_items(),
         local: fs.snapshot_local_rows(&acct, 3),
         synced: db.list_synced_nodes(&acct).unwrap(),
@@ -166,6 +169,7 @@ async fn scenario_folder_uncheck_cleans_os_junk_blocks_dirty_and_survives_midway
     }
 
     let state = TreeState {
+        shared_drive_items: Default::default(),
         remote: remote.all_items(),
         local: vec![],
         synced: vec![],
@@ -294,6 +298,7 @@ async fn scenario_detach_tags_folder_keeps_files_and_recheck_produces_union_merg
     }
 
     let state = TreeState {
+        shared_drive_items: Default::default(),
         remote: remote.all_items(),
         local: vec![],
         synced: vec![],
@@ -532,6 +537,7 @@ async fn scenario_apply_folder_selection_batch_preserves_kept_subfolders_and_is_
     let p0 = plan(
         &ctx,
         &TreeState {
+            shared_drive_items: Default::default(),
             remote: db.list_remote_nodes(&acct).unwrap(),
             local: fs.snapshot_local_rows(&acct, 1),
             synced: db.list_synced_nodes(&acct).unwrap(),
@@ -702,6 +708,7 @@ async fn scenario_apply_folder_selection_batch_preserves_kept_subfolders_and_is_
     let next = plan(
         &ctx,
         &TreeState {
+            shared_drive_items: Default::default(),
             remote: db.list_remote_nodes(&acct).unwrap(),
             local: fs.snapshot_local_rows(&acct, 2),
             synced: db.list_synced_nodes(&acct).unwrap(),
@@ -750,6 +757,7 @@ async fn scenario_apply_folder_selection_batch_holds_temp_files_and_reports_ever
     let p0 = plan(
         &ctx,
         &TreeState {
+            shared_drive_items: Default::default(),
             remote: db.list_remote_nodes(&acct).unwrap(),
             local: fs.snapshot_local_rows(&acct, 1),
             synced: db.list_synced_nodes(&acct).unwrap(),
@@ -832,6 +840,7 @@ async fn sync_once(
     let p = plan(
         ctx,
         &TreeState {
+            shared_drive_items: Default::default(),
             remote: db.list_remote_nodes(acct).unwrap(),
             local: fs.snapshot_local_rows(acct, 1),
             synced: db.list_synced_nodes(acct).unwrap(),
@@ -1063,6 +1072,7 @@ async fn synced_docs_folder() -> (AccountId, StateDb, SimFs, RelPath) {
             .unwrap();
     }
     let state = TreeState {
+        shared_drive_items: Default::default(),
         remote: remote.all_items(),
         local: vec![],
         synced: vec![],
@@ -1407,6 +1417,7 @@ async fn scenario_one_folder_select_uses_the_checked_batch_path() {
     }
     let ctx = base_ctx(now, ProfileSyncMode::ReadWrite);
     let state = |db: &StateDb| TreeState {
+        shared_drive_items: Default::default(),
         remote: db.list_remote_nodes(&acct).unwrap(),
         local: fs.snapshot_local_rows(&acct, 1),
         synced: db.list_synced_nodes(&acct).unwrap(),

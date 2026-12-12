@@ -66,6 +66,7 @@ impl World {
                 .unwrap();
         }
         let state = TreeState {
+            shared_drive_items: Default::default(),
             remote: self.db.list_remote_nodes(&self.acct).unwrap(),
             local: self.fs.snapshot_local_rows(&self.acct, 1),
             synced: self.db.list_synced_nodes(&self.acct).unwrap(),

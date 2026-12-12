@@ -77,6 +77,7 @@ fn build_state(db: &StateDb, acct: &AccountId, fs: &SimFs) -> TreeState {
         })
         .collect();
     TreeState {
+        shared_drive_items: Default::default(),
         remote: db.list_remote_nodes(acct).unwrap(),
         local,
         synced: db.list_synced_nodes(acct).unwrap(),
