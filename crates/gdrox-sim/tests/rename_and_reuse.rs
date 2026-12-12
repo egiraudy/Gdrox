@@ -500,3 +500,42 @@ async fn a_chained_move_out_of_a_held_folder_leaves_before_the_hold() {
         .unwrap();
     assert!(!fc.trashed, "the moved-out file was trashed on Drive");
 }
+
+/// #247 review: while the hold on a trashed top-level folder `X` waits for approval, a file
+/// moving out of it waits under one temp name in its target's folder, not nested deeper each
+/// cycle, and lands once the hold is approved.
+#[tokio::test]
+async fn a_move_out_of_a_pending_hold_waits_under_one_temp_name() {
+    let mut w = World::new();
+    w.remote.put_folder("fx", "root", "X", t0());
+    w.remote
+        .put_file("fc", "fx", "c.txt", "r1", b"C".to_vec(), t0());
+    w.remote
+        .put_file("fb", "root", "b.txt", "r1", b"B".to_vec(), t0());
+    w.converge().await;
+    w.remote
+        .put_file("fc", "root", "b.txt", "r1", b"C".to_vec(), t0());
+    w.remote.mark_trashed_remotely("fx");
+    w.remote
+        .put_file("fb", "root", "X", "r1", b"B".to_vec(), t0());
+
+    for _ in 0..3 {
+        w.cycle().await.unwrap();
+        let temps: Vec<String> = w
+            .paths()
+            .into_iter()
+            .filter(|p| p.contains(".gdrox-cycle-"))
+            .collect();
+        assert!(
+            temps.iter().all(|p| !p.contains('/')),
+            "temp name nested: {temps:?}"
+        );
+    }
+    for h in w.db.list_safety_holds(&w.acct, Some("pending")).unwrap() {
+        SafetyGate::approve_hold(&w.db, &w.acct, h.id, w.ctx.now).unwrap();
+    }
+    w.converge().await;
+    assert_eq!(w.paths(), ["X", "b.txt"]);
+    assert_eq!(w.fs.read_file(&rel(&["b.txt"])).unwrap(), b"C");
+    assert_eq!(w.fs.read_file(&rel(&["X"])).unwrap(), b"B");
+}
