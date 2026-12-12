@@ -724,6 +724,9 @@ struct DashboardView: View {
                 SettingsTab(vm: vm)
                     .tabItem { Label("Settings", systemImage: "gearshape") }
                     .tag(DashboardTab.settings)
+                AboutTab(vm: vm)
+                    .tabItem { Label("About", systemImage: "info.circle") }
+                    .tag(DashboardTab.about)
             }
             .dashboardTabBarAboveContent()
             .padding()
@@ -1892,6 +1895,135 @@ struct DisambiguatedTab: View {
     }
 }
 
+/// What this Mac runs, for a bug report (#235).
+struct AboutTab: View {
+    @ObservedObject var vm: GdroxViewModel
+    @State private var copied = false
+    private let appIcon = GdroxAppIcon.load()
+    private let notice = GdroxAbout.legalText("NOTICE")
+    private let trademarks = GdroxAbout.legalText("TRADEMARKS.md")
+
+    private var diagnostics: String {
+        GdroxDiagnostics.text(app: vm.buildInfo, agent: vm.aboutAgent)
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                HStack(spacing: 12) {
+                    if let appIcon {
+                        Image(nsImage: appIcon)
+                            .resizable()
+                            .interpolation(.high)
+                            .frame(width: 56, height: 56)
+                    }
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("Gdrox").font(.title2).bold()
+                        Text("Two-way Google Drive sync for macOS.")
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                GroupBox("Versions") {
+                    Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 6) {
+                        GridRow {
+                            Text("App").foregroundStyle(.secondary)
+                            Text(vm.buildInfo.displayText).textSelection(.enabled)
+                        }
+                        GridRow {
+                            Text("Agent (\(vm.selectedProfileID))").foregroundStyle(.secondary)
+                            Text(vm.aboutAgent.displayText).textSelection(.enabled)
+                        }
+                        GridRow {
+                            Text("IPC protocol").foregroundStyle(.secondary)
+                            Text("\(GdroxProtocol.version)")
+                        }
+                        GridRow {
+                            Text("macOS").foregroundStyle(.secondary)
+                            Text(ProcessInfo.processInfo.operatingSystemVersionString)
+                        }
+                        GridRow {
+                            Text("Architecture").foregroundStyle(.secondary)
+                            Text(GdroxDiagnostics.currentArchitecture)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(6)
+                    if let warning = vm.aboutAgent.warning(app: vm.buildInfo) {
+                        HStack {
+                            Text(warning).font(.caption).foregroundStyle(.orange)
+                            Spacer()
+                            Button("Restart agent") { vm.restartAgent() }
+                                .controlSize(.small)
+                                .disabled(vm.isStartingAgent)
+                        }
+                        .padding(.horizontal, 6)
+                    }
+                    HStack {
+                        Button(copied ? "Copied" : "Copy diagnostics") {
+                            let pb = NSPasteboard.general
+                            pb.clearContents()
+                            pb.setString(diagnostics, forType: .string)
+                            copied = true
+                        }
+                        .help("Copies the versions, macOS version and architecture; never your account or paths.")
+                        Button("Check agent again") { vm.refreshAboutAgent() }
+                        Spacer()
+                    }
+                    .padding(6)
+                }
+
+                GroupBox("Links") {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Link("Project repository", destination: GdroxAbout.repositoryURL)
+                        Link("User guide", destination: GdroxAbout.userGuideURL)
+                        Link("Report an issue", destination: GdroxAbout.reportIssueURL)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(6)
+                }
+
+                GroupBox("Legal") {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("Copyright 2026 The Gdrox Contributors.")
+                        HStack(spacing: 4) {
+                            Text("Licensed under the")
+                            Link("Apache License 2.0", destination: GdroxAbout.licenseURL)
+                        }
+                        HStack(spacing: 4) {
+                            Text("Third-party components use permissive licenses only (Apache-2.0, MIT, BSD and similar), checked by")
+                            Link("cargo-deny", destination: GdroxAbout.thirdPartyPolicyURL)
+                        }
+                        .fixedSize(horizontal: false, vertical: true)
+                        if let notice {
+                            DisclosureGroup("NOTICE") {
+                                Text(notice).font(.caption).textSelection(.enabled)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                        }
+                        if let trademarks {
+                            DisclosureGroup("Trademark policy") {
+                                Text(trademarks).font(.caption).textSelection(.enabled)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                        }
+                    }
+                    .font(.callout)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(6)
+                }
+            }
+            .padding()
+        }
+        .onAppear { vm.refreshAboutAgent() }
+        .onChange(of: vm.selectedProfileID) { _, _ in
+            copied = false
+            vm.refreshAboutAgent()
+        }
+        .onChange(of: vm.aboutAgent) { _, _ in copied = false }
+    }
+}
+
 struct SettingsTab: View {
     @ObservedObject var vm: GdroxViewModel
     @State private var pauseOnMetered: Bool = false
@@ -2035,9 +2167,8 @@ struct SettingsTab: View {
 
             GroupBox("Software Updates") {
                 VStack(alignment: .leading, spacing: 6) {
-                    let curVer = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.1.0"
                     HStack {
-                        Text("Current version: v\(curVer)").font(.caption)
+                        Text("Current version: \(vm.buildInfo.displayText)").font(.caption)
                         Spacer()
                         Button("Check for Updates") { vm.checkForUpdates() }
                     }

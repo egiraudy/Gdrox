@@ -1349,3 +1349,79 @@ import Testing
     #expect(BandwidthCapInput(enabled: true, text: "") == .invalid)
     #expect(BandwidthCapInput.invalid.kbps == nil)
 }
+
+@Test func aboutAgentStateComesFromTheStatusOutcome() throws {
+    // Only a failed connection is "not running".
+    #expect(AgentVersionState.from(.failure(GdroxIPCError.connectFailed("Connection refused"))) == .notRunning)
+    #expect(AgentVersionState.from(.failure(GdroxIPCError.socketPathTooLong("/x", 200))) == .notRunning)
+    // Connected but stuck, refusing, or answering badly is "not reachable" (review of PR 280).
+    #expect(AgentVersionState.from(.failure(GdroxIPCError.ioFailed("Resource temporarily unavailable")))
+        == .notReachable)
+    #expect(AgentVersionState.from(.failure(GdroxIPCError.agentError("busy"))) == .notReachable)
+    #expect(AgentVersionState.from(.failure(GdroxIPCError.invalidResponse("expected status payload")))
+        == .notReachable)
+    let json = """
+    {"version": 1, "ok": true, "payload": {"kind": "status", "profile_id": "p",
+      "sync_mode": "ReadOnly", "paused": false,
+      "queue": {"paused": false, "queued_downloads": 0, "queued_download_bytes": 0,
+        "queued_uploads": 0, "queued_upload_bytes": 0, "queued_metadata_ops": 0,
+        "active_transfers": 0, "bytes_per_sec_down": 0, "bytes_per_sec_up": 0},
+      "open_conflicts": 0, "held_count": 0, "pending_safety_holds": 0,
+      "agent_version": "0.1.0", "agent_build": "140"}}
+    """
+    let status = try #require(
+        try JSONDecoder().decode(ResponseEnvelopeDTO.self, from: Data(json.utf8)).payload?.asStatus())
+    #expect(AgentVersionState.from(.success(status)) == .running(version: "0.1.0", build: "140"))
+}
+
+@Test func aboutAgentStatesReadPlainly() {
+    #expect(AgentVersionState.notRunning.displayText == "not running")
+    #expect(AgentVersionState.notReachable.displayText == "not reachable")
+    #expect(AgentVersionState.running(version: "0.1.0", build: "139").displayText == "0.1.0 (build 139)")
+    #expect(AgentVersionState.running(version: nil, build: nil).displayText
+        == "an older build (no version reported)")
+    let app = GdroxBuildInfo(version: "0.1.0", build: "139")
+    #expect(AgentVersionState.running(version: "0.1.0", build: "139").warning(app: app) == nil)
+    #expect(AgentVersionState.running(version: "0.1.0", build: "136").warning(app: app) != nil)
+    #expect(AgentVersionState.running(version: nil, build: nil).warning(app: app) != nil)
+    // Not running or unreachable is said as such, not as a version mismatch.
+    #expect(AgentVersionState.notRunning.warning(app: app) == nil)
+    #expect(AgentVersionState.notReachable.warning(app: app) == nil)
+}
+
+@Test func diagnosticsCarryVersionsAndSystemOnly() {
+    let app = GdroxBuildInfo(version: "0.1.0", build: "139")
+    let text = GdroxDiagnostics.text(
+        app: app,
+        agent: .running(version: "0.1.0", build: "136"),
+        protocolVersion: 1,
+        macOS: "Version 15.2 (Build 24C101)",
+        architecture: "arm64"
+    )
+    #expect(text == """
+    Gdrox diagnostics
+    App: 0.1.0 (build 139)
+    Agent: 0.1.0 (build 136)
+    Agent mismatch: The agent is build 136; this app is build 139. Restart the agent to finish updating.
+    IPC protocol: 1
+    macOS: Version 15.2 (Build 24C101)
+    Architecture: arm64
+    """)
+    let same = GdroxDiagnostics.text(app: app, agent: .notRunning)
+    #expect(same.contains("Agent: not running"))
+    #expect(!same.contains("mismatch"))
+    // Never an account or a path.
+    #expect(!same.contains("@") && !same.contains("/Users"))
+    #expect(["arm64", "x86_64"].contains(GdroxDiagnostics.currentArchitecture))
+}
+
+@Test func legalTextIsReadFromTheBundleOrMissing() throws {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("gdrox-about-\(UUID().uuidString).bundle")
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    try "Gdrox\nCopyright 2026 The Gdrox Contributors\n".write(
+        to: dir.appendingPathComponent("NOTICE"), atomically: true, encoding: .utf8)
+    let bundle = try #require(Bundle(url: dir))
+    #expect(GdroxAbout.legalText("NOTICE", in: bundle)?.hasPrefix("Gdrox\nCopyright") == true)
+    #expect(GdroxAbout.legalText("TRADEMARKS.md", in: bundle) == nil)
+}
