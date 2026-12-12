@@ -18,9 +18,9 @@
 
 use chrono::{DateTime, Utc};
 use gdrox_core::{
-    AccountId, ExecError, ExecutionSummary, FeedId, FileId, PlanContext, ProfileSyncMode, RelPath,
-    SafetyGate, StateDb, SyncController, SyncPlan, TreeState, VolumeRules, execute_plan, name_key,
-    plan,
+    AccountId, ExecError, ExecutionSummary, FeedId, FileId, PlanContext, PlannedOp,
+    ProfileSyncMode, RelPath, SafetyGate, StateDb, SyncController, SyncPlan, TreeState,
+    VolumeRules, execute_plan, name_key, plan,
 };
 use gdrox_sim::{SimFs, SimRemote};
 
@@ -778,4 +778,62 @@ async fn an_adoption_waits_for_a_trash_that_frees_its_name() {
     w.converge().await;
     assert_eq!(w.fs.read_file(&rel(&["E", "a.txt"])).unwrap(), b"A");
     assert!(is_live_on_drive(&w, "fa"));
+}
+
+/// #296: `fa` adopted as `E/a.txt`, the name `fb`'s row holds, as a hand-built plan.
+fn adopt_fa_as_fbs_name(w: &World) -> PlannedOp {
+    let fa =
+        w.db.get_synced_node(&w.acct, &FileId("fa".into()))
+            .unwrap()
+            .unwrap();
+    PlannedOp::AdoptFile {
+        file_id: fa.file_id,
+        parent_file_id: Some(FileId("fe".into())),
+        local_file_id: fa.local_file_id,
+        rel_path: rel(&["E", "a.txt"]),
+        drive_name: "a.txt".into(),
+        local_name: "a.txt".into(),
+        name_key: "a.txt".into(),
+        was_disambiguated: false,
+        sha256: fa.content_sha256,
+        md5: fa.content_md5,
+        revision_id: fa.revision_id,
+        size: fa.size,
+        mtime_nanos: fa.mtime_nanos,
+    }
+}
+
+/// #296: a held adoption is recorded once a later op of the plan frees its name, and counted.
+#[tokio::test]
+async fn a_held_adoption_is_recorded_after_the_op_that_frees_its_name() {
+    let w = two_a_files().await;
+    let mut p = w.plan();
+    p.ops = vec![
+        adopt_fa_as_fbs_name(&w),
+        PlannedOp::PruneOrphanSynced {
+            file_id: FileId("fb".into()),
+        },
+    ];
+    let summary = w.execute(&p).await.unwrap();
+    assert_eq!((summary.completed_ops, summary.deferred_ops), (2, 0));
+    let fa =
+        w.db.get_synced_node(&w.acct, &FileId("fa".into()))
+            .unwrap()
+            .unwrap();
+    assert_eq!(fa.agreed_parent_file_id, Some(FileId("fe".into())));
+}
+
+/// #296: an adoption whose name nothing in the plan frees is deferred, not failed and not lost.
+#[tokio::test]
+async fn an_adoption_whose_name_stays_taken_is_deferred() {
+    let w = two_a_files().await;
+    let mut p = w.plan();
+    p.ops = vec![adopt_fa_as_fbs_name(&w)];
+    let summary = w.execute(&p).await.unwrap();
+    assert_eq!((summary.completed_ops, summary.deferred_ops), (0, 1));
+    let fa =
+        w.db.get_synced_node(&w.acct, &FileId("fa".into()))
+            .unwrap()
+            .unwrap();
+    assert_eq!(fa.agreed_parent_file_id, Some(FileId("fd".into())));
 }
