@@ -1396,6 +1396,8 @@ pub fn plan(ctx: &PlanContext, state: &TreeState) -> SyncPlan {
         .collect();
     // A rename into a freed name waits for the hold, and so does every rename into a name that
     // one of those waiting renames vacates, transitively (a chain `c -> b`, `b -> a`, #247).
+    // A rename out of a held path never waits: it must leave before the hold sweeps it (#151).
+    let held: Vec<Vec<String>> = freed.iter().cloned().collect();
     let mut waits = vec![false; renames.len()];
     let mut targets_to_free = freed;
     let mut changed = true;
@@ -1405,6 +1407,7 @@ pub fn plan(ctx: &PlanContext, state: &TreeState) -> SyncPlan {
             if let PlannedOp::RenameLocal { from, to, .. } = op
                 && !waits[i]
                 && targets_to_free.contains(&normalized_path_key(to, &ctx.volume_rules))
+                && !is_under_prefix(&normalized_path_key(from, &ctx.volume_rules), &held)
             {
                 waits[i] = true;
                 targets_to_free.insert(normalized_path_key(from, &ctx.volume_rules));
@@ -1803,7 +1806,9 @@ fn break_local_rename_cycles(renames: Vec<PlannedOp>, rules: &VolumeRules) -> Ve
             if to_key != from_key && from_keys.contains(&to_key) {
                 let tmp_name = format!("{CYCLE_TEMP_PREFIX}{idx}-{}", file_id.0);
                 let tmp_nk = name_key(&tmp_name, rules);
-                let mut tmp_segs = from
+                // In the target's folder, not the source's: a source folder being held would
+                // sweep the file up while it waits under the temp name (#247).
+                let mut tmp_segs = to
                     .parent()
                     .map(|p| p.segments().to_vec())
                     .unwrap_or_default();

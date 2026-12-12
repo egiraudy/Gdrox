@@ -456,3 +456,47 @@ async fn a_recorded_cycle_temp_name_moves_on_to_the_drive_name() {
     w.converge().await;
     assert_eq!(w.paths(), ["c.txt"]);
 }
+
+/// #247 review: on Drive `P/X/c.txt` moves out as `P/b.txt`, folder `X` is trashed and `b.txt`
+/// is renamed to `X`. The file must leave `X` before the hold sweeps it (#151), even though its
+/// rename is chained behind the one into the freed name.
+#[tokio::test]
+async fn a_chained_move_out_of_a_held_folder_leaves_before_the_hold() {
+    let mut w = World::new();
+    w.remote.put_folder("fp", "root", "P", t0());
+    w.remote.put_folder("fx", "fp", "X", t0());
+    w.remote
+        .put_file("fc", "fx", "c.txt", "r1", b"C".to_vec(), t0());
+    w.remote
+        .put_file("fb", "fp", "b.txt", "r1", b"B".to_vec(), t0());
+    // Enough other files that trashing X (not a top-level folder) stays under the Safety Gate's
+    // limits, so the hold runs in the same cycle as the renames.
+    for i in 0..30 {
+        w.remote.put_file(
+            &format!("z{i}"),
+            "fp",
+            &format!("{i}.txt"),
+            "r1",
+            vec![b'z'],
+            t0(),
+        );
+    }
+    w.converge().await;
+    w.remote
+        .put_file("fc", "fp", "b.txt", "r1", b"C".to_vec(), t0());
+    w.remote.mark_trashed_remotely("fx");
+    w.remote
+        .put_file("fb", "fp", "X", "r1", b"B".to_vec(), t0());
+
+    w.converge().await;
+    assert_eq!(w.fs.read_file(&rel(&["P", "b.txt"])).unwrap(), b"C");
+    assert_eq!(w.fs.read_file(&rel(&["P", "X"])).unwrap(), b"B");
+    assert!(!w.paths().iter().any(|p| p.contains(".gdrox-cycle-")));
+    let fc = w
+        .remote
+        .all_items()
+        .into_iter()
+        .find(|i| i.id.0 == "fc")
+        .unwrap();
+    assert!(!fc.trashed, "the moved-out file was trashed on Drive");
+}
