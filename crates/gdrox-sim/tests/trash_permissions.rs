@@ -17,10 +17,11 @@
 //! A local delete that may not go to Drive restores the file instead of retrying forever.
 
 use chrono::{DateTime, Utc};
+use gdrox_core::db::SelectionMode;
 use gdrox_core::{
-    AccountId, ExecError, ExecutionSummary, FeedId, FileId, PlanContext, PlannedOp,
-    ProfileSyncMode, RelPath, StateDb, SyncController, SyncPlan, TreeState, VolumeRules,
-    execute_plan, plan,
+    AccountId, ExecError, ExecutionSummary, FileId, PlanContext, PlannedOp, ProfileSyncMode,
+    RelPath, StateDb, SyncController, SyncPlan, TreeState, VolumeRules, execute_plan, plan,
+    sync_shared_drives_discovery,
 };
 use gdrox_sim::{SimFs, SimRemote};
 
@@ -61,13 +62,18 @@ impl World {
     }
 
     fn plan(&self) -> SyncPlan {
+        // Index each item under its feed: a Shared Drive's items follow its root (discovery).
         for item in self.remote.all_items() {
+            let feed = self
+                .db
+                .resolve_remote_feed_id(&self.acct, Some(&item.id), item.parent_id.as_ref())
+                .unwrap();
             self.db
-                .upsert_remote_node(&self.acct, &FeedId::MyDrive, &item, None)
+                .upsert_remote_node(&self.acct, &feed, &item, None)
                 .unwrap();
         }
         let state = TreeState {
-            shared_drive_items: Default::default(),
+            shared_drive_items: self.db.list_shared_drive_item_ids(&self.acct).unwrap(),
             remote: self.db.list_remote_nodes(&self.acct).unwrap(),
             local: self.fs.snapshot_local_rows(&self.acct, 1),
             synced: self.db.list_synced_nodes(&self.acct).unwrap(),
@@ -169,4 +175,35 @@ async fn a_refused_trash_restores_the_file_once() {
     assert_eq!(w.fs.read_file(&rel(&["a.txt"])).as_deref(), Some(&b"x"[..]));
     assert_eq!(w.denials(), 1, "refused once, then restored");
     assert!(!w.trashed_on_drive("f"));
+}
+
+#[tokio::test]
+async fn shared_drive_file_with_can_trash_goes_to_drive_trash() {
+    let mut w = World::new();
+    w.remote.put_shared_drive("0ATeam", "TeamDrive", t0());
+    w.remote
+        .put_file("t", "0ATeam", "plan.txt", "r1", b"x".to_vec(), t0());
+    // Nobody owns a Shared Drive item; canTrash decides.
+    w.remote.set_ownership("t", false, true);
+    sync_shared_drives_discovery(&w.acct, &w.ctx.root_folder_id, t0(), &w.db, &w.remote)
+        .await
+        .unwrap();
+    let drive = FileId("0ATeam".into());
+    w.db.set_shared_drive_enabled(&w.acct, &drive, true)
+        .unwrap();
+    w.db.set_selection_rule(&w.acct, &drive, SelectionMode::Include, None)
+        .unwrap();
+    w.cycle().await.unwrap();
+    let path = rel(&["TeamDrive", "plan.txt"]);
+    assert!(w.fs.read_file(&path).is_some());
+
+    w.fs.user_delete(&path);
+    let mut trash_ops = 0;
+    for _ in 0..3 {
+        w.ctx.now += chrono::Duration::seconds(120);
+        trash_ops += World::trash_ops(&w.cycle().await.unwrap());
+    }
+    assert_eq!(trash_ops, 1);
+    assert!(w.trashed_on_drive("t"));
+    assert_eq!(w.denials(), 0);
 }

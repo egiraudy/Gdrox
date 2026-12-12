@@ -904,7 +904,6 @@ impl StateDb {
         Ok(rows)
     }
 
-    /// Returns the stored `FeedId` for `file_id`, if present in `remote_node`.
     /// IDs of the indexed items that live in a Shared Drive, for `TreeState`.
     pub fn list_shared_drive_item_ids(
         &self,
@@ -922,6 +921,7 @@ impl StateDb {
         Ok(ids)
     }
 
+    /// Returns the stored `FeedId` for `file_id`, if present in `remote_node`.
     pub fn get_remote_feed_id(
         &self,
         account_id: &AccountId,
