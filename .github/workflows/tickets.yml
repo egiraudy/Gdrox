@@ -1,0 +1,89 @@
+name: Tickets
+
+# AI-free automation of the ticket workflow (docs/ticket-workflow.md, phase 2): PR gate checks
+# and status labels. PR titles and bodies are untrusted: they reach scripts only through `env`.
+
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened, ready_for_review]
+  issues:
+    types: [opened, reopened]
+  schedule:
+    - cron: "17 6 * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  pr-gates:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    concurrency:
+      group: pr-gates-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: scripts
+      - name: Title, issue link and Specs line
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: scripts/check-pr.sh
+
+  in-review:
+    # shortcut: a PR from a fork gets a read-only token, so its issues keep their status; fine
+    # while every PR comes from a branch of this repository.
+    if: >-
+      github.event_name == 'pull_request' && !github.event.pull_request.draft &&
+      (contains(fromJSON('["opened", "reopened", "ready_for_review"]'), github.event.action) ||
+       (github.event.action == 'edited' && github.event.changes.body != null))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - name: Move the issues this PR fixes to status:in-review
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          set -euo pipefail
+          body="$(printf '%s' "$PR_BODY" | perl -0pe 's/<!--.*?-->//gs')"
+          for n in $(printf '%s' "$body" \
+              | grep -oiE '(^|[^[:alnum:]])(fix(es|ed)?|close[sd]?|resolve[sd]?) #[0-9]+' \
+              | grep -oE '[0-9]+$' | sort -u); do
+            state="$(gh issue view "$n" --json state --jq .state 2>/dev/null || echo MISSING)"
+            if [ "$state" != OPEN ]; then echo "#$n: $state, left alone"; continue; fi
+            old="$(gh issue view "$n" --json labels \
+              --jq '[.labels[].name | select(startswith("status:") and . != "status:in-review")] | join(",")')"
+            args=(--add-label status:in-review)
+            [ -n "$old" ] && args+=(--remove-label "$old")
+            gh issue edit "$n" "${args[@]}" >/dev/null
+            echo "#$n: status:in-review${old:+ (was $old)}"
+          done
+
+  triage-sweep:
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - name: Give status:triage to open issues with no status label
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          # The pinned "Status: ticket queue" tracker has no status on purpose.
+          for n in $(gh issue list --state open --limit 500 --json number,title,labels --jq '.[]
+              | select(.title | startswith("Status: ticket queue") | not)
+              | select([.labels[].name | startswith("status:")] | any | not) | .number'); do
+            gh issue edit "$n" --add-label status:triage >/dev/null
+            echo "#$n: status:triage"
+          done
