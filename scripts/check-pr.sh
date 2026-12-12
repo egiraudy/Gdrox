@@ -16,6 +16,7 @@ if ! printf '%s' "$title" | grep -qE '^(fix|feat|perf|test|docs|chore): [^ ]'; t
   fail "Title must be 'type: summary', with type one of fix, feat, perf, test, docs or chore."
 fi
 
+# The in-review job in .github/workflows/tickets.yml uses the same keywords: change both together.
 if ! printf '%s' "$body" | grep -qiE '(^|[^[:alnum:]])(fix(es|ed)?|close[sd]?|resolve[sd]?|part of) #[0-9]+'; then
   fail "Body must link its issue: 'Fixes #N' (or 'Part of #N' for a step of a bigger ticket)."
 fi
