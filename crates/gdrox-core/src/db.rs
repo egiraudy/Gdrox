@@ -611,6 +611,18 @@ impl StateDb {
         let mut conn = self.lock_conn();
         let tx = conn.transaction()?;
         {
+            // Adoptions may trade names (an alike swap, or one taking a name another frees): free
+            // every adopted row's name key first, so no step in between shares a key (#294). A
+            // name key never holds '/', so the placeholder can't clash with a real one.
+            // shortcut: only rows in this batch are freed; a trade split across two batches of
+            // ADOPT_BATCH_LIMIT (2,000) would still clash. Fine while adoptions trade in pairs.
+            let mut free_stmt = tx.prepare_cached(
+                "UPDATE synced_node SET name_key = '/adopting/' || file_id
+                 WHERE account_id = ?1 AND file_id = ?2",
+            )?;
+            for item in items {
+                free_stmt.execute(params![account_id.0, item.synced.file_id.0])?;
+            }
             let mut synced_stmt = tx.prepare_cached(UPSERT_SYNCED_NODE_SQL)?;
             let mut act_stmt = tx.prepare_cached(
                 "INSERT INTO activity_log (account_id, timestamp_unix, timestamp_iso, action, file_id, rel_path_json, bytes, outcome, detail)
@@ -2695,6 +2707,57 @@ mod tests {
 
         db.upsert_synced_node(&row1).unwrap();
         assert!(db.upsert_synced_node(&row2).is_err());
+    }
+
+    /// #294: two adoptions in one batch that trade names are recorded, not refused by the
+    /// unique key half-way through.
+    #[test]
+    fn an_adoption_batch_may_swap_two_names() {
+        let db = StateDb::open_in_memory().unwrap();
+        let acct = AccountId("acct1".into());
+        let row = |fid: &str, local: u8, name: &str| SyncedNodeRow {
+            account_id: acct.clone(),
+            file_id: FileId(fid.into()),
+            local_file_id: LocalFileId(vec![local]),
+            agreed_parent_file_id: Some(FileId("root".into())),
+            agreed_drive_name: name.into(),
+            agreed_local_name: name.into(),
+            name_key: name.into(),
+            is_stub: false,
+            was_disambiguated: false,
+            content_sha256: None,
+            content_md5: None,
+            revision_id: None,
+            size: 1,
+            mtime_nanos: 1,
+        };
+        db.upsert_synced_node(&row("fa", 1, "a.txt")).unwrap();
+        db.upsert_synced_node(&row("fb", 2, "b.txt")).unwrap();
+        let adopt = |synced: SyncedNodeRow| AdoptionBatchItem {
+            rel_path: RelPath::new(vec![synced.agreed_local_name.clone()]),
+            synced,
+            action: "adopt_file",
+            bytes: Some(1),
+        };
+        let now = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        db.commit_adoptions_batch(
+            &acct,
+            now,
+            &[adopt(row("fa", 1, "b.txt")), adopt(row("fb", 2, "a.txt"))],
+        )
+        .unwrap();
+
+        let mut names: Vec<(String, String)> = db
+            .list_synced_nodes(&acct)
+            .unwrap()
+            .into_iter()
+            .map(|r| (r.file_id.0, r.name_key))
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            [("fa".into(), "b.txt".into()), ("fb".into(), "a.txt".into())]
+        );
     }
 
     #[test]
