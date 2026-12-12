@@ -19,7 +19,8 @@
 use chrono::{DateTime, Utc};
 use gdrox_core::{
     AccountId, ExecError, ExecutionSummary, FeedId, FileId, PlanContext, ProfileSyncMode, RelPath,
-    SafetyGate, StateDb, SyncController, SyncPlan, TreeState, VolumeRules, execute_plan, plan,
+    SafetyGate, StateDb, SyncController, SyncPlan, TreeState, VolumeRules, execute_plan, name_key,
+    plan,
 };
 use gdrox_sim::{SimFs, SimRemote};
 
@@ -403,4 +404,55 @@ async fn blocked_new_download_is_not_fetched_while_its_path_stays_occupied() {
     assert_eq!(w.remote.download_calls(), before + 1);
     assert_eq!(w.paths(), ["A"]);
     assert_eq!(w.fs.read_file(&rel(&["A"])).unwrap(), b"new");
+}
+
+/// #247: on Drive `a.txt` is trashed, `b.txt` is renamed to `a.txt` and `c.txt` to `b.txt`, in
+/// one pass. Every file must end at its new name, with no `.gdrox-cycle-*` name left behind.
+#[tokio::test]
+async fn rename_chain_into_a_freed_name_lands_every_file() {
+    let mut w = World::new();
+    for (id, name) in [("fa", "a.txt"), ("fb", "b.txt"), ("fc", "c.txt")] {
+        w.remote
+            .put_file(id, "root", name, "r1", name.as_bytes().to_vec(), t0());
+    }
+    w.converge().await;
+    w.remote.mark_trashed_remotely("fa");
+    w.remote
+        .put_file("fb", "root", "a.txt", "r1", b"b.txt".to_vec(), t0());
+    w.remote
+        .put_file("fc", "root", "b.txt", "r1", b"c.txt".to_vec(), t0());
+
+    w.cycle().await.unwrap();
+    assert_eq!(w.paths(), ["a.txt", "b.txt"], "after one cycle");
+    assert_eq!(w.fs.read_file(&rel(&["a.txt"])).unwrap(), b"b.txt");
+    assert_eq!(w.fs.read_file(&rel(&["b.txt"])).unwrap(), b"c.txt");
+    w.converge().await;
+    assert_eq!(w.paths(), ["a.txt", "b.txt"]);
+}
+
+/// Puts a synced file under a cycle-breaking temp name, as the first stage of a rename leaves it
+/// when the second stage could not run: the temp name is recorded as the agreed local name.
+fn leave_in_temp(w: &World, file_id: &str, from: &str, temp: &str) {
+    w.fs.user_rename(&rel(&[from]), &rel(&[temp]));
+    let mut row =
+        w.db.get_synced_node(&w.acct, &FileId(file_id.into()))
+            .unwrap()
+            .unwrap();
+    row.agreed_local_name = temp.into();
+    row.name_key = name_key(temp, &w.ctx.volume_rules);
+    w.db.upsert_synced_node(&row).unwrap();
+}
+
+/// #247: a file left under a `.gdrox-cycle-*` name with that name recorded moves on to its
+/// Drive name on the next cycle.
+#[tokio::test]
+async fn a_recorded_cycle_temp_name_moves_on_to_the_drive_name() {
+    let mut w = World::new();
+    w.remote
+        .put_file("fc", "root", "c.txt", "r1", b"c".to_vec(), t0());
+    w.converge().await;
+    leave_in_temp(&w, "fc", "c.txt", ".gdrox-cycle-1-fc");
+
+    w.converge().await;
+    assert_eq!(w.paths(), ["c.txt"]);
 }
