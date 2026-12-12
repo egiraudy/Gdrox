@@ -82,13 +82,15 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          # The pinned "Status: ticket queue" tracker has no status on purpose.
-          for n in $(gh issue list --state open --limit 500 --json number,title,labels --jq '.[]
+          # The pinned "Status: ticket queue" tracker has no status on purpose. Listed on its own
+          # line so that a failed list fails the job (set -e skips a failure inside `for ... in $(...)`).
+          todo="$(gh issue list --state open --limit 500 --json number,title,labels --jq '.[]
               | select(.title | startswith("Status: ticket queue") | not)
-              | select([.labels[].name | startswith("status:")] | any | not) | .number'); do
-            # The list may be stale, or caught a label swap (gh removes the old status before
-            # adding the new one) or an issue created just before its labels: wait, then re-read.
-            sleep 5
+              | select([.labels[].name | startswith("status:")] | any | not) | .number')"
+          # The list may be stale, or caught a label swap (gh removes the old status before adding
+          # the new one) or an issue created just before its labels: wait once, then re-read each.
+          [ -n "$todo" ] && sleep 5
+          for n in $todo; do
             now="$(gh issue view "$n" --json labels --jq '[.labels[].name | select(startswith("status:"))] | join(",")')"
             if [ -n "$now" ]; then echo "#$n: has $now now, left alone"; continue; fi
             gh issue edit "$n" --add-label status:triage >/dev/null
