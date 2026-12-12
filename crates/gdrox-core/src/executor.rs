@@ -2267,14 +2267,44 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
         &mut pending_adoption_folders,
         &mut summary,
     )?;
-    // Every op that could free a held adoption's name has run: try those once more. One still
-    // held is deferred; the next cycle plans it afresh (#296).
-    let (mut retry, mut retry_folders): (Vec<_>, Vec<_>) =
-        std::mem::take(&mut *held_adoptions.lock().unwrap())
-            .into_iter()
-            .unzip();
+    // Every op that could free a held adoption's name has run: try those once more (#296). A
+    // later op that already recorded the item at that place (a download) wrote newer content, so
+    // the adoption is done and must not write the older agreed content over it. One still held
+    // is deferred, with an activity record naming who holds the name; the next cycle replans it.
+    let mut retry = Vec::new();
+    let mut retry_folders = Vec::new();
+    for (item, fid) in std::mem::take(&mut *held_adoptions.lock().unwrap()) {
+        let row = db.get_synced_node(account_id, &item.synced.file_id)?;
+        if row.is_some_and(|r| {
+            r.agreed_parent_file_id == item.synced.agreed_parent_file_id
+                && r.name_key == item.synced.name_key
+        }) {
+            summary.completed_ops += 1;
+            controller.decrement_pending_folder(fid.as_ref());
+        } else {
+            retry.push(item);
+            retry_folders.push(fid);
+        }
+    }
     flush_adoptions(&mut retry, &mut retry_folders, &mut summary)?;
-    for (_, fid) in std::mem::take(&mut *held_adoptions.lock().unwrap()) {
+    for (item, fid) in std::mem::take(&mut *held_adoptions.lock().unwrap()) {
+        let holder = match &item.synced.agreed_parent_file_id {
+            Some(parent) => db.synced_slot_holder(account_id, parent, &item.synced.name_key)?,
+            None => None,
+        };
+        db.record_activity(
+            account_id,
+            ctx.now,
+            item.action,
+            Some(&item.synced.file_id),
+            Some(&item.rel_path),
+            None,
+            "deferred",
+            Some(&format!(
+                "its name is still taken by {}",
+                holder.map_or_else(|| "another item".to_string(), |h| h.0)
+            )),
+        )?;
         summary.deferred_ops += 1;
         controller.decrement_pending_folder(fid.as_ref());
     }

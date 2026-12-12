@@ -836,4 +836,39 @@ async fn an_adoption_whose_name_stays_taken_is_deferred() {
             .unwrap()
             .unwrap();
     assert_eq!(fa.agreed_parent_file_id, Some(FileId("fd".into())));
+    let deferred: Vec<_> =
+        w.db.query_activity(&w.acct, None, Some("adopt_file"), None, 10)
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.outcome == "deferred")
+            .collect();
+    assert_eq!(deferred.len(), 1, "{deferred:?}");
+    assert_eq!(
+        deferred[0].detail.as_deref(),
+        Some("its name is still taken by fb")
+    );
+}
+
+/// #296 review: a held adoption retried at the end of the plan must not write over the row a
+/// later download of the same file already recorded, or the user's next edit becomes a conflict.
+#[tokio::test]
+async fn a_held_adoption_retry_keeps_the_row_a_later_download_wrote() {
+    let mut w = two_a_files().await;
+    w.fs.user_rename(&rel(&["E", "a.txt"]), &rel(&["E", "b.txt"]));
+    w.fs.user_rename(&rel(&["D", "a.txt"]), &rel(&["E", "a.txt"]));
+    w.remote
+        .put_file("fa", "fe", "a.txt", "r2", b"A2".to_vec(), t0());
+    w.fs.seed_file(rel(&["D", "new.txt"]), b"N".to_vec());
+
+    w.cycle().await.unwrap();
+    let fa =
+        w.db.get_synced_node(&w.acct, &FileId("fa".into()))
+            .unwrap()
+            .unwrap();
+    assert_eq!(fa.revision_id.map(|r| r.0), Some("r2".into()));
+
+    w.fs.edit_file_in_place(&rel(&["E", "a.txt"]), b"A3".to_vec());
+    w.converge().await;
+    assert_eq!(w.open_conflicts(), 0);
+    assert_eq!(w.remote.read_head_bytes("fa").unwrap(), b"A3");
 }
