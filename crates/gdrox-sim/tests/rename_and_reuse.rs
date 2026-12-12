@@ -19,7 +19,8 @@
 use chrono::{DateTime, Utc};
 use gdrox_core::{
     AccountId, ExecError, ExecutionSummary, FeedId, FileId, PlanContext, ProfileSyncMode, RelPath,
-    SafetyGate, StateDb, SyncController, SyncPlan, TreeState, VolumeRules, execute_plan, plan,
+    SafetyGate, StateDb, SyncController, SyncPlan, TreeState, VolumeRules, execute_plan, name_key,
+    plan,
 };
 use gdrox_sim::{SimFs, SimRemote};
 
@@ -403,4 +404,138 @@ async fn blocked_new_download_is_not_fetched_while_its_path_stays_occupied() {
     assert_eq!(w.remote.download_calls(), before + 1);
     assert_eq!(w.paths(), ["A"]);
     assert_eq!(w.fs.read_file(&rel(&["A"])).unwrap(), b"new");
+}
+
+/// #247: on Drive `a.txt` is trashed, `b.txt` is renamed to `a.txt` and `c.txt` to `b.txt`, in
+/// one pass. Every file must end at its new name, with no `.gdrox-cycle-*` name left behind.
+#[tokio::test]
+async fn rename_chain_into_a_freed_name_lands_every_file() {
+    let mut w = World::new();
+    for (id, name) in [("fa", "a.txt"), ("fb", "b.txt"), ("fc", "c.txt")] {
+        w.remote
+            .put_file(id, "root", name, "r1", name.as_bytes().to_vec(), t0());
+    }
+    w.converge().await;
+    w.remote.mark_trashed_remotely("fa");
+    w.remote
+        .put_file("fb", "root", "a.txt", "r1", b"b.txt".to_vec(), t0());
+    w.remote
+        .put_file("fc", "root", "b.txt", "r1", b"c.txt".to_vec(), t0());
+
+    w.cycle().await.unwrap();
+    assert_eq!(w.paths(), ["a.txt", "b.txt"], "after one cycle");
+    assert_eq!(w.fs.read_file(&rel(&["a.txt"])).unwrap(), b"b.txt");
+    assert_eq!(w.fs.read_file(&rel(&["b.txt"])).unwrap(), b"c.txt");
+    w.converge().await;
+    assert_eq!(w.paths(), ["a.txt", "b.txt"]);
+}
+
+/// Puts a synced file under a cycle-breaking temp name, as the first stage of a rename leaves it
+/// when the second stage could not run: the temp name is recorded as the agreed local name.
+fn leave_in_temp(w: &World, file_id: &str, from: &str, temp: &str) {
+    w.fs.user_rename(&rel(&[from]), &rel(&[temp]));
+    let mut row =
+        w.db.get_synced_node(&w.acct, &FileId(file_id.into()))
+            .unwrap()
+            .unwrap();
+    row.agreed_local_name = temp.into();
+    row.name_key = name_key(temp, &w.ctx.volume_rules);
+    w.db.upsert_synced_node(&row).unwrap();
+}
+
+/// #247: a file left under a `.gdrox-cycle-*` name with that name recorded moves on to its
+/// Drive name on the next cycle.
+#[tokio::test]
+async fn a_recorded_cycle_temp_name_moves_on_to_the_drive_name() {
+    let mut w = World::new();
+    w.remote
+        .put_file("fc", "root", "c.txt", "r1", b"c".to_vec(), t0());
+    w.converge().await;
+    leave_in_temp(&w, "fc", "c.txt", ".gdrox-cycle-1-fc");
+
+    w.converge().await;
+    assert_eq!(w.paths(), ["c.txt"]);
+}
+
+/// #247 review: on Drive `P/X/c.txt` moves out as `P/b.txt`, folder `X` is trashed and `b.txt`
+/// is renamed to `X`. The file must leave `X` before the hold sweeps it (#151), even though its
+/// rename is chained behind the one into the freed name.
+#[tokio::test]
+async fn a_chained_move_out_of_a_held_folder_leaves_before_the_hold() {
+    let mut w = World::new();
+    w.remote.put_folder("fp", "root", "P", t0());
+    w.remote.put_folder("fx", "fp", "X", t0());
+    w.remote
+        .put_file("fc", "fx", "c.txt", "r1", b"C".to_vec(), t0());
+    w.remote
+        .put_file("fb", "fp", "b.txt", "r1", b"B".to_vec(), t0());
+    // Enough other files that trashing X (not a top-level folder) stays under the Safety Gate's
+    // limits, so the hold runs in the same cycle as the renames.
+    for i in 0..30 {
+        w.remote.put_file(
+            &format!("z{i}"),
+            "fp",
+            &format!("{i}.txt"),
+            "r1",
+            vec![b'z'],
+            t0(),
+        );
+    }
+    w.converge().await;
+    w.remote
+        .put_file("fc", "fp", "b.txt", "r1", b"C".to_vec(), t0());
+    w.remote.mark_trashed_remotely("fx");
+    w.remote
+        .put_file("fb", "fp", "X", "r1", b"B".to_vec(), t0());
+
+    w.converge().await;
+    assert_eq!(w.fs.read_file(&rel(&["P", "b.txt"])).unwrap(), b"C");
+    assert_eq!(w.fs.read_file(&rel(&["P", "X"])).unwrap(), b"B");
+    assert!(!w.paths().iter().any(|p| p.contains(".gdrox-cycle-")));
+    let fc = w
+        .remote
+        .all_items()
+        .into_iter()
+        .find(|i| i.id.0 == "fc")
+        .unwrap();
+    assert!(!fc.trashed, "the moved-out file was trashed on Drive");
+}
+
+/// #247 review: while the hold on a trashed top-level folder `X` waits for approval, a file
+/// moving out of it waits under one temp name in its target's folder, not nested deeper each
+/// cycle, and lands once the hold is approved.
+#[tokio::test]
+async fn a_move_out_of_a_pending_hold_waits_under_one_temp_name() {
+    let mut w = World::new();
+    w.remote.put_folder("fx", "root", "X", t0());
+    w.remote
+        .put_file("fc", "fx", "c.txt", "r1", b"C".to_vec(), t0());
+    w.remote
+        .put_file("fb", "root", "b.txt", "r1", b"B".to_vec(), t0());
+    w.converge().await;
+    w.remote
+        .put_file("fc", "root", "b.txt", "r1", b"C".to_vec(), t0());
+    w.remote.mark_trashed_remotely("fx");
+    w.remote
+        .put_file("fb", "root", "X", "r1", b"B".to_vec(), t0());
+
+    for _ in 0..3 {
+        w.cycle().await.unwrap();
+        let temps: Vec<String> = w
+            .paths()
+            .into_iter()
+            .filter(|p| p.contains(".gdrox-cycle-"))
+            .collect();
+        assert!(
+            temps.iter().all(|p| !p.contains('/')),
+            "temp name nested: {temps:?}"
+        );
+    }
+    for h in w.db.list_safety_holds(&w.acct, Some("pending")).unwrap() {
+        SafetyGate::approve_hold(&w.db, &w.acct, h.id, w.ctx.now).unwrap();
+    }
+    w.converge().await;
+    assert_eq!(w.paths(), ["X", "b.txt"]);
+    assert_eq!(w.fs.read_file(&rel(&["b.txt"])).unwrap(), b"C");
+    assert_eq!(w.fs.read_file(&rel(&["X"])).unwrap(), b"B");
 }

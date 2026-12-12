@@ -1368,10 +1368,7 @@ pub fn plan(ctx: &PlanContext, state: &TreeState) -> SyncPlan {
     transfers.sort_by_key(package_group_key);
     uploads.sort_by_key(package_group_key);
     remote_trashes.sort_by_key(|a| std::cmp::Reverse(op_depth(a)));
-    let renames = rebase_nested_renames(
-        break_local_rename_cycles(renames, &ctx.volume_rules),
-        &ctx.volume_rules,
-    );
+    let renames = break_local_rename_cycles(renames, &ctx.volume_rules);
     // A hold that frees a rename's target runs just before that rename; other holds stay after
     // the renames, so a held folder never sweeps up a child that is being moved out (#151).
     let rename_targets: HashSet<Vec<String>> = renames
@@ -1397,13 +1394,40 @@ pub fn plan(ctx: &PlanContext, state: &TreeState) -> SyncPlan {
             _ => None,
         })
         .collect();
-    let (renames_into_freed, renames): (Vec<PlannedOp>, Vec<PlannedOp>) =
-        renames.into_iter().partition(|op| match op {
-            PlannedOp::RenameLocal { to, .. } => {
-                freed.contains(&normalized_path_key(to, &ctx.volume_rules))
+    // A rename into a freed name waits for the hold, and so does every rename into a name that
+    // one of those waiting renames vacates, transitively (a chain `c -> b`, `b -> a`, #247).
+    // A rename out of a held path never waits: it must leave before the hold sweeps it (#151).
+    let held: Vec<Vec<String>> = freed.iter().cloned().collect();
+    let mut waits = vec![false; renames.len()];
+    let mut targets_to_free = freed;
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for (i, op) in renames.iter().enumerate() {
+            if let PlannedOp::RenameLocal { from, to, .. } = op
+                && !waits[i]
+                && targets_to_free.contains(&normalized_path_key(to, &ctx.volume_rules))
+                && !is_under_prefix(&normalized_path_key(from, &ctx.volume_rules), &held)
+            {
+                waits[i] = true;
+                targets_to_free.insert(normalized_path_key(from, &ctx.volume_rules));
+                changed = true;
             }
-            _ => false,
-        });
+        }
+    }
+    let (mut ordered, mut renames_into_freed) = (Vec::new(), Vec::new());
+    for (wait, op) in waits.into_iter().zip(renames) {
+        if wait {
+            renames_into_freed.push(op);
+        } else {
+            ordered.push(op);
+        }
+    }
+    let before_holds = ordered.len();
+    // Rebase on the final order, holds aside: they don't move anything a rename depends on.
+    ordered.append(&mut renames_into_freed);
+    let mut renames = rebase_nested_renames(ordered, &ctx.volume_rules);
+    let renames_into_freed = renames.split_off(before_holds);
 
     let mut ops = Vec::with_capacity(
         dir_creates.len()
@@ -1560,7 +1584,10 @@ fn project_remote_tree(
                 drive_name: child.name.clone(),
                 stub_kind,
                 created_time: child.created_time,
-                existing_local_name: existing.map(|s| s.agreed_local_name.clone()),
+                // A cycle-breaking temp name is never kept: the item moves on to its real name (#247).
+                existing_local_name: existing
+                    .map(|s| s.agreed_local_name.clone())
+                    .filter(|n| !n.starts_with(CYCLE_TEMP_PREFIX)),
                 existing_drive_name: existing.map(|s| s.agreed_drive_name.clone()),
             });
             active_children.push((child, effective_mode));
@@ -1779,7 +1806,9 @@ fn break_local_rename_cycles(renames: Vec<PlannedOp>, rules: &VolumeRules) -> Ve
             if to_key != from_key && from_keys.contains(&to_key) {
                 let tmp_name = format!("{CYCLE_TEMP_PREFIX}{idx}-{}", file_id.0);
                 let tmp_nk = name_key(&tmp_name, rules);
-                let mut tmp_segs = from
+                // In the target's folder, not the source's: a source folder being held would
+                // sweep the file up while it waits under the temp name (#247).
+                let mut tmp_segs = to
                     .parent()
                     .map(|p| p.segments().to_vec())
                     .unwrap_or_default();
