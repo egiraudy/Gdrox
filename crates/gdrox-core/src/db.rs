@@ -20,6 +20,7 @@
 //! inventory, 45-day user-facing `activity_log`, append-only `audit_log`, and persisted
 //! safety-gate holds / delete ledgers.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
@@ -596,20 +597,67 @@ impl StateDb {
     }
 
     /// Atomically commits a batch of `AdoptDir`/`AdoptFile` operations (both `synced_node` upserts
-    /// and `activity_log` records) inside ONE SQLite transaction.
+    /// and `activity_log` records) inside ONE SQLite transaction. Returns how many were committed
+    /// and the indexes of the ones held back: those whose name is still held by a synced item
+    /// outside the batch, which a later op of the plan may free (#296).
     pub fn commit_adoptions_batch(
         &self,
         account_id: &AccountId,
         timestamp: DateTime<Utc>,
         items: &[AdoptionBatchItem],
-    ) -> Result<usize, DbError> {
+    ) -> Result<(usize, Vec<usize>), DbError> {
         if items.is_empty() {
-            return Ok(0);
+            return Ok((0, Vec::new()));
         }
         let ts_unix = timestamp.timestamp();
         let ts_iso = timestamp.to_rfc3339();
         let mut conn = self.lock_conn();
         let tx = conn.transaction()?;
+        let index_of: HashMap<&str, usize> = items
+            .iter()
+            .enumerate()
+            .map(|(i, item)| (item.synced.file_id.0.as_str(), i))
+            .collect();
+        let mut holders = Vec::with_capacity(items.len());
+        {
+            let mut holder_stmt = tx.prepare_cached(
+                "SELECT file_id FROM synced_node
+                 WHERE account_id = ?1 AND agreed_parent_file_id = ?2 AND name_key = ?3",
+            )?;
+            for item in items {
+                let holder: Option<String> = match &item.synced.agreed_parent_file_id {
+                    Some(parent) => holder_stmt
+                        .query_row(
+                            params![account_id.0, parent.0, item.synced.name_key],
+                            |row| row.get(0),
+                        )
+                        .optional()?,
+                    None => None,
+                };
+                holders.push(holder);
+            }
+        }
+        // Held: the name's holder is outside the batch, or is itself held, so its key stays taken.
+        let mut is_held = vec![false; items.len()];
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for (i, holder) in holders.iter().enumerate() {
+                let Some(h) = holder else { continue };
+                if !is_held[i] && index_of.get(h.as_str()).is_none_or(|&j| is_held[j]) {
+                    is_held[i] = true;
+                    changed = true;
+                }
+            }
+        }
+        let held: Vec<usize> = (0..items.len()).filter(|&i| is_held[i]).collect();
+        let ready: Vec<&AdoptionBatchItem> = items
+            .iter()
+            .zip(&is_held)
+            .filter(|(_, h)| !**h)
+            .map(|(item, _)| item)
+            .collect();
+        let items = ready;
         {
             // Adoptions may trade names (an alike swap, or one taking a name another frees): free
             // every adopted row's name key first, so no step in between shares a key (#294). A
@@ -620,7 +668,7 @@ impl StateDb {
                 "UPDATE synced_node SET name_key = '/adopting/' || file_id
                  WHERE account_id = ?1 AND file_id = ?2",
             )?;
-            for item in items {
+            for &item in &items {
                 free_stmt.execute(params![account_id.0, item.synced.file_id.0])?;
             }
             let mut synced_stmt = tx.prepare_cached(UPSERT_SYNCED_NODE_SQL)?;
@@ -628,7 +676,7 @@ impl StateDb {
                 "INSERT INTO activity_log (account_id, timestamp_unix, timestamp_iso, action, file_id, rel_path_json, bytes, outcome, detail)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'ok', NULL)",
             )?;
-            for item in items {
+            for &item in &items {
                 exec_upsert_synced_node(&mut synced_stmt, &item.synced)?;
                 let rel_json = serde_json::to_string(item.rel_path.segments())
                     .map_err(|e| DbError::InvalidData(e.to_string()))?;
@@ -644,7 +692,7 @@ impl StateDb {
             }
         }
         tx.commit()?;
-        Ok(items.len())
+        Ok((items.len(), held))
     }
 
     pub fn set_selection_rule(
@@ -2740,12 +2788,14 @@ mod tests {
             bytes: Some(1),
         };
         let now = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
-        db.commit_adoptions_batch(
-            &acct,
-            now,
-            &[adopt(row("fa", 1, "b.txt")), adopt(row("fb", 2, "a.txt"))],
-        )
-        .unwrap();
+        let (committed, held) = db
+            .commit_adoptions_batch(
+                &acct,
+                now,
+                &[adopt(row("fa", 1, "b.txt")), adopt(row("fb", 2, "a.txt"))],
+            )
+            .unwrap();
+        assert_eq!((committed, held.len()), (2, 0));
 
         let mut names: Vec<(String, String)> = db
             .list_synced_nodes(&acct)
@@ -2757,6 +2807,64 @@ mod tests {
         assert_eq!(
             names,
             [("fa".into(), "b.txt".into()), ("fb".into(), "a.txt".into())]
+        );
+    }
+
+    /// #296: an adoption whose name a synced item outside the batch still holds is held back, and
+    /// so is one taking the name a held adoption keeps.
+    #[test]
+    fn an_adoption_batch_holds_back_names_still_taken() {
+        let db = StateDb::open_in_memory().unwrap();
+        let acct = AccountId("acct1".into());
+        let row = |fid: &str, local: u8, name: &str| SyncedNodeRow {
+            account_id: acct.clone(),
+            file_id: FileId(fid.into()),
+            local_file_id: LocalFileId(vec![local]),
+            agreed_parent_file_id: Some(FileId("root".into())),
+            agreed_drive_name: name.into(),
+            agreed_local_name: name.into(),
+            name_key: name.into(),
+            is_stub: false,
+            was_disambiguated: false,
+            content_sha256: None,
+            content_md5: None,
+            revision_id: None,
+            size: 1,
+            mtime_nanos: 1,
+        };
+        db.upsert_synced_node(&row("fx", 1, "c.txt")).unwrap();
+        db.upsert_synced_node(&row("fa", 2, "a.txt")).unwrap();
+        db.upsert_synced_node(&row("fb", 3, "b.txt")).unwrap();
+        db.upsert_synced_node(&row("fd", 4, "d.txt")).unwrap();
+        let adopt = |synced: SyncedNodeRow| AdoptionBatchItem {
+            rel_path: RelPath::new(vec![synced.agreed_local_name.clone()]),
+            synced,
+            action: "adopt_file",
+            bytes: Some(1),
+        };
+        let now = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        // fa wants fx's name; fb wants fa's; fd takes a free name.
+        let (committed, held) = db
+            .commit_adoptions_batch(
+                &acct,
+                now,
+                &[
+                    adopt(row("fa", 2, "c.txt")),
+                    adopt(row("fb", 3, "a.txt")),
+                    adopt(row("fd", 4, "e.txt")),
+                ],
+            )
+            .unwrap();
+        assert_eq!((committed, held), (1, vec![0, 1]));
+        let key = |fid: &str| {
+            db.get_synced_node(&acct, &FileId(fid.into()))
+                .unwrap()
+                .unwrap()
+                .name_key
+        };
+        assert_eq!(
+            [key("fa"), key("fb"), key("fd")],
+            ["a.txt", "b.txt", "e.txt"]
         );
     }
 
@@ -3059,7 +3167,7 @@ mod tests {
             })
             .collect();
         assert_eq!(
-            db.commit_adoptions_batch(&acct, now, &adoptions).unwrap(),
+            db.commit_adoptions_batch(&acct, now, &adoptions).unwrap().0,
             100
         );
         assert_eq!(db.count_disambiguated_synced_nodes(&acct).unwrap(), 10);

@@ -711,3 +711,71 @@ async fn an_alike_chain_on_both_sides_is_recorded() {
     assert_eq!(w.fs.read_file(&rel(&["E", "a.txt"])).unwrap(), b"A");
     assert_eq!(w.fs.read_file(&rel(&["E", "b.txt"])).unwrap(), b"B");
 }
+
+/// #296 setup: `D/a.txt` (`fa`, bytes A) and `E/a.txt` (`fb`, bytes B), synced.
+async fn two_a_files() -> World {
+    let mut w = World::new();
+    w.remote.put_folder("fd", "root", "D", t0());
+    w.remote.put_folder("fe", "root", "E", t0());
+    w.remote
+        .put_file("fa", "fd", "a.txt", "r1", b"A".to_vec(), t0());
+    w.remote
+        .put_file("fb", "fe", "a.txt", "r1", b"B".to_vec(), t0());
+    w.converge().await;
+    w
+}
+
+/// #296 (1): on this Mac `E/a.txt` becomes `E/b.txt` and `D/a.txt` moves to `E/a.txt`; on Drive
+/// only `fa` moves. `fa` is adopted at a name `fb`'s rename on Drive frees in the same plan.
+#[tokio::test]
+async fn an_adoption_waits_for_a_drive_rename_that_frees_its_name() {
+    let mut w = two_a_files().await;
+    w.fs.user_rename(&rel(&["E", "a.txt"]), &rel(&["E", "b.txt"]));
+    w.fs.user_rename(&rel(&["D", "a.txt"]), &rel(&["E", "a.txt"]));
+    w.remote
+        .put_file("fa", "fe", "a.txt", "r1", b"A".to_vec(), t0());
+
+    w.converge().await;
+    assert_eq!(w.fs.read_file(&rel(&["E", "a.txt"])).unwrap(), b"A");
+    assert_eq!(w.fs.read_file(&rel(&["E", "b.txt"])).unwrap(), b"B");
+    let fb = w
+        .remote
+        .all_items()
+        .into_iter()
+        .find(|i| i.id.0 == "fb")
+        .unwrap();
+    assert_eq!((fb.name.as_str(), fb.trashed), ("b.txt", false));
+}
+
+/// #296 (2): `E/a.txt` is deleted on both sides and `D/a.txt` moves to `E/a.txt` on both sides.
+/// `fa` is adopted at a name the prune of `fb`'s row frees.
+#[tokio::test]
+async fn an_adoption_waits_for_a_prune_that_frees_its_name() {
+    let mut w = two_a_files().await;
+    w.fs.user_delete(&rel(&["E", "a.txt"]));
+    w.remote.mark_trashed_remotely("fb");
+    w.fs.user_rename(&rel(&["D", "a.txt"]), &rel(&["E", "a.txt"]));
+    w.remote
+        .put_file("fa", "fe", "a.txt", "r1", b"A".to_vec(), t0());
+
+    w.converge().await;
+    assert_eq!(w.fs.read_file(&rel(&["E", "a.txt"])).unwrap(), b"A");
+    assert!(is_live_on_drive(&w, "fa"));
+}
+
+/// #296 (3): on Drive `fb` is renamed `E/b.txt` and `fa` moves to `E/a.txt`; on this Mac
+/// `D/a.txt` moves onto `E/a.txt`, replacing `fb`. `fa` is adopted at a name `fb`'s trash frees.
+#[tokio::test]
+async fn an_adoption_waits_for_a_trash_that_frees_its_name() {
+    let mut w = two_a_files().await;
+    w.remote
+        .put_file("fb", "fe", "b.txt", "r1", b"B".to_vec(), t0());
+    w.remote
+        .put_file("fa", "fe", "a.txt", "r1", b"A".to_vec(), t0());
+    w.fs.user_delete(&rel(&["E", "a.txt"]));
+    w.fs.user_rename(&rel(&["D", "a.txt"]), &rel(&["E", "a.txt"]));
+
+    w.converge().await;
+    assert_eq!(w.fs.read_file(&rel(&["E", "a.txt"])).unwrap(), b"A");
+    assert!(is_live_on_drive(&w, "fa"));
+}

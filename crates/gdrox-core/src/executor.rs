@@ -829,6 +829,8 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
     let mut pending_ul_ids: HashSet<FileId> = HashSet::new();
     let mut pending_ul_paths: HashSet<RelPath> = HashSet::new();
 
+    // Adoptions whose name a later op of the plan still has to free (#296): retried at the end.
+    let held_adoptions: Mutex<Vec<(AdoptionBatchItem, Option<FileId>)>> = Mutex::default();
     let flush_adoptions = |pending: &mut Vec<AdoptionBatchItem>,
                            folders: &mut Vec<Option<FileId>>,
                            summary: &mut ExecutionSummary|
@@ -836,12 +838,15 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
         if pending.is_empty() {
             return Ok(());
         }
-        let committed = db.commit_adoptions_batch(account_id, ctx.now, pending)?;
+        let (committed, held) = db.commit_adoptions_batch(account_id, ctx.now, pending)?;
         summary.completed_ops += committed as u64;
-        for fid in folders.drain(..) {
-            controller.decrement_pending_folder(fid.as_ref());
+        for (idx, (item, fid)) in pending.drain(..).zip(folders.drain(..)).enumerate() {
+            if held.contains(&idx) {
+                held_adoptions.lock().unwrap().push((item, fid));
+            } else {
+                controller.decrement_pending_folder(fid.as_ref());
+            }
         }
-        pending.clear();
         Ok(())
     };
 
@@ -2262,6 +2267,17 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
         &mut pending_adoption_folders,
         &mut summary,
     )?;
+    // Every op that could free a held adoption's name has run: try those once more. One still
+    // held is deferred; the next cycle plans it afresh (#296).
+    let (mut retry, mut retry_folders): (Vec<_>, Vec<_>) =
+        std::mem::take(&mut *held_adoptions.lock().unwrap())
+            .into_iter()
+            .unzip();
+    flush_adoptions(&mut retry, &mut retry_folders, &mut summary)?;
+    for (_, fid) in std::mem::take(&mut *held_adoptions.lock().unwrap()) {
+        summary.deferred_ops += 1;
+        controller.decrement_pending_folder(fid.as_ref());
+    }
     if !pending_downloads.is_empty() {
         let _ = flush_downloads_concurrent(
             &mut pending_downloads,
