@@ -617,3 +617,40 @@ async fn files_moved_into_names_freed_by_other_holds_land() {
     assert!(is_live_on_drive(&w, "fe"));
     assert!(!w.paths().iter().any(|p| p.contains(".gdrox-cycle-")));
 }
+
+/// #285: on Drive folders `D` and `E` swap names while their same-named files `a.txt` swap
+/// folders. Every cycle must succeed and end with the files in their new folders.
+#[tokio::test]
+async fn folders_swapping_names_while_their_files_swap_converge() {
+    let mut w = World::new();
+    w.remote.put_folder("fd", "root", "D", t0());
+    w.remote.put_folder("fe", "root", "E", t0());
+    w.remote
+        .put_file("fa", "fd", "a.txt", "r1", b"A".to_vec(), t0());
+    w.remote
+        .put_file("fb", "fe", "a.txt", "r1", b"B".to_vec(), t0());
+    w.converge().await;
+    w.remote.put_folder("fd", "root", "E", t0());
+    w.remote.put_folder("fe", "root", "D", t0());
+    w.remote
+        .put_file("fa", "fe", "a.txt", "r1", b"A".to_vec(), t0());
+    w.remote
+        .put_file("fb", "fd", "a.txt", "r1", b"B".to_vec(), t0());
+
+    w.converge().await;
+    // fa now lives in fe, which is named D; fb in fd, named E.
+    assert_eq!(w.fs.read_file(&rel(&["D", "a.txt"])).unwrap(), b"A");
+    assert_eq!(w.fs.read_file(&rel(&["E", "a.txt"])).unwrap(), b"B");
+    assert!(!w.paths().iter().any(|p| p.contains(".gdrox-cycle-")));
+    // Drive keeps its own change: nothing was moved back.
+    let parent = |id: &str| {
+        w.remote
+            .all_items()
+            .into_iter()
+            .find(|i| i.id.0 == id)
+            .and_then(|i| i.parent_id)
+            .map(|p| p.0)
+    };
+    assert_eq!(parent("fa").as_deref(), Some("fe"));
+    assert_eq!(parent("fb").as_deref(), Some("fd"));
+}
