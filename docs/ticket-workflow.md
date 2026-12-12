@@ -2,7 +2,7 @@
 
 How Gdrox issues move from "reported" to "released", written so that a person or any AI agent can follow it. Labels are the single source of truth for a ticket's state, so every tool (the `gh` CLI, GitHub Actions, any agent) can read and change them.
 
-Status: **phase 0 applied** (#266); **phase 1 in trial** (#268): the `triage`, `work-next` and `review-pr` skills are in `.claude/skills/`, the repo rules in `AGENTS.md`, and triage posts its summary on the pinned #269. Phases 2–5 come after the trial; see [Implementation plan](#implementation-plan) and [Decisions needed](#decisions-needed).
+Status: **phase 0 applied** (#266); **phase 1 in trial** (#268): the `triage`, `work-next` and `review-pr` skills are in `.claude/skills/`, the repo rules in `AGENTS.md`, and triage posts its summary on the pinned #269. **Phase 2 applied** (#286): `.github/workflows/tickets.yml` checks every PR's title, issue link and `Specs:` line (`scripts/check-pr.sh`), moves the issues a PR fixes to `status:in-review`, and gives `status:triage` to open issues with no status. Phases 3–5 come after the trial; see [Implementation plan](#implementation-plan) and [Decisions needed](#decisions-needed).
 
 ## What the history says (144 issues, 117 PRs, as of 2026-12-11)
 
@@ -146,7 +146,7 @@ Each role is a skill in `.claude/skills/` (`triage`, `work-next`, `review-pr`, `
 |---|---|---|---|
 | **0. Taxonomy** ✅ #266 | `scripts/labels.sh` (creates or updates every label, safe to rerun); issue forms in `.github/ISSUE_TEMPLATE/` (bug, feature, test/chore, manual check, audit); `.github/pull_request_template.md` with the `Fixes`, `Specs` and test lines; this doc; the 32 open issues labeled as in the [table below](#validation-the-32-open-issues); #226 closed with its link list | Every open issue has `type`, `status`, `lane` and `area` | Nothing |
 | **1. Skills, run by hand** (in trial, #268) | `.claude/skills/triage`, `work-next`, `review-pr`; a pinned "Status" issue for the daily summary | A week of running "triage", then "work next", then "review" from the desktop without a person editing labels | CI is on (#262) |
-| **2. Cheap, AI-free automation** | A GitHub Action that: sets `status:in-review` when a linked PR opens; fails a PR without `Fixes`/`Part of` or a `Specs:` line; checks the title format; re-adds `status:triage` to unlabeled issues | The checks show on every PR | CI on |
+| **2. Cheap, AI-free automation** ✅ #286 | A GitHub Action that: sets `status:in-review` when a linked PR opens; fails a PR without `Fixes`/`Part of` or a `Specs:` line; checks the title format; re-adds `status:triage` to unlabeled issues | The checks show on every PR | CI on |
 | **3. Scheduled agents** | A daily cloud task: triage, then work-next for `lane:auto` and the top `lane:agent-pr` ticket; the reviewer runs on PR events | Tickets move without anyone asking | Decision 2 (where agents run) |
 | **4. Auto-merge for `lane:auto`** | Branch protection on `main` requiring the CI and gate checks; auto-merge allowed only on PRs whose issue is `lane:auto` | A docs or test ticket goes from ready to merged with no person | Decision 3 |
 | **5. Releases** | The `release` skill, milestones, generated notes, and a release PR template | v0.2.0 cut through it | #77 |
