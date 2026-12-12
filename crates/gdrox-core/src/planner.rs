@@ -2181,6 +2181,96 @@ mod tests {
         );
     }
 
+    /// A case-only rename on Drive keeps the path key, so only the name tells the planner to
+    /// rename the local file rather than adopt it where it is (#285 kept this check).
+    #[test]
+    fn case_only_rename_on_drive_renames_the_local_file() {
+        let state = TreeState {
+            shared_drive_items: Default::default(),
+            remote: vec![remote_file("f-a", "root", "A.txt", "s", 3)],
+            local: vec![local_file(2, &["a.txt"], "s", 3)],
+            synced: vec![SyncedNodeRow {
+                account_id: AccountId("a1".into()),
+                file_id: FileId("f-a".into()),
+                local_file_id: LocalFileId(vec![2]),
+                agreed_parent_file_id: Some(FileId("root".into())),
+                agreed_drive_name: "a.txt".into(),
+                agreed_local_name: "a.txt".into(),
+                name_key: "a.txt".into(),
+                is_stub: false,
+                was_disambiguated: false,
+                content_sha256: Some("s".into()),
+                content_md5: None,
+                revision_id: Some(RevisionId("r1".into())),
+                size: 3,
+                mtime_nanos: 1000,
+            }],
+            selection_rules: HashMap::new(),
+        };
+        let p = plan(&ctx(ProfileSyncMode::ReadWrite), &state);
+        let renames: Vec<(String, String)> = p
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                PlannedOp::RenameLocal { from, to, .. } => Some((from.to_string(), to.to_string())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(renames, [("a.txt".into(), "A.txt".into())], "{:?}", p.ops);
+    }
+
+    /// Move-vs-move with the same name: Drive moved `a.txt` into `F` while this Mac moved it into
+    /// a new folder `N`. Drive wins, so the file is renamed into `F`, not adopted in `N`.
+    #[test]
+    fn a_file_moved_on_both_sides_follows_drive_into_its_folder() {
+        let mut f = remote_file("dir-f", "root", "F", "", 0);
+        f.mime_type = crate::stubs::FOLDER_MIME_TYPE.into();
+        let mut f_local = local_file(1, &["F"], "", 0);
+        f_local.kind = EntryKind::Directory;
+        f_local.sha256 = None;
+        let mut n_local = local_file(3, &["N"], "", 0);
+        n_local.kind = EntryKind::Directory;
+        n_local.sha256 = None;
+        let synced = |fid: &str, local: u8, name: &str| SyncedNodeRow {
+            account_id: AccountId("a1".into()),
+            file_id: FileId(fid.into()),
+            local_file_id: LocalFileId(vec![local]),
+            agreed_parent_file_id: Some(FileId("root".into())),
+            agreed_drive_name: name.into(),
+            agreed_local_name: name.into(),
+            name_key: name.to_lowercase(),
+            is_stub: false,
+            was_disambiguated: false,
+            content_sha256: Some("s".into()),
+            content_md5: None,
+            revision_id: Some(RevisionId("r1".into())),
+            size: 3,
+            mtime_nanos: 1000,
+        };
+        let state = TreeState {
+            shared_drive_items: Default::default(),
+            remote: vec![f, remote_file("f-a", "dir-f", "a.txt", "s", 3)],
+            local: vec![f_local, n_local, local_file(2, &["N", "a.txt"], "s", 3)],
+            synced: vec![synced("dir-f", 1, "F"), synced("f-a", 2, "a.txt")],
+            selection_rules: HashMap::new(),
+        };
+        let p = plan(&ctx(ProfileSyncMode::ReadWrite), &state);
+        let renames: Vec<(String, String)> = p
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                PlannedOp::RenameLocal { from, to, .. } => Some((from.to_string(), to.to_string())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            renames,
+            [("N/a.txt".into(), "F/a.txt".into())],
+            "{:?}",
+            p.ops
+        );
+    }
+
     /// #148: trashing a folder on Drive is one change event; its children keep their own rows.
     /// An edited child (also one re-saved under a new inode) becomes an edit-vs-delete conflict,
     /// an unedited child is held as before.
