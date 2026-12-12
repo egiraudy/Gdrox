@@ -39,7 +39,8 @@ jobs:
     # while every PR comes from a branch of this repository.
     if: >-
       github.event_name == 'pull_request' && !github.event.pull_request.draft &&
-      contains(fromJSON('["opened", "reopened", "ready_for_review"]'), github.event.action)
+      (contains(fromJSON('["opened", "reopened", "ready_for_review"]'), github.event.action) ||
+       (github.event.action == 'edited' && github.event.changes.body != null))
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:

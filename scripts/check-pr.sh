@@ -21,7 +21,7 @@ if ! printf '%s' "$body" | grep -qiE '(^|[^[:alnum:]])(fix(es|ed)?|close[sd]?|re
 fi
 
 # Text on the Specs line itself, or a list right under it.
-if ! printf '%s' "$body" | perl -0ne 'exit(/^[*_]*Specs:[*_]*[ \t]*(?:[^\s*_]|\r?\n\s*[-*+] +\S)/m ? 0 : 1)'; then
+if ! printf '%s' "$body" | perl -0ne 'exit(/^[*_]*Specs:[*_]*[ \t]*(?:[*_]*[^\s*_]|\r?\n\s*[-*+] +\S)/m ? 0 : 1)'; then
   fail "Body must have a 'Specs:' line naming the spec sections changed, or 'n/a' and why."
 fi
 
