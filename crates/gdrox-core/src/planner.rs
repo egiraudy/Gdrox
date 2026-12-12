@@ -505,8 +505,20 @@ pub fn plan(ctx: &PlanContext, state: &TreeState) -> SyncPlan {
                 // the user's: finish it toward Drive's path instead of pushing it to Drive (#170).
                 let in_cycle_temp = loc.disk_name.starts_with(CYCLE_TEMP_PREFIX);
                 if remote_moved || in_cycle_temp {
-                    // Remote wins move-vs-move (or remote-only move).
-                    if loc_path_key != path_key || loc.disk_name != node.assigned.local_name {
+                    // Remote wins move-vs-move (or remote-only move). The same path is not the
+                    // same place when another folder sits there now: folders swapping names
+                    // while their children swap folders must still move the children (#285).
+                    let loc_parent_key = normalized_path_key(
+                        &loc.rel_path.parent().unwrap_or_else(RelPath::root),
+                        &ctx.volume_rules,
+                    );
+                    let other_parent = dir_id_by_path_key
+                        .get(&loc_parent_key)
+                        .is_some_and(|id| Some(id) != node.parent_file_id.as_ref());
+                    if loc_path_key != path_key
+                        || loc.disk_name != node.assigned.local_name
+                        || other_parent
+                    {
                         renames.push(PlannedOp::RenameLocal {
                             file_id: node.item.id.clone(),
                             parent_file_id: node.parent_file_id.clone(),
