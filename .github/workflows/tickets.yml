@@ -7,7 +7,7 @@ on:
   pull_request:
     types: [opened, edited, synchronize, reopened, ready_for_review]
   issues:
-    types: [opened, reopened]
+    types: [opened, reopened, closed]
   schedule:
     - cron: "17 6 * * *"
   workflow_dispatch:
@@ -87,3 +87,17 @@ jobs:
             gh issue edit "$n" --add-label status:triage >/dev/null
             echo "#$n: status:triage"
           done
+      - name: Remove status labels from closed issues
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          # A closed issue has no status (docs/ticket-workflow.md, Lifecycle).
+          gh issue list --state closed --limit 1000 --json number,labels --jq '.[]
+              | [.number, ([.labels[].name | select(startswith("status:"))] | join(","))]
+              | select(.[1] != "") | @tsv' |
+            while IFS=$'\t' read -r n old; do
+              gh issue edit "$n" --remove-label "$old" >/dev/null
+              echo "#$n: removed $old"
+            done
