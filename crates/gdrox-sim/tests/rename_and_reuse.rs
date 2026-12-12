@@ -654,3 +654,60 @@ async fn folders_swapping_names_while_their_files_swap_converge() {
     assert_eq!(parent("fa").as_deref(), Some("fe"));
     assert_eq!(parent("fb").as_deref(), Some("fd"));
 }
+
+/// #294: `a.txt` and `b.txt` swap names in `D` on this Mac and on Drive alike. Both are already
+/// where Drive has them; recording that must not break the unique name key in between.
+#[tokio::test]
+async fn an_alike_swap_on_both_sides_is_recorded() {
+    let mut w = World::new();
+    w.remote.put_folder("fd", "root", "D", t0());
+    w.remote
+        .put_file("fa", "fd", "a.txt", "r1", b"A".to_vec(), t0());
+    w.remote
+        .put_file("fb", "fd", "b.txt", "r1", b"B".to_vec(), t0());
+    w.converge().await;
+    w.fs.user_rename(&rel(&["D", "a.txt"]), &rel(&["D", "t"]));
+    w.fs.user_rename(&rel(&["D", "b.txt"]), &rel(&["D", "a.txt"]));
+    w.fs.user_rename(&rel(&["D", "t"]), &rel(&["D", "b.txt"]));
+    w.remote
+        .put_file("fa", "fd", "b.txt", "r1", b"A".to_vec(), t0());
+    w.remote
+        .put_file("fb", "fd", "a.txt", "r1", b"B".to_vec(), t0());
+
+    w.converge().await;
+    assert_eq!(w.fs.read_file(&rel(&["D", "a.txt"])).unwrap(), b"B");
+    assert_eq!(w.fs.read_file(&rel(&["D", "b.txt"])).unwrap(), b"A");
+    let names: Vec<(String, String)> = w
+        .remote
+        .all_items()
+        .into_iter()
+        .filter(|i| i.id.0 == "fa" || i.id.0 == "fb")
+        .map(|i| (i.id.0, i.name))
+        .collect();
+    assert!(names.contains(&("fa".into(), "b.txt".into())), "{names:?}");
+    assert!(names.contains(&("fb".into(), "a.txt".into())), "{names:?}");
+}
+
+/// #294: on both sides `E/a.txt` is renamed `E/b.txt`, then `D/a.txt` moves into `E/a.txt`. The
+/// move takes a name the rename frees; recording both must succeed.
+#[tokio::test]
+async fn an_alike_chain_on_both_sides_is_recorded() {
+    let mut w = World::new();
+    w.remote.put_folder("fd", "root", "D", t0());
+    w.remote.put_folder("fe", "root", "E", t0());
+    w.remote
+        .put_file("fa", "fd", "a.txt", "r1", b"A".to_vec(), t0());
+    w.remote
+        .put_file("fb", "fe", "a.txt", "r1", b"B".to_vec(), t0());
+    w.converge().await;
+    w.fs.user_rename(&rel(&["E", "a.txt"]), &rel(&["E", "b.txt"]));
+    w.fs.user_rename(&rel(&["D", "a.txt"]), &rel(&["E", "a.txt"]));
+    w.remote
+        .put_file("fb", "fe", "b.txt", "r1", b"B".to_vec(), t0());
+    w.remote
+        .put_file("fa", "fe", "a.txt", "r1", b"A".to_vec(), t0());
+
+    w.converge().await;
+    assert_eq!(w.fs.read_file(&rel(&["E", "a.txt"])).unwrap(), b"A");
+    assert_eq!(w.fs.read_file(&rel(&["E", "b.txt"])).unwrap(), b"B");
+}
