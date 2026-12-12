@@ -71,6 +71,11 @@ jobs:
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    # One sweep at a time: a run for a close must not finish after the run for a quick reopen.
+    # A newer waiting run replaces an older one, which is fine since each sweeps every issue.
+    concurrency:
+      group: triage-sweep
+      cancel-in-progress: false
     permissions:
       issues: write
     steps:
