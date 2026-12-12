@@ -539,3 +539,81 @@ async fn a_move_out_of_a_pending_hold_waits_under_one_temp_name() {
     assert_eq!(w.fs.read_file(&rel(&["b.txt"])).unwrap(), b"C");
     assert_eq!(w.fs.read_file(&rel(&["X"])).unwrap(), b"B");
 }
+
+/// Thirty small files in `parent`, so trashing one folder beside them stays under the Safety
+/// Gate's limits and its hold runs in the same cycle as the renames.
+fn add_fillers(w: &World, parent: &str) {
+    for i in 0..30 {
+        w.remote.put_file(
+            &format!("z{i}"),
+            parent,
+            &format!("{i}.txt"),
+            "r1",
+            vec![b'z'],
+            t0(),
+        );
+    }
+}
+
+fn is_live_on_drive(w: &World, id: &str) -> bool {
+    w.remote
+        .all_items()
+        .into_iter()
+        .any(|i| i.id.0 == id && !i.trashed)
+}
+
+/// #284 A: on Drive folder `P/X` is trashed and its file `c.txt` moves up to take the name `X`.
+/// The file must leave `X` before the hold sweeps it, and land at `P/X` once the hold has run.
+#[tokio::test]
+async fn a_file_moved_out_of_a_trashed_folder_into_its_name_lands() {
+    let mut w = World::new();
+    w.remote.put_folder("fp", "root", "P", t0());
+    w.remote.put_folder("fx", "fp", "X", t0());
+    w.remote
+        .put_file("fc", "fx", "c.txt", "r1", b"C".to_vec(), t0());
+    add_fillers(&w, "fp");
+    w.converge().await;
+    w.remote.mark_trashed_remotely("fx");
+    w.remote
+        .put_file("fc", "fp", "X", "r1", b"C".to_vec(), t0());
+
+    w.converge().await;
+    assert_eq!(w.fs.read_file(&rel(&["P", "X"])).unwrap(), b"C");
+    assert!(
+        is_live_on_drive(&w, "fc"),
+        "the moved file was trashed on Drive"
+    );
+    assert!(!w.paths().iter().any(|p| p.contains(".gdrox-cycle-")));
+}
+
+/// #284 B: folders `P/F` and `P/G` are trashed; `G/c.txt` moves up as `F` and `P/e.txt` is
+/// renamed `G`. Both files land and stay live on Drive.
+#[tokio::test]
+async fn files_moved_into_names_freed_by_other_holds_land() {
+    let mut w = World::new();
+    w.remote.put_folder("fp", "root", "P", t0());
+    w.remote.put_folder("ff", "fp", "F", t0());
+    w.remote.put_folder("fg", "fp", "G", t0());
+    w.remote
+        .put_file("fc", "fg", "c.txt", "r1", b"C".to_vec(), t0());
+    w.remote
+        .put_file("fe", "fp", "e.txt", "r1", b"E".to_vec(), t0());
+    add_fillers(&w, "fp");
+    w.converge().await;
+    w.remote.mark_trashed_remotely("ff");
+    w.remote.mark_trashed_remotely("fg");
+    w.remote
+        .put_file("fc", "fp", "F", "r1", b"C".to_vec(), t0());
+    w.remote
+        .put_file("fe", "fp", "G", "r1", b"E".to_vec(), t0());
+
+    w.converge().await;
+    assert_eq!(w.fs.read_file(&rel(&["P", "F"])).unwrap(), b"C");
+    assert_eq!(w.fs.read_file(&rel(&["P", "G"])).unwrap(), b"E");
+    assert!(
+        is_live_on_drive(&w, "fc"),
+        "the moved file was trashed on Drive"
+    );
+    assert!(is_live_on_drive(&w, "fe"));
+    assert!(!w.paths().iter().any(|p| p.contains(".gdrox-cycle-")));
+}

@@ -1416,8 +1416,16 @@ pub fn plan(ctx: &PlanContext, state: &TreeState) -> SyncPlan {
         }
     }
     let (mut ordered, mut renames_into_freed) = (Vec::new(), Vec::new());
-    for (wait, op) in waits.into_iter().zip(renames) {
-        if wait {
+    for (idx, (wait, op)) in waits.into_iter().zip(renames).enumerate() {
+        // Out of a held path into a name a hold frees: leave through a temp name before the
+        // holds, and take the freed name after them (#284).
+        let needs_both = matches!(&op, PlannedOp::RenameLocal { to, .. }
+            if !wait && targets_to_free.contains(&normalized_path_key(to, &ctx.volume_rules)));
+        if needs_both {
+            let (first, second) = via_temp_name(op, idx, &ctx.volume_rules);
+            ordered.push(first);
+            renames_into_freed.push(second);
+        } else if wait {
             renames_into_freed.push(op);
         } else {
             ordered.push(op);
@@ -1771,6 +1779,55 @@ fn package_group_key(op: &PlannedOp) -> (String, String) {
     (String::new(), rel.to_string())
 }
 
+/// Splits a local rename in two through a unique temporary sibling name, in the target's folder
+/// rather than the source's: a source folder being held would sweep the file up while it waits
+/// under the temp name (#247).
+fn via_temp_name(op: PlannedOp, idx: usize, rules: &VolumeRules) -> (PlannedOp, PlannedOp) {
+    let PlannedOp::RenameLocal {
+        file_id,
+        parent_file_id,
+        from,
+        to,
+        drive_name,
+        local_name,
+        name_key: nk,
+        was_disambiguated,
+    } = op
+    else {
+        unreachable!("via_temp_name takes a local rename");
+    };
+    let tmp_name = format!("{CYCLE_TEMP_PREFIX}{idx}-{}", file_id.0);
+    let tmp_nk = name_key(&tmp_name, rules);
+    let mut tmp_segs = to
+        .parent()
+        .map(|p| p.segments().to_vec())
+        .unwrap_or_default();
+    tmp_segs.push(tmp_name.clone());
+    let tmp_path = RelPath::new(tmp_segs);
+    (
+        PlannedOp::RenameLocal {
+            file_id: file_id.clone(),
+            parent_file_id: parent_file_id.clone(),
+            from,
+            to: tmp_path.clone(),
+            drive_name: drive_name.clone(),
+            local_name: tmp_name,
+            name_key: tmp_nk,
+            was_disambiguated,
+        },
+        PlannedOp::RenameLocal {
+            file_id,
+            parent_file_id,
+            from: tmp_path,
+            to,
+            drive_name,
+            local_name,
+            name_key: nk,
+            was_disambiguated,
+        },
+    )
+}
+
 /// Breaks rename cycles (e.g. `a.txt -> b.txt` and `b.txt -> a.txt`) by routing one edge
 /// through a unique temporary sibling name first.
 fn break_local_rename_cycles(renames: Vec<PlannedOp>, rules: &VolumeRules) -> Vec<PlannedOp> {
@@ -1790,62 +1847,16 @@ fn break_local_rename_cycles(renames: Vec<PlannedOp>, rules: &VolumeRules) -> Ve
     let mut stage3 = Vec::new();
 
     for (idx, op) in renames.into_iter().enumerate() {
-        if let PlannedOp::RenameLocal {
-            file_id,
-            parent_file_id,
-            from,
-            to,
-            drive_name,
-            local_name,
-            name_key: nk,
-            was_disambiguated,
-        } = op
-        {
-            let to_key = normalized_path_key(&to, rules);
-            let from_key = normalized_path_key(&from, rules);
-            if to_key != from_key && from_keys.contains(&to_key) {
-                let tmp_name = format!("{CYCLE_TEMP_PREFIX}{idx}-{}", file_id.0);
-                let tmp_nk = name_key(&tmp_name, rules);
-                // In the target's folder, not the source's: a source folder being held would
-                // sweep the file up while it waits under the temp name (#247).
-                let mut tmp_segs = to
-                    .parent()
-                    .map(|p| p.segments().to_vec())
-                    .unwrap_or_default();
-                tmp_segs.push(tmp_name.clone());
-                let tmp_path = RelPath::new(tmp_segs);
-                stage1.push(PlannedOp::RenameLocal {
-                    file_id: file_id.clone(),
-                    parent_file_id: parent_file_id.clone(),
-                    from,
-                    to: tmp_path.clone(),
-                    drive_name: drive_name.clone(),
-                    local_name: tmp_name,
-                    name_key: tmp_nk,
-                    was_disambiguated,
-                });
-                stage3.push(PlannedOp::RenameLocal {
-                    file_id,
-                    parent_file_id,
-                    from: tmp_path,
-                    to,
-                    drive_name,
-                    local_name,
-                    name_key: nk,
-                    was_disambiguated,
-                });
-            } else {
-                stage2.push(PlannedOp::RenameLocal {
-                    file_id,
-                    parent_file_id,
-                    from,
-                    to,
-                    drive_name,
-                    local_name,
-                    name_key: nk,
-                    was_disambiguated,
-                });
-            }
+        let into_a_source = matches!(&op, PlannedOp::RenameLocal { from, to, .. } if {
+            let to_key = normalized_path_key(to, rules);
+            to_key != normalized_path_key(from, rules) && from_keys.contains(&to_key)
+        });
+        if into_a_source {
+            let (first, second) = via_temp_name(op, idx, rules);
+            stage1.push(first);
+            stage3.push(second);
+        } else {
+            stage2.push(op);
         }
     }
 
