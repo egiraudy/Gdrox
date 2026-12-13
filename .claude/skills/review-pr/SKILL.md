@@ -43,7 +43,7 @@ Each failed gate is a **Must fix** finding:
    git checkout HEAD -- .                            # restore the PR's version
    cargo test <the named test>                       # must pass
    ```
-5. **Data-safety areas** (`planner`, `executor`, `safety`, `selective`, `conflicts`, `db`) report a mutation run: no new missed mutant, or each one explained as equivalent. If it's missing, run `cargo mutants -p gdrox-core --in-diff <(git diff origin/main...HEAD) -j 3 --minimum-test-timeout 120`.
+5. **Data-safety areas** (`planner`, `executor`, `safety`, `selective`, `conflicts`, `db`) report a mutation run: no new missed mutant, or each one explained as equivalent. If it's missing, run `cargo mutants -p gdrox-core --test-workspace=true --in-diff <(git diff origin/main...HEAD) -j 3 --minimum-test-timeout 120`.
 6. **Lane:** for `lane:agent-pr` your verdict is advice, and a person merges. For `lane:auto`, a `Verdict: Ship.` plus green CI is what lets it merge once auto-merge is on.
 
 ## 3. Look for, in order of importance

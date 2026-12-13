@@ -30,7 +30,7 @@ cargo test --workspace
 cargo deny check
 cd macos && swift build && swift test     # see docs/development.md §7 without Xcode
 ```
-Rust is pinned in `rust-toolchain.toml`. For sync-engine changes, also run `cargo mutants -p gdrox-core --in-diff <(git diff origin/main...HEAD)`.
+Rust is pinned in `rust-toolchain.toml`. For sync-engine changes, also run `cargo mutants -p gdrox-core --test-workspace=true --in-diff <(git diff origin/main...HEAD)`.
 
 ## Conventions
 - Branches: `<type>/<issue>-<slug>`, for example `fix/244-rename-reuse`.
