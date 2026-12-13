@@ -831,6 +831,8 @@ async fn an_adoption_whose_name_stays_taken_is_deferred() {
     p.ops = vec![adopt_fa_as_fbs_name(&w)];
     let summary = w.execute(&p).await.unwrap();
     assert_eq!((summary.completed_ops, summary.deferred_ops), (0, 1));
+    // The same deferral next cycle is not logged again (Read Only can repeat it for ever).
+    w.execute(&p).await.unwrap();
     let fa =
         w.db.get_synced_node(&w.acct, &FileId("fa".into()))
             .unwrap()
@@ -845,7 +847,7 @@ async fn an_adoption_whose_name_stays_taken_is_deferred() {
     assert_eq!(deferred.len(), 1, "{deferred:?}");
     assert_eq!(
         deferred[0].detail.as_deref(),
-        Some("its name is still taken by fb")
+        Some("another synced item still holds this name")
     );
 }
 
@@ -860,7 +862,9 @@ async fn a_held_adoption_retry_keeps_the_row_a_later_download_wrote() {
         .put_file("fa", "fe", "a.txt", "r2", b"A2".to_vec(), t0());
     w.fs.seed_file(rel(&["D", "new.txt"]), b"N".to_vec());
 
-    w.cycle().await.unwrap();
+    let (p, summary) = w.cycle_with_summary().await.unwrap();
+    assert_eq!(p.ops.len(), 4);
+    assert_eq!((summary.completed_ops, summary.deferred_ops), (4, 0));
     let fa =
         w.db.get_synced_node(&w.acct, &FileId("fa".into()))
             .unwrap()

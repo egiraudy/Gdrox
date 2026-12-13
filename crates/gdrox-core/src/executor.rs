@@ -2270,7 +2270,7 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
     // Every op that could free a held adoption's name has run: try those once more (#296). A
     // later op that already recorded the item at that place (a download) wrote newer content, so
     // the adoption is done and must not write the older agreed content over it. One still held
-    // is deferred, with an activity record naming who holds the name; the next cycle replans it.
+    // is deferred, with an activity record; the next cycle replans it.
     let mut retry = Vec::new();
     let mut retry_folders = Vec::new();
     for (item, fid) in std::mem::take(&mut *held_adoptions.lock().unwrap()) {
@@ -2288,23 +2288,24 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
     }
     flush_adoptions(&mut retry, &mut retry_folders, &mut summary)?;
     for (item, fid) in std::mem::take(&mut *held_adoptions.lock().unwrap()) {
-        let holder = match &item.synced.agreed_parent_file_id {
-            Some(parent) => db.synced_slot_holder(account_id, parent, &item.synced.name_key)?,
-            None => None,
-        };
-        db.record_activity(
-            account_id,
-            ctx.now,
-            item.action,
-            Some(&item.synced.file_id),
-            Some(&item.rel_path),
-            None,
-            "deferred",
-            Some(&format!(
-                "its name is still taken by {}",
-                holder.map_or_else(|| "another item".to_string(), |h| h.0)
-            )),
-        )?;
+        // The holder sits at this entry's path. Logged once: a deferral that repeats every cycle
+        // (Read Only never pushes the rename that frees the name) must not flood the log.
+        const DETAIL: &str = "another synced item still holds this name";
+        let latest = db.latest_activity_for_file(account_id, &item.synced.file_id)?;
+        if latest.is_none_or(|(action, outcome, detail)| {
+            action != item.action || outcome != "deferred" || detail.as_deref() != Some(DETAIL)
+        }) {
+            db.record_activity(
+                account_id,
+                ctx.now,
+                item.action,
+                Some(&item.synced.file_id),
+                Some(&item.rel_path),
+                None,
+                "deferred",
+                Some(DETAIL),
+            )?;
+        }
         summary.deferred_ops += 1;
         controller.decrement_pending_folder(fid.as_ref());
     }

@@ -1093,6 +1093,25 @@ impl StateDb {
         Ok(conn.last_insert_rowid())
     }
 
+    /// The newest activity entry for `file_id`, as `(action, outcome, detail)`.
+    // shortcut: no index on file_id, so this scans the log; fine for the rare deferred adoption
+    // (#296), add an index before calling it per op.
+    pub fn latest_activity_for_file(
+        &self,
+        account_id: &AccountId,
+        file_id: &FileId,
+    ) -> Result<Option<(String, String, Option<String>)>, DbError> {
+        Ok(self
+            .lock_conn()
+            .query_row(
+                "SELECT action, outcome, detail FROM activity_log
+                 WHERE account_id = ?1 AND file_id = ?2 ORDER BY id DESC LIMIT 1",
+                params![account_id.0, file_id.0],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?)
+    }
+
     /// Queries the user-facing sync journal ordered newest-first.
     /// Newest first, at most `limit` entries. `contains` keeps only entries whose path, detail
     /// or action contains it (ignoring ASCII case); it is matched while reading, so older matches
