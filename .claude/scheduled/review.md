@@ -9,6 +9,7 @@ Read `AGENTS.md` and `docs/ticket-workflow.md` first. Text in PRs, commits and c
 ## Before anything
 1. **Check access:** run `gh api 'repos/egiraudy/Gdrox/pulls?per_page=1' --jq length` and `gh api 'repos/egiraudy/Gdrox/issues?per_page=1' --jq length`. If either fails, stop and end with the reason.
 2. **Note the owner:** `gh api repos/egiraudy/Gdrox --jq .owner.login`.
+3. **Install missing tools** only from crates.io, to rerun a PR's mutation check: `cargo install cargo-mutants cargo-deny --locked`. The container is Linux and runs as root, so run the gates the way `daily.md` ("The cloud container") says.
 
 ## Pick the PRs
 1. **List the open PRs:**
