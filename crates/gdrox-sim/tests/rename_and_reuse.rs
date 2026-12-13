@@ -876,3 +876,32 @@ async fn a_held_adoption_retry_keeps_the_row_a_later_download_wrote() {
     assert_eq!(w.open_conflicts(), 0);
     assert_eq!(w.remote.read_head_bytes("fa").unwrap(), b"A3");
 }
+
+/// #296: a deferral is logged unless the file's newest entry is that same deferral; an entry
+/// that differs in its outcome alone does not count.
+#[tokio::test]
+async fn a_deferral_after_another_outcome_is_logged() {
+    let w = two_a_files().await;
+    let detail = "another synced item still holds this name";
+    w.db.record_activity(
+        &w.acct,
+        w.ctx.now,
+        "adopt_file",
+        Some(&FileId("fa".into())),
+        Some(&rel(&["E", "a.txt"])),
+        None,
+        "ok",
+        Some(detail),
+    )
+    .unwrap();
+    let mut p = w.plan();
+    p.ops = vec![adopt_fa_as_fbs_name(&w)];
+    w.execute(&p).await.unwrap();
+    let latest =
+        w.db.latest_activity_for_file(&w.acct, &FileId("fa".into()))
+            .unwrap();
+    assert_eq!(
+        latest,
+        Some(("adopt_file".into(), "deferred".into(), Some(detail.into())))
+    );
+}
