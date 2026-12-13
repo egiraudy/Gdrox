@@ -884,6 +884,58 @@ async fn two_identical_candidates_fall_back_to_trash_and_upload() {
     assert_eq!(live.len(), 2, "{live:?}");
 }
 
+/// #248: an ignored backup (`report.pdf~`) holding the deleted file's bytes is not where the
+/// file went: Drive keeps its name, and the backup never reaches Drive.
+#[tokio::test]
+async fn deleted_file_is_not_matched_to_an_ignored_backup() {
+    let w = World::new();
+    w.remote
+        .put_file("f", "root", "report.pdf", "r1", b"pdf bytes".to_vec(), t0());
+    w.cycle().await;
+
+    w.fs.seed_file(rel("report.pdf~"), b"pdf bytes".to_vec());
+    w.fs.user_delete(&rel("report.pdf"));
+    w.cycle().await;
+
+    let items = w.remote.all_items();
+    assert!(
+        items.iter().all(|r| r.name != "report.pdf~"),
+        "the backup's name reached Drive: {items:#?}"
+    );
+    let f = items.iter().find(|r| r.id.0 == "f").unwrap();
+    assert_eq!(f.name, "report.pdf");
+    assert!(f.trashed, "deleted here, so trashed on Drive: {items:#?}");
+}
+
+/// #248: an ignored backup with the same bytes doesn't make a real move ambiguous.
+#[tokio::test]
+async fn ignored_backup_does_not_hide_a_real_move() {
+    let w = World::new();
+    w.remote.put_folder("d-docs", "root", "Docs", t0());
+    w.remote
+        .put_file("f", "root", "report.pdf", "r1", b"pdf bytes".to_vec(), t0());
+    w.cycle().await;
+
+    w.fs.seed_file(rel("report.pdf~"), b"pdf bytes".to_vec());
+    w.fs.user_delete(&rel("report.pdf"));
+    w.fs.seed_file(
+        RelPath::new(vec!["Docs".into(), "report.pdf".into()]),
+        b"pdf bytes".to_vec(),
+    );
+    w.cycle().await;
+
+    let items = w.remote.all_items();
+    let f = items.iter().find(|r| r.id.0 == "f").unwrap();
+    assert!(!f.trashed, "moved, not trashed: {items:#?}");
+    assert_eq!(f.parent_id.as_ref().map(|p| p.0.as_str()), Some("d-docs"));
+    assert_eq!(f.name, "report.pdf");
+    let live_files = items
+        .iter()
+        .filter(|r| !r.trashed && r.mime_type != gdrox_core::stubs::FOLDER_MIME_TYPE)
+        .count();
+    assert_eq!(live_files, 1, "no extra upload: {items:#?}");
+}
+
 /// #193: a package (`Report.pages`) edited, added to and trimmed here goes to Drive in one
 /// slice, even when the slice budget is used up after the first op: someone opening it
 /// elsewhere never sees it half updated.
