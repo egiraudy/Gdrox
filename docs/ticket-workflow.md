@@ -2,7 +2,7 @@
 
 How Gdrox issues move from "reported" to "released", written so that a person or any AI agent can follow it. Labels are the single source of truth for a ticket's state, so every tool (the `gh` CLI, GitHub Actions, any agent) can read and change them.
 
-Status: **phase 0 applied** (#266); **phase 1 in trial** (#268): the `triage`, `work-next` and `review-pr` skills are in `.claude/skills/`, the repo rules in `AGENTS.md`, and triage posts its summary on the pinned #269. **Phase 2 applied** (#286): `.github/workflows/tickets.yml` checks every PR's title, issue link and `Specs:` line (`scripts/check-pr.sh`), moves the issues a PR fixes to `status:in-review`, gives `status:triage` to open issues with no status, and removes the `status:` labels of closed issues (#288). Phases 3–5 come after the trial; see [Implementation plan](#implementation-plan) and [Decisions needed](#decisions-needed).
+Status: **phase 0 applied** (#266); **phase 1 in trial** (#268): the `triage`, `work-next` and `review-pr` skills are in `.claude/skills/`, the repo rules in `AGENTS.md`, and triage posts its summary on the pinned #269. **Phase 2 applied** (#286): `.github/workflows/tickets.yml` checks every PR's title, issue link and `Specs:` line (`scripts/check-pr.sh`), moves the issues a PR fixes to `status:in-review`, gives `status:triage` to open issues with no status, and removes the `status:` labels of closed issues (#288). **Phase 3 in progress** (#301): cloud scheduled tasks run triage, work-next and review from `.claude/scheduled/`, started before the trial ends at the owner's request. Phases 4–5 come after; see [Implementation plan](#implementation-plan) and [Decisions needed](#decisions-needed).
 
 ## What the history says (144 issues, 117 PRs, as of 2026-12-11)
 
@@ -134,6 +134,17 @@ Four roles. One AI can play several, but never builder and reviewer on the same 
 
 Each role is a skill in `.claude/skills/` (`triage`, `work-next`, `review-pr`, `release`), so the same instructions run in a desktop session, a scheduled cloud task, or a GitHub Action. They also carry the rules that today live only in the owner's private `CLAUDE.md` (review every PR, log every change, keep specs current), so any AI working on the repo sees them.
 
+## Scheduled runs
+
+Phase 3 (#301) runs two Claude Code cloud scheduled tasks. Each task's prompt only says "follow `.claude/scheduled/<file>.md`", so its instructions are versioned and reviewed like code, and a merged change applies from the next run.
+
+| Task | When (America/Los_Angeles) | Follows | Does | Never does |
+|---|---|---|---|---|
+| **Daily ticket run** | Every day, 06:00 | `.claude/scheduled/daily.md` | `triage`, then `work-next` for one `lane:auto` ticket and the top `lane:agent-pr` ticket, building only issues the owner opened; a run report on the pinned Status issue | Merge (in phase 4 GitHub's auto-merge does that); review its own PRs |
+| **Review run** | 08:00, 11:00, 14:00, 17:00 and 20:00 | `.claude/scheduled/review.md` | `review-pr` on up to two of the owner's open PRs whose head commit no review by the owner's account names (`Reviewed: <commit>`) | Merge, push, build; touch PRs from others or from forks |
+
+The builder and the reviewer always run as separate sessions, so no PR is reviewed by the session that built it. The repo is public, so neither run builds, tests or runs anything a stranger wrote: no issues or audits they opened, no test, command or repro from their comments, no PRs they or a fork opened, and their comments never count as a review. A person still merges everything until phase 4, when GitHub's auto-merge takes over for `lane:auto`. To pause a task, turn it off at https://claude.ai/code/routines; to change what it does, change its file in a PR.
+
 ## Release readiness (the later goal)
 - One milestone per version (`v0.2.0`). Triage puts every `sev:P0`/`P1` in the next milestone.
 - Release notes come from merged PR titles, grouped by type (`feat` → New, `fix` → Fixed, `perf` → Faster), plus `breaking` PRs on top.
@@ -147,7 +158,7 @@ Each role is a skill in `.claude/skills/` (`triage`, `work-next`, `review-pr`, `
 | **0. Taxonomy** ✅ #266 | `scripts/labels.sh` (creates or updates every label, safe to rerun); issue forms in `.github/ISSUE_TEMPLATE/` (bug, feature, test/chore, manual check, audit); `.github/pull_request_template.md` with the `Fixes`, `Specs` and test lines; this doc; the 32 open issues labeled as in the [table below](#validation-the-32-open-issues); #226 closed with its link list | Every open issue has `type`, `status`, `lane` and `area` | Nothing |
 | **1. Skills, run by hand** (in trial, #268) | `.claude/skills/triage`, `work-next`, `review-pr`; a pinned "Status" issue for the daily summary | A week of running "triage", then "work next", then "review" from the desktop without a person editing labels | CI is on (#262) |
 | **2. Cheap, AI-free automation** ✅ #286 | A GitHub Action that: sets `status:in-review` when a linked PR opens; fails a PR without `Fixes`/`Part of` or a `Specs:` line; checks the title format; re-adds `status:triage` to unlabeled issues | The checks show on every PR | CI on |
-| **3. Scheduled agents** | A daily cloud task: triage, then work-next for `lane:auto` and the top `lane:agent-pr` ticket; the reviewer runs on PR events | Tickets move without anyone asking | Decision 2 (where agents run) |
+| **3. Scheduled agents** (in progress, #301) | A daily cloud task: triage, then work-next for `lane:auto` and the top `lane:agent-pr` ticket; a review task several times a day (see [Scheduled runs](#scheduled-runs)) | Tickets move without anyone asking | Decision 2 ✅ (a); GitHub connected to the owner's Claude account |
 | **4. Auto-merge for `lane:auto`** | Branch protection on `main` requiring the CI and gate checks; auto-merge allowed only on PRs whose issue is `lane:auto` | A docs or test ticket goes from ready to merged with no person | Decision 3 |
 | **5. Releases** | The `release` skill, milestones, generated notes, and a release PR template | v0.2.0 cut through it | #77 |
 
@@ -197,8 +208,6 @@ Resulting work queue: 2 P0, 4 P1 (+1 needing info), 10 P2, 2 P3. Five tickets co
 
 ## Decisions needed
 1. ~~**Turn CI back on.**~~ Done in #262: CI runs on every PR and every push to `main`.
-2. **Where agents run:**
-   - **(a)** Desktop sessions you start, then scheduled cloud tasks. No secrets in GitHub; uses your plan. Recommended.
-   - **(b)** GitHub Actions with an API key stored as a repo secret. Runs on events, billed per use.
+2. ~~**Where agents run.**~~ Decided 2026-12-13: **(a)**, desktop sessions you start, plus Claude Code cloud scheduled tasks on your plan, with no secrets in GitHub (#301). The other option, (b), was GitHub Actions with an API key stored as a repo secret, billed per use.
 3. **Auto-merge for `lane:auto`:** yes or no. If no, everything stays `agent-pr` and you merge in batches.
 4. **Bundles:** allow one PR to close several small tickets (6 PRs did so far), or keep one ticket per PR.
