@@ -981,3 +981,30 @@ async fn a_local_move_into_a_name_a_later_drive_rename_frees_is_recorded() {
         .unwrap();
     assert_eq!(fb.name, "b.txt");
 }
+
+/// #299 review: in Read Only, `fa` moves into the name this Mac freed and a new `fc` appears at
+/// `fa`'s old name. `fa`'s record waits, so its row still holds `D/a.txt`: `fc`'s download waits
+/// too instead of failing the cycle, and everything lands once Write Mode pushes the rename.
+#[tokio::test]
+async fn read_only_new_download_waits_for_a_name_a_held_record_keeps() {
+    let mut w = two_a_files().await;
+    w.ctx.sync_mode = ProfileSyncMode::ReadOnly;
+    w.fs.user_rename(&rel(&["E", "a.txt"]), &rel(&["E", "b.txt"]));
+    w.remote
+        .put_file("fa", "fe", "a.txt", "r1", b"A".to_vec(), t0());
+    w.remote
+        .put_file("fc", "fd", "a.txt", "r1", b"C".to_vec(), t0());
+
+    for i in 0..3 {
+        w.cycle()
+            .await
+            .unwrap_or_else(|e| panic!("cycle {i} failed: {e:?}"));
+    }
+    assert_eq!(w.paths(), ["D", "E", "E/a.txt", "E/b.txt"]);
+
+    w.ctx.sync_mode = ProfileSyncMode::ReadWrite;
+    w.converge().await;
+    assert_eq!(w.fs.read_file(&rel(&["D", "a.txt"])).unwrap(), b"C");
+    assert_eq!(w.fs.read_file(&rel(&["E", "a.txt"])).unwrap(), b"A");
+    assert_eq!(w.fs.read_file(&rel(&["E", "b.txt"])).unwrap(), b"B");
+}
