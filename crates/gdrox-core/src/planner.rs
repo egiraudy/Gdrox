@@ -331,11 +331,16 @@ pub fn plan(ctx: &PlanContext, state: &TreeState) -> SyncPlan {
         .collect();
     // Content match for moves that change the inode (copy then delete, another volume): new
     // unsynced files, and synced files whose inode is gone, by (SHA-256, size). Only a pair that
-    // is unique on both sides counts as a move (#192).
+    // is unique on both sides counts as a move (#192). Ignored names (`report.pdf~`) never sync,
+    // so they're never where a file went (#248).
     let mut new_by_content: HashMap<(&str, u64), Vec<&LocalNodeRow>> = HashMap::new();
     for l in local_by_id.values() {
         if l.kind == EntryKind::File
             && !synced_by_local.contains_key(&l.local_file_id)
+            && l.rel_path
+                .segments()
+                .iter()
+                .all(|seg| classify_ignore(seg) == IgnoreKind::NotIgnored)
             && let Some(sha) = l.sha256.as_deref()
         {
             new_by_content.entry((sha, l.size)).or_default().push(l);
