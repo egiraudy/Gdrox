@@ -18,9 +18,9 @@
 
 use chrono::{DateTime, Utc};
 use gdrox_core::{
-    AccountId, ExecError, ExecutionSummary, FeedId, FileId, PlanContext, ProfileSyncMode, RelPath,
-    SafetyGate, StateDb, SyncController, SyncPlan, TreeState, VolumeRules, execute_plan, name_key,
-    plan,
+    AccountId, ExecError, ExecutionSummary, FeedId, FileId, PlanContext, PlannedOp,
+    ProfileSyncMode, RelPath, SafetyGate, StateDb, SyncController, SyncPlan, TreeState,
+    VolumeRules, execute_plan, name_key, plan,
 };
 use gdrox_sim::{SimFs, SimRemote};
 
@@ -710,4 +710,198 @@ async fn an_alike_chain_on_both_sides_is_recorded() {
     w.converge().await;
     assert_eq!(w.fs.read_file(&rel(&["E", "a.txt"])).unwrap(), b"A");
     assert_eq!(w.fs.read_file(&rel(&["E", "b.txt"])).unwrap(), b"B");
+}
+
+/// #296 setup: `D/a.txt` (`fa`, bytes A) and `E/a.txt` (`fb`, bytes B), synced.
+async fn two_a_files() -> World {
+    let mut w = World::new();
+    w.remote.put_folder("fd", "root", "D", t0());
+    w.remote.put_folder("fe", "root", "E", t0());
+    w.remote
+        .put_file("fa", "fd", "a.txt", "r1", b"A".to_vec(), t0());
+    w.remote
+        .put_file("fb", "fe", "a.txt", "r1", b"B".to_vec(), t0());
+    w.converge().await;
+    w
+}
+
+/// #296 (1): on this Mac `E/a.txt` becomes `E/b.txt` and `D/a.txt` moves to `E/a.txt`; on Drive
+/// only `fa` moves. `fa` is adopted at a name `fb`'s rename on Drive frees in the same plan.
+#[tokio::test]
+async fn an_adoption_waits_for_a_drive_rename_that_frees_its_name() {
+    let mut w = two_a_files().await;
+    w.fs.user_rename(&rel(&["E", "a.txt"]), &rel(&["E", "b.txt"]));
+    w.fs.user_rename(&rel(&["D", "a.txt"]), &rel(&["E", "a.txt"]));
+    w.remote
+        .put_file("fa", "fe", "a.txt", "r1", b"A".to_vec(), t0());
+
+    w.converge().await;
+    assert_eq!(w.fs.read_file(&rel(&["E", "a.txt"])).unwrap(), b"A");
+    assert_eq!(w.fs.read_file(&rel(&["E", "b.txt"])).unwrap(), b"B");
+    let fb = w
+        .remote
+        .all_items()
+        .into_iter()
+        .find(|i| i.id.0 == "fb")
+        .unwrap();
+    assert_eq!((fb.name.as_str(), fb.trashed), ("b.txt", false));
+}
+
+/// #296 (2): `E/a.txt` is deleted on both sides and `D/a.txt` moves to `E/a.txt` on both sides.
+/// `fa` is adopted at a name the prune of `fb`'s row frees.
+#[tokio::test]
+async fn an_adoption_waits_for_a_prune_that_frees_its_name() {
+    let mut w = two_a_files().await;
+    w.fs.user_delete(&rel(&["E", "a.txt"]));
+    w.remote.mark_trashed_remotely("fb");
+    w.fs.user_rename(&rel(&["D", "a.txt"]), &rel(&["E", "a.txt"]));
+    w.remote
+        .put_file("fa", "fe", "a.txt", "r1", b"A".to_vec(), t0());
+
+    w.converge().await;
+    assert_eq!(w.fs.read_file(&rel(&["E", "a.txt"])).unwrap(), b"A");
+    assert!(is_live_on_drive(&w, "fa"));
+}
+
+/// #296 (3): on Drive `fb` is renamed `E/b.txt` and `fa` moves to `E/a.txt`; on this Mac
+/// `D/a.txt` moves onto `E/a.txt`, replacing `fb`. `fa` is adopted at a name `fb`'s trash frees.
+#[tokio::test]
+async fn an_adoption_waits_for_a_trash_that_frees_its_name() {
+    let mut w = two_a_files().await;
+    w.remote
+        .put_file("fb", "fe", "b.txt", "r1", b"B".to_vec(), t0());
+    w.remote
+        .put_file("fa", "fe", "a.txt", "r1", b"A".to_vec(), t0());
+    w.fs.user_delete(&rel(&["E", "a.txt"]));
+    w.fs.user_rename(&rel(&["D", "a.txt"]), &rel(&["E", "a.txt"]));
+
+    w.converge().await;
+    assert_eq!(w.fs.read_file(&rel(&["E", "a.txt"])).unwrap(), b"A");
+    assert!(is_live_on_drive(&w, "fa"));
+}
+
+/// #296: `fa` adopted as `E/a.txt`, the name `fb`'s row holds, as a hand-built plan.
+fn adopt_fa_as_fbs_name(w: &World) -> PlannedOp {
+    let fa =
+        w.db.get_synced_node(&w.acct, &FileId("fa".into()))
+            .unwrap()
+            .unwrap();
+    PlannedOp::AdoptFile {
+        file_id: fa.file_id,
+        parent_file_id: Some(FileId("fe".into())),
+        local_file_id: fa.local_file_id,
+        rel_path: rel(&["E", "a.txt"]),
+        drive_name: "a.txt".into(),
+        local_name: "a.txt".into(),
+        name_key: "a.txt".into(),
+        was_disambiguated: false,
+        sha256: fa.content_sha256,
+        md5: fa.content_md5,
+        revision_id: fa.revision_id,
+        size: fa.size,
+        mtime_nanos: fa.mtime_nanos,
+    }
+}
+
+/// #296: a held adoption is recorded once a later op of the plan frees its name, and counted.
+#[tokio::test]
+async fn a_held_adoption_is_recorded_after_the_op_that_frees_its_name() {
+    let w = two_a_files().await;
+    let mut p = w.plan();
+    p.ops = vec![
+        adopt_fa_as_fbs_name(&w),
+        PlannedOp::PruneOrphanSynced {
+            file_id: FileId("fb".into()),
+        },
+    ];
+    let summary = w.execute(&p).await.unwrap();
+    assert_eq!((summary.completed_ops, summary.deferred_ops), (2, 0));
+    let fa =
+        w.db.get_synced_node(&w.acct, &FileId("fa".into()))
+            .unwrap()
+            .unwrap();
+    assert_eq!(fa.agreed_parent_file_id, Some(FileId("fe".into())));
+}
+
+/// #296: an adoption whose name nothing in the plan frees is deferred, not failed and not lost.
+#[tokio::test]
+async fn an_adoption_whose_name_stays_taken_is_deferred() {
+    let w = two_a_files().await;
+    let mut p = w.plan();
+    p.ops = vec![adopt_fa_as_fbs_name(&w)];
+    let summary = w.execute(&p).await.unwrap();
+    assert_eq!((summary.completed_ops, summary.deferred_ops), (0, 1));
+    // The same deferral next cycle is not logged again (Read Only can repeat it for ever).
+    w.execute(&p).await.unwrap();
+    let fa =
+        w.db.get_synced_node(&w.acct, &FileId("fa".into()))
+            .unwrap()
+            .unwrap();
+    assert_eq!(fa.agreed_parent_file_id, Some(FileId("fd".into())));
+    let deferred: Vec<_> =
+        w.db.query_activity(&w.acct, None, Some("adopt_file"), None, 10)
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.outcome == "deferred")
+            .collect();
+    assert_eq!(deferred.len(), 1, "{deferred:?}");
+    assert_eq!(
+        deferred[0].detail.as_deref(),
+        Some("another synced item still holds this name")
+    );
+}
+
+/// #296 review: a held adoption retried at the end of the plan must not write over the row a
+/// later download of the same file already recorded, or the user's next edit becomes a conflict.
+#[tokio::test]
+async fn a_held_adoption_retry_keeps_the_row_a_later_download_wrote() {
+    let mut w = two_a_files().await;
+    w.fs.user_rename(&rel(&["E", "a.txt"]), &rel(&["E", "b.txt"]));
+    w.fs.user_rename(&rel(&["D", "a.txt"]), &rel(&["E", "a.txt"]));
+    w.remote
+        .put_file("fa", "fe", "a.txt", "r2", b"A2".to_vec(), t0());
+    w.fs.seed_file(rel(&["D", "new.txt"]), b"N".to_vec());
+
+    let (p, summary) = w.cycle_with_summary().await.unwrap();
+    assert_eq!(p.ops.len(), 4);
+    assert_eq!((summary.completed_ops, summary.deferred_ops), (4, 0));
+    let fa =
+        w.db.get_synced_node(&w.acct, &FileId("fa".into()))
+            .unwrap()
+            .unwrap();
+    assert_eq!(fa.revision_id.map(|r| r.0), Some("r2".into()));
+
+    w.fs.edit_file_in_place(&rel(&["E", "a.txt"]), b"A3".to_vec());
+    w.converge().await;
+    assert_eq!(w.open_conflicts(), 0);
+    assert_eq!(w.remote.read_head_bytes("fa").unwrap(), b"A3");
+}
+
+/// #296: a deferral is logged unless the file's newest entry is that same deferral; an entry
+/// that differs in its outcome alone does not count.
+#[tokio::test]
+async fn a_deferral_after_another_outcome_is_logged() {
+    let w = two_a_files().await;
+    let detail = "another synced item still holds this name";
+    w.db.record_activity(
+        &w.acct,
+        w.ctx.now,
+        "adopt_file",
+        Some(&FileId("fa".into())),
+        Some(&rel(&["E", "a.txt"])),
+        None,
+        "ok",
+        Some(detail),
+    )
+    .unwrap();
+    let mut p = w.plan();
+    p.ops = vec![adopt_fa_as_fbs_name(&w)];
+    w.execute(&p).await.unwrap();
+    let latest =
+        w.db.latest_activity_for_file(&w.acct, &FileId("fa".into()))
+            .unwrap();
+    assert_eq!(
+        latest,
+        Some(("adopt_file".into(), "deferred".into(), Some(detail.into())))
+    );
 }

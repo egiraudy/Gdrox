@@ -829,6 +829,8 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
     let mut pending_ul_ids: HashSet<FileId> = HashSet::new();
     let mut pending_ul_paths: HashSet<RelPath> = HashSet::new();
 
+    // Adoptions whose name a later op of the plan still has to free (#296): retried at the end.
+    let held_adoptions: Mutex<Vec<(AdoptionBatchItem, Option<FileId>)>> = Mutex::default();
     let flush_adoptions = |pending: &mut Vec<AdoptionBatchItem>,
                            folders: &mut Vec<Option<FileId>>,
                            summary: &mut ExecutionSummary|
@@ -836,12 +838,15 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
         if pending.is_empty() {
             return Ok(());
         }
-        let committed = db.commit_adoptions_batch(account_id, ctx.now, pending)?;
+        let (committed, held) = db.commit_adoptions_batch(account_id, ctx.now, pending)?;
         summary.completed_ops += committed as u64;
-        for fid in folders.drain(..) {
-            controller.decrement_pending_folder(fid.as_ref());
+        for (idx, (item, fid)) in pending.drain(..).zip(folders.drain(..)).enumerate() {
+            if held.contains(&idx) {
+                held_adoptions.lock().unwrap().push((item, fid));
+            } else {
+                controller.decrement_pending_folder(fid.as_ref());
+            }
         }
-        pending.clear();
         Ok(())
     };
 
@@ -2262,6 +2267,48 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
         &mut pending_adoption_folders,
         &mut summary,
     )?;
+    // Every op that could free a held adoption's name has run: try those once more (#296). A
+    // later op that already recorded the item at that place (a download) wrote newer content, so
+    // the adoption is done and must not write the older agreed content over it. One still held
+    // is deferred, with an activity record; the next cycle replans it.
+    let mut retry = Vec::new();
+    let mut retry_folders = Vec::new();
+    for (item, fid) in std::mem::take(&mut *held_adoptions.lock().unwrap()) {
+        let row = db.get_synced_node(account_id, &item.synced.file_id)?;
+        if row.is_some_and(|r| {
+            r.agreed_parent_file_id == item.synced.agreed_parent_file_id
+                && r.name_key == item.synced.name_key
+        }) {
+            summary.completed_ops += 1;
+            controller.decrement_pending_folder(fid.as_ref());
+        } else {
+            retry.push(item);
+            retry_folders.push(fid);
+        }
+    }
+    flush_adoptions(&mut retry, &mut retry_folders, &mut summary)?;
+    for (item, fid) in std::mem::take(&mut *held_adoptions.lock().unwrap()) {
+        // The holder sits at this entry's path. Logged once: a deferral that repeats every cycle
+        // (Read Only never pushes the rename that frees the name) must not flood the log.
+        const DETAIL: &str = "another synced item still holds this name";
+        let latest = db.latest_activity_for_file(account_id, &item.synced.file_id)?;
+        if latest.is_none_or(|(action, outcome, detail)| {
+            action != item.action || outcome != "deferred" || detail.as_deref() != Some(DETAIL)
+        }) {
+            db.record_activity(
+                account_id,
+                ctx.now,
+                item.action,
+                Some(&item.synced.file_id),
+                Some(&item.rel_path),
+                None,
+                "deferred",
+                Some(DETAIL),
+            )?;
+        }
+        summary.deferred_ops += 1;
+        controller.decrement_pending_folder(fid.as_ref());
+    }
     if !pending_downloads.is_empty() {
         let _ = flush_downloads_concurrent(
             &mut pending_downloads,
