@@ -825,6 +825,8 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
     let mut pending_downloads: Vec<PendingDownload> = Vec::new();
     let mut pending_dl_ids: HashSet<FileId> = HashSet::new();
     let mut pending_dl_paths: HashSet<RelPath> = HashSet::new();
+    // Downloads into a name another synced item still holds (#299): retried at the end.
+    let mut held_downloads: Vec<PendingDownload> = Vec::new();
     let mut pending_uploads: Vec<PendingUpload> = Vec::new();
     let mut pending_ul_ids: HashSet<FileId> = HashSet::new();
     let mut pending_ul_paths: HashSet<RelPath> = HashSet::new();
@@ -1077,16 +1079,7 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                     &mut summary,
                 )?;
                 flush_uploads!();
-                if pending_dl_ids.contains(file_id) || pending_dl_paths.contains(rel_path) {
-                    flush_downloads!();
-                }
-                pending_dl_ids.insert(file_id.clone());
-                pending_dl_paths.insert(rel_path.clone());
-                packages
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .queue(rel_path, 1);
-                pending_downloads.push(PendingDownload {
+                let pd = PendingDownload {
                     pre: DownloadPreconditions {
                         file_id: file_id.clone(),
                         parent_file_id: parent_file_id.clone(),
@@ -1107,7 +1100,21 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                         conflict_side: false,
                     },
                     folder_id: op_folder_id.clone(),
-                });
+                };
+                if name_held_by_other(db, account_id, file_id, parent_file_id.as_ref(), name_key)? {
+                    held_downloads.push(pd);
+                    continue;
+                }
+                if pending_dl_ids.contains(file_id) || pending_dl_paths.contains(rel_path) {
+                    flush_downloads!();
+                }
+                pending_dl_ids.insert(file_id.clone());
+                pending_dl_paths.insert(rel_path.clone());
+                packages
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .queue(rel_path, 1);
+                pending_downloads.push(pd);
                 continue;
             }
             PlannedOp::DownloadReplace {
@@ -1132,16 +1139,7 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                     &mut summary,
                 )?;
                 flush_uploads!();
-                if pending_dl_ids.contains(file_id) || pending_dl_paths.contains(rel_path) {
-                    flush_downloads!();
-                }
-                pending_dl_ids.insert(file_id.clone());
-                pending_dl_paths.insert(rel_path.clone());
-                packages
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .queue(rel_path, 1);
-                pending_downloads.push(PendingDownload {
+                let pd = PendingDownload {
                     pre: DownloadPreconditions {
                         file_id: file_id.clone(),
                         parent_file_id: parent_file_id.clone(),
@@ -1162,7 +1160,21 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                         conflict_side: false,
                     },
                     folder_id: op_folder_id.clone(),
-                });
+                };
+                if name_held_by_other(db, account_id, file_id, parent_file_id.as_ref(), name_key)? {
+                    held_downloads.push(pd);
+                    continue;
+                }
+                if pending_dl_ids.contains(file_id) || pending_dl_paths.contains(rel_path) {
+                    flush_downloads!();
+                }
+                pending_dl_ids.insert(file_id.clone());
+                pending_dl_paths.insert(rel_path.clone());
+                packages
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .queue(rel_path, 1);
+                pending_downloads.push(pd);
                 continue;
             }
             PlannedOp::UploadNew {
@@ -1671,7 +1683,7 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                         echo.record_local_write(to, &entry.fingerprint);
                     }
                     let prev = db.get_synced_node(account_id, file_id)?;
-                    db.upsert_synced_node(&SyncedNodeRow {
+                    let row = SyncedNodeRow {
                         account_id: account_id.clone(),
                         file_id: file_id.clone(),
                         local_file_id: entry.fingerprint.local_file_id,
@@ -1686,7 +1698,29 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                         revision_id: prev.as_ref().and_then(|p| p.revision_id.clone()),
                         size: entry.fingerprint.size,
                         mtime_nanos: entry.fingerprint.mtime_nanos,
-                    })?;
+                    };
+                    // The file has moved; only its record waits for a later op to free the name
+                    // (#299). Retried, then deferred, with the held adoptions.
+                    if name_held_by_other(
+                        db,
+                        account_id,
+                        file_id,
+                        parent_file_id.as_ref(),
+                        name_key,
+                    )? {
+                        pending_guard.disarm();
+                        held_adoptions.lock().unwrap().push((
+                            AdoptionBatchItem {
+                                synced: row,
+                                action: "rename_local",
+                                rel_path: to.clone(),
+                                bytes: None,
+                            },
+                            op_folder_id.clone(),
+                        ));
+                        continue;
+                    }
+                    db.upsert_synced_node(&row)?;
                     db.record_activity(
                         account_id,
                         ctx.now,
@@ -2288,26 +2322,43 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
     }
     flush_adoptions(&mut retry, &mut retry_folders, &mut summary)?;
     for (item, fid) in std::mem::take(&mut *held_adoptions.lock().unwrap()) {
-        // The holder sits at this entry's path. Logged once: a deferral that repeats every cycle
-        // (Read Only never pushes the rename that frees the name) must not flood the log.
-        const DETAIL: &str = "another synced item still holds this name";
-        let latest = db.latest_activity_for_file(account_id, &item.synced.file_id)?;
-        if latest.is_none_or(|(action, outcome, detail)| {
-            action != item.action || outcome != "deferred" || detail.as_deref() != Some(DETAIL)
-        }) {
-            db.record_activity(
-                account_id,
-                ctx.now,
-                item.action,
-                Some(&item.synced.file_id),
-                Some(&item.rel_path),
-                None,
-                "deferred",
-                Some(DETAIL),
-            )?;
-        }
+        log_name_deferral(
+            ctx,
+            account_id,
+            db,
+            item.action,
+            &item.synced.file_id,
+            &item.rel_path,
+        )?;
         summary.deferred_ops += 1;
         controller.decrement_pending_folder(fid.as_ref());
+    }
+    // Downloads held for a taken name run now if every op before freed it (#299); the others wait
+    // for the next cycle without writing a file the database can't record.
+    for pd in std::mem::take(&mut held_downloads) {
+        let pre = &pd.pre;
+        if name_held_by_other(
+            db,
+            account_id,
+            &pre.file_id,
+            pre.parent_file_id.as_ref(),
+            &pre.name_key,
+        )? {
+            let action = if pre.is_replace {
+                "download_replace"
+            } else {
+                "download_new"
+            };
+            log_name_deferral(ctx, account_id, db, action, &pre.file_id, &pre.rel_path)?;
+            summary.deferred_ops += 1;
+            controller.decrement_pending_folder(pd.folder_id.as_ref());
+        } else {
+            packages
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .queue(&pre.rel_path, 1);
+            pending_downloads.push(pd);
+        }
     }
     if !pending_downloads.is_empty() {
         let _ = flush_downloads_concurrent(
@@ -2349,6 +2400,53 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
         .await?;
     }
     Ok(summary)
+}
+
+/// Whether a synced item other than `file_id` holds `name_key` in `parent`, so recording
+/// `file_id` there now would clash (#296, #299).
+fn name_held_by_other(
+    db: &StateDb,
+    account_id: &AccountId,
+    file_id: &FileId,
+    parent: Option<&FileId>,
+    name_key: &str,
+) -> Result<bool, ExecError> {
+    let Some(parent) = parent else {
+        return Ok(false);
+    };
+    Ok(db
+        .synced_name_holder(account_id, parent, name_key)?
+        .is_some_and(|holder| holder != *file_id))
+}
+
+/// Logs that an op waits for a name another synced item holds. Logged once per file: a deferral
+/// that repeats every cycle (Read Only never pushes the rename that frees the name) must not
+/// flood the log, even when two ops of the same file (its move and its download) wait.
+fn log_name_deferral(
+    ctx: &PlanContext,
+    account_id: &AccountId,
+    db: &StateDb,
+    action: &str,
+    file_id: &FileId,
+    rel_path: &RelPath,
+) -> Result<(), ExecError> {
+    const DETAIL: &str = "another synced item still holds this name";
+    let latest = db.latest_activity_for_file(account_id, file_id)?;
+    if latest.is_none_or(|(_, outcome, detail)| {
+        outcome != "deferred" || detail.as_deref() != Some(DETAIL)
+    }) {
+        db.record_activity(
+            account_id,
+            ctx.now,
+            action,
+            Some(file_id),
+            Some(rel_path),
+            None,
+            "deferred",
+            Some(DETAIL),
+        )?;
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

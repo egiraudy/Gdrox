@@ -1457,6 +1457,24 @@ impl StateDb {
             .map_err(DbError::from)
     }
 
+    /// The item whose synced row holds `name_key` in `parent`, if any.
+    pub fn synced_name_holder(
+        &self,
+        account_id: &AccountId,
+        parent: &FileId,
+        name_key: &str,
+    ) -> Result<Option<FileId>, DbError> {
+        self.lock_conn()
+            .query_row(
+                "SELECT file_id FROM synced_node
+                 WHERE account_id = ?1 AND agreed_parent_file_id = ?2 AND name_key = ?3",
+                params![account_id.0, parent.0, name_key],
+                |row| row.get(0).map(FileId),
+            )
+            .optional()
+            .map_err(DbError::from)
+    }
+
     pub fn count_disambiguated_synced_nodes(&self, account_id: &AccountId) -> Result<u64, DbError> {
         let count: i64 = self.lock_conn().query_row(
             "SELECT COUNT(*) FROM synced_node WHERE account_id = ?1 AND was_disambiguated != 0",
