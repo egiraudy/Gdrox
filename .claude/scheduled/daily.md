@@ -16,6 +16,11 @@ Read `AGENTS.md` and `docs/ticket-workflow.md` first. Their rules and safety lim
 2. **Note the owner** with `gh api repos/egiraudy/Gdrox --jq .owner.login`. This run builds only issues the owner opened (see step 2).
 3. **Install missing tools** only from crates.io: `cargo install cargo-mutants cargo-deny --locked`.
 
+## The cloud container
+The run is a Linux container running as root, not the owner's Mac. So for the local gates:
+- **macOS-only crates:** leave out `gdrox-platform-macos`, `gdrox-agent` and `gdrox-cli`, which don't build on Linux: add `--exclude gdrox-platform-macos --exclude gdrox-agent --exclude gdrox-cli` to `cargo clippy --workspace` and `cargo test --workspace`. CI's `check-macos` covers them; say so in the PR.
+- **Root:** `db::tests::unreadable_database_is_not_rebuilt` fails because root reads any file. Skip only that test (`-- --skip unreadable_database_is_not_rebuilt`, and `-- -- --skip …` for cargo-mutants), and say so in the PR.
+
 ## 1. Triage
 Run the `triage` skill in full, including the stale-claim check and the daily summary on the pinned "Status: ticket queue" issue, with one limit:
 
