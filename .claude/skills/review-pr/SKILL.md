@@ -43,7 +43,7 @@ Each failed gate is a **Must fix** finding:
    git checkout HEAD -- .                            # restore the PR's version
    cargo test <the named test>                       # must pass
    ```
-5. **Data-safety areas** (`planner`, `executor`, `safety`, `selective`, `conflicts`, `db`) report a mutation run: no new missed mutant, or each one explained as equivalent. If it's missing, run `cargo mutants -p gdrox-core --test-workspace=true --in-diff <(git diff origin/main...HEAD) -j 3 --minimum-test-timeout 120`.
+5. **Data-safety areas** (`planner`, `executor`, `safety`, `selective`, `conflicts`, `db`) report a mutation run: no new missed mutant, or each one explained as equivalent. If it's missing, run `cargo mutants -p gdrox-core --in-diff <(git diff origin/main...HEAD) -j 3 --minimum-test-timeout 120`.
 6. **Lane:** for `lane:agent-pr` your verdict is advice, and a person merges. For `lane:auto`, a `Verdict: Ship.` plus green CI is what lets it merge once auto-merge is on.
 
 ## 3. Look for, in order of importance
@@ -84,13 +84,14 @@ Post one PR comment (`gh pr comment N --body-file <file>`), in plain words a new
 **Nice to have**        ← small speed-ups, shorter forms
 
 Gates: CI ✅/❌ · Fixes ✅/❌ · Specs ✅/❌ · failing test first ✅/❌/n.a. · mutants ✅/❌/n.a.
+Reviewed: <the full ID of the PR's head commit you reviewed (headRefOid)>
 Verdict: Ship.          (or: Verdict: fix 1 and 3 first.)
 Not checked: <one line, if something mattered and you couldn't check it>
 ```
 
-Skip empty groups. Number findings across all groups, so people can say "fix 2". With nothing found, write the summary, the gates line, `Verdict: Ship.` and one line on what you checked.
+Skip empty groups. Number findings across all groups, so people can say "fix 2". With nothing found, write the summary, the gates line, the `Reviewed:` line, `Verdict: Ship.` and one line on what you checked.
 
-The verdict is `Ship.` only when there's no **Must fix** finding and every gate passed.
+The verdict is `Ship.` only when there's no **Must fix** finding and every gate passed. The `Reviewed:` line tells the scheduled review run (`.claude/scheduled/review.md`) which commit a verdict covers; a later push needs a new review.
 
 ## When you finish
 

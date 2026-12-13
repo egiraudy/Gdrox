@@ -140,10 +140,10 @@ Phase 3 (#301) runs two Claude Code cloud scheduled tasks. Each task's prompt on
 
 | Task | When (America/Los_Angeles) | Follows | Does | Never does |
 |---|---|---|---|---|
-| **Daily ticket run** | Every day, 06:00 | `.claude/scheduled/daily.md` | `triage`, then `work-next` for one `lane:auto` ticket and the top `lane:agent-pr` ticket; a run report on the pinned Status issue | Merge; review its own PRs |
-| **Review run** | 08:00, 11:00, 14:00, 17:00 and 20:00 | `.claude/scheduled/review.md` | `review-pr` on up to two open PRs whose latest commit has no verdict | Merge, push, build |
+| **Daily ticket run** | Every day, 06:00 | `.claude/scheduled/daily.md` | `triage`, then `work-next` for one `lane:auto` ticket and the top `lane:agent-pr` ticket, building only issues the owner opened; a run report on the pinned Status issue | Merge (in phase 4 GitHub's auto-merge does that); review its own PRs |
+| **Review run** | 08:00, 11:00, 14:00, 17:00 and 20:00 | `.claude/scheduled/review.md` | `review-pr` on up to two of the owner's open PRs whose head commit no review names (`Reviewed: <commit>`) | Merge, push, build; touch PRs from others or from forks |
 
-The builder and the reviewer always run as separate sessions, so no PR is reviewed by the session that built it. A person still merges everything until phase 4. To pause a task, turn it off at https://claude.ai/code/routines; to change what it does, change its file in a PR.
+The builder and the reviewer always run as separate sessions, so no PR is reviewed by the session that built it. The repo is public, so neither run builds or tests anything a stranger wrote: no issues they opened, no PRs they or a fork opened. A person still merges everything until phase 4, when GitHub's auto-merge takes over for `lane:auto`. To pause a task, turn it off at https://claude.ai/code/routines; to change what it does, change its file in a PR.
 
 ## Release readiness (the later goal)
 - One milestone per version (`v0.2.0`). Triage puts every `sev:P0`/`P1` in the next milestone.
