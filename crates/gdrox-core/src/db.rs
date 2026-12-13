@@ -41,7 +41,8 @@ const ENSURE_EXTRAS: &str = "CREATE TABLE IF NOT EXISTS op_seq (id INTEGER PRIMA
 CREATE INDEX IF NOT EXISTS idx_synced_disambiguated ON synced_node(account_id) WHERE was_disambiguated != 0;
 CREATE TABLE IF NOT EXISTS agent_timer (name TEXT PRIMARY KEY, last_run_at INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS idx_safety_hold_status ON safety_hold(account_id, status);
-CREATE INDEX IF NOT EXISTS idx_activity_ts ON activity_log(timestamp_unix);";
+CREATE INDEX IF NOT EXISTS idx_activity_ts ON activity_log(timestamp_unix);
+CREATE INDEX IF NOT EXISTS idx_activity_file ON activity_log(account_id, file_id);";
 pub const ACTIVITY_LOG_RETENTION_DAYS: i64 = 45;
 
 #[derive(Debug, Error)]
@@ -1093,9 +1094,8 @@ impl StateDb {
         Ok(conn.last_insert_rowid())
     }
 
-    /// The newest activity entry for `file_id`, as `(action, outcome, detail)`.
-    // shortcut: no index on file_id, so this scans the log; fine for the rare deferred adoption
-    // (#296), add an index before calling it per op.
+    /// The newest activity entry for `file_id`, as `(action, outcome, detail)`. Uses
+    /// `idx_activity_file`, so it stays a lookup on a full 45-day log.
     pub fn latest_activity_for_file(
         &self,
         account_id: &AccountId,
