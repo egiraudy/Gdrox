@@ -32,7 +32,8 @@ use gdrox_core::{
     empty_holding, execute_plan_with_options, plan, poll_feed_changes, purge_expired_held_items,
     rebuild_remote_index_no_deletes, recheck_folder_preview, recover_on_launch, resolve_conflict,
     resolve_conflict_paths, resolve_folder_rel_path, resolve_timezone, restore_held_item,
-    should_poll_shared_drive, sync_shared_drives_discovery, validate_timezone,
+    return_edited_held_items, should_poll_shared_drive, sync_shared_drives_discovery,
+    validate_timezone,
 };
 use gdrox_drive::oauth::load_credentials;
 use gdrox_drive::{DriveClient, DriveProvider, QuotaConfig, QuotaGovernor};
@@ -2262,8 +2263,21 @@ async fn run_sync_cycle(
         let purge_db = state.db.clone();
         let purge_root = root.clone();
         let is_paused = state.controller.is_paused();
+        let max_name_bytes = ctx.volume_rules.max_name_bytes;
         let purge = tokio::task::spawn_blocking(move || -> Result<_> {
             let pfs = MacOsLocalFs::with_internal_dirs(purge_root)?;
+            // Before expiry: an item edited in Holding comes back instead (#276).
+            let returned = return_edited_held_items(
+                &purge_acct,
+                is_paused,
+                Utc::now(),
+                max_name_bytes,
+                &purge_db,
+                &pfs,
+            );
+            if let Err(e) = returned {
+                warn!(error = %e, "an item edited in Holding could not be brought back");
+            }
             Ok(purge_expired_held_items(
                 &purge_acct,
                 is_paused,

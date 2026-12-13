@@ -52,6 +52,7 @@ pub use executor::{
 pub use hash::{DualHasher, hash_bytes};
 pub use holding::{
     HoldingError, delete_held_item, empty_holding, purge_expired_held_items, restore_held_item,
+    return_edited_held_items,
 };
 pub use naming::{
     AssignedName, IgnoreKind, SiblingCandidate, classify_ignore, local_name_to_drive_name, name_key,

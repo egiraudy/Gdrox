@@ -124,6 +124,16 @@ impl SimFs {
         self.inner.lock().unwrap().edit_before_hold = Some((path, bytes));
     }
 
+    /// An app that followed a held file into Holding saves new bytes there (#276).
+    pub fn edit_held_file(&self, held_path: &std::path::Path, bytes: Vec<u8>) {
+        let mut g = self.inner.lock().unwrap();
+        let mtime = g.alloc_mtime();
+        let entry = &mut g.held_entries.get_mut(held_path).expect("held item")[0];
+        entry.bytes = bytes.clone();
+        entry.mtime_nanos = mtime;
+        g.held.get_mut(held_path).expect("held item").1 = bytes;
+    }
+
     pub fn inject_purge_failure(&self, held_path: PathBuf) {
         self.inner.lock().unwrap().fail_purge = Some(held_path);
     }

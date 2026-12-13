@@ -1592,6 +1592,7 @@ mod tests {
             size_bytes: 1,
             held_at: now,
             expires_at: now,
+            content_stamp: None,
         };
 
         // A row whose held path is a live file in the sync folder.

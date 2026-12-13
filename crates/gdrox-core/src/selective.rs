@@ -1217,6 +1217,7 @@ pub fn apply_folder_selection_batch(
                 size_bytes: entry.fingerprint.size,
                 held_at: now,
                 expires_at: now + chrono::Duration::days(HOLDING_RETENTION_DAYS),
+                content_stamp: None,
             })?;
             db.record_activity(
                 account_id,
@@ -1346,6 +1347,7 @@ fn keep_held_after_change(
         size_bytes,
         held_at: now,
         expires_at: now + chrono::Duration::days(HOLDING_RETENTION_DAYS),
+        content_stamp: None,
     })?;
     db.record_activity(
         account_id,

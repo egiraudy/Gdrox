@@ -426,6 +426,7 @@ async fn scenario_holding_expiration_purge_is_suspended_while_paused_or_safety_h
         size_bytes: 5,
         held_at: now - Duration::days(35),
         expires_at: now - Duration::days(5),
+        content_stamp: None,
     })
     .unwrap();
 
@@ -1534,6 +1535,7 @@ async fn holding_expiry_purge_goes_past_a_stuck_item() {
             size_bytes: 1,
             held_at: now - Duration::days(40 - i as i64),
             expires_at: now - Duration::days(10 - i as i64),
+            content_stamp: None,
         })
         .unwrap();
         held_paths.push(held.path);

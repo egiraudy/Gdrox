@@ -231,6 +231,7 @@ async fn restore_over_an_existing_file_picks_a_dated_name() {
             size_bytes: 5,
             held_at: t0(),
             expires_at: t0() + Duration::days(30),
+            content_stamp: None,
         })
         .unwrap();
     }

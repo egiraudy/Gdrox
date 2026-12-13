@@ -684,6 +684,7 @@ async fn scenario_delete_held_item_purges_via_safety_gate_and_logs_audit() {
             size_bytes: 10,
             held_at: now,
             expires_at: now + Duration::days(30),
+            content_stamp: None,
         })
         .unwrap();
     assert_eq!(fs.held_count(), 1);
@@ -728,6 +729,7 @@ async fn scenario_empty_holding_deletes_every_held_item_and_logs_each() {
             size_bytes: 5,
             held_at: now,
             expires_at: now + Duration::days(30),
+            content_stamp: None,
         })
         .unwrap();
     }

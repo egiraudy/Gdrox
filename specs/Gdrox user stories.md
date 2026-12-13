@@ -53,6 +53,7 @@
 - As a user, when a synced file is deleted remotely or displaced locally, I want it moved to a local **30-day Holding Area** instead of being permanently unlinked.
 - As a user, I want to browse held items (original path, reason, size, held/expiration times in my configured timezone), **Restore** any held item back to my sync folder, or explicitly **Delete** an entry from Holding permanently after confirmation. I also want to **Empty Holding** in one confirmed step, permanently deleting every held item.
 - As a user, I want automatic 30-day expiration purges suspended whenever sync is paused or a Safety Gate hold is pending review.
+- As a user, when a document I still have open is deleted on Google Drive, my app may follow it into Holding and keep saving there. I want an edit saved after the hold to win, as any edit after a delete does: the document comes back to its place in my sync folder (or beside it, `(restored <date>)`, if that name is taken), is uploaded as a new Drive file in Write Mode (kept on this Mac only in Read Only), and is listed as an edit-vs-delete conflict. A held item that changed after its hold is never purged by expiry (#276).
 
 
 

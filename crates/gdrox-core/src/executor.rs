@@ -1784,6 +1784,9 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                         size_bytes: *size,
                         held_at: ctx.now,
                         expires_at: ctx.now + Duration::days(HOLDING_RETENTION_DAYS),
+                        // An app with the document open follows it into Holding (#276). If
+                        // it can't be read now, the item is held but not watched for edits.
+                        content_stamp: crate::holding::held_stamp(fs, &held).ok().flatten(),
                     })?;
                     db.delete_synced_node(account_id, file_id)?;
                     db.remove_journal_op(op_id_num)?;
@@ -4386,6 +4389,7 @@ fn handle_displaced_after_swap(
             size_bytes: disp_size,
             held_at: ctx.now,
             expires_at: ctx.now + Duration::days(HOLDING_RETENTION_DAYS),
+            content_stamp: None,
         })?;
         Ok(false)
     }
@@ -4616,6 +4620,18 @@ pub async fn recover_on_launch<R: RemoteProvider>(
                     .iter()
                     .any(|h| h.held_path == held_path);
                 if !recorded {
+                    // shortcut: an edit saved into Holding before this recovery counts as what
+                    // was held; only later edits are noticed (#276).
+                    let content_stamp = crate::holding::held_stamp(
+                        fs,
+                        &crate::types::Held {
+                            op: OpId(row.op_id as u64),
+                            path: path.clone(),
+                            original_path: pre.rel_path.clone(),
+                        },
+                    )
+                    .ok()
+                    .flatten();
                     db.record_held_item(&HeldItemRow {
                         id: 0,
                         account_id: account_id.clone(),
@@ -4626,6 +4642,7 @@ pub async fn recover_on_launch<R: RemoteProvider>(
                         size_bytes: pre.size,
                         held_at: pre.held_at,
                         expires_at: pre.held_at + Duration::days(HOLDING_RETENTION_DAYS),
+                        content_stamp,
                     })?;
                 }
                 if let Some(fid) = &row.file_id {

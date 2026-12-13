@@ -27,7 +27,7 @@ use gdrox_core::{
     TreeState, build_folder_tree, compute_top_level_folder_sizes, delete_held_item, detach_folder,
     empty_holding, plan, poll_feed_changes, purge_expired_held_items, recheck_folder_preview,
     recover_on_launch, resolve_conflict, resolve_conflict_paths, resolve_folder_rel_path,
-    resolve_timezone, restore_held_item,
+    resolve_timezone, restore_held_item, return_edited_held_items,
 };
 use gdrox_drive::oauth::load_credentials;
 use gdrox_drive::{DriveClient, DriveProvider, QuotaConfig, QuotaGovernor};
@@ -560,7 +560,23 @@ pub async fn run_read_only_sync_once(
         "execute complete"
     );
 
-    // Housekeeping after the sync: a stuck Holding item is reported, not fatal (#169).
+    // Housekeeping after the sync: a stuck Holding item is reported, not fatal (#169). An item
+    // edited in Holding comes back first, and is never purged (#276).
+    match return_edited_held_items(
+        &account_id,
+        cfg.paused,
+        Utc::now(),
+        ctx.volume_rules.max_name_bytes,
+        &db,
+        &fs,
+    ) {
+        Ok(0) => {}
+        Ok(n) => println!(
+            "{n} item(s) edited in Holding after a Drive delete were brought back; run `gdrox conflicts list --profile {}` to review.",
+            cfg.profile_id
+        ),
+        Err(e) => eprintln!("Warning: an item edited in Holding could not be brought back: {e}"),
+    }
     let expired_purged =
         match purge_expired_held_items(&account_id, cfg.paused, Utc::now(), &db, &fs) {
             Ok(n) => n,

@@ -26,6 +26,10 @@ use crate::safety::SafetyGate;
 use crate::traits::{FsError, LocalFs};
 use crate::types::{AccountId, Held, OpId, RelPath};
 
+/// Detail of the conflict activity when an item edited in Holding comes back (#276).
+const RETURNED_DETAIL: &str =
+    "edited in Holding after it was deleted on Google Drive: brought back so the edit isn't lost";
+
 #[derive(Debug, Error)]
 pub enum HoldingError {
     #[error("held item #{0} not found")]
@@ -170,6 +174,18 @@ pub fn purge_expired_held_items(
     let mut purged = 0u64;
     let mut first_error = None;
     for row in expired {
+        // An item edited since its hold (or that can't be read to tell) is never purged (#276).
+        if let Some(stamp) = &row.content_stamp {
+            match held_stamp(fs, &held_of(&row)) {
+                Ok(Some(s)) if s == *stamp => {}
+                Err(FsError::NotFound) => {}
+                Ok(_) => continue,
+                Err(e) => {
+                    first_error.get_or_insert(e);
+                    continue;
+                }
+            }
+        }
         let Some(permit) = SafetyGate::mint_for_expired_holding(db, account_id, &row, paused, now)?
         else {
             continue;
@@ -201,6 +217,133 @@ pub fn purge_expired_held_items(
     match first_error {
         Some(e) => Err(HoldingError::Fs(e)),
         None => Ok(purged),
+    }
+}
+
+/// What a held item holds: every entry's path, kind, identity, size and modification time,
+/// hashed. `None` if part of it can't be read. Stored when an item deleted on Drive is held, and
+/// compared each cycle, so an app that keeps saving into Holding is noticed (#276).
+pub fn held_stamp(fs: &dyn LocalFs, held: &Held) -> Result<Option<String>, FsError> {
+    let scan = fs.scan_held(held)?;
+    if !scan.complete {
+        return Ok(None);
+    }
+    let mut lines: Vec<String> = scan
+        .entries
+        .iter()
+        .map(|e| {
+            format!(
+                "{}\t{:?}\t{:?}\t{}\t{}",
+                e.rel_path,
+                e.kind,
+                e.fingerprint.local_file_id,
+                e.fingerprint.size,
+                e.fingerprint.mtime_nanos
+            )
+        })
+        .collect();
+    lines.sort();
+    Ok(Some(crate::hash::hash_bytes(lines.join("\n").as_bytes()).1))
+}
+
+/// Brings back every item held because it was deleted on Drive that changed after its hold:
+/// an app kept the document open and saved into Holding. The edit wins, as in any edit-vs-delete
+/// conflict: the item goes back to its path (or a `(restored …)` name beside it), the next
+/// cycle uploads it as a new Drive file (Write Mode only), and the conflict is recorded (#276).
+///
+/// Changes nothing while sync is paused. An item that can't be read or brought back stays held,
+/// is never purged by expiry, and doesn't stop the others; the first such error is returned.
+pub fn return_edited_held_items(
+    account_id: &AccountId,
+    paused: bool,
+    now: DateTime<Utc>,
+    max_name_bytes: usize,
+    db: &StateDb,
+    fs: &dyn LocalFs,
+) -> Result<u64, HoldingError> {
+    if paused {
+        return Ok(0);
+    }
+    let mut returned = 0u64;
+    let mut first_error = None;
+    for row in db.list_held_items(account_id)? {
+        let Some(stamp) = &row.content_stamp else {
+            continue;
+        };
+        let held = held_of(&row);
+        let result = match held_stamp(fs, &held) {
+            Ok(Some(s)) if s != *stamp => {
+                return_edited(account_id, &row, &held, now, max_name_bytes, db, fs)
+            }
+            Ok(_) | Err(FsError::NotFound) => continue,
+            Err(e) => Err(e.into()),
+        };
+        match result {
+            Ok(()) => returned += 1,
+            Err(HoldingError::Fs(e)) => {
+                first_error.get_or_insert(e);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    match first_error {
+        Some(e) => Err(HoldingError::Fs(e)),
+        None => Ok(returned),
+    }
+}
+
+fn return_edited(
+    account_id: &AccountId,
+    row: &HeldItemRow,
+    held: &Held,
+    now: DateTime<Utc>,
+    max_name_bytes: usize,
+    db: &StateDb,
+    fs: &dyn LocalFs,
+) -> Result<(), HoldingError> {
+    let dest = choose_non_clobbering_dest(&row.original_rel_path, now, max_name_bytes, fs)?;
+    fs.restore(held, &dest)?;
+    db.delete_held_item(row.id)?;
+    let local_id = fs.stat(&dest)?.map(|e| e.fingerprint.local_file_id);
+    if let Some(file_id) = &row.file_id {
+        db.record_conflict_full(
+            account_id,
+            file_id,
+            None,
+            local_id.as_ref(),
+            "edit_vs_delete",
+            None,
+            None,
+            None,
+            now,
+        )?;
+    }
+    db.append_audit_log(
+        account_id,
+        now,
+        "holding_returned_edit",
+        row.file_id.as_ref(),
+        Some(&dest),
+        &format!("held_item #{} changed after its hold; restored", row.id),
+    )?;
+    db.record_activity(
+        account_id,
+        now,
+        "conflict_edit_vs_delete",
+        row.file_id.as_ref(),
+        Some(&dest),
+        Some(row.size_bytes),
+        "conflict",
+        Some(RETURNED_DETAIL),
+    )?;
+    Ok(())
+}
+
+fn held_of(row: &HeldItemRow) -> Held {
+    Held {
+        op: OpId(row.id as u64),
+        path: PathBuf::from(&row.held_path),
+        original_path: row.original_rel_path.clone(),
     }
 }
 
