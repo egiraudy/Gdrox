@@ -136,7 +136,7 @@ Each role is a skill in `.claude/skills/` (`triage`, `work-next`, `review-pr`, `
 
 ## Scheduled runs
 
-Phase 3 (#301) runs two Claude Code cloud scheduled tasks. Each task's prompt only says "follow `.claude/scheduled/<file>.md`", so its instructions are versioned and reviewed like code, and a merged change applies from the next run.
+Phase 3 (#301) runs two Claude Code cloud scheduled tasks. Each task's prompt only says "follow `.claude/scheduled/<file>.md`", so its instructions are versioned and reviewed like code, and a merged change applies from the next run. Cloud sessions refuse GitHub's GraphQL API, which `gh issue` and `gh pr` use, so both runs use the REST forms in `.claude/scheduled/github-rest.md`.
 
 | Task | When (America/Los_Angeles) | Follows | Does | Never does |
 |---|---|---|---|---|

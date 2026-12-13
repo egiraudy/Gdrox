@@ -1,0 +1,111 @@
+# GitHub from a cloud run: REST only
+
+Claude Code cloud sessions refuse GitHub's GraphQL API (HTTP 403), and `gh issue`, `gh pr`, `gh repo view` and `gh label` all use it. `git push` and `gh api` (REST) work. So in a scheduled run, never use those commands: whenever a skill or file says one, run the `gh api` form below instead. Found in the #301 trial run on 2026-12-13.
+
+Each command is written to be copied as is; replace only the `<…>` parts and `N`. Lists of issues also return PRs, so the issue lists drop those. `--paginate` fetches every page (a page holds at most 100).
+
+## Read
+
+Owner of the repo (instead of `gh repo view --json owner`):
+```bash
+gh api repos/egiraudy/Gdrox --jq .owner.login
+```
+
+Your own login (instead of `@me`):
+```bash
+gh api user --jq .login
+```
+
+Open issues, optionally with a label (instead of `gh issue list`; leave out `&labels=<label>` for all, use `state=all` to include closed ones):
+```bash
+gh api --paginate 'repos/egiraudy/Gdrox/issues?state=open&labels=<label>&per_page=100' --jq '.[] | select(.pull_request | not) | {number, title, author: .user.login, labels: [.labels[].name], assignees: [.assignees[].login], created_at, updated_at, body}'
+```
+
+One issue (instead of `gh issue view N`):
+```bash
+gh api repos/egiraudy/Gdrox/issues/N --jq '{author: .user.login, labels: [.labels[].name], state, title, body}'
+```
+
+Comments on an issue or a PR (instead of `gh issue view N --comments` or `gh pr view N --json comments`):
+```bash
+gh api --paginate repos/egiraudy/Gdrox/issues/N/comments --jq '.[] | {author: .user.login, created_at, body}'
+```
+
+Search issues or PRs (instead of `gh issue list --search` or `gh pr list --search`; `is:pr` for PRs):
+```bash
+gh api -X GET search/issues -f q='repo:egiraudy/Gdrox is:issue <words>' --jq '.items[] | {number, title, state}'
+```
+
+Open PRs (instead of `gh pr list`):
+```bash
+gh api --paginate 'repos/egiraudy/Gdrox/pulls?state=open&per_page=100' --jq '.[] | {number, title, isDraft: .draft, author: .user.login, isCrossRepository: ((.head.repo.full_name // "") != .base.repo.full_name), headRefOid: .head.sha, headRefName: .head.ref, created_at}'
+```
+
+One PR (instead of `gh pr view N`). The issue it fixes is the `Fixes #N` or `Part of #N` line in its body:
+```bash
+gh api repos/egiraudy/Gdrox/pulls/N --jq '{title, body, author: .user.login, headRefName: .head.ref, headRefOid: .head.sha, base: .base.ref, draft, state, merged}'
+```
+
+A PR's files and commits (instead of `gh pr view N --json files,commits`):
+```bash
+gh api --paginate repos/egiraudy/Gdrox/pulls/N/files --jq '.[].filename'
+gh api --paginate repos/egiraudy/Gdrox/pulls/N/commits --jq '.[] | .sha[0:7] + " " + (.commit.message | split("\n")[0])'
+```
+
+A PR's checks (instead of `gh pr checks N` or `statusCheckRollup`), for its `headRefOid`. A workflow that ran twice leaves a cancelled or skipped copy of a check, so this keeps only the latest run of each name, as `gh pr checks` does:
+```bash
+gh api 'repos/egiraudy/Gdrox/commits/<headRefOid>/check-runs?per_page=100' --jq '.check_runs | group_by(.name) | map(max_by(.started_at)) | .[] | [.name, .status, .conclusion] | @tsv'
+```
+
+A PR's diff (instead of `gh pr diff N`):
+```bash
+gh api repos/egiraudy/Gdrox/pulls/N -H 'Accept: application/vnd.github.diff'
+```
+
+Check out a PR (instead of `gh pr checkout N`):
+```bash
+git fetch origin pull/N/head:pr-N && git checkout pr-N
+```
+
+## Write
+
+Put long text in a file and pass it with `-F body=@<file>`, which sends the file's contents; `-f` sends text as is.
+
+Comment on an issue or a PR (instead of `gh issue comment` or `gh pr comment`):
+```bash
+gh api repos/egiraudy/Gdrox/issues/N/comments -F body=@<file>
+```
+
+Add or remove a label (instead of `gh issue edit N --add-label` / `--remove-label`). A colon in the name needs no encoding:
+```bash
+gh api repos/egiraudy/Gdrox/issues/N/labels -f 'labels[]=<label>'
+gh api -X DELETE repos/egiraudy/Gdrox/issues/N/labels/<label>
+```
+
+Assign or unassign (instead of `gh issue edit N --add-assignee` / `--remove-assignee`):
+```bash
+gh api repos/egiraudy/Gdrox/issues/N/assignees -f 'assignees[]=<login>'
+gh api -X DELETE repos/egiraudy/Gdrox/issues/N/assignees -f 'assignees[]=<login>'
+```
+
+Close as not planned, after commenting why (instead of `gh issue close N --reason "not planned"`):
+```bash
+gh api -X PATCH repos/egiraudy/Gdrox/issues/N -f state=closed -f state_reason=not_planned
+```
+
+Open an issue (instead of `gh issue create`):
+```bash
+gh api repos/egiraudy/Gdrox/issues -f title='<title>' -F body=@<file> -f 'labels[]=status:triage'
+```
+
+Create a label (instead of `gh label create`):
+```bash
+gh api repos/egiraudy/Gdrox/labels -f name='<label>' -f color=ededed
+```
+
+Open a PR (instead of `gh pr create`), after pushing its branch; add `-F draft=true` for a draft:
+```bash
+gh api repos/egiraudy/Gdrox/pulls -f title='<title>' -f head='<branch>' -f base=main -F body=@<file>
+```
+
+Never merge, in any form: no `pulls/N/merge` call.
