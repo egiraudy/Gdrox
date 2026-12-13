@@ -905,3 +905,79 @@ async fn a_deferral_after_another_outcome_is_logged() {
         Some(("adopt_file".into(), "deferred".into(), Some(detail.into())))
     );
 }
+
+/// #299: in Read Only, Drive moves `fa` into the name this Mac freed by renaming `E/a.txt` to
+/// `E/b.txt`. That rename is never pushed, so `fb`'s synced row keeps the name. Every cycle runs,
+/// the new content waits (logged once), and lands once Write Mode pushes the rename.
+#[tokio::test]
+async fn read_only_download_waits_for_a_name_a_local_rename_freed() {
+    let mut w = two_a_files().await;
+    w.ctx.sync_mode = ProfileSyncMode::ReadOnly;
+    w.fs.user_rename(&rel(&["E", "a.txt"]), &rel(&["E", "b.txt"]));
+    w.remote
+        .put_file("fa", "fe", "a.txt", "r2", b"A2".to_vec(), t0());
+
+    for i in 0..3 {
+        let (_, s) = w
+            .cycle_with_summary()
+            .await
+            .unwrap_or_else(|e| panic!("cycle {i} failed: {e:?}"));
+        assert_eq!(s.completed_ops, 0, "cycle {i}");
+    }
+    assert_eq!(w.paths(), ["D", "E", "E/a.txt", "E/b.txt"]);
+    assert_eq!(w.fs.read_file(&rel(&["E", "a.txt"])).unwrap(), b"A");
+    let fa =
+        w.db.get_synced_node(&w.acct, &FileId("fa".into()))
+            .unwrap()
+            .unwrap();
+    assert_eq!(fa.agreed_parent_file_id, Some(FileId("fd".into())));
+    let waits: Vec<_> =
+        w.db.query_activity(&w.acct, None, None, None, 50)
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.outcome != "ok")
+            .collect();
+    assert_eq!(waits.len(), 1, "{waits:?}");
+    assert_eq!(
+        waits[0].detail.as_deref(),
+        Some("another synced item still holds this name")
+    );
+
+    w.ctx.sync_mode = ProfileSyncMode::ReadWrite;
+    w.converge().await;
+    assert_eq!(w.fs.read_file(&rel(&["E", "a.txt"])).unwrap(), b"A2");
+    assert_eq!(w.fs.read_file(&rel(&["E", "b.txt"])).unwrap(), b"B");
+    let fa =
+        w.db.get_synced_node(&w.acct, &FileId("fa".into()))
+            .unwrap()
+            .unwrap();
+    assert_eq!(
+        (fa.agreed_parent_file_id, fa.revision_id.map(|r| r.0)),
+        (Some(FileId("fe".into())), Some("r2".into()))
+    );
+}
+
+/// #299: the same moves in Read & Write. The local move into the freed name runs before the
+/// Drive rename that frees it; its record waits for that rename instead of failing the cycle.
+#[tokio::test]
+async fn a_local_move_into_a_name_a_later_drive_rename_frees_is_recorded() {
+    let mut w = two_a_files().await;
+    w.fs.user_rename(&rel(&["E", "a.txt"]), &rel(&["E", "b.txt"]));
+    w.remote
+        .put_file("fa", "fe", "a.txt", "r2", b"A2".to_vec(), t0());
+
+    let (p, s) = w.cycle_with_summary().await.unwrap();
+    assert_eq!(
+        (p.ops.len() as u64, s.completed_ops, s.deferred_ops),
+        (3, 3, 0)
+    );
+    assert!(w.plan().ops.is_empty(), "{:?}", w.plan().ops);
+    assert_eq!(w.fs.read_file(&rel(&["E", "a.txt"])).unwrap(), b"A2");
+    let fb = w
+        .remote
+        .all_items()
+        .into_iter()
+        .find(|i| i.id.0 == "fb")
+        .unwrap();
+    assert_eq!(fb.name, "b.txt");
+}
