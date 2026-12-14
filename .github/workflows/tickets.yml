@@ -25,7 +25,8 @@ jobs:
       group: pr-gates-${{ github.event.pull_request.number }}
       cancel-in-progress: true
     steps:
-      # The base commit's script, so a PR can't change the check that judges it (#323).
+      # The base commit's script, so a PR can't edit check-pr.sh to pass itself (#323). It can still
+      # edit this workflow, but the merge gate never merges a change to .github/ without a person.
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.event.pull_request.base.sha }}

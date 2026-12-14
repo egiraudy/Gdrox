@@ -149,19 +149,19 @@ The builder and the reviewer always run as separate sessions, so no PR is review
 
 ## Merge gate
 
-Phase 4 (#326). `.github/workflows/merge-gate.yml` runs when the owner's account comments on a PR, and when CI or Tickets finishes on one. GitHub always runs that workflow as it is on `main`, so a PR can't change what judges it.
+Phase 4 (#326). `.github/workflows/merge-gate.yml` runs when the owner's account adds, edits or deletes a comment on a PR, and when CI or Tickets finishes on one. GitHub always runs that workflow as it is on `main`, so a PR can't change what judges it.
 
-- **`review-gate` status, on every PR into `main`:** the owner's account's latest comment with a `Reviewed: <head commit>` line decides. It's success when that comment has a `Verdict: Ship.` line, failure when it asks for fixes, and pending when no comment names the head. Both lines count only at the start of a line, outside quotes, code blocks and HTML comments. A new push has no status until it's reviewed again.
+- **`review-gate` status, on every PR into `main`:** the owner's account's latest comment with a `Reviewed: <head commit>` line decides. It's success only when that comment has exactly one `Verdict:` line and it is `Verdict: Ship.`. It's failure otherwise, and pending when no comment names the head. Both lines count only at the start of a line, outside quotes, code blocks (fenced with ``` or ~~~, closed or not) and HTML comments. A new push has no status until it's reviewed again.
 - **Merge, when the repository variable `AUTO_MERGE` is `on`.** All of these must hold:
   - the PR comes from a branch of this repository, by the owner's account, into `main`, and isn't a draft;
   - `review-gate` is success;
   - `check-portable`, `check-macos`, `dependencies` and `pr-gates` are green on the head;
-  - every issue it closes (`Fixes #N`) is open, was opened by the owner's account, and is `lane:auto`;
-  - every file it changes is under `docs/` (except this file), `specs/`, `README.md`, `crates/*/tests/` or `macos/Tests/`. Code, CI, scripts and the agents' own rules never merge without a person, whatever their lane says.
+  - every issue GitHub will close on merge (`closingIssuesReferences`, so every keyword form and sidebar link counts) is in this repository, open, opened by the owner's account, and `lane:auto`, with `approved` if it's a `type:feature`; a PR that closes none doesn't merge;
+  - every file it changes is `docs/user-guide.md`, `docs/origin.md`, a file in `docs/images/`, a spec in `specs/`, or a file under `crates/*/tests/` or `macos/Tests/`. Code, CI, scripts, the agents' own rules, the commands people run (`development.md`, `build-from-source.md`, `oauth-setup.md`) and the legal pages never merge without a person, whatever their lane says.
 
   It merges the reviewed commit only (a newer push makes the merge fail), then starts CI and the Tickets sweep on `main`, since a merge by the workflow's token starts no workflow by itself.
 - **Owner settings:**
-  - the ruleset on `main` requires a PR and the five checks above, with no bypass (#319);
+  - the ruleset on `main` requires a PR and the five checks above, with no bypass (#319). `review-gate` is pinned to the GitHub Actions app as its source, so a status posted with the owner's token doesn't count;
   - `AUTO_MERGE` is the switch: unset it to stop all automatic merges.
 
   Agents never change either, never post a `review-gate` status, and never merge by hand.

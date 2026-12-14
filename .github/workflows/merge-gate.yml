@@ -7,7 +7,8 @@ name: Merge gate
 
 on:
   issue_comment:
-    types: [created, edited]
+    # deleted: a removed review must stop counting.
+    types: [created, edited, deleted]
   workflow_run:
     workflows: [CI, Tickets]
     types: [completed]
@@ -44,10 +45,14 @@ jobs:
           AUTO_MERGE: ${{ vars.AUTO_MERGE }}
           # Must match the job names in ci.yml and tickets.yml, and the ruleset on main.
           REQUIRED_CHECKS: check-portable check-macos dependencies pr-gates
+          # What may merge with no person: user docs, specs and tests. Never code, CI, scripts, the
+          # agents' rules, the commands people run (development, build, OAuth setup) or legal pages.
+          ALLOWED_PATHS: ^(docs/user-guide\.md|docs/origin\.md|docs/images/[^/]+|specs/[^/]+\.md|crates/[^/]+/tests/.+|macos/Tests/.+)$
         run: |
           set -euo pipefail
-          # Drops HTML comments and fenced code blocks, so quoted examples never count.
-          strip() { perl -0pe 's/<!--.*?-->//gs; s/^```.*?^```[^\n]*$//gms'; }
+          # Drops HTML comments and fenced code blocks (``` or ~~~, closed or not), so quoted examples
+          # never count.
+          strip() { perl -0pe 's/<!--.*?-->//gs; s/^(```|~~~).*?(?:^\1[^\n]*$|\z)//gms'; }
 
           pr_json="$(gh api "repos/$R/pulls/$PR")"
           field() { printf '%s' "$pr_json" | jq -r "$1"; }
@@ -56,16 +61,22 @@ jobs:
             echo "#$PR: closed or not into main: left alone"; exit 0
           fi
 
-          # 1. review-gate: the owner's latest comment that names this head decides.
+          # 1. review-gate: the owner's latest comment that names this head decides. It counts as Ship
+          #    only with exactly one `Verdict:` line, and that line is Ship. Comments are fetched into
+          #    a variable so a failed page stops the job.
+          comments="$(gh api --paginate "repos/$R/issues/$PR/comments" \
+            --jq ".[] | select(.user.login == \"$OWNER\") | .body | @json")"
           review=""
           while IFS= read -r body; do
+            [ -n "$body" ] || continue
             text="$(printf '%s' "$body" | jq -r . | strip)"
             if printf '%s\n' "$text" | grep -qE "^Reviewed: $sha[[:space:]]*$"; then review="$text"; fi
-          done < <(gh api --paginate "repos/$R/issues/$PR/comments" \
-                     --jq ".[] | select(.user.login == \"$OWNER\") | .body | @json")
+          done <<< "$comments"
+          verdict="$(printf '%s\n' "$review" | grep -E '^Verdict:' || true)"
           if [ -z "$review" ]; then
             state=pending; desc="Waiting for a review naming ${sha:0:7}"
-          elif printf '%s\n' "$review" | grep -qE '^Verdict: Ship\.[[:space:]]*$'; then
+          elif [ "$(printf '%s\n' "$verdict" | wc -l)" -eq 1 ] \
+              && printf '%s\n' "$verdict" | grep -qE '^Verdict: Ship\.[[:space:]]*$'; then
             state=success; desc="Verdict: Ship. for ${sha:0:7}"
           else
             state=failure; desc="The review of ${sha:0:7} asks for fixes"
@@ -82,28 +93,34 @@ jobs:
             echo "#$PR: a fork, another author's PR or a draft: a person merges"; exit 0
           fi
 
-          issues="$(field '.body // ""' | strip \
-            | grep -oiE '(^|[^[:alnum:]])(fix(es|ed)?|close[sd]?|resolve[sd]?) #[0-9]+' \
-            | grep -oE '[0-9]+$' | sort -u || true)"
-          [ -n "$issues" ] || { echo "#$PR: closes no issue"; exit 0; }
-          for n in $issues; do
-            ok="$(gh api "repos/$R/issues/$n" --jq "(.pull_request == null) and .state == \"open\"
-                and .user.login == \"$OWNER\" and ([.labels[].name] | index(\"lane:auto\") != null)")"
+          # Every issue GitHub will close on merge, however it was linked (keyword forms, other repos,
+          # the sidebar), not only the `Fixes #N` this script could parse.
+          closing="$(gh api graphql -F owner="${R%/*}" -F name="${R#*/}" -F n="$PR" -f query='
+            query($owner: String!, $name: String!, $n: Int!) {
+              repository(owner: $owner, name: $name) { pullRequest(number: $n) {
+                closingIssuesReferences(first: 50) { totalCount nodes { number repository { nameWithOwner } } }
+              } } }' --jq '.data.repository.pullRequest.closingIssuesReferences')"
+          total="$(printf '%s' "$closing" | jq '.totalCount')"
+          if [ "$total" -eq 0 ] || [ "$total" -gt 50 ]; then echo "#$PR: closes $total issues"; exit 0; fi
+          if printf '%s' "$closing" | jq -e --arg r "$R" 'any(.nodes[]; .repository.nameWithOwner != $r)' >/dev/null; then
+            echo "#$PR: closes an issue in another repository"; exit 0
+          fi
+          for n in $(printf '%s' "$closing" | jq -r '.nodes[].number'); do
+            ok="$(gh api "repos/$R/issues/$n" --jq "[.labels[].name] as \$l | (.pull_request == null)
+                and .state == \"open\" and .user.login == \"$OWNER\" and (\$l | index(\"lane:auto\") != null)
+                and ((\$l | index(\"type:feature\")) == null or (\$l | index(\"approved\")) != null)")"
             [ "$ok" = true ] || { echo "#$PR: #$n is not an open lane:auto issue the owner opened"; exit 0; }
           done
 
-          # Only docs, specs and tests merge alone: never code, CI, scripts or the agents' rules.
           files="$(gh api --paginate "repos/$R/pulls/$PR/files" \
             --jq '.[] | .filename, (.previous_filename // empty)')"
-          outside="$({ printf '%s\n' "$files" \
-              | grep -vE '^(docs/|specs/|README\.md$|crates/[^/]+/tests/|macos/Tests/)'
-            printf '%s\n' "$files" | grep -xF docs/ticket-workflow.md; } || true)"
+          outside="$(printf '%s\n' "$files" | grep -vE "$ALLOWED_PATHS" || true)"
           if [ -n "$outside" ]; then
             echo "#$PR: changes files outside the lane:auto paths:"; printf '%s\n' "$outside"; exit 0
           fi
 
           runs="$(gh api "repos/$R/commits/$sha/check-runs?per_page=100" \
-            --jq '.check_runs[] | "\(.name) \(.conclusion)"')"
+            --jq '.check_runs | group_by(.name) | map(max_by(.started_at)) | .[] | "\(.name) \(.conclusion)"')"
           for c in $REQUIRED_CHECKS; do
             printf '%s\n' "$runs" | grep -qxF "$c success" || { echo "#$PR: $c is not green yet"; exit 0; }
           done
