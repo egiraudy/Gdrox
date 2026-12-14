@@ -4,6 +4,8 @@ on:
   push:
     branches: [main]
   pull_request:
+  # The merge gate runs CI on main after its merges, which start no workflow by themselves.
+  workflow_dispatch:
 
 # A newer push to the same PR cancels the run still going; runs on main always finish.
 concurrency:

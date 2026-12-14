@@ -25,8 +25,10 @@ jobs:
       group: pr-gates-${{ github.event.pull_request.number }}
       cancel-in-progress: true
     steps:
+      # The base commit's script, so a PR can't change the check that judges it (#323).
       - uses: actions/checkout@v4
         with:
+          ref: ${{ github.event.pull_request.base.sha }}
           sparse-checkout: scripts
       - name: Title, issue link and Specs line
         env:

@@ -45,7 +45,7 @@ Each failed gate is a **Must fix** finding:
    ```
 5. **Data-safety areas** (`planner`, `executor`, `safety`, `selective`, `conflicts`, `db`) report a mutation run: no new missed mutant, or each one explained as equivalent. If it's missing, run `cargo mutants -p gdrox-core --in-diff <(git diff origin/main...HEAD) -j 3 --minimum-test-timeout 120`.
 6. **Features are approved:** when the linked issue is `type:feature`, it carries the `approved` label (`gh issue view N --json labels`). Only the owner adds it. A PR that adds new behavior a user can see while its issue isn't `type:feature` fails this gate too: the type was wrong, and the approval was skipped.
-7. **Lane:** for `lane:agent-pr` your verdict is advice, and a person merges. For `lane:auto`, a `Verdict: Ship.` plus green CI is what lets it merge once auto-merge is on.
+7. **Lane:** for `lane:agent-pr` your verdict is advice, and a person merges. For `lane:auto`, a `Verdict: Ship.` plus green CI lets the merge gate merge it, so a Ship verdict there is the last check before `main`.
 
 ## 3. Look for, in order of importance
 
@@ -92,7 +92,7 @@ Not checked: <one line, if something mattered and you couldn't check it>
 
 Skip empty groups. Number findings across all groups, so people can say "fix 2". With nothing found, write the summary, the gates line, the `Reviewed:` line, `Verdict: Ship.` and one line on what you checked.
 
-The verdict is `Ship.` only when there's no **Must fix** finding and every gate passed. The `Reviewed:` line tells the scheduled review run (`.claude/scheduled/review.md`) which commit a verdict covers; a later push needs a new review.
+The verdict is `Ship.` only when there's no **Must fix** finding and every gate passed. The `Reviewed:` line tells the scheduled review run (`.claude/scheduled/review.md`) which commit a verdict covers; a later push needs a new review. The merge gate reads the same two lines to set the PR's `review-gate` status, so write each one at the start of its own line, outside quotes and code blocks.
 
 ## When you finish
 
