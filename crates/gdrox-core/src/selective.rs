@@ -331,6 +331,14 @@ impl<'a> LocalLookup<'a> {
     }
 }
 
+/// True when a synced item was found under a different parent than the one Drive knows: a local
+/// move, not a rename. Unchecking must not purge it from its new place, which may be a kept
+/// (Included or Detached) folder, so the caller blocks until the move syncs.
+fn moved_to_other_parent(agreed: &RelPath, found: &RelPath) -> bool {
+    let parent = |p: &RelPath| p.segments()[..p.segments().len().saturating_sub(1)].to_vec();
+    parent(agreed) != parent(found)
+}
+
 /// Returns the first remote ancestor of `start` that belongs to `targets`, if any.
 fn find_ancestor_in<'a>(
     remote_by_id: &'a HashMap<&'a FileId, &'a RemoteItem>,
@@ -550,6 +558,13 @@ pub fn uncheck_folder(
 
     let folder_entry = if let Some(s) = synced_rows.iter().find(|s| s.file_id == *folder_id) {
         match LocalLookup::new(fs).find_synced(Some(folder_rel_path), &s.local_file_id)? {
+            FoundLocal::Present(entry)
+                if moved_to_other_parent(folder_rel_path, &entry.rel_path) =>
+            {
+                return Ok(UncheckOutcome::BlockedDirty {
+                    dirty_paths: vec![entry.rel_path],
+                });
+            }
             FoundLocal::Present(entry) => Some(entry),
             FoundLocal::Absent => None,
             FoundLocal::IncompleteScan => {
@@ -1176,6 +1191,15 @@ pub fn apply_folder_selection_batch(
             }
             let root_entry = if let Some(s) = synced_by_file.get(fid) {
                 match local_lookup.find_synced(Some(&agreed_rel), &s.local_file_id)? {
+                    FoundLocal::Present(entry)
+                        if moved_to_other_parent(&agreed_rel, &entry.rel_path) =>
+                    {
+                        blocked.push(BlockedFolder {
+                            folder_name: item.name.clone(),
+                            dirty_paths: vec![entry.rel_path],
+                        });
+                        continue 'folders;
+                    }
                     FoundLocal::Present(entry) => Some(entry),
                     FoundLocal::Absent => None,
                     FoundLocal::IncompleteScan => {

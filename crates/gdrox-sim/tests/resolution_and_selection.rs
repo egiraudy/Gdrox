@@ -1082,3 +1082,59 @@ async fn incomplete_fallback_scan_blocks_uncheck_and_detach_when_item_not_found(
         ApplySelectionBatchOutcome::BlockedDirty { .. }
     ));
 }
+
+/// #256 review: a synced folder `D` moved locally into another folder (Detached `P`, or plain
+/// Included `E`) and then unchecked before the move syncs must not be purged from inside that
+/// folder. The uncheck is blocked at the moved path until the move syncs.
+#[tokio::test]
+async fn uncheck_of_folder_moved_into_another_folder_blocks_instead_of_purging() {
+    let profile = gdrox_core::ProfileId::new("personal").unwrap();
+    for into in ["P", "E"] {
+        let w = World::new();
+        w.remote.put_folder("d", "root", "D", t0());
+        w.remote
+            .put_file("y", "d", "y.txt", "r1", b"y".to_vec(), t0());
+        w.remote.put_folder("p", "root", "P", t0());
+        w.remote.put_folder("e", "root", "E", t0());
+        w.cycle().await;
+        gdrox_core::detach_folder(
+            &profile,
+            &w.acct,
+            &FileId("p".into()),
+            &rel(&["P"]),
+            t0(),
+            &w.db,
+            &w.fs,
+        )
+        .unwrap();
+        let rules_before = w.db.list_selection_rules(&w.acct).unwrap();
+
+        w.fs.user_rename_tree(&rel(&["D"]), &rel(&[into, "D"]));
+        let out = w.exclude_change("d", FolderSelectionChangeMode::Exclude);
+        let ApplySelectionBatchOutcome::BlockedDirty { blocked } = out else {
+            panic!("moved into {into}: expected BlockedDirty, got {out:?}");
+        };
+        assert_eq!(blocked[0].dirty_paths, vec![rel(&[into, "D"])]);
+        assert_eq!(w.db.list_selection_rules(&w.acct).unwrap(), rules_before);
+
+        let out = gdrox_core::uncheck_folder(
+            &w.acct,
+            &FileId("d".into()),
+            &rel(&["D"]),
+            t0(),
+            &w.db,
+            &w.fs,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            out,
+            gdrox_core::UncheckOutcome::BlockedDirty {
+                dirty_paths: vec![rel(&[into, "D"])]
+            },
+            "moved into {into}"
+        );
+        assert_eq!(w.db.list_selection_rules(&w.acct).unwrap(), rules_before);
+        assert_eq!(w.fs.read_file(&rel(&[into, "D", "y.txt"])).unwrap(), b"y");
+    }
+}
