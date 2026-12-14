@@ -24,7 +24,7 @@ use crate::db::{DbError, HeldItemRow, StateDb};
 use crate::naming::{IgnoreKind, classify_ignore, truncate_with_suffix};
 use crate::safety::SafetyGate;
 use crate::traits::{FsError, LocalFs};
-use crate::types::{AccountId, EntryKind, Held, OpId, RelPath};
+use crate::types::{AccountId, Entry, EntryKind, Held, OpId, RelPath};
 
 /// Detail of the conflict activity when an item edited in Holding comes back (#276).
 const RETURNED_DETAIL: &str =
@@ -227,11 +227,11 @@ pub fn purge_expired_held_items(
 /// own sizes and times are left out: Finder or an app closing must not count as an edit.
 pub fn held_stamp(fs: &dyn LocalFs, held: &Held) -> Result<Option<String>, FsError> {
     let scan = fs.scan_held(held)?;
-    if !scan.complete {
-        return Ok(None);
-    }
-    let mut lines: Vec<String> = scan
-        .entries
+    Ok(scan.complete.then(|| stamp_entries(&scan.entries)))
+}
+
+fn stamp_entries(entries: &[Entry]) -> String {
+    let mut lines: Vec<String> = entries
         .iter()
         .filter(|e| {
             e.rel_path
@@ -252,7 +252,7 @@ pub fn held_stamp(fs: &dyn LocalFs, held: &Held) -> Result<Option<String>, FsErr
         })
         .collect();
     lines.sort();
-    Ok(Some(crate::hash::hash_bytes(lines.join("\n").as_bytes()).1))
+    crate::hash::hash_bytes(lines.join("\n").as_bytes()).1
 }
 
 /// Brings back every item held because it was deleted on Drive that changed after its hold:
@@ -385,4 +385,43 @@ fn choose_non_clobbering_dest(
         }
     }
     Err(FsError::AlreadyExists)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::{Fingerprint, LocalFileId};
+
+    fn entry(path: &[&str], kind: EntryKind, id: u8, size: u64, mtime: i128) -> Entry {
+        Entry {
+            rel_path: RelPath::new(path.iter().map(|s| s.to_string()).collect()),
+            kind,
+            fingerprint: Fingerprint {
+                local_file_id: LocalFileId(vec![id]),
+                size,
+                mtime_nanos: mtime,
+            },
+            item_tag: None,
+        }
+    }
+
+    /// #276: a held folder's stamp follows its files, not its folders' own size and time, which
+    /// change when Finder drops a `.DS_Store` into a subfolder.
+    #[test]
+    fn a_held_stamp_ignores_folder_times_and_junk_but_not_file_edits() {
+        let held = |sub_mtime, junk: bool, a_size| {
+            let mut e = vec![
+                entry(&["F", "Sub"], EntryKind::Directory, 1, 64, sub_mtime),
+                entry(&["F", "Sub", "a.txt"], EntryKind::File, 2, a_size, 10),
+            ];
+            if junk {
+                e.push(entry(&["F", "Sub", ".DS_Store"], EntryKind::File, 3, 6, 30));
+            }
+            stamp_entries(&e)
+        };
+        let base = held(10, false, 1);
+        assert_eq!(held(20, false, 1), base, "a folder's mtime is not an edit");
+        assert_eq!(held(20, true, 1), base, "a .DS_Store is not an edit");
+        assert_ne!(held(10, false, 2), base, "a file edit is");
+    }
 }
