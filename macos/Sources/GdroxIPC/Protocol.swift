@@ -199,37 +199,15 @@ public struct ProfileStatusDTO: Codable, Sendable, Equatable {
     /// Signed in, but no sync folder chosen yet: the agent skips every cycle until setup finishes.
     public var isSetupUnfinished: Bool { sync_mode == "Unconfigured" }
     /// Why the agent is not syncing on purpose (it skips every cycle until setup and dry-run
-    /// review are done), or nil when it syncs normally.
+    /// review are done), or nil when it syncs normally. Delegates to `GdroxL10n` (English).
     public var idleReason: String? {
-        if paused { return "Paused" }
-        if isSetupUnfinished { return "Setup not finished" }
-        if sync_mode == "DryRunPendingReview" { return "Waiting for dry-run review" }
-        return nil
+        GdroxL10n(languageCode: "en").idleReason(for: self)
     }
 
-    /// Secondary status line shown below the mode/phase row in the Menu Bar popover.
-    /// Avoids displaying "Initial comparison in progress…" once comparison has finished and
-    /// transfers are actively queued or syncing.
+    /// Secondary status line shown below the mode/phase row in the Menu Bar popover (English).
+    /// UI code calls `GdroxL10n.menuBarSubtitle(for:)` directly for the active language.
     public var menuBarSubtitle: String? {
-        if isSetupUnfinished {
-            return "Setup not finished: choose a sync folder"
-        }
-        if sync_mode == "DryRunPendingReview" {
-            return "Waiting for dry-run review on the Status tab"
-        }
-        if let last = last_sync_pst {
-            return "Last sync: \(last)"
-        }
-        guard !paused else { return nil }
-        let totalQueued = queue.queued_downloads + queue.queued_uploads
-        if queue.active_transfers > 0 {
-            let suffix = queue.active_transfers == 1 ? "" : "s"
-            return "Initial sync in progress (\(queue.active_transfers) active transfer\(suffix))…"
-        }
-        if totalQueued > 0 || sync_phase == "Syncing changes…" {
-            return "Initial sync in progress…"
-        }
-        return "Initial comparison in progress…"
+        GdroxL10n(languageCode: "en").menuBarSubtitle(for: self)
     }
 }
 

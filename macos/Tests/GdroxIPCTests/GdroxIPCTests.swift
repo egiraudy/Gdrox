@@ -903,7 +903,8 @@ import Testing
     #expect(status(active: 4, queuedUp: 2895, phase: "Syncing changes…").menuBarSubtitle == "Initial sync in progress (4 active transfers)…")
     #expect(status(active: 1, queuedUp: 10, phase: "Syncing changes…").menuBarSubtitle == "Initial sync in progress (1 active transfer)…")
     #expect(status(active: 0, queuedUp: 2895, phase: "Syncing changes…").menuBarSubtitle == "Initial sync in progress…")
-    #expect(status(lastSync: "2026-12-04 18:00:00 PST").menuBarSubtitle == "Last sync: 2026-12-04 18:00:00 PST")
+    let expectedLastSync = GdroxL10n(languageCode: "en").formatTimestamp("2026-12-04 18:00:00 PST")
+    #expect(status(lastSync: "2026-12-04 18:00:00 PST").menuBarSubtitle == "Last sync: \(expectedLastSync)")
     #expect(status(paused: true).menuBarSubtitle == nil)
 }
 
@@ -1486,8 +1487,10 @@ private func extractFormatSpecifiers(_ s: String) -> [String] {
         .appendingPathComponent("crates/gdrox-ipc/src/protocol.rs")
     if let source = try? String(contentsOf: protocolRS, encoding: .utf8) {
         func extractRustArray(_ constName: String) -> [String] {
-            guard let startRange = source.range(of: "pub const \(constName): &[&str] = &[") else { return [] }
-            let tail = source[startRange.upperBound...]
+            guard let nameRange = source.range(of: "pub const \(constName): &[&str] =") else { return [] }
+            let afterEq = source[nameRange.upperBound...]
+            guard let openBracket = afterEq.range(of: "&[") else { return [] }
+            let tail = afterEq[openBracket.upperBound...]
             guard let endIdx = tail.firstIndex(of: "]") else { return [] }
             let block = String(tail[..<endIdx])
             let regex = try? NSRegularExpression(pattern: #""([^"]+)""#)
@@ -1498,10 +1501,20 @@ private func extractFormatSpecifiers(_ s: String) -> [String] {
         }
         let rustMsgCodes = extractRustArray("AGENT_MESSAGE_CODES")
         let rustPhaseCodes = extractRustArray("SYNC_PHASE_CODES")
+        let rustConflictKinds = extractRustArray("CONFLICT_KINDS")
+        let rustHeldReasons = extractRustArray("HELD_ITEM_REASONS")
+        let rustSafetyStatuses = extractRustArray("SAFETY_HOLD_STATUSES")
+        let rustActivityActions = extractRustArray("ACTIVITY_ACTIONS")
+        let rustActivityOutcomes = extractRustArray("ACTIVITY_OUTCOMES")
         #expect(!rustMsgCodes.isEmpty)
         #expect(!rustPhaseCodes.isEmpty)
         #expect(Set(rustMsgCodes) == Set(GdroxL10n.knownAgentMessageCodes))
         #expect(Set(rustPhaseCodes) == Set(GdroxL10n.knownSyncPhaseCodes))
+        #expect(Set(rustConflictKinds) == Set(GdroxL10n.knownConflictKinds))
+        #expect(Set(rustHeldReasons) == Set(GdroxL10n.knownHeldItemReasons))
+        #expect(Set(rustSafetyStatuses) == Set(GdroxL10n.knownSafetyHoldStatuses))
+        #expect(Set(rustActivityActions) == Set(GdroxL10n.knownActivityActions))
+        #expect(Set(rustActivityOutcomes) == Set(GdroxL10n.knownActivityOutcomes))
     }
 
     let sampleArgs: [String: String] = [
@@ -1516,6 +1529,8 @@ private func extractFormatSpecifiers(_ s: String) -> [String] {
         "drive_id": "0ADrive123",
         "bytes": "2048",
         "dest_path": "/Users/test/Desktop/out.pdf",
+        "format": "rtf",
+        "url": "https://drive.google.com/open?id=abc",
     ]
 
     for code in AppLanguage.supportedCodes {
@@ -1525,6 +1540,7 @@ private func extractFormatSpecifiers(_ s: String) -> [String] {
             #expect(rendered != nil, "missing Swift mapping for agent message code '\(msgCode)'")
             #expect(!(rendered ?? "").isEmpty, "empty rendering for '\(msgCode)' in '\(code)'")
             #expect(!(rendered ?? "").hasPrefix("agent.msg."), "missing catalog entry for '\(msgCode)' in '\(code)'")
+            #expect(!(rendered ?? "").hasPrefix("agent.err."), "missing catalog entry for '\(msgCode)' in '\(code)'")
         }
         for phaseCode in GdroxL10n.knownSyncPhaseCodes {
             let rendered = l10n.syncPhaseForCode(phaseCode)
@@ -1532,7 +1548,92 @@ private func extractFormatSpecifiers(_ s: String) -> [String] {
             #expect(!(rendered ?? "").isEmpty, "empty rendering for phase '\(phaseCode)' in '\(code)'")
             #expect(!(rendered ?? "").hasPrefix("sync_phase."), "missing catalog entry for phase '\(phaseCode)' in '\(code)'")
         }
+        for kind in GdroxL10n.knownConflictKinds {
+            let rendered = l10n.conflictKind(kind)
+            #expect(rendered != kind, "unmapped conflict kind '\(kind)' in '\(code)'")
+            #expect(!rendered.hasPrefix("conflicts.kind."))
+        }
+        for reason in GdroxL10n.knownHeldItemReasons {
+            let rendered = l10n.heldItemReason(reason)
+            #expect(rendered != reason, "unmapped held item reason '\(reason)' in '\(code)'")
+            #expect(!rendered.hasPrefix("holding.reason."))
+        }
+        for status in GdroxL10n.knownSafetyHoldStatuses {
+            let rendered = l10n.safetyHoldStatus(status)
+            #expect(rendered != status, "unmapped safety hold status '\(status)' in '\(code)'")
+            #expect(!rendered.hasPrefix("safety.status."))
+        }
+        for action in GdroxL10n.knownActivityActions {
+            let rendered = l10n.activityAction(action)
+            #expect(rendered != action, "unmapped activity action '\(action)' in '\(code)'")
+            #expect(!rendered.hasPrefix("journal.action."))
+        }
+        for outcome in GdroxL10n.knownActivityOutcomes {
+            let rendered = l10n.activityOutcome(outcome)
+            #expect(rendered != outcome, "unmapped activity outcome '\(outcome)' in '\(code)'")
+            #expect(!rendered.hasPrefix("journal.outcome."))
+        }
     }
+}
+
+/// #264: packaged `.app/Contents/Resources/` and `.app/Contents/PlugIns/*.appex` resolve
+/// `GdroxMacOS_GdroxIPC.bundle` without falling through to `Bundle.module` (which crashes outside
+/// the original SwiftPM build directory).
+@Test func resourceBundleResolvesPackagedAppAndAppexLayouts() throws {
+    let fm = FileManager.default
+    let tmp = fm.temporaryDirectory.appendingPathComponent("gdrox-l10n-bundle-\(UUID().uuidString)")
+    try fm.createDirectory(at: tmp, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: tmp) }
+
+    let sourceBundleURL = GdroxL10n.resourceBundle().bundleURL
+    let appURL = tmp.appendingPathComponent("Gdrox.app")
+    let appResources = appURL.appendingPathComponent("Contents/Resources")
+    try fm.createDirectory(at: appResources, withIntermediateDirectories: true)
+    let appPlist = """
+    <?xml version="1.0" encoding="UTF-8"?>
+    <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+    <plist version="1.0"><dict>
+      <key>CFBundleIdentifier</key><string>com.gdrox.test.app</string>
+      <key>CFBundlePackageType</key><string>APPL</string>
+    </dict></plist>
+    """
+    try appPlist.write(to: appURL.appendingPathComponent("Contents/Info.plist"), atomically: true, encoding: .utf8)
+    let copiedAppBundle = appResources.appendingPathComponent("GdroxMacOS_GdroxIPC.bundle")
+    try fm.copyItem(at: sourceBundleURL, to: copiedAppBundle)
+
+    let fakeApp = try #require(Bundle(url: appURL))
+    let resolvedForApp = GdroxL10n.resourceBundle(mainBundle: fakeApp)
+    #expect(resolvedForApp.bundleURL.standardizedFileURL == copiedAppBundle.standardizedFileURL)
+    #expect(GdroxL10n.stringsTable(for: "fr", in: resolvedForApp)?["common.quit_gdrox"] == "Quitter Gdrox")
+    #expect(GdroxL10n.stringsTable(for: "es", in: resolvedForApp)?["common.quit_gdrox"] == "Salir de Gdrox")
+
+    // Finder Sync `.appex` without its own copy falls back to the enclosing host app's Contents/Resources/.
+    let appexURL = appURL.appendingPathComponent("Contents/PlugIns/GdroxFinderSync.appex")
+    try fm.createDirectory(at: appexURL.appendingPathComponent("Contents"), withIntermediateDirectories: true)
+    try appPlist.write(to: appexURL.appendingPathComponent("Contents/Info.plist"), atomically: true, encoding: .utf8)
+    let fakeAppex = try #require(Bundle(url: appexURL))
+    let resolvedForAppexFromHost = GdroxL10n.resourceBundle(mainBundle: fakeAppex)
+    #expect(resolvedForAppexFromHost.bundleURL.standardizedFileURL == copiedAppBundle.standardizedFileURL)
+
+    // When the `.appex` carries its own copy under Contents/Resources/, that copy wins.
+    let appexResources = appexURL.appendingPathComponent("Contents/Resources")
+    try fm.createDirectory(at: appexResources, withIntermediateDirectories: true)
+    let copiedAppexBundle = appexResources.appendingPathComponent("GdroxMacOS_GdroxIPC.bundle")
+    try fm.copyItem(at: sourceBundleURL, to: copiedAppexBundle)
+    let resolvedForAppexOwn = GdroxL10n.resourceBundle(mainBundle: fakeAppex)
+    #expect(resolvedForAppexOwn.bundleURL.standardizedFileURL == copiedAppexBundle.standardizedFileURL)
+}
+
+/// #264: App Group shared defaults are selected when configured so GdroxApp and GdroxFinderSync
+/// share the user's Settings -> Language override.
+@Test func appLanguageUsesSharedAppGroupDefaultsWhenConfigured() throws {
+    let groupSuite = "com.gdrox.tests.group.\(UUID().uuidString)"
+    let shared = AppLanguage.sharedDefaults(appGroupID: groupSuite)
+    defer { shared.removePersistentDomain(forName: groupSuite) }
+
+    AppLanguage.french.save(to: shared)
+    let reloaded = AppLanguage.load(from: AppLanguage.sharedDefaults(appGroupID: groupSuite))
+    #expect(reloaded == .french)
 }
 
 /// #264: language defaults to OS language (`Locale.preferredLanguages`), supports user override,

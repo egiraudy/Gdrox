@@ -723,7 +723,7 @@ final class GdroxViewModel: ObservableObject {
         Task.detached { [weak self, pid, changes] in
             let client = GdroxIPCClient(profileID: pid)
             do {
-                let res = try client.applyFolderSelectionsResult(changes)
+                let res = try client.applyFolderSelections(changes)
                 await MainActor.run {
                     guard let self, self.selectedProfileID == pid else { return }
                     self.isSavingFolderSelections = false
@@ -747,7 +747,7 @@ final class GdroxViewModel: ObservableObject {
         let pid = selectedProfileID
         runAgentAction(forProfile: pid) {
             let client = GdroxIPCClient(profileID: pid)
-            let res = try client.restoreHoldingResult(id: id)
+            let res = try client.restoreHolding(id: id)
             await MainActor.run {
                 guard self.selectedProfileID == pid else { return }
                 self.bannerMessage = self.l10n.agentMessage(res.message, fallback: res.text)
@@ -760,7 +760,7 @@ final class GdroxViewModel: ObservableObject {
         let pid = selectedProfileID
         runAgentAction(forProfile: pid) {
             let client = GdroxIPCClient(profileID: pid)
-            let res = try client.deleteHoldingResult(id: id)
+            let res = try client.deleteHolding(id: id)
             await MainActor.run {
                 guard self.selectedProfileID == pid else { return }
                 self.bannerMessage = self.l10n.agentMessage(res.message, fallback: res.text)
@@ -773,7 +773,7 @@ final class GdroxViewModel: ObservableObject {
         let pid = selectedProfileID
         runAgentAction(forProfile: pid) {
             let client = GdroxIPCClient(profileID: pid)
-            let res = try client.emptyHoldingResult()
+            let res = try client.emptyHolding()
             await MainActor.run {
                 guard self.selectedProfileID == pid else { return }
                 self.bannerMessage = self.l10n.agentMessage(res.message, fallback: res.text)
@@ -786,7 +786,7 @@ final class GdroxViewModel: ObservableObject {
         let pid = selectedProfileID
         runAgentAction(forProfile: pid) {
             let client = GdroxIPCClient(profileID: pid)
-            let res = approve ? try client.approveSafetyHoldResult(id: id) : try client.restoreSafetyHoldResult(id: id)
+            let res = approve ? try client.approveSafetyHold(id: id) : try client.restoreSafetyHold(id: id)
             await MainActor.run {
                 guard self.selectedProfileID == pid else { return }
                 self.bannerMessage = self.l10n.agentMessage(res.message, fallback: res.text)
@@ -799,7 +799,7 @@ final class GdroxViewModel: ObservableObject {
         let pid = selectedProfileID
         runAgentAction(forProfile: pid) {
             let client = GdroxIPCClient(profileID: pid)
-            let res = try client.resolveConflictResult(id: id, resolution: resolution)
+            let res = try client.resolveConflict(id: id, resolution: resolution)
             await MainActor.run {
                 guard self.selectedProfileID == pid else { return }
                 self.bannerMessage = self.l10n.agentMessage(res.message, fallback: res.text)
@@ -812,7 +812,7 @@ final class GdroxViewModel: ObservableObject {
         let pid = selectedProfileID
         runAgentAction(forProfile: pid) {
             let client = GdroxIPCClient(profileID: pid)
-            let res = try client.renameDisambiguatedResult(fileID: fileID, newName: newName)
+            let res = try client.renameDisambiguated(fileID: fileID, newName: newName)
             await MainActor.run {
                 guard self.selectedProfileID == pid else { return }
                 self.bannerMessage = self.l10n.agentMessage(res.message, fallback: res.text)
@@ -825,7 +825,7 @@ final class GdroxViewModel: ObservableObject {
         let pid = selectedProfileID
         runAgentAction(forProfile: pid) {
             let client = GdroxIPCClient(profileID: pid)
-            let res = try client.enableSharedDriveResult(driveID: driveID, enabled: enabled)
+            let res = try client.enableSharedDrive(driveID: driveID, enabled: enabled)
             await MainActor.run {
                 guard self.selectedProfileID == pid else { return }
                 self.bannerMessage = self.l10n.agentMessage(res.message, fallback: res.text)
@@ -838,7 +838,7 @@ final class GdroxViewModel: ObservableObject {
         let pid = selectedProfileID
         runAgentAction(forProfile: pid) {
             let client = GdroxIPCClient(profileID: pid)
-            let res = try client.pollSharedDriveNowResult(driveID: driveID)
+            let res = try client.pollSharedDriveNow(driveID: driveID)
             await MainActor.run {
                 guard self.selectedProfileID == pid else { return }
                 self.bannerMessage = self.l10n.agentMessage(res.message, fallback: res.text)
@@ -1164,7 +1164,7 @@ final class GdroxViewModel: ObservableObject {
                 try await Task.sleep(nanoseconds: 250_000_000)
             }
         }
-        throw GdroxIPCError.ioFailed("profile '\(pid)' stayed locked by its agent")
+        throw GdroxIPCError.ioFailed(GdroxL10n.current.format("vm.error.profile_locked", pid))
     }
 
     /// Agent start can take a while (Keychain access); waits up to a minute for its socket.
@@ -1204,13 +1204,13 @@ final class GdroxViewModel: ObservableObject {
 
     private nonisolated static func runGdroxCLI(args: [String]) throws -> String {
         guard let bin = findBinary("gdrox") else {
-            throw GdroxIPCError.ioFailed(
-                "Could not locate `gdrox` CLI binary. Build with `cargo build -p gdrox-cli -p gdrox-agent` or run from the bundled Gdrox.app."
-            )
+            throw GdroxIPCError.ioFailed(GdroxL10n.current.string("vm.error.missing_cli_binary"))
         }
         let (status, text) = try GdroxIPCClient.runCapturingOutput(executableURL: bin, arguments: args)
         if status != 0 {
-            throw GdroxIPCError.agentError(text.isEmpty ? "gdrox exited with status \(status)" : text)
+            throw GdroxIPCError.agentError(
+                text.isEmpty ? GdroxL10n.current.format("vm.error.cli_exited", Int64(status)) : text
+            )
         }
         return text
     }

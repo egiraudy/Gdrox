@@ -80,6 +80,118 @@ pub const AGENT_MESSAGE_CODES: &[&str] = &[
     "shared_drive_polled",
     "offline_copy_exported",
     "shutting_down",
+    "error_drive_not_indexed",
+    "error_report_before_approve",
+    "error_root_files_cannot_detach",
+    "error_invalid_target_filename",
+    "error_write_mode_required_for_rename",
+    "error_shared_drive_not_found",
+    "error_approve_before_write_mode",
+    "error_not_exportable_document",
+    "error_unsupported_export_format",
+    "error_export_too_large",
+];
+
+/// Every `conflict.kind` stored by `gdrox-core` (#264).
+pub const CONFLICT_KINDS: &[&str] = &[
+    "edit_edit_conflict",
+    "edit_vs_delete",
+    "initial_merge_conflict",
+    "pre_upload_edit_conflict",
+    "revision_race_conflict",
+    "swap_race_conflict",
+    "swap_race_conflict_recovered",
+];
+
+/// Every fixed `held_item.reason` stored by `gdrox-core` (#264).
+pub const HELD_ITEM_REASONS: &[&str] = &[
+    "remote_deleted_or_excluded",
+    "shared_access_revoked",
+    "conflict_resolved_delete_again",
+    "conflict_resolved_keep_remote",
+    "conflict_resolved_keep_local_displaced",
+    "conflict_resolved_keep_local_source",
+    "replaced_version",
+    "replaced_version_recovered",
+];
+
+/// Every `safety_hold.status` stored by `gdrox-core` (#264).
+pub const SAFETY_HOLD_STATUSES: &[&str] =
+    &["pending", "approved", "restored", "executed", "superseded"];
+
+/// Every `activity_log.action` recorded by `gdrox-core`, `gdrox-agent`, and `gdrox-cli` (#264).
+pub const ACTIVITY_ACTIONS: &[&str] = &[
+    "download_new",
+    "download_replace",
+    "restore_deleted",
+    "write_stub",
+    "create_dir",
+    "create_remote_dir",
+    "upload_new",
+    "upload_update",
+    "upload_new_recovered",
+    "upload_new_resumed",
+    "upload_update_resumed",
+    "rename_local",
+    "rename_remote",
+    "rename_disambiguated",
+    "trash_remote",
+    "trash_remote_denied",
+    "trash_remote_aborted",
+    "trash_remote_folder_kept",
+    "hold_local",
+    "holding_restored",
+    "holding_delete",
+    "conflict_edit_edit",
+    "conflict_edit_vs_delete",
+    "conflict_revision_race",
+    "conflict_preserved",
+    "conflict_resolved",
+    "safety_hold",
+    "safety_hold_approved",
+    "safety_hold_restored",
+    "selective_include",
+    "selective_exclude",
+    "selective_exclude_hold",
+    "selective_detach",
+    "selective_merge",
+    "export_offline_copy",
+    "skip_symlink",
+    "stub_duplicate_local",
+    "replace_partial",
+    "download_recovery_failed",
+    "download_recovery_mismatch",
+    "index_rebuilt",
+    "shared_drive_access_revoked",
+    "pause",
+    "resume",
+    "mode_approved",
+    "mode_changed",
+    "settings_updated",
+    "config_saved",
+    "auth_revoked_paused",
+    "root_unmounted_paused",
+    "root_marker_mismatch",
+    "disk_full_paused",
+    "db_corrupt_paused",
+];
+
+/// Every `activity_log.outcome` recorded by `gdrox-core`, `gdrox-agent`, and `gdrox-cli` (#264).
+pub const ACTIVITY_OUTCOMES: &[&str] = &[
+    "ok",
+    "error",
+    "skipped",
+    "held",
+    "blocked",
+    "conflict",
+    "approved",
+    "restored",
+    "paused_for_review",
+    "deferred",
+    "quarantined",
+    "paused",
+    "dry_run_pending_review",
+    "incomplete",
 ];
 
 /// The Gdrox version, shared by every crate (the workspace version).
@@ -468,6 +580,19 @@ mod tests {
         for code in AGENT_MESSAGE_CODES.iter().chain(SYNC_PHASE_CODES.iter()) {
             assert!(!code.is_empty());
             assert!(seen.insert(*code), "duplicate code: {code}");
+        }
+        for group in [
+            CONFLICT_KINDS,
+            HELD_ITEM_REASONS,
+            SAFETY_HOLD_STATUSES,
+            ACTIVITY_ACTIONS,
+            ACTIVITY_OUTCOMES,
+        ] {
+            let mut group_seen = HashSet::new();
+            for code in group {
+                assert!(!code.is_empty());
+                assert!(group_seen.insert(*code), "duplicate domain code: {code}");
+            }
         }
     }
 

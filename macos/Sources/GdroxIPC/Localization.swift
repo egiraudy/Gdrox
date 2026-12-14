@@ -29,7 +29,7 @@ public enum AppLanguage: String, CaseIterable, Identifiable, Codable, Sendable {
     public var id: String { rawValue }
 
     /// Language codes shipped as `.lproj` catalogs in `GdroxIPC`.
-    /// Adding a new language means adding `<code >.lproj/Localizable.strings` + `.stringsdict`,
+    /// Adding a new language means adding `<code>.lproj/Localizable.strings` + `.stringsdict`,
     /// registering a case here, and adding the code to `CFBundleLocalizations` in `Info.plist`.
     public static let supportedCodes: [String] = ["en", "fr", "es"]
 
@@ -44,6 +44,26 @@ public enum AppLanguage: String, CaseIterable, Identifiable, Codable, Sendable {
         case .french: return "Français"
         case .spanish: return "Español"
         }
+    }
+
+    /// Returns the shared App Group `UserDefaults` suite when an App Group is configured (so
+    /// `GdroxApp` and the sandboxed `GdroxFinderSync.appex` share the language override), falling
+    /// back to `UserDefaults.standard` in unbundled / ad-hoc local builds.
+    public static func sharedDefaults(
+        appGroupID: String? = nil,
+        bundle: Bundle = .main
+    ) -> UserDefaults {
+        let envGroup = ProcessInfo.processInfo.environment["GDROX_APP_GROUP"]
+        let plistGroup = bundle.infoDictionary?["GdroxAppGroup"] as? String
+        let candidates = [appGroupID, envGroup, plistGroup]
+        for candidate in candidates {
+            if let group = candidate?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !group.isEmpty,
+               let suite = UserDefaults(suiteName: group) {
+                return suite
+            }
+        }
+        return .standard
     }
 
     /// Resolves to one of `supportedCodes` (`"en"`, `"fr"`, `"es"`).
@@ -80,7 +100,7 @@ public enum AppLanguage: String, CaseIterable, Identifiable, Codable, Sendable {
     }
 
     /// Loads the saved preference from `defaults`, defaulting to `.system`.
-    public static func load(from defaults: UserDefaults = .standard) -> AppLanguage {
+    public static func load(from defaults: UserDefaults = AppLanguage.sharedDefaults()) -> AppLanguage {
         guard let raw = defaults.string(forKey: defaultsKey),
               let parsed = AppLanguage(rawValue: raw)
         else {
@@ -90,7 +110,7 @@ public enum AppLanguage: String, CaseIterable, Identifiable, Codable, Sendable {
     }
 
     /// Persists the preference to `defaults` (removes the key when set back to `.system`).
-    public func save(to defaults: UserDefaults = .standard) {
+    public func save(to defaults: UserDefaults = AppLanguage.sharedDefaults()) {
         if self == .system {
             defaults.removeObject(forKey: Self.defaultsKey)
         } else {
@@ -115,6 +135,13 @@ public struct GdroxL10n: Equatable, Sendable {
     public let language: AppLanguage
     public let languageCode: String
     public let locale: Locale
+
+    public static let defaultResourceBundleName = "GdroxMacOS_GdroxIPC.bundle"
+    private static let utcCalendar: Calendar = {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(secondsFromGMT: 0)!
+        return cal
+    }()
 
     /// Every `sync_phase_code` emitted by `gdrox-agent` (mirrors `SYNC_PHASE_CODES` in `gdrox-ipc`).
     public static let knownSyncPhaseCodes: [String] = [
@@ -148,6 +175,123 @@ public struct GdroxL10n: Equatable, Sendable {
         "shared_drive_polled",
         "offline_copy_exported",
         "shutting_down",
+        "error_drive_not_indexed",
+        "error_report_before_approve",
+        "error_root_files_cannot_detach",
+        "error_invalid_target_filename",
+        "error_write_mode_required_for_rename",
+        "error_shared_drive_not_found",
+        "error_approve_before_write_mode",
+        "error_not_exportable_document",
+        "error_unsupported_export_format",
+        "error_export_too_large",
+    ]
+
+    /// Every `conflict.kind` stored by `gdrox-core` (mirrors `CONFLICT_KINDS` in `gdrox-ipc`).
+    public static let knownConflictKinds: [String] = [
+        "edit_edit_conflict",
+        "edit_vs_delete",
+        "initial_merge_conflict",
+        "pre_upload_edit_conflict",
+        "revision_race_conflict",
+        "swap_race_conflict",
+        "swap_race_conflict_recovered",
+    ]
+
+    /// Every fixed `held_item.reason` stored by `gdrox-core` (mirrors `HELD_ITEM_REASONS` in `gdrox-ipc`).
+    public static let knownHeldItemReasons: [String] = [
+        "remote_deleted_or_excluded",
+        "shared_access_revoked",
+        "conflict_resolved_delete_again",
+        "conflict_resolved_keep_remote",
+        "conflict_resolved_keep_local_displaced",
+        "conflict_resolved_keep_local_source",
+        "replaced_version",
+        "replaced_version_recovered",
+    ]
+
+    /// Every `safety_hold.status` stored by `gdrox-core` (mirrors `SAFETY_HOLD_STATUSES` in `gdrox-ipc`).
+    public static let knownSafetyHoldStatuses: [String] = [
+        "pending",
+        "approved",
+        "restored",
+        "executed",
+        "superseded",
+    ]
+
+    /// Every `activity_log.action` recorded by Rust (mirrors `ACTIVITY_ACTIONS` in `gdrox-ipc`).
+    public static let knownActivityActions: [String] = [
+        "download_new",
+        "download_replace",
+        "restore_deleted",
+        "write_stub",
+        "create_dir",
+        "create_remote_dir",
+        "upload_new",
+        "upload_update",
+        "upload_new_recovered",
+        "upload_new_resumed",
+        "upload_update_resumed",
+        "rename_local",
+        "rename_remote",
+        "rename_disambiguated",
+        "trash_remote",
+        "trash_remote_denied",
+        "trash_remote_aborted",
+        "trash_remote_folder_kept",
+        "hold_local",
+        "holding_restored",
+        "holding_delete",
+        "conflict_edit_edit",
+        "conflict_edit_vs_delete",
+        "conflict_revision_race",
+        "conflict_preserved",
+        "conflict_resolved",
+        "safety_hold",
+        "safety_hold_approved",
+        "safety_hold_restored",
+        "selective_include",
+        "selective_exclude",
+        "selective_exclude_hold",
+        "selective_detach",
+        "selective_merge",
+        "export_offline_copy",
+        "skip_symlink",
+        "stub_duplicate_local",
+        "replace_partial",
+        "download_recovery_failed",
+        "download_recovery_mismatch",
+        "index_rebuilt",
+        "shared_drive_access_revoked",
+        "pause",
+        "resume",
+        "mode_approved",
+        "mode_changed",
+        "settings_updated",
+        "config_saved",
+        "auth_revoked_paused",
+        "root_unmounted_paused",
+        "root_marker_mismatch",
+        "disk_full_paused",
+        "db_corrupt_paused",
+    ]
+
+    /// Every `activity_log.outcome` recorded by Rust (mirrors `ACTIVITY_OUTCOMES` in `gdrox-ipc`).
+    public static let knownActivityOutcomes: [String] = [
+        "ok",
+        "error",
+        "skipped",
+        "held",
+        "blocked",
+        "conflict",
+        "approved",
+        "restored",
+        "paused_for_review",
+        "deferred",
+        "quarantined",
+        "paused",
+        "dry_run_pending_review",
+        "incomplete",
     ]
 
     public init(
@@ -172,44 +316,86 @@ public struct GdroxL10n: Equatable, Sendable {
 
     // MARK: - Bundle & Catalog Lookup
 
-    public static func bundle(for languageCode: String) -> Bundle {
-        if let path = Bundle.module.path(forResource: languageCode, ofType: "lproj"),
-           let sub = Bundle(path: path) {
-            return sub
+    /// Resolves `GdroxMacOS_GdroxIPC.bundle` safely for packaged macOS `.app` and `.appex`
+    /// bundles before falling back to SwiftPM's `Bundle.module` (which only checks the bundle
+    /// root and the original build directory, crashing in packaged apps on other Macs).
+    public static func resourceBundle(
+        mainBundle: Bundle = .main,
+        bundleName: String = defaultResourceBundleName
+    ) -> Bundle {
+        var candidates: [URL] = []
+        if let resourceURL = mainBundle.resourceURL {
+            candidates.append(resourceURL.appendingPathComponent(bundleName))
         }
-        if languageCode != "en",
-           let path = Bundle.module.path(forResource: "en", ofType: "lproj"),
-           let sub = Bundle(path: path) {
-            return sub
+        candidates.append(mainBundle.bundleURL.appendingPathComponent(bundleName))
+        if mainBundle.bundleURL.pathExtension == "appex" {
+            // `Gdrox.app/Contents/PlugIns/GdroxFinderSync.appex` -> `Gdrox.app/Contents/Resources/`
+            let hostResources = mainBundle.bundleURL
+                .deletingLastPathComponent()
+                .deletingLastPathComponent()
+                .appendingPathComponent("Resources")
+                .appendingPathComponent(bundleName)
+            candidates.append(hostResources)
+        }
+        if let execDir = mainBundle.executableURL?.deletingLastPathComponent() {
+            candidates.append(execDir.appendingPathComponent(bundleName))
+        }
+        for url in candidates {
+            if let found = Bundle(url: url) {
+                return found
+            }
         }
         return Bundle.module
     }
 
+    public static func bundle(
+        for languageCode: String,
+        in container: Bundle = GdroxL10n.resourceBundle()
+    ) -> Bundle {
+        if let path = container.path(forResource: languageCode, ofType: "lproj"),
+           let sub = Bundle(path: path) {
+            return sub
+        }
+        if languageCode != "en",
+           let path = container.path(forResource: "en", ofType: "lproj"),
+           let sub = Bundle(path: path) {
+            return sub
+        }
+        return container
+    }
+
     /// Loads the `.strings` dictionary for `languageCode` (used by localization completeness tests).
-    public static func stringsTable(for languageCode: String) -> [String: String]? {
-        guard let url = bundle(for: languageCode).url(forResource: "Localizable", withExtension: "strings"),
+    public static func stringsTable(
+        for languageCode: String,
+        in container: Bundle = GdroxL10n.resourceBundle()
+    ) -> [String: String]? {
+        guard let url = bundle(for: languageCode, in: container).url(forResource: "Localizable", withExtension: "strings"),
               let dict = NSDictionary(contentsOf: url) as? [String: String]
         else { return nil }
         return dict
     }
 
     /// Loads the `.stringsdict` top-level keys for `languageCode` (used by localization tests).
-    public static func stringsdictKeys(for languageCode: String) -> Set<String>? {
-        guard let url = bundle(for: languageCode).url(forResource: "Localizable", withExtension: "stringsdict"),
+    public static func stringsdictKeys(
+        for languageCode: String,
+        in container: Bundle = GdroxL10n.resourceBundle()
+    ) -> Set<String>? {
+        guard let url = bundle(for: languageCode, in: container).url(forResource: "Localizable", withExtension: "stringsdict"),
               let dict = NSDictionary(contentsOf: url) as? [String: Any]
         else { return nil }
         return Set(dict.keys)
     }
 
     public func string(_ key: String) -> String {
-        let b = Self.bundle(for: languageCode)
+        let container = Self.resourceBundle()
+        let b = Self.bundle(for: languageCode, in: container)
         let sentinel = "\u{FFFF}__MISSING__"
         let val = b.localizedString(forKey: key, value: sentinel, table: "Localizable")
         if val != sentinel {
             return val
         }
         if languageCode != "en" {
-            let enVal = Self.bundle(for: "en").localizedString(forKey: key, value: sentinel, table: "Localizable")
+            let enVal = Self.bundle(for: "en", in: container).localizedString(forKey: key, value: sentinel, table: "Localizable")
             if enVal != sentinel {
                 return enVal
             }
@@ -255,28 +441,45 @@ public struct GdroxL10n: Equatable, Sendable {
         Int64(clamping: bytes).formatted(.byteCount(style: .file).locale(locale))
     }
 
-    /// Parses an agent timestamp (`YYYY-MM-DD HH:MM:SS <ABBR>`) and renders date & time in the
-    /// active app locale while preserving the configured display timezone abbreviation.
+    /// Parses an agent timestamp (`YYYY-MM-DD HH:MM:SS <ABBR>`) without allocating `DateFormatter`s
+    /// and renders date & time in the active app locale while preserving the configured display
+    /// timezone abbreviation.
     public func formatTimestamp(_ raw: String) -> String {
         // Expected form from `gdrox_core::timezone::DisplayTimeZone::format_timestamp`:
         // "2026-12-04 21:00:00 CET" or "2026-12-05 01:30:00 UTC+05:30"
         let parts = raw.split(separator: " ", maxSplits: 2, omittingEmptySubsequences: true)
         guard parts.count == 3 else { return raw }
-        let dateTimeText = "\(parts[0]) \(parts[1])"
-        let tzAbbr = String(parts[2])
+        let dateFields = parts[0].split(separator: "-", omittingEmptySubsequences: false)
+        let timeFields = parts[1].split(separator: ":", omittingEmptySubsequences: false)
+        guard dateFields.count == 3, timeFields.count == 3,
+              let year = Int(dateFields[0]),
+              let month = Int(dateFields[1]), (1...12).contains(month),
+              let day = Int(dateFields[2]), (1...31).contains(day),
+              let hour = Int(timeFields[0]), (0...23).contains(hour),
+              let minute = Int(timeFields[1]), (0...59).contains(minute),
+              let second = Int(timeFields[2]), (0...60).contains(second)
+        else { return raw }
 
-        let parser = DateFormatter()
-        parser.locale = Locale(identifier: "en_US_POSIX")
-        parser.timeZone = TimeZone(secondsFromGMT: 0)
-        parser.dateFormat = "yyyy-MM-dd HH:mm:ss"
-        guard let date = parser.date(from: dateTimeText) else { return raw }
+        let comps = DateComponents(
+            calendar: Self.utcCalendar,
+            timeZone: TimeZone(secondsFromGMT: 0),
+            year: year,
+            month: month,
+            day: day,
+            hour: hour,
+            minute: minute,
+            second: second
+        )
+        guard let date = comps.date else { return raw }
 
-        let out = DateFormatter()
-        out.locale = locale
-        out.timeZone = TimeZone(secondsFromGMT: 0)
-        out.dateStyle = .short
-        out.timeStyle = .medium
-        return "\(out.string(from: date)) \(tzAbbr)"
+        let style = Date.FormatStyle(
+            date: .numeric,
+            time: .standard,
+            locale: locale,
+            calendar: Self.utcCalendar,
+            timeZone: TimeZone(secondsFromGMT: 0)!
+        )
+        return "\(date.formatted(style)) \(parts[2])"
     }
 
     // MARK: - Domain & Agent Translations
@@ -392,6 +595,26 @@ public struct GdroxL10n: Equatable, Sendable {
             return format("agent.msg.offline_copy_exported", formatBytes(uIntArg("bytes")), strArg("dest_path"))
         case "shutting_down":
             return string("agent.msg.shutting_down")
+        case "error_drive_not_indexed":
+            return string("agent.err.drive_not_indexed")
+        case "error_report_before_approve":
+            return string("agent.err.report_before_approve")
+        case "error_root_files_cannot_detach":
+            return string("agent.err.root_files_cannot_detach")
+        case "error_invalid_target_filename":
+            return format("agent.err.invalid_target_filename", strArg("name"))
+        case "error_write_mode_required_for_rename":
+            return string("agent.err.write_mode_required_for_rename")
+        case "error_shared_drive_not_found":
+            return format("agent.err.shared_drive_not_found", strArg("drive_id"))
+        case "error_approve_before_write_mode":
+            return string("agent.err.approve_before_write_mode")
+        case "error_not_exportable_document":
+            return format("agent.err.not_exportable_document", strArg("path"))
+        case "error_unsupported_export_format":
+            return format("agent.err.unsupported_export_format", strArg("format"))
+        case "error_export_too_large":
+            return format("agent.err.export_too_large", strArg("path"), strArg("url"))
         default:
             return nil
         }
@@ -417,8 +640,13 @@ public struct GdroxL10n: Equatable, Sendable {
 
     public func conflictKind(_ kind: String) -> String {
         switch kind {
-        case "edit_vs_edit": return string("conflicts.kind.edit_vs_edit")
+        case "edit_edit_conflict": return string("conflicts.kind.edit_edit_conflict")
         case "edit_vs_delete": return string("conflicts.kind.edit_vs_delete")
+        case "initial_merge_conflict": return string("conflicts.kind.initial_merge_conflict")
+        case "pre_upload_edit_conflict": return string("conflicts.kind.pre_upload_edit_conflict")
+        case "revision_race_conflict": return string("conflicts.kind.revision_race_conflict")
+        case "swap_race_conflict": return string("conflicts.kind.swap_race_conflict")
+        case "swap_race_conflict_recovered": return string("conflicts.kind.swap_race_conflict_recovered")
         default: return kind
         }
     }
@@ -439,7 +667,8 @@ public struct GdroxL10n: Equatable, Sendable {
         case "pending": return string("safety.status.pending")
         case "approved": return string("safety.status.approved")
         case "restored": return string("safety.status.restored")
-        case "expired": return string("safety.status.expired")
+        case "executed": return string("safety.status.executed")
+        case "superseded": return string("safety.status.superseded")
         default: return status
         }
     }
@@ -474,11 +703,13 @@ public struct GdroxL10n: Equatable, Sendable {
     public func heldItemReason(_ reason: String) -> String {
         switch reason {
         case "remote_deleted_or_excluded": return string("holding.reason.remote_deleted_or_excluded")
-        case "conflict_discarded_copy": return string("holding.reason.conflict_discarded_copy")
-        case "conflict_replaced_original": return string("holding.reason.conflict_replaced_original")
         case "shared_access_revoked": return string("holding.reason.shared_access_revoked")
-        case "selective_exclude_temp": return string("holding.reason.selective_exclude_temp")
-        case "displaced_local": return string("holding.reason.displaced_local")
+        case "conflict_resolved_delete_again": return string("holding.reason.conflict_resolved_delete_again")
+        case "conflict_resolved_keep_remote": return string("holding.reason.conflict_resolved_keep_remote")
+        case "conflict_resolved_keep_local_displaced": return string("holding.reason.conflict_resolved_keep_local_displaced")
+        case "conflict_resolved_keep_local_source": return string("holding.reason.conflict_resolved_keep_local_source")
+        case "replaced_version": return string("holding.reason.replaced_version")
+        case "replaced_version_recovered": return string("holding.reason.replaced_version_recovered")
         default: return reason
         }
     }
@@ -493,8 +724,12 @@ public struct GdroxL10n: Equatable, Sendable {
         case "create_remote_dir": return string("journal.action.create_remote_dir")
         case "upload_new": return string("journal.action.upload_new")
         case "upload_update": return string("journal.action.upload_update")
+        case "upload_new_recovered": return string("journal.action.upload_new_recovered")
+        case "upload_new_resumed": return string("journal.action.upload_new_resumed")
+        case "upload_update_resumed": return string("journal.action.upload_update_resumed")
         case "rename_local": return string("journal.action.rename_local")
         case "rename_remote": return string("journal.action.rename_remote")
+        case "rename_disambiguated": return string("journal.action.rename_disambiguated")
         case "trash_remote": return string("journal.action.trash_remote")
         case "trash_remote_denied": return string("journal.action.trash_remote_denied")
         case "trash_remote_aborted": return string("journal.action.trash_remote_aborted")
@@ -504,8 +739,10 @@ public struct GdroxL10n: Equatable, Sendable {
         case "holding_delete": return string("journal.action.holding_delete")
         case "conflict_edit_edit": return string("journal.action.conflict_edit_edit")
         case "conflict_edit_vs_delete": return string("journal.action.conflict_edit_vs_delete")
+        case "conflict_revision_race": return string("journal.action.conflict_revision_race")
+        case "conflict_preserved": return string("journal.action.conflict_preserved")
         case "conflict_resolved": return string("journal.action.conflict_resolved")
-        case "safety_hold_created": return string("journal.action.safety_hold_created")
+        case "safety_hold": return string("journal.action.safety_hold")
         case "safety_hold_approved": return string("journal.action.safety_hold_approved")
         case "safety_hold_restored": return string("journal.action.safety_hold_restored")
         case "selective_include": return string("journal.action.selective_include")
@@ -516,6 +753,22 @@ public struct GdroxL10n: Equatable, Sendable {
         case "export_offline_copy": return string("journal.action.export_offline_copy")
         case "skip_symlink": return string("journal.action.skip_symlink")
         case "stub_duplicate_local": return string("journal.action.stub_duplicate_local")
+        case "replace_partial": return string("journal.action.replace_partial")
+        case "download_recovery_failed": return string("journal.action.download_recovery_failed")
+        case "download_recovery_mismatch": return string("journal.action.download_recovery_mismatch")
+        case "index_rebuilt": return string("journal.action.index_rebuilt")
+        case "shared_drive_access_revoked": return string("journal.action.shared_drive_access_revoked")
+        case "pause": return string("journal.action.pause")
+        case "resume": return string("journal.action.resume")
+        case "mode_approved": return string("journal.action.mode_approved")
+        case "mode_changed": return string("journal.action.mode_changed")
+        case "settings_updated": return string("journal.action.settings_updated")
+        case "config_saved": return string("journal.action.config_saved")
+        case "auth_revoked_paused": return string("journal.action.auth_revoked_paused")
+        case "root_unmounted_paused": return string("journal.action.root_unmounted_paused")
+        case "root_marker_mismatch": return string("journal.action.root_marker_mismatch")
+        case "disk_full_paused": return string("journal.action.disk_full_paused")
+        case "db_corrupt_paused": return string("journal.action.db_corrupt_paused")
         default: return action
         }
     }
@@ -527,6 +780,15 @@ public struct GdroxL10n: Equatable, Sendable {
         case "skipped": return string("journal.outcome.skipped")
         case "held": return string("journal.outcome.held")
         case "blocked": return string("journal.outcome.blocked")
+        case "conflict": return string("journal.outcome.conflict")
+        case "approved": return string("journal.outcome.approved")
+        case "restored": return string("journal.outcome.restored")
+        case "paused_for_review": return string("journal.outcome.paused_for_review")
+        case "deferred": return string("journal.outcome.deferred")
+        case "quarantined": return string("journal.outcome.quarantined")
+        case "paused": return string("journal.outcome.paused")
+        case "dry_run_pending_review": return string("journal.outcome.dry_run_pending_review")
+        case "incomplete": return string("journal.outcome.incomplete")
         default: return outcome
         }
     }

@@ -1019,7 +1019,12 @@ async fn dispatch_request(
                 let acct = cfg.account_id.as_ref().context("account_id missing")?;
                 // Without a Drive index the plan would wrongly list every local file as new.
                 if st.db.load_cursor(acct, &FeedId::MyDrive)?.is_none() {
-                    bail!("Google Drive is not indexed yet: generate the dry-run report first");
+                    return Err(AgentLocalizedError {
+                        text: "Google Drive is not indexed yet: generate the dry-run report first"
+                            .into(),
+                        localized: LocalizedMessage::new("error_drive_not_indexed"),
+                    }
+                    .into());
                 }
                 let fs = MacOsLocalFs::with_internal_dirs(root.clone())?;
                 let info = fs.probe(root)?;
@@ -1052,7 +1057,11 @@ async fn dispatch_request(
                 // Setup may save only the folder; Drive is indexed when the report is generated.
                 let acct = cfg.account_id.as_ref().context("account_id missing")?;
                 if st.db.load_cursor(acct, &FeedId::MyDrive)?.is_none() {
-                    bail!("generate the dry-run report before approving");
+                    return Err(AgentLocalizedError {
+                        text: "generate the dry-run report before approving".into(),
+                        localized: LocalizedMessage::new("error_report_before_approve"),
+                    }
+                    .into());
                 }
                 cfg.sync_mode = if enable_write {
                     ProfileSyncMode::ReadWrite
@@ -1185,7 +1194,11 @@ async fn dispatch_request(
                     }
                     "detach" => {
                         if folder_id.0 == gdrox_core::ROOT_FILES_RULE_ID {
-                            bail!("files at the top of My Drive can't be detached; exclude them instead");
+                            return Err(AgentLocalizedError {
+                                text: "files at the top of My Drive can't be detached; exclude them instead".into(),
+                                localized: LocalizedMessage::new("error_root_files_cannot_detach"),
+                            }
+                            .into());
                         }
                         let synced = st.db.list_synced_nodes(acct)?;
                         let rel_path = resolve_folder_rel_path(
@@ -1527,13 +1540,24 @@ async fn dispatch_request(
                 || trimmed.contains('/')
                 || trimmed.contains('\0')
             {
-                bail!("invalid target filename '{new_name}'");
+                return Err(AgentLocalizedError {
+                    text: format!("invalid target filename '{new_name}'"),
+                    localized: LocalizedMessage::new("error_invalid_target_filename")
+                        .with_arg("name", &new_name),
+                }
+                .into());
             }
             let _preempt = PreemptGuard::acquire(state.clone(), true);
             let _guard = state.sync_lock.lock().await;
             let cfg = load_cfg(&state)?;
             if cfg.sync_mode != ProfileSyncMode::ReadWrite {
-                bail!("Write Mode must be enabled to rename disambiguated items on Google Drive");
+                return Err(AgentLocalizedError {
+                    text:
+                        "Write Mode must be enabled to rename disambiguated items on Google Drive"
+                            .into(),
+                    localized: LocalizedMessage::new("error_write_mode_required_for_rename"),
+                }
+                .into());
             }
             let acct = cfg.account_id.clone().context("account_id missing")?;
             let root = cfg.sync_root.clone().context("sync_root missing")?;
@@ -1638,7 +1662,12 @@ async fn dispatch_request(
                 )
                 .await;
                 if !known(&state.db)? {
-                    bail!("Shared Drive '{drive_id}' not found");
+                    return Err(AgentLocalizedError {
+                        text: format!("Shared Drive '{drive_id}' not found"),
+                        localized: LocalizedMessage::new("error_shared_drive_not_found")
+                            .with_arg("drive_id", &drive_id),
+                    }
+                    .into());
                 }
             }
             if enabled {
@@ -1816,7 +1845,11 @@ async fn dispatch_request(
                     cfg.sync_mode,
                     ProfileSyncMode::Unconfigured | ProfileSyncMode::DryRunPendingReview
                 ) {
-                    bail!("initial dry-run report must be reviewed and approved before changing write mode");
+                    return Err(AgentLocalizedError {
+                        text: "initial dry-run report must be reviewed and approved before changing write mode".into(),
+                        localized: LocalizedMessage::new("error_approve_before_write_mode"),
+                    }
+                    .into());
                 }
                 cfg.sync_mode = if enabled {
                     ProfileSyncMode::ReadWrite
@@ -1878,16 +1911,28 @@ async fn dispatch_request(
                 })
                 .await??;
             if !is_exportable {
-                bail!(
-                    "'{rel_path}' is not an exportable Google Workspace document (only Docs, Sheets, Slides, and Drawings can be exported)"
-                );
+                return Err(AgentLocalizedError {
+                    text: format!(
+                        "'{rel_path}' is not an exportable Google Workspace document (only Docs, Sheets, Slides, and Drawings can be exported)"
+                    ),
+                    localized: LocalizedMessage::new("error_not_exportable_document")
+                        .with_arg("path", &rel_path),
+                }
+                .into());
             }
             let kind = match format.to_lowercase().as_str() {
                 "pdf" => ExportType::Pdf,
                 "docx" => ExportType::Docx,
                 "xlsx" => ExportType::Xlsx,
                 "pptx" => ExportType::Pptx,
-                other => bail!("unsupported export format '{other}'"),
+                other => {
+                    return Err(AgentLocalizedError {
+                        text: format!("unsupported export format '{other}'"),
+                        localized: LocalizedMessage::new("error_unsupported_export_format")
+                            .with_arg("format", other),
+                    }
+                    .into());
+                }
             };
             let dest = PathBuf::from(&dest_path);
             let parent = dest.parent().unwrap_or_else(|| Path::new("."));
@@ -1906,12 +1951,17 @@ async fn dispatch_request(
                     let _ = local_fs.discard_staged(&staged);
                     let _ = fs::remove_dir(&tmp_dir);
                     if matches!(e, gdrox_core::RemoteError::ExportTooLarge(_)) {
-                        bail!(
-                            "'{rel_path}' is too large for Google Drive to export (over the 10 MB \
-                             limit). Open it in the browser and use File > Download there: \
-                             https://drive.google.com/open?id={}",
-                            file_id.0
-                        );
+                        let url = format!("https://drive.google.com/open?id={}", file_id.0);
+                        return Err(AgentLocalizedError {
+                            text: format!(
+                                "'{rel_path}' is too large for Google Drive to export (over the 10 MB \
+                                 limit). Open it in the browser and use File > Download there: {url}"
+                            ),
+                            localized: LocalizedMessage::new("error_export_too_large")
+                                .with_arg("path", &rel_path)
+                                .with_arg("url", &url),
+                        }
+                        .into());
                     }
                     return Err(e.into());
                 }

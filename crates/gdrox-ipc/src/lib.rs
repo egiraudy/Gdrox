@@ -23,9 +23,10 @@ pub mod protocol;
 pub mod transport;
 
 pub use protocol::{
-    AGENT_MESSAGE_CODES, ActivityItemDto, BUILD, BadgeState, ConflictDto, DisambiguatedItemDto,
-    FolderSelectionChangeDto, FolderTreeNodeDto, HeldItemDto, LocalizedMessage, PROTOCOL_VERSION,
-    ProfileSettingsDto, ProfileStatusDto, Request, Response, ResponseEnvelope, SYNC_PHASE_CODES,
+    ACTIVITY_ACTIONS, ACTIVITY_OUTCOMES, AGENT_MESSAGE_CODES, ActivityItemDto, BUILD, BadgeState,
+    CONFLICT_KINDS, ConflictDto, DisambiguatedItemDto, FolderSelectionChangeDto, FolderTreeNodeDto,
+    HELD_ITEM_REASONS, HeldItemDto, LocalizedMessage, PROTOCOL_VERSION, ProfileSettingsDto,
+    ProfileStatusDto, Request, Response, ResponseEnvelope, SAFETY_HOLD_STATUSES, SYNC_PHASE_CODES,
     SafetyHoldDto, SharedDriveDto, VERSION, VERSION_LINE,
 };
 pub use transport::{

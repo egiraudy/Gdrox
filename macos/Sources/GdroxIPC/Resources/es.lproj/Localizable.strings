@@ -171,8 +171,13 @@
 "conflicts.empty.title" = "Sin conflictos de sincronización";
 "conflicts.empty.description" = "Cuando chocan ediciones locales y de Google Drive, ambas versiones se conservan aquí para su revisión.";
 "conflicts.row.header" = "Conflicto #%lld [%@] — %@";
-"conflicts.kind.edit_vs_edit" = "Edición vs. edición";
+"conflicts.kind.edit_edit_conflict" = "Edición vs. edición";
 "conflicts.kind.edit_vs_delete" = "Edición vs. eliminación";
+"conflicts.kind.initial_merge_conflict" = "Conflicto de fusión inicial";
+"conflicts.kind.pre_upload_edit_conflict" = "Modificado en Drive antes de subir";
+"conflicts.kind.revision_race_conflict" = "Edición remota concurrente";
+"conflicts.kind.swap_race_conflict" = "Modificado durante la descarga";
+"conflicts.kind.swap_race_conflict_recovered" = "Modificado durante la descarga (recuperado)";
 "conflicts.status.open" = "Abierto";
 "conflicts.status.resolved_keep_both" = "Resuelto (conservar ambos)";
 "conflicts.status.resolved_keep_remote" = "Resuelto (conservar remoto)";
@@ -205,8 +210,12 @@
 "journal.action.create_remote_dir" = "Crear carpeta en Drive";
 "journal.action.upload_new" = "Subidas (nuevas)";
 "journal.action.upload_update" = "Subidas (actualizaciones)";
+"journal.action.upload_new_recovered" = "Subida recuperada";
+"journal.action.upload_new_resumed" = "Subida reanudada (nueva)";
+"journal.action.upload_update_resumed" = "Subida reanudada (actualización)";
 "journal.action.rename_local" = "Renombrar (Mac)";
 "journal.action.rename_remote" = "Renombrar (Drive)";
+"journal.action.rename_disambiguated" = "Renombrar duplicado";
 "journal.action.trash_remote" = "Papelera de Drive";
 "journal.action.trash_remote_denied" = "Papelera de Drive denegada";
 "journal.action.trash_remote_aborted" = "Papelera de Drive cancelada";
@@ -216,8 +225,10 @@
 "journal.action.holding_delete" = "Eliminado de retención";
 "journal.action.conflict_edit_edit" = "Conflictos";
 "journal.action.conflict_edit_vs_delete" = "Conflicto edición/borrado";
+"journal.action.conflict_revision_race" = "Conflicto de revisión";
+"journal.action.conflict_preserved" = "Conflicto conservado";
 "journal.action.conflict_resolved" = "Conflicto resuelto";
-"journal.action.safety_hold_created" = "Retención de seguridad creada";
+"journal.action.safety_hold" = "Retención de seguridad";
 "journal.action.safety_hold_approved" = "Retenciones de seguridad";
 "journal.action.safety_hold_restored" = "Retención de seguridad rechazada";
 "journal.action.selective_include" = "Carpeta incluida";
@@ -228,11 +239,36 @@
 "journal.action.export_offline_copy" = "Exportaciones sin conexión";
 "journal.action.skip_symlink" = "Enlace simbólico omitido";
 "journal.action.stub_duplicate_local" = "Enlace duplicado bloqueado";
+"journal.action.replace_partial" = "Reemplazo parcial";
+"journal.action.download_recovery_failed" = "Error al recuperar descarga";
+"journal.action.download_recovery_mismatch" = "Recuperación de descarga omitida";
+"journal.action.index_rebuilt" = "Índice de Drive reconstruido";
+"journal.action.shared_drive_access_revoked" = "Acceso a unidad compartida perdido";
+"journal.action.pause" = "Sincronización pausada";
+"journal.action.resume" = "Sincronización reanudada";
+"journal.action.mode_approved" = "Modo aprobado";
+"journal.action.mode_changed" = "Modo cambiado";
+"journal.action.settings_updated" = "Ajustes actualizados";
+"journal.action.config_saved" = "Configuración guardada";
+"journal.action.auth_revoked_paused" = "En pausa (sesión revocada)";
+"journal.action.root_unmounted_paused" = "En pausa (carpeta no disponible)";
+"journal.action.root_marker_mismatch" = "En pausa (carpeta distinta)";
+"journal.action.disk_full_paused" = "En pausa (disco lleno)";
+"journal.action.db_corrupt_paused" = "En pausa (error de base de datos)";
 "journal.outcome.ok" = "OK";
 "journal.outcome.error" = "Error";
 "journal.outcome.skipped" = "Omitido";
 "journal.outcome.held" = "Retenido";
 "journal.outcome.blocked" = "Bloqueado";
+"journal.outcome.conflict" = "Conflicto";
+"journal.outcome.approved" = "Aprobado";
+"journal.outcome.restored" = "Restaurado";
+"journal.outcome.paused_for_review" = "Pendiente de revisión";
+"journal.outcome.deferred" = "Aplazado";
+"journal.outcome.quarantined" = "En cuarentena";
+"journal.outcome.paused" = "En pausa";
+"journal.outcome.dry_run_pending_review" = "Pendiente de revisión";
+"journal.outcome.incomplete" = "Incompleto";
 
 /* Holding Tab */
 "holding.empty.title" = "El área de retención está vacía";
@@ -249,11 +285,13 @@
 "holding.alert.delete.confirm" = "Eliminar permanentemente";
 "holding.alert.delete.message" = "Esto eliminará permanentemente «%@» (%@) del área de retención local. Esta acción no se puede deshacer.";
 "holding.reason.remote_deleted_or_excluded" = "Eliminado o excluido en Google Drive";
-"holding.reason.conflict_discarded_copy" = "Copia de conflicto descartada";
-"holding.reason.conflict_replaced_original" = "Reemplazado al resolver conflicto";
 "holding.reason.shared_access_revoked" = "Acceso a unidad compartida revocado";
-"holding.reason.selective_exclude_temp" = "Archivo temporal/copia no sincronizado de carpeta excluida";
-"holding.reason.displaced_local" = "Elemento local desplazado";
+"holding.reason.conflict_resolved_delete_again" = "Eliminado de nuevo al resolver el conflicto";
+"holding.reason.conflict_resolved_keep_remote" = "Copia local descartada (se conservó la remota)";
+"holding.reason.conflict_resolved_keep_local_displaced" = "Archivo original reemplazado (se conservó el local)";
+"holding.reason.conflict_resolved_keep_local_source" = "Copia de conflicto promovida (se conservó la local)";
+"holding.reason.replaced_version" = "Versión anterior reemplazada al descargar";
+"holding.reason.replaced_version_recovered" = "Versión anterior reemplazada durante la recuperación";
 
 /* Safety Gate Tab */
 "safety.empty.title" = "Sin retenciones de seguridad";
@@ -262,7 +300,8 @@
 "safety.status.pending" = "Pendiente";
 "safety.status.approved" = "Aprobada";
 "safety.status.restored" = "Restaurada";
-"safety.status.expired" = "Caducada";
+"safety.status.executed" = "Ejecutada";
+"safety.status.superseded" = "Reemplazada";
 "safety.button.keep_paused" = "Mantener en pausa";
 "safety.button.restore_keep" = "Restaurar / Conservar";
 "safety.row.reason" = "Motivo: %@ • %@";
@@ -433,6 +472,9 @@
 "vm.onboarding.saving_folder" = "Guardando carpeta sincronizada…";
 "vm.onboarding.folder_saved" = "Carpeta sincronizada guardada. La sincronización está en pausa: genera el informe de simulación en la pestaña Estado, revísalo, apruébalo y reanuda.";
 "vm.onboarding.config_failed" = "Error de configuración: %@";
+"vm.error.profile_locked" = "El perfil «%@» permaneció bloqueado por su agente.";
+"vm.error.missing_cli_binary" = "No se encontró el binario CLI `gdrox`. Compila con `cargo build -p gdrox-cli -p gdrox-agent` o ejecuta desde Gdrox.app.";
+"vm.error.cli_exited" = "gdrox finalizó con el código %lld";
 
 /* Agent Structured Messages */
 "agent.msg.selection_no_changes" = "No hay cambios de selección de carpetas que guardar.";
@@ -453,6 +495,16 @@
 "agent.msg.shared_drive_polled" = "Unidad compartida «%@» consultada ahora.";
 "agent.msg.offline_copy_exported" = "Exportados %@ a %@";
 "agent.msg.shutting_down" = "Cerrando";
+"agent.err.drive_not_indexed" = "Google Drive aún no está indexado: genera primero el informe de simulación.";
+"agent.err.report_before_approve" = "Genera el informe de simulación antes de aprobar.";
+"agent.err.root_files_cannot_detach" = "Los archivos en la raíz de Mi unidad no se pueden desvincular; exclúyelos en su lugar.";
+"agent.err.invalid_target_filename" = "Nombre de archivo de destino no válido «%@».";
+"agent.err.write_mode_required_for_rename" = "El modo escritura debe estar activado para renombrar elementos duplicados en Google Drive.";
+"agent.err.shared_drive_not_found" = "No se encontró la unidad compartida «%@».";
+"agent.err.approve_before_write_mode" = "El informe de simulación inicial debe revisarse y aprobarse antes de cambiar el modo escritura.";
+"agent.err.not_exportable_document" = "«%@» no es un documento exportable de Google Workspace (solo se pueden exportar Documentos, Hojas de cálculo, Presentaciones y Dibujos).";
+"agent.err.unsupported_export_format" = "Formato de exportación no compatible «%@».";
+"agent.err.export_too_large" = "«%@» es demasiado grande para exportarlo desde Google Drive (supera el límite de 10 MB). Ábrelo en el navegador y usa Archivo > Descargar: %@";
 
 /* IPC Errors */
 "error.ipc.socket_path_too_long" = "La ruta del socket IPC supera el límite de 103 bytes de macOS (%lld B): %@";
