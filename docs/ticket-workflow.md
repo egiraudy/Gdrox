@@ -159,7 +159,7 @@ Phase 4 (#326). `.github/workflows/merge-gate.yml` runs when the owner's account
   - every issue GitHub will close on merge (`closingIssuesReferences`, so every keyword form and sidebar link counts) is in this repository, open, opened by the owner's account, and `lane:auto`, with `approved` if it's a `type:feature`; a PR that closes none doesn't merge, and neither does one whose commit messages close an issue (`Fixes #N` in a commit, which GitHub also acts on) or one with over 250 commits or a files list GitHub cut short;
   - every file it changes is `docs/user-guide.md`, `docs/origin.md`, a file in `docs/images/`, a spec in `specs/`, or a file under `crates/*/tests/` or `macos/Tests/`. Code, CI, scripts, the agents' own rules, the commands people run (`development.md`, `build-from-source.md`, `oauth-setup.md`) and the legal pages never merge without a person, whatever their lane says.
 
-  It merges the reviewed commit only (a newer push makes the merge fail), then starts CI and the Tickets sweep on `main`, since a merge by the workflow's token starts no workflow by itself.
+  It merges the reviewed commit only (a newer push makes the merge fail), with a merge commit message it writes itself (`Merge pull request #N`), so the PR's title and body can't close an issue that way, then starts CI and the Tickets sweep on `main`, since a merge by the workflow's token starts no workflow by itself.
 - **Owner settings:**
   - the ruleset on `main` requires a PR and the five checks above, with no bypass (#319). `review-gate` is pinned to the GitHub Actions app as its source, so a status posted with the owner's token doesn't count;
   - `AUTO_MERGE` is the switch: unset it to stop all automatic merges.
