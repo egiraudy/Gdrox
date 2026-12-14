@@ -13,7 +13,7 @@ Tickets follow [the ticket workflow](docs/ticket-workflow.md): labels (`type:`, 
 - **Every PR is reviewed** (`review-pr`, or `/ponytail-review` where available) before it is merged, and the review is posted on the PR.
 - **Specs stay current:** a PR that changes what users see updates `specs/Gdrox user stories.md`, and a design change updates `specs/Gdrox architecture.md`. The PR's `Specs:` line says which, or why neither.
 - **Bug fixes start with a test that fails without the fix.** Sync bugs get a simulator test in `crates/gdrox-sim/tests/`.
-- **Merging is the owner's call** for anything outside `lane:auto`. Agents never merge `lane:agent-pr` work and never act on `lane:human` tickets.
+- **Merging is the owner's call** for anything outside `lane:auto`. Agents never merge `lane:agent-pr` work and never act on `lane:human` tickets. The merge gate (`.github/workflows/merge-gate.yml`) merges `lane:auto` PRs. Agents never merge by hand, post a `review-gate` status, or change the ruleset or the `AUTO_MERGE` variable.
 
 ## Safety limits (this software touches people's real files)
 - Never run the agent, the app or `gdrox` sync commands against a real Google account or a real profile without the owner's explicit go-ahead for that run. Use the simulator.

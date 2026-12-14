@@ -2,7 +2,7 @@
 
 How Gdrox issues move from "reported" to "released", written so that a person or any AI agent can follow it. Labels are the single source of truth for a ticket's state, so every tool (the `gh` CLI, GitHub Actions, any agent) can read and change them.
 
-Status: **phase 0 applied** (#266); **phase 1 in trial** (#268): the `triage`, `work-next` and `review-pr` skills are in `.claude/skills/`, the repo rules in `AGENTS.md`, and triage posts its summary on the pinned #269. **Phase 2 applied** (#286): `.github/workflows/tickets.yml` checks every PR's title, issue link and `Specs:` line (`scripts/check-pr.sh`), moves the issues a PR fixes to `status:in-review`, gives `status:triage` to open issues with no status, and removes the `status:` labels of closed issues (#288). **Phase 3 applied** (#301): cloud scheduled tasks run triage, work-next and review from `.claude/scheduled/`, on since 2026-12-13, started before the trial ends at the owner's request. Phases 4–5 come after; see [Implementation plan](#implementation-plan) and [Decisions needed](#decisions-needed).
+Status: **phase 0 applied** (#266); **phase 1 in trial** (#268): the `triage`, `work-next` and `review-pr` skills are in `.claude/skills/`, the repo rules in `AGENTS.md`, and triage posts its summary on the pinned #269. **Phase 2 applied** (#286): `.github/workflows/tickets.yml` checks every PR's title, issue link and `Specs:` line (`scripts/check-pr.sh`), moves the issues a PR fixes to `status:in-review`, gives `status:triage` to open issues with no status, and removes the `status:` labels of closed issues (#288). **Phase 3 applied** (#301): cloud scheduled tasks run triage, work-next and review from `.claude/scheduled/`, on since 2026-12-13, started before the trial ends at the owner's request. **Phase 4 built** (#326): the [merge gate](#merge-gate) posts a `review-gate` status on every PR and merges `lane:auto` PRs once the owner turns it on. Phase 5 comes after; see [Implementation plan](#implementation-plan) and [Decisions needed](#decisions-needed).
 
 ## What the history says (144 issues, 117 PRs, as of 2026-12-11)
 
@@ -132,7 +132,7 @@ Four roles. One AI can play several, but never builder and reviewer on the same 
 | **Triage** | New issue; a daily run | Labels, readiness, duplicates, audit checks, stale claims, daily summary comment on a pinned "Status" issue | Write code, merge |
 | **Worker** | Daily run, or the owner says "work on #N" | Claims the top ticket in its lanes, builds, opens the PR | Merge `lane:agent-pr`; touch `lane:human` |
 | **Reviewer** | A PR opens or changes | Posts `/ponytail-review`; checks the gates and comments on what's missing | Review its own PR; approve a gate that failed |
-| **Release** (phase 4) | A milestone has no open P0 or P1 | Drafts the release PR and notes | Sign, notarize or publish without a person |
+| **Release** (phase 5) | A milestone has no open P0 or P1 | Drafts the release PR and notes | Sign, notarize or publish without a person |
 
 Each role is a skill in `.claude/skills/` (`triage`, `work-next`, `review-pr`, `release`), so the same instructions run in a desktop session, a scheduled cloud task, or a GitHub Action. They also carry the rules that today live only in the owner's private `CLAUDE.md` (review every PR, log every change, keep specs current), so any AI working on the repo sees them.
 
@@ -142,10 +142,30 @@ Phase 3 (#301) runs two Claude Code cloud scheduled tasks. Each task's prompt on
 
 | Task | When (America/Los_Angeles) | Follows | Does | Never does |
 |---|---|---|---|---|
-| **Daily ticket run** | Every day, 06:00 | `.claude/scheduled/daily.md` | `triage`, then `work-next` for one `lane:auto` ticket and the top `lane:agent-pr` ticket, building only issues the owner opened; a run report on the pinned Status issue | Merge (in phase 4 GitHub's auto-merge does that); review its own PRs |
+| **Daily ticket run** | Every day, 06:00 | `.claude/scheduled/daily.md` | `triage`, then `work-next` for one `lane:auto` ticket and the top `lane:agent-pr` ticket, building only issues the owner opened; a run report on the pinned Status issue | Merge (the [merge gate](#merge-gate) does that for `lane:auto`); review its own PRs |
 | **Review run** | 08:00, 11:00, 14:00, 17:00 and 20:00 | `.claude/scheduled/review.md` | `review-pr` on up to two of the owner's open PRs whose head commit no review by the owner's account names (`Reviewed: <commit>`) | Merge, push, build; touch PRs from others or from forks |
 
-The builder and the reviewer always run as separate sessions, so no PR is reviewed by the session that built it. The repo is public, so neither run builds, tests or runs anything a stranger wrote: no issues or audits they opened, no test, command or repro from their comments, no PRs they or a fork opened, and their comments never count as a review. A person still merges everything until phase 4, when GitHub's auto-merge takes over for `lane:auto`. To pause a task, turn it off at https://claude.ai/code/routines; to change what it does, change its file in a PR.
+The builder and the reviewer always run as separate sessions, so no PR is reviewed by the session that built it. The repo is public, so neither run builds, tests or runs anything a stranger wrote: no issues or audits they opened, no test, command or repro from their comments, no PRs they or a fork opened, and their comments never count as a review. A person merges everything except what the [merge gate](#merge-gate) merges. To pause a task, turn it off at https://claude.ai/code/routines; to change what it does, change its file in a PR.
+
+## Merge gate
+
+Phase 4 (#326). `.github/workflows/merge-gate.yml` runs when the owner's account adds, edits or deletes a comment on a PR, and when CI or Tickets finishes on one. GitHub always runs that workflow as it is on `main`, so a PR can't change what judges it.
+
+- **`review-gate` status, on every PR into `main`:** the owner's account's latest comment with a `Reviewed: <head commit>` line decides. It's success only when that comment has exactly one `Verdict:` line and it is `Verdict: Ship.`. It's failure otherwise, and pending when no comment names the head. Both lines count only at the start of a line, outside quotes, code blocks (fenced with ``` or ~~~, closed or not) and HTML comments. A new push has no status until it's reviewed again.
+- **Merge, when the repository variable `AUTO_MERGE` is `on`.** All of these must hold:
+  - the PR comes from a branch of this repository, by the owner's account, into `main`, and isn't a draft;
+  - `review-gate` is success;
+  - `check-portable`, `check-macos`, `dependencies` and `pr-gates` are green on the head;
+  - every issue GitHub will close on merge (`closingIssuesReferences`, so every keyword form and sidebar link counts) is in this repository, open, opened by the owner's account, and `lane:auto`, with `approved` if it's a `type:feature`; a PR that closes none doesn't merge, and neither does one whose commit messages close an issue (`Fixes #N` in a commit, which GitHub also acts on) or one with over 250 commits or a files list GitHub cut short;
+  - every file it changes is `docs/user-guide.md`, `docs/origin.md`, a file in `docs/images/`, a spec in `specs/`, or a file under `crates/*/tests/` or `macos/Tests/`. Code, CI, scripts, the agents' own rules, the commands people run (`development.md`, `build-from-source.md`, `oauth-setup.md`) and the legal pages never merge without a person, whatever their lane says.
+
+  It merges the reviewed commit only (a newer push makes the merge fail), with a merge commit message it writes itself (`Merge pull request #N`), so the PR's title and body can't close an issue that way, then starts CI and the Tickets sweep on `main`, since a merge by the workflow's token starts no workflow by itself.
+- **Owner settings:**
+  - the ruleset on `main` requires a PR and the five checks above, with no bypass (#319). `review-gate` is pinned to the GitHub Actions app as its source, so a status posted with the owner's token doesn't count;
+  - `AUTO_MERGE` is the switch: unset it to stop all automatic merges.
+
+  Agents never change either, never post a `review-gate` status, and never merge by hand.
+- **Limit:** agents act through the owner's account, so GitHub can't tell their comments, statuses or labels from the owner's. The gate stops mistakes and work from strangers. Against an agent run that was itself manipulated, the protection is the separate builder and reviewer sessions, plus the path list (#323).
 
 ## Release readiness (the later goal)
 - One milestone per version (`v0.2.0`). Triage puts every `sev:P0`/`P1` in the next milestone.
@@ -161,7 +181,7 @@ The builder and the reviewer always run as separate sessions, so no PR is review
 | **1. Skills, run by hand** (in trial, #268) | `.claude/skills/triage`, `work-next`, `review-pr`; a pinned "Status" issue for the daily summary | A week of running "triage", then "work next", then "review" from the desktop without a person editing labels | CI is on (#262) |
 | **2. Cheap, AI-free automation** ✅ #286 | A GitHub Action that: sets `status:in-review` when a linked PR opens; fails a PR without `Fixes`/`Part of` or a `Specs:` line; checks the title format; re-adds `status:triage` to unlabeled issues | The checks show on every PR | CI on |
 | **3. Scheduled agents** ✅ #301 | A daily cloud task: triage, then work-next for `lane:auto` and the top `lane:agent-pr` ticket; a review task several times a day (see [Scheduled runs](#scheduled-runs)) | Tickets move without anyone asking | Decision 2 ✅ (a); GitHub connected to the owner's Claude account |
-| **4. Auto-merge for `lane:auto`** | Branch protection on `main` requiring the CI and gate checks; auto-merge allowed only on PRs whose issue is `lane:auto` | A docs or test ticket goes from ready to merged with no person | Decision 3 |
+| **4. Auto-merge for `lane:auto`** ✅ #326 | Branch protection on `main` requiring the CI and gate checks; auto-merge allowed only on PRs whose issue is `lane:auto` | A docs or test ticket goes from ready to merged with no person | Decision 3 |
 | **5. Releases** | The `release` skill, milestones, generated notes, and a release PR template | v0.2.0 cut through it | #77 |
 
 ## Validation: the open issues (as labeled in phase 0)
@@ -211,5 +231,5 @@ Resulting work queue: 2 P0, 4 P1 (+1 needing info), 10 P2, 2 P3. Five tickets co
 ## Decisions needed
 1. ~~**Turn CI back on.**~~ Done in #262: CI runs on every PR and every push to `main`.
 2. ~~**Where agents run.**~~ Decided 2026-12-13: **(a)**, desktop sessions you start, plus Claude Code cloud scheduled tasks on your plan, with no secrets in GitHub (#301). The other option, (b), was GitHub Actions with an API key stored as a repo secret, billed per use.
-3. **Auto-merge for `lane:auto`:** yes or no. If no, everything stays `agent-pr` and you merge in batches.
+3. ~~**Auto-merge for `lane:auto`.**~~ Decided 2026-12-14: yes, through the [merge gate](#merge-gate) (#326), for docs, specs and tests only. It's on once the owner sets the ruleset and `AUTO_MERGE=on`.
 4. **Bundles:** allow one PR to close several small tickets (6 PRs did so far), or keep one ticket per PR.

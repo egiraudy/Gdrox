@@ -72,7 +72,7 @@ gh issue edit N --remove-label status:in-progress --add-label status:in-review
 
 Then ask for a review by another agent, using the `review-pr` skill in a fresh session. Never review your own PR. Merging:
 - **`lane:agent-pr`:** a person merges. Stop here and tell them the PR is ready.
-- **`lane:auto`:** may merge once CI is green and a review from someone else ends in `Verdict: Ship.` Until phase 4 of the workflow is on, a person merges these too.
+- **`lane:auto`:** the merge gate merges it once CI is green and a review from someone else ends in `Verdict: Ship.`, if it changes only docs, specs or tests and the owner has `AUTO_MERGE` on (`docs/ticket-workflow.md`, Merge gate). Otherwise a person merges. Never merge it yourself.
 
 ## 6. Review feedback
 
