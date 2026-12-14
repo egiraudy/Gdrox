@@ -34,7 +34,7 @@ use crate::types::{
     RelPath, RemoteItem, RevisionId, VolumeId,
 };
 
-pub const CURRENT_SCHEMA_VERSION: i64 = 2;
+pub const CURRENT_SCHEMA_VERSION: i64 = 3;
 
 /// Idempotent additions applied on every open, so existing databases get them without a migration.
 const ENSURE_EXTRAS: &str = "CREATE TABLE IF NOT EXISTS op_seq (id INTEGER PRIMARY KEY AUTOINCREMENT);
@@ -195,6 +195,9 @@ pub struct HeldItemRow {
     pub size_bytes: u64,
     pub held_at: DateTime<Utc>,
     pub expires_at: DateTime<Utc>,
+    /// What the item held when it was held (`holding::held_stamp`), for holds made because the
+    /// item was deleted on Drive. `None`: not watched for edits made in Holding.
+    pub content_stamp: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -364,6 +367,9 @@ impl StateDb {
         }
         if current_ver < 2 {
             tx.execute_batch(SCHEMA_V2)?;
+        }
+        if current_ver < 3 {
+            tx.execute_batch(SCHEMA_V3)?;
         }
         tx.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)?;
         tx.commit()?;
@@ -1334,8 +1340,8 @@ impl StateDb {
         conn.execute(
             "INSERT INTO held_item (
                 account_id, file_id, original_rel_path_json, held_path, reason,
-                size_bytes, held_at, expires_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                size_bytes, held_at, expires_at, content_stamp
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 item.account_id.0,
                 item.file_id.as_ref().map(|f| f.0.as_str()),
@@ -1345,6 +1351,7 @@ impl StateDb {
                 item.size_bytes as i64,
                 item.held_at.to_rfc3339(),
                 item.expires_at.to_rfc3339(),
+                item.content_stamp,
             ],
         )?;
         Ok(conn.last_insert_rowid())
@@ -1739,7 +1746,7 @@ impl StateDb {
     pub fn list_held_items(&self, account_id: &AccountId) -> Result<Vec<HeldItemRow>, DbError> {
         let conn = self.lock_conn();
         let mut stmt = conn.prepare(
-            "SELECT id, account_id, file_id, original_rel_path_json, held_path, reason, size_bytes, held_at, expires_at
+            "SELECT id, account_id, file_id, original_rel_path_json, held_path, reason, size_bytes, held_at, expires_at, content_stamp
              FROM held_item WHERE account_id = ?1 ORDER BY id DESC",
         )?;
         let rows = stmt.query_map(params![account_id.0], row_to_held_item)?;
@@ -1770,7 +1777,7 @@ impl StateDb {
     pub fn get_held_item(&self, id: i64) -> Result<Option<HeldItemRow>, DbError> {
         self.lock_conn()
             .query_row(
-                "SELECT id, account_id, file_id, original_rel_path_json, held_path, reason, size_bytes, held_at, expires_at
+                "SELECT id, account_id, file_id, original_rel_path_json, held_path, reason, size_bytes, held_at, expires_at, content_stamp
                  FROM held_item WHERE id = ?1",
                 params![id],
                 row_to_held_item,
@@ -1794,7 +1801,7 @@ impl StateDb {
         // and the comparison can use `idx_held_expires` (#194).
         let conn = self.lock_conn();
         let mut stmt = conn.prepare(
-            "SELECT id, account_id, file_id, original_rel_path_json, held_path, reason, size_bytes, held_at, expires_at
+            "SELECT id, account_id, file_id, original_rel_path_json, held_path, reason, size_bytes, held_at, expires_at, content_stamp
              FROM held_item WHERE account_id = ?1 AND expires_at <= ?2 ORDER BY id DESC",
         )?;
         let rows = stmt.query_map(params![account_id.0, now.to_rfc3339()], row_to_held_item)?;
@@ -2244,6 +2251,7 @@ fn row_to_held_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<HeldItemRow> {
         expires_at: DateTime::parse_from_rfc3339(&exp_str)
             .map(|d| d.with_timezone(&Utc))
             .unwrap_or_else(|_| Utc::now()),
+        content_stamp: row.get(9)?,
     })
 }
 
@@ -2461,6 +2469,9 @@ CREATE TABLE IF NOT EXISTS shared_drive (
 );
 ";
 
+/// #276: what a Drive-deletion hold held, so an edit saved into Holding afterwards is seen.
+const SCHEMA_V3: &str = "ALTER TABLE held_item ADD COLUMN content_stamp TEXT;";
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2549,6 +2560,7 @@ mod tests {
                 size_bytes: 1,
                 held_at: base,
                 expires_at: base + Duration::milliseconds(offset_ms),
+                content_stamp: None,
             })
             .unwrap();
         }

@@ -32,7 +32,8 @@ use gdrox_core::{
     empty_holding, execute_plan_with_options, plan, poll_feed_changes, purge_expired_held_items,
     rebuild_remote_index_no_deletes, recheck_folder_preview, recover_on_launch, resolve_conflict,
     resolve_conflict_paths, resolve_folder_rel_path, resolve_timezone, restore_held_item,
-    should_poll_shared_drive, sync_shared_drives_discovery, validate_timezone,
+    return_edited_held_items, should_poll_shared_drive, sync_shared_drives_discovery,
+    validate_timezone,
 };
 use gdrox_drive::oauth::load_credentials;
 use gdrox_drive::{DriveClient, DriveProvider, QuotaConfig, QuotaGovernor};
@@ -2262,8 +2263,27 @@ async fn run_sync_cycle(
         let purge_db = state.db.clone();
         let purge_root = root.clone();
         let is_paused = state.controller.is_paused();
+        let max_name_bytes = ctx.volume_rules.max_name_bytes;
+        // Each check rescans every watched held item, so it runs every 10 minutes rather than
+        // every cycle; expiry still never purges an edited item in between (#276).
+        let check_edits = timer_due(&state.db, HOLDING_EDIT_CHECK, chrono::Duration::minutes(10))?;
         let purge = tokio::task::spawn_blocking(move || -> Result<_> {
             let pfs = MacOsLocalFs::with_internal_dirs(purge_root)?;
+            // Before expiry: an item edited in Holding comes back instead (#276).
+            if check_edits {
+                let returned = return_edited_held_items(
+                    &purge_acct,
+                    is_paused,
+                    Utc::now(),
+                    max_name_bytes,
+                    &purge_db,
+                    &pfs,
+                );
+                if let Err(e) = returned {
+                    warn!(error = %e, "an item edited in Holding could not be brought back");
+                }
+                purge_db.set_timer_last_run(HOLDING_EDIT_CHECK, Utc::now())?;
+            }
             Ok(purge_expired_held_items(
                 &purge_acct,
                 is_paused,
@@ -2282,6 +2302,9 @@ async fn run_sync_cycle(
     }
     Ok(SyncCycleOutcome::IdleOrComplete)
 }
+
+/// Timer for bringing back items edited in Holding (#276).
+const HOLDING_EDIT_CHECK: &str = "holding_edit_check";
 
 /// True when the periodic job `name` last ran at least `every` ago. The first time, it records
 /// now and waits a full interval, as the agent always did at startup.

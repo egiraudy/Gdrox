@@ -1428,6 +1428,7 @@ mod tests {
             size_bytes: 1,
             held_at: now - Duration::days(31),
             expires_at,
+            content_stamp: None,
         };
         let mint = |it: &crate::db::HeldItemRow, paused| {
             SafetyGate::mint_for_expired_holding(&db, &acct, it, paused, now)

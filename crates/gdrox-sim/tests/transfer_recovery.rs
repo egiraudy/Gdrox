@@ -206,6 +206,7 @@ async fn hold_recovery_records_the_item_next_to_earlier_ones() {
         size_bytes: 1,
         held_at: t0(),
         expires_at: t0() + Duration::days(30),
+        content_stamp: None,
     })
     .unwrap();
     w.remote.mark_trashed_remotely("f-a");

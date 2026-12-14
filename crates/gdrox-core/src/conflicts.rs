@@ -407,6 +407,7 @@ async fn resolve_conflict_inner<R: RemoteProvider>(
                     size_bytes: entry.fingerprint.size,
                     held_at: now,
                     expires_at: now + Duration::days(HOLDING_RETENTION_DAYS),
+                    content_stamp: None,
                 })?;
                 if let Some(fid) = copy_fid {
                     trash_remote_copy(account_id, fid, p, sync_mode, now, db, remote).await?;
@@ -467,6 +468,7 @@ async fn resolve_conflict_inner<R: RemoteProvider>(
                     size_bytes: entry.fingerprint.size,
                     held_at: now,
                     expires_at: now + Duration::days(HOLDING_RETENTION_DAYS),
+                    content_stamp: None,
                 })?;
                 if let Some(fid) = copy_fid {
                     trash_remote_copy(account_id, fid, copy_path, sync_mode, now, db, remote)
@@ -637,6 +639,7 @@ async fn resolve_conflict_inner<R: RemoteProvider>(
                         size_bytes: orig_entry.fingerprint.size,
                         held_at: now,
                         expires_at: now + Duration::days(HOLDING_RETENTION_DAYS),
+                        content_stamp: None,
                     })?;
                     new
                 }
@@ -662,6 +665,7 @@ async fn resolve_conflict_inner<R: RemoteProvider>(
                 size_bytes: copy_entry.fingerprint.size,
                 held_at: now,
                 expires_at: now + Duration::days(HOLDING_RETENTION_DAYS),
+                content_stamp: None,
             })?;
 
             if let Some(uploaded) = uploaded {
