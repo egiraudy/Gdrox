@@ -65,6 +65,8 @@ struct Inner {
     fail_hold_after_swap_on_replace: Option<RelPath>,
     /// Optional fault: `purge` of this held path fails with `PermissionDenied`.
     fail_purge: Option<PathBuf>,
+    /// Optional fault: `scan` returns `complete: false` (e.g. an unreadable directory).
+    incomplete_scans: bool,
 }
 
 pub struct SimFs {
@@ -93,6 +95,7 @@ impl SimFs {
                 crash_after_swap_on_replace: None,
                 fail_hold_after_swap_on_replace: None,
                 fail_purge: None,
+                incomplete_scans: false,
             }),
         }
     }
@@ -141,6 +144,10 @@ impl SimFs {
 
     pub fn inject_purge_failure(&self, held_path: PathBuf) {
         self.inner.lock().unwrap().fail_purge = Some(held_path);
+    }
+
+    pub fn set_incomplete_scans(&self, incomplete: bool) {
+        self.inner.lock().unwrap().incomplete_scans = incomplete;
     }
 
     pub fn inject_crash_after_swap(&self, path: RelPath) {
@@ -395,7 +402,7 @@ impl LocalFs for SimFs {
         }
         Ok(Scan {
             entries,
-            complete: true,
+            complete: !g.incomplete_scans,
         })
     }
 
