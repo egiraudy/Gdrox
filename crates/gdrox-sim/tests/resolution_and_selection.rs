@@ -556,3 +556,159 @@ fn pending_ids(w: &World) -> Vec<String> {
         .filter_map(|r| r.file_id.map(|f| f.0))
         .collect()
 }
+
+// ---- partial uncheck around a kept subfolder ----------------------------------------------
+
+/// Work is unchecked while Work/Mid/Keep stays checked. The walk down to Keep purges what sits
+/// beside it (a.txt, Mid/b.txt, the whole Other folder), leaves Keep, the bridge folders above
+/// it and Finder's .DS_Store alone, and doesn't let the .DS_Store block the uncheck.
+#[tokio::test]
+async fn partial_uncheck_purges_around_a_kept_subfolder() {
+    let w = World::new();
+    w.remote.put_folder("work", "root", "Work", t0());
+    w.remote.put_folder("mid", "work", "Mid", t0());
+    w.remote.put_folder("keep", "mid", "Keep", t0());
+    w.remote.put_folder("other", "work", "Other", t0());
+    w.remote
+        .put_file("a", "work", "a.txt", "r1", b"a".to_vec(), t0());
+    w.remote
+        .put_file("b", "mid", "b.txt", "r1", b"b".to_vec(), t0());
+    w.remote
+        .put_file("c", "keep", "c.txt", "r1", b"c".to_vec(), t0());
+    w.remote
+        .put_file("x", "other", "x.txt", "r1", b"x".to_vec(), t0());
+    w.cycle().await;
+    w.fs.seed_file(rel(&["Work", ".DS_Store"]), b"finder".to_vec());
+    w.fs.seed_file(rel(&["Work", "Mid", ".DS_Store"]), b"finder".to_vec());
+
+    let out = apply_folder_selection_batch(
+        &w.acct,
+        &FileId("root".into()),
+        &[
+            FolderSelectionChange {
+                folder_id: FileId("work".into()),
+                mode: FolderSelectionChangeMode::Exclude,
+            },
+            FolderSelectionChange {
+                folder_id: FileId("keep".into()),
+                mode: FolderSelectionChangeMode::Include,
+            },
+        ],
+        t0(),
+        &w.db,
+        &w.fs,
+    )
+    .unwrap();
+    // a.txt, Mid/b.txt, and Other with x.txt inside.
+    assert_eq!(
+        out,
+        ApplySelectionBatchOutcome::Applied {
+            changes_applied: 2,
+            purged_items: 4,
+            held_items: 0,
+        }
+    );
+    for gone in [
+        &["Work", "a.txt"][..],
+        &["Work", "Mid", "b.txt"],
+        &["Work", "Other"],
+        &["Work", "Other", "x.txt"],
+    ] {
+        assert!(w.fs.read_file(&rel(gone)).is_none(), "{gone:?} purged");
+    }
+    assert_eq!(
+        w.fs.read_file(&rel(&["Work", "Mid", "Keep", "c.txt"]))
+            .unwrap(),
+        b"c"
+    );
+    let paths = w.fs.all_paths();
+    for kept in [
+        &["Work"][..],
+        &["Work", "Mid"],
+        &["Work", "Mid", "Keep"],
+        &["Work", ".DS_Store"],
+        &["Work", "Mid", ".DS_Store"],
+    ] {
+        assert!(paths.contains(&rel(kept)), "{kept:?} kept: {paths:?}");
+    }
+    assert_eq!(w.fs.held_count(), 0, "nothing left in Holding");
+    for id in ["a", "b", "x", "other"] {
+        assert!(
+            w.db.get_synced_node(&w.acct, &FileId(id.into()))
+                .unwrap()
+                .is_none(),
+            "{id} row dropped"
+        );
+    }
+    for id in ["work", "mid", "keep", "c"] {
+        assert!(
+            w.db.get_synced_node(&w.acct, &FileId(id.into()))
+                .unwrap()
+                .is_some(),
+            "{id} row kept"
+        );
+    }
+}
+
+/// An unsynced file beside the kept subfolder still blocks the uncheck, and nothing moves.
+#[tokio::test]
+async fn partial_uncheck_is_blocked_by_a_new_file_beside_a_kept_subfolder() {
+    let w = World::new();
+    w.remote.put_folder("work", "root", "Work", t0());
+    w.remote.put_folder("mid", "work", "Mid", t0());
+    w.remote.put_folder("keep", "mid", "Keep", t0());
+    w.remote
+        .put_file("c", "keep", "c.txt", "r1", b"c".to_vec(), t0());
+    w.cycle().await;
+    w.fs.seed_file(rel(&["Work", "Mid", "new.txt"]), b"mine".to_vec());
+
+    let out = apply_folder_selection_batch(
+        &w.acct,
+        &FileId("root".into()),
+        &[
+            FolderSelectionChange {
+                folder_id: FileId("work".into()),
+                mode: FolderSelectionChangeMode::Exclude,
+            },
+            FolderSelectionChange {
+                folder_id: FileId("keep".into()),
+                mode: FolderSelectionChangeMode::Include,
+            },
+        ],
+        t0(),
+        &w.db,
+        &w.fs,
+    )
+    .unwrap();
+    let ApplySelectionBatchOutcome::BlockedDirty { blocked } = out else {
+        panic!("expected a block, got {out:?}");
+    };
+    assert_eq!(blocked.len(), 1);
+    assert_eq!(blocked[0].dirty_paths, [rel(&["Work", "Mid", "new.txt"])]);
+    assert_eq!(
+        w.fs.read_file(&rel(&["Work", "Mid", "new.txt"])).unwrap(),
+        b"mine"
+    );
+    assert!(w.db.list_selection_rules(&w.acct).unwrap().is_empty());
+}
+
+/// #120 in the batch Save: a file saved between the check and the move to Holding keeps the
+/// folder in Holding, restorable for the usual 30 days.
+#[tokio::test]
+async fn batch_uncheck_racing_a_save_holds_for_30_days() {
+    let w = World::new();
+    w.remote.put_folder("dir", "root", "Work", t0());
+    w.remote
+        .put_file("f", "dir", "a.txt", "r1", b"synced".to_vec(), t0());
+    w.cycle().await;
+    w.fs.inject_edit_before_next_hold(rel(&["Work", "a.txt"]), b"new work".to_vec());
+    assert_eq!(
+        w.exclude_change("dir", FolderSelectionChangeMode::Exclude),
+        ApplySelectionBatchOutcome::Applied {
+            changes_applied: 1,
+            purged_items: 0,
+            held_items: 1,
+        }
+    );
+    w.held_expire_after_30_days();
+}
