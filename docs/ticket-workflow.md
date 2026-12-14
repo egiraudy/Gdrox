@@ -2,7 +2,7 @@
 
 How Gdrox issues move from "reported" to "released", written so that a person or any AI agent can follow it. Labels are the single source of truth for a ticket's state, so every tool (the `gh` CLI, GitHub Actions, any agent) can read and change them.
 
-Status: **phase 0 applied** (#266); **phase 1 in trial** (#268): the `triage`, `work-next` and `review-pr` skills are in `.claude/skills/`, the repo rules in `AGENTS.md`, and triage posts its summary on the pinned #269. **Phase 2 applied** (#286): `.github/workflows/tickets.yml` checks every PR's title, issue link and `Specs:` line (`scripts/check-pr.sh`), moves the issues a PR fixes to `status:in-review`, gives `status:triage` to open issues with no status, and removes the `status:` labels of closed issues (#288). **Phase 3 applied** (#301): cloud scheduled tasks run triage, work-next and review from `.claude/scheduled/`, on since 2026-12-13, started before the trial ends at the owner's request. **Phase 4 built** (#326): the [merge gate](#merge-gate) posts a `review-gate` status on every PR and merges `lane:auto` PRs once the owner turns it on. Phase 5 comes after; see [Implementation plan](#implementation-plan) and [Decisions needed](#decisions-needed).
+Status: **phase 0 applied** (#266); **phase 1 in trial** (#268): the `triage`, `work-next` and `review-pr` skills are in `.claude/skills/`, the repo rules in `AGENTS.md`, and triage posts its summary on the pinned #269. **Phase 2 applied** (#286): `.github/workflows/tickets.yml` checks every PR's title, issue link and `Specs:` line (`scripts/check-pr.sh`), moves the issues a PR fixes to `status:in-review`, gives `status:triage` to open issues with no status, and removes the `status:` labels of closed issues (#288). **Phase 3 applied** (#301): cloud scheduled tasks run triage, work-next and review from `.claude/scheduled/`, on since 2026-12-13, started before the trial ends at the owner's request. **Phase 4 on** (#326, since 2026-12-14): the [merge gate](#merge-gate) posts a `review-gate` status on every PR and merges `lane:auto` PRs, and the ruleset on `main` requires a PR and the gate checks (#319). Phase 5 comes after; see [Implementation plan](#implementation-plan) and [Decisions needed](#decisions-needed).
 
 ## What the history says (144 issues, 117 PRs, as of 2026-12-11)
 
@@ -161,7 +161,7 @@ Phase 4 (#326). `.github/workflows/merge-gate.yml` runs when the owner's account
 
   It merges the reviewed commit only (a newer push makes the merge fail), with a merge commit message it writes itself (`Merge pull request #N`), so the PR's title and body can't close an issue that way, then starts CI and the Tickets sweep on `main`, since a merge by the workflow's token starts no workflow by itself.
 - **Owner settings:**
-  - the ruleset on `main` requires a PR and the five checks above, with no bypass (#319). `review-gate` is pinned to the GitHub Actions app as its source, so a status posted with the owner's token doesn't count;
+  - the ruleset on `main` ("Main protection", on since 2026-12-14) requires a PR and the five checks above, and blocks force-pushes and deleting `main`, with no bypass, not even for the owner (#319). `review-gate` is pinned to the GitHub Actions app as its source, so a status posted with the owner's token doesn't count;
   - `AUTO_MERGE` is the switch: unset it to stop all automatic merges.
 
   Agents never change either, never post a `review-gate` status, and never merge by hand.
@@ -231,5 +231,5 @@ Resulting work queue: 2 P0, 4 P1 (+1 needing info), 10 P2, 2 P3. Five tickets co
 ## Decisions needed
 1. ~~**Turn CI back on.**~~ Done in #262: CI runs on every PR and every push to `main`.
 2. ~~**Where agents run.**~~ Decided 2026-12-13: **(a)**, desktop sessions you start, plus Claude Code cloud scheduled tasks on your plan, with no secrets in GitHub (#301). The other option, (b), was GitHub Actions with an API key stored as a repo secret, billed per use.
-3. ~~**Auto-merge for `lane:auto`.**~~ Decided 2026-12-14: yes, through the [merge gate](#merge-gate) (#326), for docs, specs and tests only. It's on once the owner sets the ruleset and `AUTO_MERGE=on`.
+3. ~~**Auto-merge for `lane:auto`.**~~ Decided 2026-12-14: yes, through the [merge gate](#merge-gate) (#326), for docs, specs and tests only. On since 2026-12-14: the ruleset is set and `AUTO_MERGE` is `on`.
 4. **Bundles:** allow one PR to close several small tickets (6 PRs did so far), or keep one ticket per PR.
