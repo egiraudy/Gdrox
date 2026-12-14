@@ -105,7 +105,7 @@ pub trait LocalFs: Send + Sync {
 }
 
 pub enum Replaced {
-    Done { new: Fingerprint, displaced: Held }, // caller must inspect `displaced`
+    Done { new: Fingerprint, displaced: Held }, // caller must inspect `displaced`; once swapped, never Err
     Stale,                                      // target changed; nothing happened
     Busy,                                       // another process holds it; retry
     Partial { leftovers: Vec<RelPath> },        // stopped midway; recovery examines these
@@ -308,7 +308,7 @@ Every operation is journaled with its preconditions before it touches disk or Dr
 2. Stream to a hidden staging directory on the **same volume**; resume with HTTP Range, pinned to the same revision. All steps below go through the platform filesystem interface.
 3. Verify size and SHA-256 (MD5 if that is all there is). Carry over local metadata from the file being replaced (extended attributes and Finder tags on macOS), then set mtime.
 4. Make the staged file durable (`F_FULLFSYNC` on macOS). Batch this for many small files, before the journal advances.
-5. New file: create without overwriting. Existing file: replace and keep the displaced version, using the platform's method (see the platform matrix).
+5. New file: create without overwriting. Existing file: replace and keep the displaced version, using the platform's method (see the platform matrix). Once the swap has happened, `replace` reports `Done` even if moving the displaced version into the holding area fails: the version then stays at the staging path, where step 6 holds it or restores it as a conflicted copy. An error there would read as "nothing installed", and launch recovery would discard the staging file, which by then is the old version (#311).
 6. Inspect the displaced file. If its content is not the expected base, someone saved during the race: keep it as a conflicted copy. If only its tags or attributes changed, carry them over.
 7. Commit synced\_node and journal in one transaction. Keep the old version in the holding area for a grace period, since an app may still have it open and write to it.
 

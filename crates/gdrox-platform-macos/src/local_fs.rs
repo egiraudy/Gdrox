@@ -262,6 +262,24 @@ pub struct MacOsLocalFs {
 }
 
 impl MacOsLocalFs {
+    /// Moves the old version a `replace` swap left at `staged.path` into the holding area, under a
+    /// name no other held item uses, and returns where it went.
+    fn move_displaced_to_holding(&self, staged: &Staged) -> Result<PathBuf, FsError> {
+        fs::create_dir_all(&self.holding_dir).map_err(map_io_err)?;
+        let mut held_path = self
+            .holding_dir
+            .join(format!("displaced-op-{}", staged.op.0));
+        let mut suffix = 1u32;
+        while held_path.exists() {
+            held_path = self
+                .holding_dir
+                .join(format!("displaced-op-{}-{suffix}", staged.op.0));
+            suffix += 1;
+        }
+        rename_excl(&staged.path, &held_path)?;
+        Ok(held_path)
+    }
+
     /// Creates a `MacOsLocalFs` rooted at `root`, verifying that `staging_dir` and `holding_dir`
     /// reside on the exact same volume (`st_dev`) so swaps and holds are always atomic.
     pub fn new(root: PathBuf, staging_dir: PathBuf, holding_dir: PathBuf) -> Result<Self, FsError> {
@@ -1000,26 +1018,28 @@ impl LocalFs for MacOsLocalFs {
                     return Ok(Replaced::Stale);
                 }
 
+                // The new file keeps its inode and mtime through the swap: a fallback fingerprint
+                // if the destination can't be read once swapped.
+                let staged_fp = metadata_to_fingerprint(
+                    &fs::symlink_metadata(&staged.path).map_err(map_io_err)?,
+                );
+
                 // Atomically swap staged <-> dst on APFS: dst gets the new content and `staged.path`
                 // now holds the exact displaced old file (zero unlinks!).
                 rename_swap(&staged.path, coord_dst)?;
 
-                fs::create_dir_all(&self.holding_dir).map_err(map_io_err)?;
-                let mut held_path = self
-                    .holding_dir
-                    .join(format!("displaced-op-{}", staged.op.0));
-                let mut suffix = 1u32;
-                while held_path.exists() {
-                    held_path = self
-                        .holding_dir
-                        .join(format!("displaced-op-{}-{suffix}", staged.op.0));
-                    suffix += 1;
-                }
-                rename_excl(&staged.path, &held_path)?;
-
-                let new_meta = fs::symlink_metadata(coord_dst).map_err(map_io_err)?;
+                // From here on the swap has happened, so never return `Err`: a caller would take
+                // the staging path for the unused download and discard it, deleting the old
+                // version (#311). If the move into Holding fails, the old version stays where the
+                // swap left it, and the caller holds it there or restores it as a conflicted copy.
+                let held_path = self
+                    .move_displaced_to_holding(staged)
+                    .unwrap_or_else(|_| staged.path.clone());
+                let new = fs::symlink_metadata(coord_dst)
+                    .map(|m| metadata_to_fingerprint(&m))
+                    .unwrap_or(staged_fp);
                 Ok(Replaced::Done {
-                    new: metadata_to_fingerprint(&new_meta),
+                    new,
                     displaced: Held {
                         op: staged.op,
                         path: held_path,
@@ -2035,6 +2055,40 @@ mod tests {
         assert_ne!(d1.path, d2.path);
         assert_eq!(std::fs::read(&d1.path).unwrap(), b"short");
         assert_eq!(std::fs::read(&d2.path).unwrap(), b"v2");
+    }
+
+    #[test]
+    fn replace_keeps_the_old_version_at_the_staged_path_when_holding_fails() {
+        // #311: once the swap has happened, a failed move into Holding must not surface as an
+        // error, or launch recovery discards the staging path, which now holds the old version.
+        let tmp = tempfile::tempdir().unwrap();
+        let fs = MacOsLocalFs::with_internal_dirs(tmp.path().to_path_buf()).unwrap();
+        let rel = RelPath::new(vec!["doc.txt".into()]);
+        let st_old = fs.open_staging(OpId(60)).unwrap();
+        fs.write_staged(&st_old, 0, b"old-local").unwrap();
+        let fp_old = fs.create(&st_old, &rel).unwrap().fingerprint;
+
+        // Holding can't be written: its path is taken by a plain file.
+        let holding = tmp.path().join(".gdrox-internal").join("holding");
+        std::fs::remove_dir_all(&holding).unwrap();
+        std::fs::write(&holding, b"not a folder").unwrap();
+
+        let st_new = fs.open_staging(OpId(61)).unwrap();
+        fs.write_staged(&st_new, 0, b"new-remote").unwrap();
+        let Replaced::Done { new, displaced } = fs.replace(&st_new, &rel, &fp_old).unwrap() else {
+            panic!("expected Replaced::Done once the swap happened");
+        };
+        assert_eq!(
+            std::fs::read(tmp.path().join("doc.txt")).unwrap(),
+            b"new-remote"
+        );
+        assert_eq!(displaced.path, st_new.path);
+        assert_eq!(std::fs::read(&displaced.path).unwrap(), b"old-local");
+        assert_eq!(
+            fs.hash_held(&displaced).unwrap().0,
+            b"old-local".len() as u64
+        );
+        assert_eq!(new.size, b"new-remote".len() as u64);
     }
 
     #[test]

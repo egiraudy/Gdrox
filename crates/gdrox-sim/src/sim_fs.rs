@@ -59,6 +59,10 @@ struct Inner {
     /// Optional fault: `replace` on this path swaps, then fails before the displaced file reaches
     /// the holding area, leaving it at the staged path (a crash between the two renames).
     crash_after_swap_on_replace: Option<RelPath>,
+    /// Optional fault: `replace` on this path swaps, then moving the displaced file into the
+    /// holding area fails (a full disk, or Holding not writable), so it stays at the staged path
+    /// (#311).
+    fail_hold_after_swap_on_replace: Option<RelPath>,
     /// Optional fault: `purge` of this held path fails with `PermissionDenied`.
     fail_purge: Option<PathBuf>,
 }
@@ -87,6 +91,7 @@ impl SimFs {
                 partial_next_replace: false,
                 last_prepared_mtime: None,
                 crash_after_swap_on_replace: None,
+                fail_hold_after_swap_on_replace: None,
                 fail_purge: None,
             }),
         }
@@ -140,6 +145,11 @@ impl SimFs {
 
     pub fn inject_crash_after_swap(&self, path: RelPath) {
         self.inner.lock().unwrap().crash_after_swap_on_replace = Some(path);
+    }
+
+    /// The next `replace` of `path` swaps, then fails to move the displaced file into Holding.
+    pub fn inject_hold_failure_after_swap(&self, path: RelPath) {
+        self.inner.lock().unwrap().fail_hold_after_swap_on_replace = Some(path);
     }
 
     /// Pre-populates an existing file on disk (e.g., testing non-empty local directory).
@@ -660,9 +670,19 @@ impl LocalFs for SimFs {
             return Err(FsError::Io("simulated crash between swap and hold".into()));
         }
 
-        let held_path = PathBuf::from(format!("/sim/holding/displaced-op-{}", staged.op.0));
-        g.held
-            .insert(held_path.clone(), (to.clone(), displaced_bytes));
+        // Like `MacOsLocalFs::replace`: once swapped, a failed move into Holding leaves the old
+        // version at the staged path and still reports `Done` (#311).
+        let held_path = if let Some(fail_path) = g.fail_hold_after_swap_on_replace.take()
+            && norm_key(&fail_path, &g.rules) == key
+        {
+            g.staged.insert(staged.path.clone(), displaced_bytes);
+            staged.path.clone()
+        } else {
+            let held_path = PathBuf::from(format!("/sim/holding/displaced-op-{}", staged.op.0));
+            g.held
+                .insert(held_path.clone(), (to.clone(), displaced_bytes));
+            held_path
+        };
 
         g.entries.insert(
             key,

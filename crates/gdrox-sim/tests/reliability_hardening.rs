@@ -642,6 +642,155 @@ async fn scenario_crash_between_swap_and_hold_keeps_the_displaced_local_edit() {
 }
 
 #[tokio::test]
+async fn scenario_recovery_keeps_local_edit_when_the_move_into_holding_fails_after_the_swap() {
+    // #311: launch recovery installs a verified download over a file the user edited while the
+    // agent was stopped. The swap succeeds, then moving the old version into Holding fails (full
+    // disk). The old version, which is the user's edit, must be kept, not discarded as staging.
+    let acct = AccountId("acct-311-recovery".into());
+    let db = StateDb::open_in_memory().unwrap();
+    let fs = SimFs::new(VolumeRules::macos_apfs_default());
+    let remote = SimRemote::new();
+    let ctrl = SyncController::new();
+    let ctx = make_ctx(ProfileSyncMode::ReadWrite);
+    let notes = RelPath::new(vec!["notes.txt".into()]);
+
+    remote.put_file(
+        "f-311",
+        "root",
+        "notes.txt",
+        "r1",
+        b"v1-base".to_vec(),
+        base_time(),
+    );
+    sync_remote_into_db(&db, &acct, &remote);
+    let p0 = plan(&ctx, &build_state(&db, &acct, &fs));
+    execute_plan(&ctx, &acct, &p0, &db, &fs, &remote, &ctrl, None)
+        .await
+        .unwrap();
+
+    remote.put_file(
+        "f-311",
+        "root",
+        "notes.txt",
+        "r2",
+        b"v2-remote".to_vec(),
+        base_time(),
+    );
+    sync_remote_into_db(&db, &acct, &remote);
+    let p1 = plan(&ctx, &build_state(&db, &acct, &fs));
+    let crashed = execute_plan(
+        &ctx,
+        &acct,
+        &p1,
+        &db,
+        &fs,
+        &remote,
+        &ctrl,
+        Some(gdrox_core::CrashPoint::AfterVerifiedDurable),
+    )
+    .await;
+    assert!(
+        crashed.is_err(),
+        "expected the injected crash after verified"
+    );
+
+    fs.edit_file_in_place(&notes, b"USER-EDIT-WHILE-STOPPED".to_vec());
+    fs.inject_hold_failure_after_swap(notes.clone());
+    gdrox_core::recover_on_launch(&ctx, &acct, &db, &fs, &remote)
+        .await
+        .unwrap();
+
+    assert_eq!(fs.read_file(&notes), Some(b"v2-remote".to_vec()));
+    assert!(
+        fs.all_paths()
+            .iter()
+            .any(|p| fs.read_file(p) == Some(b"USER-EDIT-WHILE-STOPPED".to_vec())),
+        "recovery must keep the user's edit as a conflicted copy when Holding can't be written; paths={:?}",
+        fs.all_paths()
+    );
+    assert_eq!(
+        db.list_conflicts(&acct, Some("open")).unwrap().len(),
+        1,
+        "the kept edit is recorded as a conflict"
+    );
+    let next = plan(&ctx, &build_state(&db, &acct, &fs));
+    assert!(
+        next.ops.iter().all(|op| !matches!(
+            op,
+            PlannedOp::DownloadNew { .. } | PlannedOp::DownloadReplace { .. }
+        )),
+        "the recovered download must not be planned again: {:?}",
+        next.ops
+    );
+}
+
+#[tokio::test]
+async fn scenario_download_keeps_old_version_when_the_move_into_holding_fails_after_the_swap() {
+    // #311, normal download path: the swap succeeds and the move into Holding fails. The old
+    // version is still kept (held where the swap left it), and the download is not redone.
+    let acct = AccountId("acct-311-download".into());
+    let db = StateDb::open_in_memory().unwrap();
+    let fs = SimFs::new(VolumeRules::macos_apfs_default());
+    let remote = SimRemote::new();
+    let ctrl = SyncController::new();
+    let ctx = make_ctx(ProfileSyncMode::ReadWrite);
+    let notes = RelPath::new(vec!["notes.txt".into()]);
+
+    remote.put_file(
+        "f-311b",
+        "root",
+        "notes.txt",
+        "r1",
+        b"v1-base".to_vec(),
+        base_time(),
+    );
+    sync_remote_into_db(&db, &acct, &remote);
+    let p0 = plan(&ctx, &build_state(&db, &acct, &fs));
+    execute_plan(&ctx, &acct, &p0, &db, &fs, &remote, &ctrl, None)
+        .await
+        .unwrap();
+
+    remote.put_file(
+        "f-311b",
+        "root",
+        "notes.txt",
+        "r2",
+        b"v2-remote".to_vec(),
+        base_time(),
+    );
+    sync_remote_into_db(&db, &acct, &remote);
+    fs.inject_hold_failure_after_swap(notes.clone());
+    let p1 = plan(&ctx, &build_state(&db, &acct, &fs));
+    // Whether this cycle finishes the download or leaves it to launch recovery, the old version
+    // must survive both.
+    let _ = execute_plan(&ctx, &acct, &p1, &db, &fs, &remote, &ctrl, None).await;
+    gdrox_core::recover_on_launch(&ctx, &acct, &db, &fs, &remote)
+        .await
+        .unwrap();
+
+    assert_eq!(fs.read_file(&notes), Some(b"v2-remote".to_vec()));
+    let held = db.list_held_items(&acct).unwrap();
+    assert_eq!(held.len(), 1, "the old version is held: {held:?}");
+    let (size, _, _) = fs
+        .hash_held(&gdrox_core::Held {
+            op: OpId(0),
+            path: std::path::PathBuf::from(&held[0].held_path),
+            original_path: notes.clone(),
+        })
+        .expect("the held old version is still on disk");
+    assert_eq!(size, b"v1-base".len() as u64);
+    let next = plan(&ctx, &build_state(&db, &acct, &fs));
+    assert!(
+        next.ops.iter().all(|op| !matches!(
+            op,
+            PlannedOp::DownloadNew { .. } | PlannedOp::DownloadReplace { .. }
+        )),
+        "the finished download must not be planned again: {:?}",
+        next.ops
+    );
+}
+
+#[tokio::test]
 async fn scenario_crash_recovery_preserves_displaced_local_edit_and_hashes_md5_only_files() {
     let acct = AccountId("acct-rec".into());
     let db = StateDb::open_in_memory().unwrap();
