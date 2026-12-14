@@ -2285,3 +2285,101 @@ fn copy_regular_file_nofollow(src: &Path, dst: &Path) -> Result<(), FsError> {
     }
     Ok(())
 }
+
+/// #276 on the real disk: a held package or folder is watched as a whole, and only real edits
+/// bring it back.
+#[cfg(test)]
+mod held_edit_tests {
+    use super::*;
+    use gdrox_core::db::HeldItemRow;
+    use gdrox_core::holding::held_stamp;
+    use gdrox_core::{AccountId, FileId, LocalFs, StateDb, return_edited_held_items};
+
+    struct Setup {
+        tmp: tempfile::TempDir,
+        fs: MacOsLocalFs,
+        db: StateDb,
+        acct: AccountId,
+    }
+
+    impl Setup {
+        fn new() -> Self {
+            let tmp = tempfile::tempdir().unwrap();
+            let fs = MacOsLocalFs::with_internal_dirs(tmp.path().to_path_buf()).unwrap();
+            Self {
+                tmp,
+                fs,
+                db: StateDb::open_in_memory().unwrap(),
+                acct: AccountId("a".into()),
+            }
+        }
+
+        /// Holds `name` as the executor does for an item deleted on Drive.
+        fn hold(&self, name: &str) -> Held {
+            let rel = RelPath::new(vec![name.into()]);
+            let held = self.fs.hold(&rel, OpId(7)).unwrap();
+            let now = chrono::Utc::now();
+            self.db
+                .record_held_item(&HeldItemRow {
+                    id: 0,
+                    account_id: self.acct.clone(),
+                    file_id: Some(FileId("f".into())),
+                    original_rel_path: rel,
+                    held_path: held.path.display().to_string(),
+                    reason: "remote_deleted_or_excluded".into(),
+                    size_bytes: 1,
+                    held_at: now,
+                    expires_at: now,
+                    content_stamp: held_stamp(&self.fs, &held).unwrap(),
+                })
+                .unwrap();
+            held
+        }
+
+        fn return_edited(&self) -> u64 {
+            return_edited_held_items(
+                &self.acct,
+                false,
+                chrono::Utc::now(),
+                255,
+                &self.db,
+                &self.fs,
+            )
+            .unwrap()
+        }
+    }
+
+    #[test]
+    fn a_package_edited_in_holding_comes_back_whole() {
+        let s = Setup::new();
+        let pkg = s.tmp.path().join("Doc.pages");
+        std::fs::create_dir_all(pkg.join("Data")).unwrap();
+        std::fs::write(pkg.join("Index.zip"), b"v1").unwrap();
+        std::fs::write(pkg.join("Data/img.png"), b"img").unwrap();
+        let held = s.hold("Doc.pages");
+        assert_eq!(s.return_edited(), 0, "unchanged stays held");
+
+        std::fs::write(held.path.join("Index.zip"), b"v2 longer").unwrap();
+        assert_eq!(s.return_edited(), 1);
+        assert_eq!(std::fs::read(pkg.join("Index.zip")).unwrap(), b"v2 longer");
+        assert_eq!(std::fs::read(pkg.join("Data/img.png")).unwrap(), b"img");
+        assert!(s.db.list_held_items(&s.acct).unwrap().is_empty());
+        assert_eq!(s.db.list_conflicts(&s.acct, Some("open")).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn finder_and_lock_files_in_a_held_folder_are_not_edits() {
+        let s = Setup::new();
+        let dir = s.tmp.path().join("Folder");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.docx"), b"A").unwrap();
+        std::fs::write(dir.join("~$a.docx"), b"lock").unwrap();
+        let held = s.hold("Folder");
+
+        std::fs::write(held.path.join(".DS_Store"), b"finder").unwrap();
+        std::fs::remove_file(held.path.join("~$a.docx")).unwrap();
+        assert_eq!(s.return_edited(), 0);
+        assert_eq!(s.db.list_held_items(&s.acct).unwrap().len(), 1);
+        assert!(!dir.exists());
+    }
+}

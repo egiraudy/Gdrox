@@ -21,10 +21,10 @@ use chrono::{DateTime, Utc};
 use thiserror::Error;
 
 use crate::db::{DbError, HeldItemRow, StateDb};
-use crate::naming::truncate_with_suffix;
+use crate::naming::{IgnoreKind, classify_ignore, truncate_with_suffix};
 use crate::safety::SafetyGate;
 use crate::traits::{FsError, LocalFs};
-use crate::types::{AccountId, Held, OpId, RelPath};
+use crate::types::{AccountId, EntryKind, Held, OpId, RelPath};
 
 /// Detail of the conflict activity when an item edited in Holding comes back (#276).
 const RETURNED_DETAIL: &str =
@@ -220,9 +220,11 @@ pub fn purge_expired_held_items(
     }
 }
 
-/// What a held item holds: every entry's path, kind, identity, size and modification time,
-/// hashed. `None` if part of it can't be read. Stored when an item deleted on Drive is held, and
-/// compared each cycle, so an app that keeps saving into Holding is noticed (#276).
+/// What a held item holds: every file's path, kind, identity, size and modification time, and
+/// every folder's path, hashed. `None` if part of it can't be read. Stored when an item deleted
+/// on Drive is held, and compared after each sync, so an app that keeps saving into Holding is
+/// noticed (#276). Names sync ignores (`.DS_Store`, `~$` lock files, editor temps) and folders'
+/// own sizes and times are left out: Finder or an app closing must not count as an edit.
 pub fn held_stamp(fs: &dyn LocalFs, held: &Held) -> Result<Option<String>, FsError> {
     let scan = fs.scan_held(held)?;
     if !scan.complete {
@@ -231,15 +233,22 @@ pub fn held_stamp(fs: &dyn LocalFs, held: &Held) -> Result<Option<String>, FsErr
     let mut lines: Vec<String> = scan
         .entries
         .iter()
-        .map(|e| {
-            format!(
+        .filter(|e| {
+            e.rel_path
+                .segments()
+                .iter()
+                .all(|s| classify_ignore(s) == IgnoreKind::NotIgnored)
+        })
+        .map(|e| match e.kind {
+            EntryKind::Directory => format!("{}\t{:?}", e.rel_path, e.kind),
+            _ => format!(
                 "{}\t{:?}\t{:?}\t{}\t{}",
                 e.rel_path,
                 e.kind,
                 e.fingerprint.local_file_id,
                 e.fingerprint.size,
                 e.fingerprint.mtime_nanos
-            )
+            ),
         })
         .collect();
     lines.sort();
