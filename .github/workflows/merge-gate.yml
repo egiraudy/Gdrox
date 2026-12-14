@@ -112,8 +112,23 @@ jobs:
             [ "$ok" = true ] || { echo "#$PR: #$n is not an open lane:auto issue the owner opened"; exit 0; }
           done
 
-          files="$(gh api --paginate "repos/$R/pulls/$PR/files" \
-            --jq '.[] | .filename, (.previous_filename // empty)')"
+          # GitHub also closes issues a commit message names (`Fixes #N`, `owner/repo#N`, a URL), and
+          # those aren't in closingIssuesReferences: refuse any PR whose commits do that. The commits
+          # list stops at 250, so a longer PR waits for a person.
+          if [ "$(field .commits)" -gt 250 ]; then echo "#$PR: over 250 commits"; exit 0; fi
+          closers="$(gh api --paginate "repos/$R/pulls/$PR/commits" --jq '.[].commit.message' \
+            | grep -iE '(^|[^[:alnum:]])(close[sd]?|fix(e[sd])?|resolve[sd]?):?[[:space:]]+([[:alnum:]_.-]+/[[:alnum:]_.-]+#[0-9]+|#[0-9]+|https?://)' \
+            || true)"
+          if [ -n "$closers" ]; then
+            echo "#$PR: a commit message closes an issue:"; printf '%s\n' "$closers"; exit 0
+          fi
+
+          # The files list stops at 3000: refuse when it doesn't cover every changed file.
+          listed="$(gh api --paginate "repos/$R/pulls/$PR/files" --jq '.[] | [.filename, (.previous_filename // "")] | @tsv')"
+          if [ "$(printf '%s\n' "$listed" | grep -c .)" -ne "$(field .changed_files)" ]; then
+            echo "#$PR: the files list doesn't cover all $(field .changed_files) changed files"; exit 0
+          fi
+          files="$(printf '%s\n' "$listed" | tr '\t' '\n' | grep . || true)"
           outside="$(printf '%s\n' "$files" | grep -vE "$ALLOWED_PATHS" || true)"
           if [ -n "$outside" ]; then
             echo "#$PR: changes files outside the lane:auto paths:"; printf '%s\n' "$outside"; exit 0

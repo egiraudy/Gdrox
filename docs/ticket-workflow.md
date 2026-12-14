@@ -156,7 +156,7 @@ Phase 4 (#326). `.github/workflows/merge-gate.yml` runs when the owner's account
   - the PR comes from a branch of this repository, by the owner's account, into `main`, and isn't a draft;
   - `review-gate` is success;
   - `check-portable`, `check-macos`, `dependencies` and `pr-gates` are green on the head;
-  - every issue GitHub will close on merge (`closingIssuesReferences`, so every keyword form and sidebar link counts) is in this repository, open, opened by the owner's account, and `lane:auto`, with `approved` if it's a `type:feature`; a PR that closes none doesn't merge;
+  - every issue GitHub will close on merge (`closingIssuesReferences`, so every keyword form and sidebar link counts) is in this repository, open, opened by the owner's account, and `lane:auto`, with `approved` if it's a `type:feature`; a PR that closes none doesn't merge, and neither does one whose commit messages close an issue (`Fixes #N` in a commit, which GitHub also acts on) or one with over 250 commits or a files list GitHub cut short;
   - every file it changes is `docs/user-guide.md`, `docs/origin.md`, a file in `docs/images/`, a spec in `specs/`, or a file under `crates/*/tests/` or `macos/Tests/`. Code, CI, scripts, the agents' own rules, the commands people run (`development.md`, `build-from-source.md`, `oauth-setup.md`) and the legal pages never merge without a person, whatever their lane says.
 
   It merges the reviewed commit only (a newer push makes the merge fail), then starts CI and the Tickets sweep on `main`, since a merge by the workflow's token starts no workflow by itself.
