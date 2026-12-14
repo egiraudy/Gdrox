@@ -115,7 +115,7 @@ All of these must pass before a merge, by a person or by automation:
 4. The PR body has a `Specs:` line, either naming the spec sections changed or saying `n/a` with a reason.
 5. Bug fixes add a test that fails without the fix.
 6. Data-safety areas: `cargo mutants --in-diff` on the changed functions leaves no new missed mutant, or the PR lists the ones it accepts and why.
-7. Features: the linked `type:feature` issue carries `approved`.
+7. Features: the linked `type:feature` issue carries `approved`. New behavior a user can see counts as a feature even when its issue was filed under another type; triage corrects the type.
 8. Merge rights: a person for `lane:agent-pr`, automation for `lane:auto`.
 
 ### Audits and other big reports

@@ -29,6 +29,8 @@ Work on, in this order:
 
 Each open issue carries exactly one `type:`, one `status:` and one `lane:` label, at least one `area:` label, a `sev:` label if it's a bug, and `size:` and `source:` labels when you can tell.
 
+**Type:** the issue form sets a `type:`, but people pick the wrong form. Check it against what the issue asks for, and correct it with a one-line comment saying why. A request for new behavior a user can see is `type:feature`, whatever form it came through, so it waits for the owner's `approved` label like any feature.
+
 **Severity** asks "how bad is this for the user", not "how hard is it to fix":
 - `sev:P0`: data loss, a wrong change written to Drive, or sync stopping for good.
 - `sev:P1`: a wrong result the user notices; files at risk but recoverable, or stuck until someone acts.

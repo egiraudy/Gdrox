@@ -44,7 +44,7 @@ Each failed gate is a **Must fix** finding:
    cargo test <the named test>                       # must pass
    ```
 5. **Data-safety areas** (`planner`, `executor`, `safety`, `selective`, `conflicts`, `db`) report a mutation run: no new missed mutant, or each one explained as equivalent. If it's missing, run `cargo mutants -p gdrox-core --in-diff <(git diff origin/main...HEAD) -j 3 --minimum-test-timeout 120`.
-6. **Features are approved:** when the linked issue is `type:feature`, it carries the `approved` label (`gh issue view N --json labels`). Only the owner adds it.
+6. **Features are approved:** when the linked issue is `type:feature`, it carries the `approved` label (`gh issue view N --json labels`). Only the owner adds it. A PR that adds new behavior a user can see while its issue isn't `type:feature` fails this gate too: the type was wrong, and the approval was skipped.
 7. **Lane:** for `lane:agent-pr` your verdict is advice, and a person merges. For `lane:auto`, a `Verdict: Ship.` plus green CI is what lets it merge once auto-merge is on.
 
 ## 3. Look for, in order of importance
