@@ -22,6 +22,7 @@ public enum GdroxIPCError: Error, LocalizedError, Sendable {
     case connectFailed(String)
     case ioFailed(String)
     case agentError(String)
+    case localizedAgentError(LocalizedMessageDTO, fallback: String)
     case invalidResponse(String)
     case disallowedURL(String)
 
@@ -32,6 +33,7 @@ public enum GdroxIPCError: Error, LocalizedError, Sendable {
         case let .connectFailed(msg): return "Could not connect to gdrox-agent: \(msg)"
         case let .ioFailed(msg): return "IPC I/O error: \(msg)"
         case let .agentError(msg): return "Agent error: \(msg)"
+        case let .localizedAgentError(_, fallback): return "Agent error: \(fallback)"
         case let .invalidResponse(msg): return "Invalid IPC response: \(msg)"
         case let .disallowedURL(msg): return "Disallowed URL: \(msg)"
         }
@@ -218,6 +220,9 @@ public struct GdroxIPCClient: Sendable {
 
         let env = try JSONDecoder().decode(ResponseEnvelopeDTO.self, from: responseBytes)
         if !env.ok {
+            if let locMsg = env.error_message {
+                throw GdroxIPCError.localizedAgentError(locMsg, fallback: env.error ?? locMsg.code)
+            }
             throw GdroxIPCError.agentError(env.error ?? "unknown agent error")
         }
         guard let payload = env.payload else {
@@ -317,17 +322,17 @@ public struct GdroxIPCClient: Sendable {
         return dto
     }
 
-    public func selectFolder(folder: String, mode: String, apply: Bool) throws -> String {
+    public func selectFolder(folder: String, mode: String, apply: Bool) throws -> AgentMessageResult {
         let payload = try sendRaw(requestObject: [
             "op": "select_folder",
             "folder": folder,
             "mode": mode,
             "apply": apply,
         ])
-        return payload.text ?? "Updated folder selection."
+        return AgentMessageResult(text: payload.text ?? "Updated folder selection.", message: payload.message)
     }
 
-    public func applyFolderSelections(_ changes: [FolderSelectionChangeDTO]) throws -> String {
+    public func applyFolderSelections(_ changes: [FolderSelectionChangeDTO]) throws -> AgentMessageResult {
         let rawChanges: [[String: String]] = changes.map {
             ["folder_id": $0.folder_id, "mode": $0.mode]
         }
@@ -335,7 +340,7 @@ public struct GdroxIPCClient: Sendable {
             "op": "apply_folder_selections",
             "changes": rawChanges,
         ])
-        return payload.text ?? "Saved folder selection changes."
+        return AgentMessageResult(text: payload.text ?? "Saved folder selection changes.", message: payload.message)
     }
 
     public func holdingList() throws -> [HeldItemDTO] {
@@ -343,19 +348,19 @@ public struct GdroxIPCClient: Sendable {
         return payload.items ?? []
     }
 
-    public func restoreHolding(id: Int64) throws -> String {
+    public func restoreHolding(id: Int64) throws -> AgentMessageResult {
         let payload = try sendRaw(requestObject: ["op": "restore_holding", "id": id])
-        return payload.text ?? "Restored."
+        return AgentMessageResult(text: payload.text ?? "Restored.", message: payload.message)
     }
 
-    public func deleteHolding(id: Int64) throws -> String {
+    public func deleteHolding(id: Int64) throws -> AgentMessageResult {
         let payload = try sendRaw(requestObject: ["op": "delete_holding", "id": id])
-        return payload.text ?? "Deleted from holding."
+        return AgentMessageResult(text: payload.text ?? "Deleted from holding.", message: payload.message)
     }
 
-    public func emptyHolding() throws -> String {
+    public func emptyHolding() throws -> AgentMessageResult {
         let payload = try sendRaw(requestObject: ["op": "empty_holding"])
-        return payload.text ?? "Emptied holding."
+        return AgentMessageResult(text: payload.text ?? "Emptied holding.", message: payload.message)
     }
 
     public func safetyHolds() throws -> [SafetyHoldDTO] {
@@ -372,14 +377,14 @@ public struct GdroxIPCClient: Sendable {
         return hold.sample_paths
     }
 
-    public func approveSafetyHold(id: Int64) throws -> String {
+    public func approveSafetyHold(id: Int64) throws -> AgentMessageResult {
         let payload = try sendRaw(requestObject: ["op": "approve_safety_hold", "id": id])
-        return payload.text ?? "Approved."
+        return AgentMessageResult(text: payload.text ?? "Approved.", message: payload.message)
     }
 
-    public func restoreSafetyHold(id: Int64) throws -> String {
+    public func restoreSafetyHold(id: Int64) throws -> AgentMessageResult {
         let payload = try sendRaw(requestObject: ["op": "restore_safety_hold", "id": id])
-        return payload.text ?? "Rejected."
+        return AgentMessageResult(text: payload.text ?? "Rejected.", message: payload.message)
     }
 
     public func conflicts() throws -> [ConflictDTO] {
@@ -387,13 +392,13 @@ public struct GdroxIPCClient: Sendable {
         return payload.conflicts ?? []
     }
 
-    public func resolveConflict(id: Int64, resolution: String) throws -> String {
+    public func resolveConflict(id: Int64, resolution: String) throws -> AgentMessageResult {
         let payload = try sendRaw(requestObject: [
             "op": "resolve_conflict",
             "id": id,
             "resolution": resolution,
         ])
-        return payload.text ?? "Resolved conflict."
+        return AgentMessageResult(text: payload.text ?? "Resolved conflict.", message: payload.message)
     }
 
     public func disambiguatedItems() throws -> [DisambiguatedItemDTO] {
@@ -401,13 +406,13 @@ public struct GdroxIPCClient: Sendable {
         return payload.disambiguated_items ?? []
     }
 
-    public func renameDisambiguated(fileID: String, newName: String) throws -> String {
+    public func renameDisambiguated(fileID: String, newName: String) throws -> AgentMessageResult {
         let payload = try sendRaw(requestObject: [
             "op": "rename_disambiguated",
             "file_id": fileID,
             "new_name": newName,
         ])
-        return payload.text ?? "Renamed item."
+        return AgentMessageResult(text: payload.text ?? "Renamed item.", message: payload.message)
     }
 
     public func sharedDrives() throws -> [SharedDriveDTO] {
@@ -415,21 +420,24 @@ public struct GdroxIPCClient: Sendable {
         return payload.drives ?? []
     }
 
-    public func enableSharedDrive(driveID: String, enabled: Bool) throws -> String {
+    public func enableSharedDrive(driveID: String, enabled: Bool) throws -> AgentMessageResult {
         let payload = try sendRaw(requestObject: [
             "op": "enable_shared_drive",
             "drive_id": driveID,
             "enabled": enabled,
         ])
-        return payload.text ?? (enabled ? "Enabled Shared Drive." : "Disabled Shared Drive.")
+        return AgentMessageResult(
+            text: payload.text ?? (enabled ? "Enabled Shared Drive." : "Disabled Shared Drive."),
+            message: payload.message
+        )
     }
 
-    public func pollSharedDriveNow(driveID: String) throws -> String {
+    public func pollSharedDriveNow(driveID: String) throws -> AgentMessageResult {
         let payload = try sendRaw(requestObject: [
             "op": "poll_shared_drive_now",
             "drive_id": driveID,
         ])
-        return payload.text ?? "Polled Shared Drive."
+        return AgentMessageResult(text: payload.text ?? "Polled Shared Drive.", message: payload.message)
     }
 
     public func getSettings() throws -> ProfileSettingsDTO {
@@ -488,14 +496,14 @@ public struct GdroxIPCClient: Sendable {
         return try StubURLValidator.validateGoogleURL(raw)
     }
 
-    public func exportOfflineCopy(relPath: String, format: String, destPath: String) throws -> String {
+    public func exportOfflineCopy(relPath: String, format: String, destPath: String) throws -> AgentMessageResult {
         let payload = try sendRaw(requestObject: [
             "op": "export_offline_copy",
             "rel_path": relPath,
             "format": format,
             "dest_path": destPath,
         ])
-        return payload.text ?? "Exported."
+        return AgentMessageResult(text: payload.text ?? "Exported.", message: payload.message)
     }
 }
 

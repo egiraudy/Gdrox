@@ -19,6 +19,7 @@ import PackageDescription
 
 let package = Package(
     name: "GdroxMacOS",
+    defaultLocalization: "en",
     platforms: [
         .macOS(.v14)
     ],
@@ -31,7 +32,8 @@ let package = Package(
     targets: [
         .target(
             name: "GdroxIPC",
-            path: "Sources/GdroxIPC"
+            path: "Sources/GdroxIPC",
+            resources: [.process("Resources")]
         ),
         .target(
             name: "GdroxFinderSync",

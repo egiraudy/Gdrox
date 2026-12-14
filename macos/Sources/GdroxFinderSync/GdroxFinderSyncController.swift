@@ -33,21 +33,26 @@ public final class GdroxFinderSyncController: FIFinderSync {
     }
 
     private func configureBadges() {
+        let l10n = GdroxL10n.current
         let ctrl = FIFinderSyncController.default()
-        if let syncedImg = NSImage(systemSymbolName: "checkmark.circle.fill", accessibilityDescription: "Synced") {
-            ctrl.setBadgeImage(syncedImg, label: "Synced", forBadgeIdentifier: BadgeState.synced.rawValue)
+        let synced = l10n.string("finder.badge.synced")
+        if let syncedImg = NSImage(systemSymbolName: "checkmark.circle.fill", accessibilityDescription: synced) {
+            ctrl.setBadgeImage(syncedImg, label: synced, forBadgeIdentifier: BadgeState.synced.rawValue)
         }
-        if let syncingImg = NSImage(systemSymbolName: "arrow.triangle.2.circlepath.circle", accessibilityDescription: "Syncing") {
-            ctrl.setBadgeImage(syncingImg, label: "Syncing", forBadgeIdentifier: BadgeState.syncing.rawValue)
+        let syncing = l10n.string("finder.badge.syncing")
+        if let syncingImg = NSImage(systemSymbolName: "arrow.triangle.2.circlepath.circle", accessibilityDescription: syncing) {
+            ctrl.setBadgeImage(syncingImg, label: syncing, forBadgeIdentifier: BadgeState.syncing.rawValue)
         }
-        if let detachedImg = NSImage(systemSymbolName: "link.badge.plus", accessibilityDescription: "Not Syncing (Detached)") {
-            ctrl.setBadgeImage(detachedImg, label: "Not Syncing", forBadgeIdentifier: BadgeState.detached.rawValue)
+        if let detachedImg = NSImage(systemSymbolName: "link.badge.plus", accessibilityDescription: l10n.string("finder.badge.detached_a11y")) {
+            ctrl.setBadgeImage(detachedImg, label: l10n.string("finder.badge.detached"), forBadgeIdentifier: BadgeState.detached.rawValue)
         }
-        if let conflictImg = NSImage(systemSymbolName: "exclamationmark.triangle.fill", accessibilityDescription: "Conflict") {
-            ctrl.setBadgeImage(conflictImg, label: "Conflict", forBadgeIdentifier: BadgeState.conflict.rawValue)
+        let conflict = l10n.string("finder.badge.conflict")
+        if let conflictImg = NSImage(systemSymbolName: "exclamationmark.triangle.fill", accessibilityDescription: conflict) {
+            ctrl.setBadgeImage(conflictImg, label: conflict, forBadgeIdentifier: BadgeState.conflict.rawValue)
         }
-        if let pausedImg = NSImage(systemSymbolName: "pause.circle.fill", accessibilityDescription: "Paused") {
-            ctrl.setBadgeImage(pausedImg, label: "Paused", forBadgeIdentifier: BadgeState.paused.rawValue)
+        let paused = l10n.string("finder.badge.paused")
+        if let pausedImg = NSImage(systemSymbolName: "pause.circle.fill", accessibilityDescription: paused) {
+            ctrl.setBadgeImage(pausedImg, label: paused, forBadgeIdentifier: BadgeState.paused.rawValue)
         }
     }
 
@@ -96,20 +101,22 @@ public final class GdroxFinderSyncController: FIFinderSync {
         guard menuKind == .contextualMenuForItems || menuKind == .contextualMenuForContainer else {
             return nil
         }
-        let menu = NSMenu(title: "Gdrox")
+        let l10n = GdroxL10n.current
+        let menu = NSMenu(title: l10n.string("common.app_name"))
         menu.addItem(
-            withTitle: "Open in Google Drive",
+            withTitle: l10n.string("finder.menu.open_in_drive"),
             action: #selector(openInDrive(_:)),
             keyEquivalent: ""
         )
         menu.addItem(
-            withTitle: "Copy Google Drive Link",
+            withTitle: l10n.string("finder.menu.copy_link"),
             action: #selector(copyDriveLink(_:)),
             keyEquivalent: ""
         )
 
-        let exportItem = NSMenuItem(title: "Save Offline Copy", action: nil, keyEquivalent: "")
-        let sub = NSMenu(title: "Save Offline Copy")
+        let saveOfflineTitle = l10n.string("finder.menu.save_offline")
+        let exportItem = NSMenuItem(title: saveOfflineTitle, action: nil, keyEquivalent: "")
+        let sub = NSMenu(title: saveOfflineTitle)
         for (title, format) in [("PDF (.pdf)", "pdf"), ("Word (.docx)", "docx"), ("Excel (.xlsx)", "xlsx"), ("PowerPoint (.pptx)", "pptx")] {
             let item = NSMenuItem(title: title, action: #selector(saveOfflineCopy(_:)), keyEquivalent: "")
             item.representedObject = format
@@ -173,11 +180,13 @@ public final class GdroxFinderSyncController: FIFinderSync {
                         destPath: destPath
                     )
                 } catch {
-                    let errMsg = error.localizedDescription
+                    let l10n = GdroxL10n.current
+                    let errMsg = l10n.errorDescription(error)
+                    let alertTitle = l10n.string("finder.alert.export_failed")
                     DispatchQueue.main.async {
                         let alert = NSAlert()
                         alert.alertStyle = .warning
-                        alert.messageText = "Save Offline Copy Failed"
+                        alert.messageText = alertTitle
                         alert.informativeText = errMsg
                         alert.runModal()
                     }

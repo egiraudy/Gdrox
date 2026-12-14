@@ -153,6 +153,9 @@ main() {
   if [[ -d "${SWIFT_BIN_DIR}/GdroxMacOS_GdroxApp.bundle" ]]; then
     cp -R "${SWIFT_BIN_DIR}/GdroxMacOS_GdroxApp.bundle" "${APP_BUNDLE}/Contents/Resources/"
   fi
+  if [[ -d "${SWIFT_BIN_DIR}/GdroxMacOS_GdroxIPC.bundle" ]]; then
+    cp -R "${SWIFT_BIN_DIR}/GdroxMacOS_GdroxIPC.bundle" "${APP_BUNDLE}/Contents/Resources/"
+  fi
 
   local EMBEDDED_APPEX=""
   if [[ -n "${GDROX_FINDERSYNC_APPEX:-}" ]]; then
@@ -163,6 +166,10 @@ main() {
     mkdir -p "${APP_BUNDLE}/Contents/PlugIns"
     EMBEDDED_APPEX="${APP_BUNDLE}/Contents/PlugIns/$(basename "${GDROX_FINDERSYNC_APPEX}")"
     cp -R "${GDROX_FINDERSYNC_APPEX}" "${EMBEDDED_APPEX}"
+    if [[ -d "${SWIFT_BIN_DIR}/GdroxMacOS_GdroxIPC.bundle" ]]; then
+      mkdir -p "${EMBEDDED_APPEX}/Contents/Resources"
+      cp -R "${SWIFT_BIN_DIR}/GdroxMacOS_GdroxIPC.bundle" "${EMBEDDED_APPEX}/Contents/Resources/"
+    fi
   fi
 
   cp "${ROOT_DIR}/macos/Packaging/Info.plist" "${APP_BUNDLE}/Contents/Info.plist"
@@ -200,6 +207,11 @@ main() {
 
     local APP_ENTITLEMENTS="${WORK_TMP}/GdroxApp.entitlements"
     render_entitlements "${TEAM_ID}" "${ROOT_DIR}/macos/Packaging/GdroxApp.entitlements" "${APP_ENTITLEMENTS}"
+    # Stamp the shared App Group ID so GdroxApp and GdroxFinderSync share UI preferences (#264).
+    for plist in "${APP_BUNDLE}/Contents/Info.plist" ${EMBEDDED_APPEX:+"${EMBEDDED_APPEX}/Contents/Info.plist"}; do
+      /usr/libexec/PlistBuddy -c "Delete :GdroxAppGroup" "${plist}" >/dev/null 2>&1 || true
+      /usr/libexec/PlistBuddy -c "Add :GdroxAppGroup string ${TEAM_ID}.com.gdrox" "${plist}" >/dev/null
+    done
 
     echo "==> Signing ${APP_BUNDLE} inside-out with Hardened Runtime ('${GDROX_CODESIGN_IDENTITY}', team '${TEAM_ID}')..."
     # Helpers carry the app's entitlements (network, app group): the agent and CLI reach Drive

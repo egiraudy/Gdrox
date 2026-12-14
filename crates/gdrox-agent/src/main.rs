@@ -39,8 +39,8 @@ use gdrox_drive::oauth::load_credentials;
 use gdrox_drive::{DriveClient, DriveProvider, QuotaConfig, QuotaGovernor};
 use gdrox_ipc::{
     ActivityItemDto, BadgeState, ConflictDto, DisambiguatedItemDto, FolderTreeNodeDto, HeldItemDto,
-    PROTOCOL_VERSION, ProfileSettingsDto, ProfileStatusDto, Request, Response, ResponseEnvelope,
-    SafetyHoldDto, SharedDriveDto, read_frame, verify_peer_same_uid, write_frame,
+    LocalizedMessage, PROTOCOL_VERSION, ProfileSettingsDto, ProfileStatusDto, Request, Response,
+    ResponseEnvelope, SafetyHoldDto, SharedDriveDto, read_frame, verify_peer_same_uid, write_frame,
 };
 use gdrox_platform_macos::{
     DirtyScan, MacOsHost, MacOsLocalFs, MacOsWatcher, ProfileLock, ProfileStore, ScanMode,
@@ -95,7 +95,8 @@ struct AgentState {
     scan_baseline: std::sync::Mutex<Option<(Vec<gdrox_core::db::LocalNodeRow>, Instant)>>,
     sync_lock: Mutex<()>,
     last_sync: Mutex<Option<DateTime<Utc>>>,
-    sync_phase: std::sync::Mutex<Option<String>>,
+    /// `(code, english_fallback)` for the active sync phase (#264).
+    sync_phase: std::sync::Mutex<Option<(&'static str, &'static str)>>,
     last_shared_drive_discovery: Mutex<Option<Instant>>,
     sync_trigger: Notify,
     interrupt: Arc<Notify>,
@@ -463,7 +464,10 @@ async fn main() -> Result<()> {
         scan_baseline: std::sync::Mutex::new(None),
         sync_lock: Mutex::new(()),
         last_sync: Mutex::new(None),
-        sync_phase: std::sync::Mutex::new(Some("Refreshing initial status…".to_string())),
+        sync_phase: std::sync::Mutex::new(Some((
+            "refreshing_initial_status",
+            "Refreshing initial status…",
+        ))),
         last_shared_drive_discovery: Mutex::new(None),
         sync_trigger: Notify::new(),
         interrupt: Arc::new(Notify::new()),
@@ -733,7 +737,11 @@ async fn handle_ipc_connection(
         }
         Err(err) => {
             warn!(request = req_label, error = %err, "IPC request failed");
-            ResponseEnvelope::err(err.to_string())
+            if let Some(loc_err) = err.downcast_ref::<AgentLocalizedError>() {
+                ResponseEnvelope::err_localized(loc_err.text.clone(), loc_err.localized.clone())
+            } else {
+                ResponseEnvelope::err(err.to_string())
+            }
         }
     };
     write_frame(&mut write_half, &resp).await?;
@@ -820,15 +828,69 @@ fn disk_size(path: &std::path::Path) -> Option<u64> {
     Some(total)
 }
 
+/// Carries a structured [`LocalizedMessage`] alongside an English fallback error string (#264).
+#[derive(Debug)]
+struct AgentLocalizedError {
+    text: String,
+    localized: LocalizedMessage,
+}
+
+impl std::fmt::Display for AgentLocalizedError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text)
+    }
+}
+
+impl std::error::Error for AgentLocalizedError {}
+
+fn format_blocked_folders(blocked: &[gdrox_core::BlockedFolder]) -> String {
+    blocked
+        .iter()
+        .map(|b| {
+            let sample = b
+                .dirty_paths
+                .iter()
+                .take(3)
+                .map(|p| p.to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let more = b.dirty_paths.len().saturating_sub(3);
+            let more = if more > 0 {
+                format!(" (+{more})")
+            } else {
+                String::new()
+            };
+            format!("'{}': {sample}{more}", b.folder_name)
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
 /// A saved selection is a message; a blocked one is an error, so the app shows it as one.
 fn selection_outcome_response(
     outcome: &gdrox_core::ApplySelectionBatchOutcome,
 ) -> Result<Response> {
     match outcome {
-        gdrox_core::ApplySelectionBatchOutcome::Applied { .. } => Ok(Response::Message {
-            text: outcome.summary(),
-        }),
-        gdrox_core::ApplySelectionBatchOutcome::BlockedDirty { .. } => bail!(outcome.summary()),
+        gdrox_core::ApplySelectionBatchOutcome::Applied {
+            changes_applied,
+            purged_items,
+            held_items,
+        } => Ok(Response::localized_message(
+            outcome.summary(),
+            LocalizedMessage::new("selection_applied")
+                .with_arg("changes", changes_applied)
+                .with_arg("purged", purged_items)
+                .with_arg("held", held_items),
+        )),
+        gdrox_core::ApplySelectionBatchOutcome::BlockedDirty { blocked } => {
+            Err(AgentLocalizedError {
+                text: outcome.summary(),
+                localized: LocalizedMessage::new("selection_blocked_dirty")
+                    .with_arg("count", blocked.len())
+                    .with_arg("folders", format_blocked_folders(blocked)),
+            }
+            .into())
+        }
     }
 }
 
@@ -957,7 +1019,12 @@ async fn dispatch_request(
                 let acct = cfg.account_id.as_ref().context("account_id missing")?;
                 // Without a Drive index the plan would wrongly list every local file as new.
                 if st.db.load_cursor(acct, &FeedId::MyDrive)?.is_none() {
-                    bail!("Google Drive is not indexed yet: generate the dry-run report first");
+                    return Err(AgentLocalizedError {
+                        text: "Google Drive is not indexed yet: generate the dry-run report first"
+                            .into(),
+                        localized: LocalizedMessage::new("error_drive_not_indexed"),
+                    }
+                    .into());
                 }
                 let fs = MacOsLocalFs::with_internal_dirs(root.clone())?;
                 let info = fs.probe(root)?;
@@ -990,7 +1057,11 @@ async fn dispatch_request(
                 // Setup may save only the folder; Drive is indexed when the report is generated.
                 let acct = cfg.account_id.as_ref().context("account_id missing")?;
                 if st.db.load_cursor(acct, &FeedId::MyDrive)?.is_none() {
-                    bail!("generate the dry-run report before approving");
+                    return Err(AgentLocalizedError {
+                        text: "generate the dry-run report before approving".into(),
+                        localized: LocalizedMessage::new("error_report_before_approve"),
+                    }
+                    .into());
                 }
                 cfg.sync_mode = if enable_write {
                     ProfileSyncMode::ReadWrite
@@ -1123,7 +1194,11 @@ async fn dispatch_request(
                     }
                     "detach" => {
                         if folder_id.0 == gdrox_core::ROOT_FILES_RULE_ID {
-                            bail!("files at the top of My Drive can't be detached; exclude them instead");
+                            return Err(AgentLocalizedError {
+                                text: "files at the top of My Drive can't be detached; exclude them instead".into(),
+                                localized: LocalizedMessage::new("error_root_files_cannot_detach"),
+                            }
+                            .into());
                         }
                         let synced = st.db.list_synced_nodes(acct)?;
                         let rel_path = resolve_folder_rel_path(
@@ -1142,12 +1217,21 @@ async fn dispatch_request(
                             &st.db,
                             &fs,
                         )?;
-                        let text = if out.local_copy_present {
-                            format!("Detached '{name}' (local copies kept).")
+                        let (text, code) = if out.local_copy_present {
+                            (
+                                format!("Detached '{name}' (local copies kept)."),
+                                "selection_detached_kept",
+                            )
                         } else {
-                            format!("Marked '{name}' detached (no local copy on disk).")
+                            (
+                                format!("Marked '{name}' detached (no local copy on disk)."),
+                                "selection_detached_no_local",
+                            )
                         };
-                        return Ok(Response::Message { text });
+                        return Ok(Response::localized_message(
+                            text,
+                            LocalizedMessage::new(code).with_arg("name", &name),
+                        ));
                     }
                     other => bail!("unsupported select mode '{other}'"),
                 };
@@ -1168,9 +1252,10 @@ async fn dispatch_request(
         }
         Request::ApplyFolderSelections { changes } => {
             if changes.is_empty() {
-                return Ok(Response::Message {
-                    text: "No folder selection changes to save.".into(),
-                });
+                return Ok(Response::localized_message(
+                    "No folder selection changes to save.",
+                    LocalizedMessage::new("selection_no_changes"),
+                ));
             }
             let _preempt = PreemptGuard::acquire(state.clone(), true);
             let _guard = state.sync_lock.lock().await;
@@ -1244,9 +1329,12 @@ async fn dispatch_request(
                 Ok(restore_held_item(acct, id, Utc::now(), 255, &st.db, &fs)?)
             })
             .await??;
-            Ok(Response::Message {
-                text: format!("Restored #{id} to {restored}"),
-            })
+            Ok(Response::localized_message(
+                format!("Restored #{id} to {restored}"),
+                LocalizedMessage::new("holding_restored")
+                    .with_arg("id", id)
+                    .with_arg("path", &restored),
+            ))
         }
         Request::DeleteHolding { id } => {
             // The interrupted cycle runs again afterwards (#197).
@@ -1261,9 +1349,12 @@ async fn dispatch_request(
                 Ok(delete_held_item(acct, id, Utc::now(), &st.db, &fs)?)
             })
             .await??;
-            Ok(Response::Message {
-                text: format!("Deleted holding #{id} ({})", deleted.original_rel_path),
-            })
+            Ok(Response::localized_message(
+                format!("Deleted holding #{id} ({})", deleted.original_rel_path),
+                LocalizedMessage::new("holding_deleted")
+                    .with_arg("id", id)
+                    .with_arg("path", &deleted.original_rel_path),
+            ))
         }
         Request::EmptyHolding => {
             // The interrupted cycle runs again afterwards (#197).
@@ -1278,9 +1369,10 @@ async fn dispatch_request(
                 Ok(empty_holding(acct, Utc::now(), &st.db, &fs)?)
             })
             .await??;
-            Ok(Response::Message {
-                text: format!("Emptied holding: permanently deleted {items} item(s)"),
-            })
+            Ok(Response::localized_message(
+                format!("Emptied holding: permanently deleted {items} item(s)"),
+                LocalizedMessage::new("holding_emptied").with_arg("count", items),
+            ))
         }
         Request::ListSafetyHolds => {
             let st = state.clone();
@@ -1322,9 +1414,10 @@ async fn dispatch_request(
             })
             .await??;
             state.sync_trigger.notify_one();
-            Ok(Response::Message {
-                text: format!("Approved safety hold #{id}"),
-            })
+            Ok(Response::localized_message(
+                format!("Approved safety hold #{id}"),
+                LocalizedMessage::new("safety_hold_approved").with_arg("id", id),
+            ))
         }
         Request::RestoreSafetyHold { id } => {
             let st = state.clone();
@@ -1336,9 +1429,10 @@ async fn dispatch_request(
             })
             .await??;
             state.sync_trigger.notify_one();
-            Ok(Response::Message {
-                text: format!("Rejected safety hold #{id}; files kept/restoring"),
-            })
+            Ok(Response::localized_message(
+                format!("Rejected safety hold #{id}; files kept/restoring"),
+                LocalizedMessage::new("safety_hold_restored").with_arg("id", id),
+            ))
         }
         Request::ListConflicts => {
             let st = state.clone();
@@ -1402,7 +1496,16 @@ async fn dispatch_request(
                 state.provider.as_ref(),
             )
             .await?;
-            Ok(Response::Message { text: msg })
+            let code = match res {
+                ConflictResolution::KeepBoth => "conflict_resolved_keep_both",
+                ConflictResolution::KeepRemote => "conflict_resolved_keep_remote",
+                ConflictResolution::KeepLocal => "conflict_resolved_keep_local",
+                ConflictResolution::DeleteAgain => "conflict_resolved_delete_again",
+            };
+            Ok(Response::localized_message(
+                msg,
+                LocalizedMessage::new(code).with_arg("id", id),
+            ))
         }
         Request::ListDisambiguated => {
             let st = state.clone();
@@ -1437,13 +1540,24 @@ async fn dispatch_request(
                 || trimmed.contains('/')
                 || trimmed.contains('\0')
             {
-                bail!("invalid target filename '{new_name}'");
+                return Err(AgentLocalizedError {
+                    text: format!("invalid target filename '{new_name}'"),
+                    localized: LocalizedMessage::new("error_invalid_target_filename")
+                        .with_arg("name", &new_name),
+                }
+                .into());
             }
             let _preempt = PreemptGuard::acquire(state.clone(), true);
             let _guard = state.sync_lock.lock().await;
             let cfg = load_cfg(&state)?;
             if cfg.sync_mode != ProfileSyncMode::ReadWrite {
-                bail!("Write Mode must be enabled to rename disambiguated items on Google Drive");
+                return Err(AgentLocalizedError {
+                    text:
+                        "Write Mode must be enabled to rename disambiguated items on Google Drive"
+                            .into(),
+                    localized: LocalizedMessage::new("error_write_mode_required_for_rename"),
+                }
+                .into());
             }
             let acct = cfg.account_id.clone().context("account_id missing")?;
             let root = cfg.sync_root.clone().context("sync_root missing")?;
@@ -1489,11 +1603,12 @@ async fn dispatch_request(
                     "renamed '{old_rel}' -> '{new_rel}' on this Mac; Google Drive follows"
                 )),
             )?;
-            Ok(Response::Message {
-                text: format!(
+            Ok(Response::localized_message(
+                format!(
                     "Renamed to '{trimmed}' on this Mac; Google Drive follows on the next sync."
                 ),
-            })
+                LocalizedMessage::new("disambiguated_renamed").with_arg("name", trimmed),
+            ))
         }
         Request::ListSharedDrives => {
             let cfg = load_cfg(&state)?;
@@ -1547,7 +1662,12 @@ async fn dispatch_request(
                 )
                 .await;
                 if !known(&state.db)? {
-                    bail!("Shared Drive '{drive_id}' not found");
+                    return Err(AgentLocalizedError {
+                        text: format!("Shared Drive '{drive_id}' not found"),
+                        localized: LocalizedMessage::new("error_shared_drive_not_found")
+                            .with_arg("drive_id", &drive_id),
+                    }
+                    .into());
                 }
             }
             if enabled {
@@ -1595,16 +1715,30 @@ async fn dispatch_request(
                     .db
                     .touch_shared_drive_poll(&acct, &did, Utc::now(), true);
                 state.sync_trigger.notify_one();
-                Ok(Response::Message {
-                    text: format!("Enabled Shared Drive '{drive_id}' and queued sync."),
-                })
+                Ok(Response::localized_message(
+                    format!("Enabled Shared Drive '{drive_id}' and queued sync."),
+                    LocalizedMessage::new("shared_drive_enabled").with_arg("drive_id", &drive_id),
+                ))
             } else {
-                Ok(Response::Message {
-                    text: format!(
+                let (changes_applied, purged_items, held_items) = match &outcome {
+                    gdrox_core::ApplySelectionBatchOutcome::Applied {
+                        changes_applied,
+                        purged_items,
+                        held_items,
+                    } => (*changes_applied, *purged_items, *held_items),
+                    gdrox_core::ApplySelectionBatchOutcome::BlockedDirty { .. } => (0, 0, 0),
+                };
+                Ok(Response::localized_message(
+                    format!(
                         "Disabled Shared Drive '{drive_id}' (excluded from sync; {}).",
                         outcome.summary()
                     ),
-                })
+                    LocalizedMessage::new("shared_drive_disabled")
+                        .with_arg("drive_id", &drive_id)
+                        .with_arg("changes", changes_applied)
+                        .with_arg("purged", purged_items)
+                        .with_arg("held", held_items),
+                ))
             }
         }
         Request::PollSharedDriveNow { drive_id } => {
@@ -1621,9 +1755,10 @@ async fn dispatch_request(
                 .db
                 .touch_shared_drive_poll(&acct, &did, Utc::now(), had_changes)?;
             state.sync_trigger.notify_one();
-            Ok(Response::Message {
-                text: format!("Polled Shared Drive '{drive_id}' now."),
-            })
+            Ok(Response::localized_message(
+                format!("Polled Shared Drive '{drive_id}' now."),
+                LocalizedMessage::new("shared_drive_polled").with_arg("drive_id", &drive_id),
+            ))
         }
         Request::GetSettings => {
             let cfg = load_cfg(&state)?;
@@ -1710,7 +1845,11 @@ async fn dispatch_request(
                     cfg.sync_mode,
                     ProfileSyncMode::Unconfigured | ProfileSyncMode::DryRunPendingReview
                 ) {
-                    bail!("initial dry-run report must be reviewed and approved before changing write mode");
+                    return Err(AgentLocalizedError {
+                        text: "initial dry-run report must be reviewed and approved before changing write mode".into(),
+                        localized: LocalizedMessage::new("error_approve_before_write_mode"),
+                    }
+                    .into());
                 }
                 cfg.sync_mode = if enabled {
                     ProfileSyncMode::ReadWrite
@@ -1772,16 +1911,28 @@ async fn dispatch_request(
                 })
                 .await??;
             if !is_exportable {
-                bail!(
-                    "'{rel_path}' is not an exportable Google Workspace document (only Docs, Sheets, Slides, and Drawings can be exported)"
-                );
+                return Err(AgentLocalizedError {
+                    text: format!(
+                        "'{rel_path}' is not an exportable Google Workspace document (only Docs, Sheets, Slides, and Drawings can be exported)"
+                    ),
+                    localized: LocalizedMessage::new("error_not_exportable_document")
+                        .with_arg("path", &rel_path),
+                }
+                .into());
             }
             let kind = match format.to_lowercase().as_str() {
                 "pdf" => ExportType::Pdf,
                 "docx" => ExportType::Docx,
                 "xlsx" => ExportType::Xlsx,
                 "pptx" => ExportType::Pptx,
-                other => bail!("unsupported export format '{other}'"),
+                other => {
+                    return Err(AgentLocalizedError {
+                        text: format!("unsupported export format '{other}'"),
+                        localized: LocalizedMessage::new("error_unsupported_export_format")
+                            .with_arg("format", other),
+                    }
+                    .into());
+                }
             };
             let dest = PathBuf::from(&dest_path);
             let parent = dest.parent().unwrap_or_else(|| Path::new("."));
@@ -1800,12 +1951,17 @@ async fn dispatch_request(
                     let _ = local_fs.discard_staged(&staged);
                     let _ = fs::remove_dir(&tmp_dir);
                     if matches!(e, gdrox_core::RemoteError::ExportTooLarge(_)) {
-                        bail!(
-                            "'{rel_path}' is too large for Google Drive to export (over the 10 MB \
-                             limit). Open it in the browser and use File > Download there: \
-                             https://drive.google.com/open?id={}",
-                            file_id.0
-                        );
+                        let url = format!("https://drive.google.com/open?id={}", file_id.0);
+                        return Err(AgentLocalizedError {
+                            text: format!(
+                                "'{rel_path}' is too large for Google Drive to export (over the 10 MB \
+                                 limit). Open it in the browser and use File > Download there: {url}"
+                            ),
+                            localized: LocalizedMessage::new("error_export_too_large")
+                                .with_arg("path", &rel_path)
+                                .with_arg("url", &url),
+                        }
+                        .into());
                     }
                     return Err(e.into());
                 }
@@ -1833,17 +1989,21 @@ async fn dispatch_request(
                 "ok",
                 Some(&format!("exported {format} to {dest_path}")),
             );
-            Ok(Response::Message {
-                text: format!("Exported {bytes} bytes to {dest_path}"),
-            })
+            Ok(Response::localized_message(
+                format!("Exported {bytes} bytes to {dest_path}"),
+                LocalizedMessage::new("offline_copy_exported")
+                    .with_arg("bytes", bytes)
+                    .with_arg("dest_path", &dest_path),
+            ))
         }
         Request::Shutdown => {
             state.controller.request_shutdown();
             state.interrupt.notify_waiters();
             state.shutdown.notify_waiters();
-            Ok(Response::Message {
-                text: "shutting down".into(),
-            })
+            Ok(Response::localized_message(
+                "shutting down",
+                LocalizedMessage::new("shutting_down"),
+            ))
         }
     }
 }
@@ -1860,18 +2020,18 @@ struct SyncPhaseGuard<'a> {
 }
 
 impl<'a> SyncPhaseGuard<'a> {
-    fn begin(state: &'a AgentState, phase: &str) -> Self {
+    fn begin(state: &'a AgentState, code: &'static str, phase: &'static str) -> Self {
         let g = Self {
             state,
             clear_on_drop: true,
         };
-        g.set(phase);
+        g.set(code, phase);
         g
     }
 
-    fn set(&self, phase: &str) {
+    fn set(&self, code: &'static str, phase: &'static str) {
         if let Ok(mut slot) = self.state.sync_phase.lock() {
-            *slot = Some(phase.to_string());
+            *slot = Some((code, phase));
         }
     }
 
@@ -1951,7 +2111,8 @@ async fn run_sync_cycle(
     state: &Arc<AgentState>,
     watcher: Option<&MacOsWatcher>,
 ) -> Result<SyncCycleOutcome> {
-    let mut phase = SyncPhaseGuard::begin(state.as_ref(), "Refreshing status…");
+    let mut phase =
+        SyncPhaseGuard::begin(state.as_ref(), "refreshing_status", "Refreshing status…");
     if state.controller.should_stop() {
         return Ok(SyncCycleOutcome::IdleOrComplete);
     }
@@ -2028,7 +2189,10 @@ async fn run_sync_cycle(
         interrupt: state.interrupt.clone(),
     };
 
-    phase.set("Checking interrupted transfers…");
+    phase.set(
+        "checking_interrupted_transfers",
+        "Checking interrupted transfers…",
+    );
     match recover_on_launch(&ctx, &acct, &state.db, &fs, &remote).await {
         Ok(_) => {}
         Err(gdrox_core::ExecError::Remote(gdrox_core::RemoteError::Interrupted)) => {
@@ -2101,7 +2265,7 @@ async fn run_sync_cycle(
         state.db.set_timer_last_run("full_reconcile", Utc::now())?;
     }
 
-    phase.set("Checking Google Drive changes…");
+    phase.set("checking_drive_changes", "Checking Google Drive changes…");
     let poll_started = Instant::now();
     // A revoked sign-in is turned into a pause by `run_sync_cycle_checked`.
     poll_changes_into_db(state, &remote, &acct, watcher).await?;
@@ -2111,7 +2275,10 @@ async fn run_sync_cycle(
     }
 
     let poll_ms = poll_started.elapsed().as_millis();
-    phase.set("Comparing local files with Google Drive…");
+    phase.set(
+        "comparing_local_and_drive",
+        "Comparing local files with Google Drive…",
+    );
     let plan_started = Instant::now();
     // Clear `local_dirty` right BEFORE scanning local disk so any edit arriving during or after
     // the scan re-arms `local_dirty` and triggers a prompt slice yield.
@@ -2174,7 +2341,7 @@ async fn run_sync_cycle(
     if sync_plan.ops.is_empty() {
         state.controller.clear_pending_folders();
     } else {
-        phase.set("Syncing changes…");
+        phase.set("syncing_changes", "Syncing changes…");
     }
 
     // Workers sit idle while we re-scan and re-plan, so keep that under ~10% of each cycle.
@@ -2441,10 +2608,13 @@ async fn build_status_dto(state: &Arc<AgentState>) -> Result<ProfileStatusDto> {
                 (0, 0, 0, 0)
             };
         let cond = st.host.conditions();
-        let sync_phase = if st.controller.is_paused() {
-            None
+        let (sync_phase_code, sync_phase) = if st.controller.is_paused() {
+            (None, None)
         } else {
-            st.sync_phase.lock().ok().and_then(|g| g.clone())
+            match st.sync_phase.lock().ok().and_then(|g| *g) {
+                Some((code, text)) => (Some(code.to_string()), Some(text.to_string())),
+                None => (None, None),
+            }
         };
         Ok(ProfileStatusDto {
             profile_id: st.profile_id.to_string(),
@@ -2468,6 +2638,7 @@ async fn build_status_dto(state: &Arc<AgentState>) -> Result<ProfileStatusDto> {
             network_metered: cond.network_metered,
             on_battery: cond.on_battery,
             sync_phase,
+            sync_phase_code,
             agent_version: Some(gdrox_ipc::VERSION.to_string()),
             agent_build: Some(gdrox_ipc::BUILD.to_string()),
         })

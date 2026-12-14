@@ -33,12 +33,12 @@ final class AttentionNotifier: NSObject, UNUserNotificationCenterDelegate {
         center?.delegate = self
     }
 
-    func post(_ items: [AttentionItem]) {
+    func post(_ items: [AttentionItem], l10n: GdroxL10n) {
         guard let center, !items.isEmpty else { return }
         let requests = items.map { item in
             let content = UNMutableNotificationContent()
-            content.title = "Gdrox needs you · \(item.profileID)"
-            content.body = item.message
+            content.title = l10n.format("notification.attention.title", item.profileID)
+            content.body = l10n.attentionMessage(for: item)
             content.sound = .default
             content.userInfo = ["profile": item.profileID, "kind": item.kind.rawValue]
             // Same identifier per (profile, kind): a newer notification replaces the older one.

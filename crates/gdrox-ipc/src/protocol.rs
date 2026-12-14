@@ -13,10 +13,186 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::BTreeMap;
+
 use gdrox_core::{ProfileSyncMode, QueueSnapshot, SyncPlanReport};
 use serde::{Deserialize, Serialize};
 
 pub const PROTOCOL_VERSION: u32 = 1;
+
+/// Structured, localizable message accompanying an English fallback string over IPC (#264).
+///
+/// The Mac UI renders `code` + `args` in the active language and falls back to the English text
+/// if `code` is unrecognized or absent (older agents). CLI callers continue printing the English
+/// fallback text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalizedMessage {
+    pub code: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub args: BTreeMap<String, String>,
+}
+
+impl LocalizedMessage {
+    pub fn new(code: impl Into<String>) -> Self {
+        Self {
+            code: code.into(),
+            args: BTreeMap::new(),
+        }
+    }
+
+    pub fn with_arg(mut self, key: impl Into<String>, value: impl ToString) -> Self {
+        self.args.insert(key.into(), value.to_string());
+        self
+    }
+}
+
+/// Every `sync_phase_code` the agent may report in [`ProfileStatusDto`].
+/// Keep in sync with `GdroxIPC` Swift mappings (`GdroxIPCTests` verifies every code).
+pub const SYNC_PHASE_CODES: &[&str] = &[
+    "refreshing_initial_status",
+    "refreshing_status",
+    "checking_interrupted_transfers",
+    "checking_drive_changes",
+    "comparing_local_and_drive",
+    "syncing_changes",
+];
+
+/// Every structured message or error `code` the agent may emit in [`LocalizedMessage`].
+/// Keep in sync with `GdroxIPC` Swift mappings (`GdroxIPCTests` verifies every code).
+pub const AGENT_MESSAGE_CODES: &[&str] = &[
+    "selection_no_changes",
+    "selection_applied",
+    "selection_blocked_dirty",
+    "selection_detached_kept",
+    "selection_detached_no_local",
+    "holding_restored",
+    "holding_deleted",
+    "holding_emptied",
+    "safety_hold_approved",
+    "safety_hold_restored",
+    "conflict_resolved_keep_both",
+    "conflict_resolved_keep_remote",
+    "conflict_resolved_keep_local",
+    "conflict_resolved_delete_again",
+    "disambiguated_renamed",
+    "shared_drive_enabled",
+    "shared_drive_disabled",
+    "shared_drive_polled",
+    "offline_copy_exported",
+    "shutting_down",
+    "error_drive_not_indexed",
+    "error_report_before_approve",
+    "error_root_files_cannot_detach",
+    "error_invalid_target_filename",
+    "error_write_mode_required_for_rename",
+    "error_shared_drive_not_found",
+    "error_approve_before_write_mode",
+    "error_not_exportable_document",
+    "error_unsupported_export_format",
+    "error_export_too_large",
+];
+
+/// Every `conflict.kind` stored by `gdrox-core` (#264).
+pub const CONFLICT_KINDS: &[&str] = &[
+    "edit_edit_conflict",
+    "edit_vs_delete",
+    "initial_merge_conflict",
+    "pre_upload_edit_conflict",
+    "revision_race_conflict",
+    "swap_race_conflict",
+    "swap_race_conflict_recovered",
+];
+
+/// Every fixed `held_item.reason` stored by `gdrox-core` (#264).
+pub const HELD_ITEM_REASONS: &[&str] = &[
+    "remote_deleted_or_excluded",
+    "shared_access_revoked",
+    "conflict_resolved_delete_again",
+    "conflict_resolved_keep_remote",
+    "conflict_resolved_keep_local_displaced",
+    "conflict_resolved_keep_local_source",
+    "replaced_version",
+    "replaced_version_recovered",
+];
+
+/// Every `safety_hold.status` stored by `gdrox-core` (#264).
+pub const SAFETY_HOLD_STATUSES: &[&str] =
+    &["pending", "approved", "restored", "executed", "superseded"];
+
+/// Every `activity_log.action` recorded by `gdrox-core`, `gdrox-agent`, and `gdrox-cli` (#264).
+pub const ACTIVITY_ACTIONS: &[&str] = &[
+    "download_new",
+    "download_replace",
+    "restore_deleted",
+    "write_stub",
+    "create_dir",
+    "create_remote_dir",
+    "upload_new",
+    "upload_update",
+    "upload_new_recovered",
+    "upload_new_resumed",
+    "upload_update_resumed",
+    "rename_local",
+    "rename_remote",
+    "rename_disambiguated",
+    "trash_remote",
+    "trash_remote_denied",
+    "trash_remote_aborted",
+    "trash_remote_folder_kept",
+    "hold_local",
+    "holding_restored",
+    "holding_delete",
+    "conflict_edit_edit",
+    "conflict_edit_vs_delete",
+    "conflict_revision_race",
+    "conflict_preserved",
+    "conflict_resolved",
+    "safety_hold",
+    "safety_hold_approved",
+    "safety_hold_restored",
+    "selective_include",
+    "selective_exclude",
+    "selective_exclude_hold",
+    "selective_detach",
+    "selective_merge",
+    "export_offline_copy",
+    "skip_symlink",
+    "stub_duplicate_local",
+    "replace_partial",
+    "download_recovery_failed",
+    "download_recovery_mismatch",
+    "index_rebuilt",
+    "shared_drive_access_revoked",
+    "pause",
+    "resume",
+    "mode_approved",
+    "mode_changed",
+    "settings_updated",
+    "config_saved",
+    "auth_revoked_paused",
+    "root_unmounted_paused",
+    "root_marker_mismatch",
+    "disk_full_paused",
+    "db_corrupt_paused",
+];
+
+/// Every `activity_log.outcome` recorded by `gdrox-core`, `gdrox-agent`, and `gdrox-cli` (#264).
+pub const ACTIVITY_OUTCOMES: &[&str] = &[
+    "ok",
+    "error",
+    "skipped",
+    "held",
+    "blocked",
+    "conflict",
+    "approved",
+    "restored",
+    "paused_for_review",
+    "deferred",
+    "quarantined",
+    "paused",
+    "dry_run_pending_review",
+    "incomplete",
+];
 
 /// The Gdrox version, shared by every crate (the workspace version).
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -155,6 +331,9 @@ pub struct ResponseEnvelope {
     pub payload: Option<Response>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Optional structured code + arguments for localizable agent errors (#264).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_message: Option<LocalizedMessage>,
 }
 
 impl ResponseEnvelope {
@@ -164,6 +343,7 @@ impl ResponseEnvelope {
             ok: true,
             payload: Some(payload),
             error: None,
+            error_message: None,
         }
     }
 
@@ -173,6 +353,17 @@ impl ResponseEnvelope {
             ok: false,
             payload: None,
             error: Some(message.into()),
+            error_message: None,
+        }
+    }
+
+    pub fn err_localized(message: impl Into<String>, localized: LocalizedMessage) -> Self {
+        Self {
+            version: PROTOCOL_VERSION,
+            ok: false,
+            payload: None,
+            error: Some(message.into()),
+            error_message: Some(localized),
         }
     }
 }
@@ -205,6 +396,9 @@ pub struct ProfileStatusDto {
     pub on_battery: bool,
     #[serde(default)]
     pub sync_phase: Option<String>,
+    /// Stable machine code matching `sync_phase` for UI localization (#264); absent from older agents.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_phase_code: Option<String>,
     /// The agent's [`VERSION`] and [`BUILD`] (#272). Absent from agents older than that.
     #[serde(default)]
     pub agent_version: Option<String>,
@@ -354,5 +548,84 @@ pub enum Response {
     },
     Message {
         text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<LocalizedMessage>,
     },
+}
+
+impl Response {
+    pub fn message(text: impl Into<String>) -> Self {
+        Self::Message {
+            text: text.into(),
+            message: None,
+        }
+    }
+
+    pub fn localized_message(text: impl Into<String>, message: LocalizedMessage) -> Self {
+        Self::Message {
+            text: text.into(),
+            message: Some(message),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn localized_message_codes_are_unique_and_non_empty() {
+        let mut seen = HashSet::new();
+        for code in AGENT_MESSAGE_CODES.iter().chain(SYNC_PHASE_CODES.iter()) {
+            assert!(!code.is_empty());
+            assert!(seen.insert(*code), "duplicate code: {code}");
+        }
+        for group in [
+            CONFLICT_KINDS,
+            HELD_ITEM_REASONS,
+            SAFETY_HOLD_STATUSES,
+            ACTIVITY_ACTIONS,
+            ACTIVITY_OUTCOMES,
+        ] {
+            let mut group_seen = HashSet::new();
+            for code in group {
+                assert!(!code.is_empty());
+                assert!(group_seen.insert(*code), "duplicate domain code: {code}");
+            }
+        }
+    }
+
+    #[test]
+    fn localized_message_round_trips_and_remains_backward_compatible() {
+        let msg = LocalizedMessage::new("selection_applied")
+            .with_arg("changes", 2)
+            .with_arg("purged", 3)
+            .with_arg("held", 1);
+        let env = ResponseEnvelope::ok(Response::localized_message(
+            "Saved 2 folder selection change(s).",
+            msg.clone(),
+        ));
+        let json = serde_json::to_string(&env).unwrap();
+        let decoded: ResponseEnvelope = serde_json::from_str(&json).unwrap();
+        match decoded.payload {
+            Some(Response::Message { text, message }) => {
+                assert_eq!(text, "Saved 2 folder selection change(s).");
+                assert_eq!(message, Some(msg));
+            }
+            other => panic!("unexpected payload: {other:?}"),
+        }
+
+        // Legacy payload without `message` or `error_message` still decodes cleanly.
+        let legacy = r#"{"version":1,"ok":true,"payload":{"kind":"message","text":"Done."}}"#;
+        let decoded_legacy: ResponseEnvelope = serde_json::from_str(legacy).unwrap();
+        assert!(decoded_legacy.error_message.is_none());
+        match decoded_legacy.payload {
+            Some(Response::Message { text, message }) => {
+                assert_eq!(text, "Done.");
+                assert!(message.is_none());
+            }
+            other => panic!("unexpected payload: {other:?}"),
+        }
+    }
 }

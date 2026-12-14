@@ -1,0 +1,326 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>plural.items</key>
+    <dict>
+        <key>NSStringLocalizedFormatKey</key>
+        <string>%#@count@</string>
+        <key>count</key>
+        <dict>
+            <key>NSStringFormatSpecTypeKey</key>
+            <string>NSStringPluralRuleType</string>
+            <key>NSStringFormatValueTypeKey</key>
+            <string>lld</string>
+            <key>one</key>
+            <string>1 item</string>
+            <key>other</key>
+            <string>%lld items</string>
+        </dict>
+    </dict>
+    <key>plural.files</key>
+    <dict>
+        <key>NSStringLocalizedFormatKey</key>
+        <string>%#@count@</string>
+        <key>count</key>
+        <dict>
+            <key>NSStringFormatSpecTypeKey</key>
+            <string>NSStringPluralRuleType</string>
+            <key>NSStringFormatValueTypeKey</key>
+            <string>lld</string>
+            <key>one</key>
+            <string>1 file</string>
+            <key>other</key>
+            <string>%lld files</string>
+        </dict>
+    </dict>
+    <key>plural.active_transfers</key>
+    <dict>
+        <key>NSStringLocalizedFormatKey</key>
+        <string>%#@count@</string>
+        <key>count</key>
+        <dict>
+            <key>NSStringFormatSpecTypeKey</key>
+            <string>NSStringPluralRuleType</string>
+            <key>NSStringFormatValueTypeKey</key>
+            <string>lld</string>
+            <key>one</key>
+            <string>1 active transfer</string>
+            <key>other</key>
+            <string>%lld active transfers</string>
+        </dict>
+    </dict>
+    <key>plural.folders_changed</key>
+    <dict>
+        <key>NSStringLocalizedFormatKey</key>
+        <string>%#@count@</string>
+        <key>count</key>
+        <dict>
+            <key>NSStringFormatSpecTypeKey</key>
+            <string>NSStringPluralRuleType</string>
+            <key>NSStringFormatValueTypeKey</key>
+            <string>lld</string>
+            <key>one</key>
+            <string>1 folder changed — click Save to apply.</string>
+            <key>other</key>
+            <string>%lld folders changed — click Save to apply.</string>
+        </dict>
+    </dict>
+    <key>plural.pending_changes</key>
+    <dict>
+        <key>NSStringLocalizedFormatKey</key>
+        <string>%#@count@</string>
+        <key>count</key>
+        <dict>
+            <key>NSStringFormatSpecTypeKey</key>
+            <string>NSStringPluralRuleType</string>
+            <key>NSStringFormatValueTypeKey</key>
+            <string>lld</string>
+            <key>one</key>
+            <string>1 pending</string>
+            <key>other</key>
+            <string>%lld pending</string>
+        </dict>
+    </dict>
+    <key>plural.pending_changes_help</key>
+    <dict>
+        <key>NSStringLocalizedFormatKey</key>
+        <string>%#@count@</string>
+        <key>count</key>
+        <dict>
+            <key>NSStringFormatSpecTypeKey</key>
+            <string>NSStringPluralRuleType</string>
+            <key>NSStringFormatValueTypeKey</key>
+            <string>lld</string>
+            <key>one</key>
+            <string>1 pending sync change in this folder or its subfolders.</string>
+            <key>other</key>
+            <string>%lld pending sync changes in this folder or its subfolders.</string>
+        </dict>
+    </dict>
+    <key>plural.synced_subfolders</key>
+    <dict>
+        <key>NSStringLocalizedFormatKey</key>
+        <string>%#@count@</string>
+        <key>count</key>
+        <dict>
+            <key>NSStringFormatSpecTypeKey</key>
+            <string>NSStringPluralRuleType</string>
+            <key>NSStringFormatValueTypeKey</key>
+            <string>lld</string>
+            <key>one</key>
+            <string>1 synced subfolder</string>
+            <key>other</key>
+            <string>%lld synced subfolders</string>
+        </dict>
+    </dict>
+    <key>plural.partial_subfolders_help</key>
+    <dict>
+        <key>NSStringLocalizedFormatKey</key>
+        <string>%#@count@</string>
+        <key>count</key>
+        <dict>
+            <key>NSStringFormatSpecTypeKey</key>
+            <string>NSStringPluralRuleType</string>
+            <key>NSStringFormatValueTypeKey</key>
+            <string>lld</string>
+            <key>one</key>
+            <string>Partially selected (1 synced subfolder; cannot be toggled directly — expand to change subfolders).</string>
+            <key>other</key>
+            <string>Partially selected (%lld synced subfolders; cannot be toggled directly — expand to change subfolders).</string>
+        </dict>
+    </dict>
+    <key>plural.attention_deletions_drive</key>
+    <dict>
+        <key>NSStringLocalizedFormatKey</key>
+        <string>%#@count@</string>
+        <key>count</key>
+        <dict>
+            <key>NSStringFormatSpecTypeKey</key>
+            <string>NSStringPluralRuleType</string>
+            <key>NSStringFormatValueTypeKey</key>
+            <string>lld</string>
+            <key>one</key>
+            <string>1 deletion on Google Drive</string>
+            <key>other</key>
+            <string>%lld deletions on Google Drive</string>
+        </dict>
+    </dict>
+    <key>plural.attention_deletions_mac</key>
+    <dict>
+        <key>NSStringLocalizedFormatKey</key>
+        <string>%#@count@</string>
+        <key>count</key>
+        <dict>
+            <key>NSStringFormatSpecTypeKey</key>
+            <string>NSStringPluralRuleType</string>
+            <key>NSStringFormatValueTypeKey</key>
+            <string>lld</string>
+            <key>one</key>
+            <string>1 deletion on this Mac</string>
+            <key>other</key>
+            <string>%lld deletions on this Mac</string>
+        </dict>
+    </dict>
+    <key>plural.attention_ransomware_burst</key>
+    <dict>
+        <key>NSStringLocalizedFormatKey</key>
+        <string>%#@count@</string>
+        <key>count</key>
+        <dict>
+            <key>NSStringFormatSpecTypeKey</key>
+            <string>NSStringPluralRuleType</string>
+            <key>NSStringFormatValueTypeKey</key>
+            <string>lld</string>
+            <key>one</key>
+            <string>a burst of 1 changed file</string>
+            <key>other</key>
+            <string>a burst of %lld changed files</string>
+        </dict>
+    </dict>
+    <key>plural.attention_merge_guard</key>
+    <dict>
+        <key>NSStringLocalizedFormatKey</key>
+        <string>%#@count@</string>
+        <key>count</key>
+        <dict>
+            <key>NSStringFormatSpecTypeKey</key>
+            <string>NSStringPluralRuleType</string>
+            <key>NSStringFormatValueTypeKey</key>
+            <string>lld</string>
+            <key>one</key>
+            <string>1 upload into an excluded Drive folder</string>
+            <key>other</key>
+            <string>%lld uploads into an excluded Drive folder</string>
+        </dict>
+    </dict>
+    <key>plural.attention_safety_holds</key>
+    <dict>
+        <key>NSStringLocalizedFormatKey</key>
+        <string>%#@count@</string>
+        <key>count</key>
+        <dict>
+            <key>NSStringFormatSpecTypeKey</key>
+            <string>NSStringPluralRuleType</string>
+            <key>NSStringFormatValueTypeKey</key>
+            <string>lld</string>
+            <key>one</key>
+            <string>1 Safety Gate hold</string>
+            <key>other</key>
+            <string>%lld Safety Gate holds</string>
+        </dict>
+    </dict>
+    <key>plural.attention_conflicts</key>
+    <dict>
+        <key>NSStringLocalizedFormatKey</key>
+        <string>%#@count@</string>
+        <key>count</key>
+        <dict>
+            <key>NSStringFormatSpecTypeKey</key>
+            <string>NSStringPluralRuleType</string>
+            <key>NSStringFormatValueTypeKey</key>
+            <string>lld</string>
+            <key>one</key>
+            <string>1 conflict kept both versions and needs a decision.</string>
+            <key>other</key>
+            <string>%lld conflicts kept both versions and need a decision.</string>
+        </dict>
+    </dict>
+    <key>plural.agent_selection_saved</key>
+    <dict>
+        <key>NSStringLocalizedFormatKey</key>
+        <string>%#@count@</string>
+        <key>count</key>
+        <dict>
+            <key>NSStringFormatSpecTypeKey</key>
+            <string>NSStringPluralRuleType</string>
+            <key>NSStringFormatValueTypeKey</key>
+            <string>lld</string>
+            <key>one</key>
+            <string>Saved 1 folder selection change.</string>
+            <key>other</key>
+            <string>Saved %lld folder selection changes.</string>
+        </dict>
+    </dict>
+    <key>plural.agent_selection_purged</key>
+    <dict>
+        <key>NSStringLocalizedFormatKey</key>
+        <string>%#@count@</string>
+        <key>count</key>
+        <dict>
+            <key>NSStringFormatSpecTypeKey</key>
+            <string>NSStringPluralRuleType</string>
+            <key>NSStringFormatValueTypeKey</key>
+            <string>lld</string>
+            <key>one</key>
+            <string>Purged 1 clean local item.</string>
+            <key>other</key>
+            <string>Purged %lld clean local items.</string>
+        </dict>
+    </dict>
+    <key>plural.agent_selection_held</key>
+    <dict>
+        <key>NSStringLocalizedFormatKey</key>
+        <string>%#@count@</string>
+        <key>count</key>
+        <dict>
+            <key>NSStringFormatSpecTypeKey</key>
+            <string>NSStringPluralRuleType</string>
+            <key>NSStringFormatValueTypeKey</key>
+            <string>lld</string>
+            <key>one</key>
+            <string>Moved 1 never-uploaded temp/backup file to Holding (30 days).</string>
+            <key>other</key>
+            <string>Moved %lld never-uploaded temp/backup files to Holding (30 days).</string>
+        </dict>
+    </dict>
+    <key>plural.agent_selection_blocked_prefix</key>
+    <dict>
+        <key>NSStringLocalizedFormatKey</key>
+        <string>%#@count@</string>
+        <key>count</key>
+        <dict>
+            <key>NSStringFormatSpecTypeKey</key>
+            <string>NSStringPluralRuleType</string>
+            <key>NSStringFormatValueTypeKey</key>
+            <string>lld</string>
+            <key>one</key>
+            <string>Nothing was saved: 1 folder holds local items that are not on Google Drive (unsynced edits or open documents), so unchecking it would lose them.</string>
+            <key>other</key>
+            <string>Nothing was saved: %lld folders hold local items that are not on Google Drive (unsynced edits or open documents), so unchecking them would lose them.</string>
+        </dict>
+    </dict>
+    <key>plural.agent_holding_emptied</key>
+    <dict>
+        <key>NSStringLocalizedFormatKey</key>
+        <string>%#@count@</string>
+        <key>count</key>
+        <dict>
+            <key>NSStringFormatSpecTypeKey</key>
+            <string>NSStringPluralRuleType</string>
+            <key>NSStringFormatValueTypeKey</key>
+            <string>lld</string>
+            <key>one</key>
+            <string>Emptied holding: permanently deleted 1 item.</string>
+            <key>other</key>
+            <string>Emptied holding: permanently deleted %lld items.</string>
+        </dict>
+    </dict>
+    <key>plural.days</key>
+    <dict>
+        <key>NSStringLocalizedFormatKey</key>
+        <string>%#@count@</string>
+        <key>count</key>
+        <dict>
+            <key>NSStringFormatSpecTypeKey</key>
+            <string>NSStringPluralRuleType</string>
+            <key>NSStringFormatValueTypeKey</key>
+            <string>lld</string>
+            <key>one</key>
+            <string>1 day</string>
+            <key>other</key>
+            <string>%lld days</string>
+        </dict>
+    </dict>
+</dict>
+</plist>
