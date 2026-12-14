@@ -29,6 +29,8 @@ Work on, in this order:
 
 Each open issue carries exactly one `type:`, one `status:` and one `lane:` label, at least one `area:` label, a `sev:` label if it's a bug, and `size:` and `source:` labels when you can tell.
 
+**Type:** the issue form sets a `type:`, but people pick the wrong form. Check it against what the issue asks for, and correct it with a one-line comment saying why. A request for new behavior a user can see is `type:feature`, whatever form it came through, so it waits for the owner's `approved` label like any feature.
+
 **Severity** asks "how bad is this for the user", not "how hard is it to fix":
 - `sev:P0`: data loss, a wrong change written to Drive, or sync stopping for good.
 - `sev:P1`: a wrong result the user notices; files at risk but recoverable, or stuck until someone acts.
@@ -83,6 +85,8 @@ Otherwise:
 - **A product or design choice only the owner can make:** `status:needs-decision`, plus a comment asking the question in one sentence, with the options.
 - **Waiting on another ticket:** `status:blocked`, plus a `Blocked by #N` comment.
 
+A `type:feature` still goes to `status:ready` when the list above holds, but no agent builds it until the owner adds the `approved` label. Never add or remove `approved` yourself, and don't read a comment as approval.
+
 If you can fill a gap yourself (find the code location, write the **Done when** from the description), do it in a comment rather than bouncing the ticket.
 
 ## 4. Audit reports (`type:audit`)
@@ -113,7 +117,7 @@ Post one comment on the pinned issue titled **"Status: ticket queue"** (find it 
 **Ready:** <n> (P0 <n>, P1 <n>, P2 <n>, P3 <n>; <n> could run alone in lane:auto)
 **Next up:** #<n> <title> (<sev>, <area>), #<n> …   ← the next three by priority
 **In progress / in review:** #<n> (<who or which PR>) …
-**Waiting on the owner:** #<n> <the question in a few words> …
+**Waiting on the owner:** #<n> <the question in a few words> … ; features to approve: #<n> <title> …   ← ready `type:feature` without `approved`
 **Changed today:** labeled <n>, filed <n>, closed <n> duplicates, returned <n> stale claims
 ```
 

@@ -72,6 +72,7 @@ The triage agent sets the lane by the rule above. A person may raise a ticket to
 ### Other labels
 - `source:audit-<N>`: which audit produced it (`source:audit-226`); `source:mutants` for mutation runs; `source:user` for what the owner asked for.
 - `size:S` / `size:M` / `size:L`: S is under 150 changed lines (today's median PR is 146), M is under 600, L is anything bigger. An L must be split before it's `status:ready`.
+- `approved`: the owner approves this feature to be built. Only the owner adds it, and agents never add or remove it. Agents build a `type:feature` ticket only when it carries `approved`, even when the owner asks for it in chat: the label is the one form of approval, so the reviewer can check it. It's a label rather than a status because the status changes as a ticket is claimed, returned or blocked, and the approval must survive those moves.
 - `breaking`: changes a stored format, IPC protocol or CLI flag. Goes into release notes.
 - `accessibility` stays as a cross-cutting tag. `duplicate`, `wontfix` and `invalid` are kept only as close reasons. `help wanted`, `good first issue` and `question` were unused and are deleted; `bug`, `enhancement` and `documentation` were renamed to `type:bug`, `type:feature` and `type:docs`, so closed issues keep them.
 
@@ -90,7 +91,7 @@ new ──► triage ──► ready ──► in-progress ──► in-review �
 | Step | Who | Entry check | Exit |
 |---|---|---|---|
 | Triage | Triage agent | `status:triage` | Labels set, duplicates closed, audit claims verified (repro or code read), then `ready`, `needs-info` or `needs-decision`. |
-| Pick up | Worker agent | `status:ready`, a lane it may work, unassigned | Assigned, `status:in-progress`, a comment saying who claimed it, branch `<type>/<N>-<slug>`. |
+| Pick up | Worker agent | `status:ready`, a lane it may work, unassigned; a `type:feature` also needs `approved` | Assigned, `status:in-progress`, a comment saying who claimed it, branch `<type>/<N>-<slug>`. |
 | Build | Worker agent | Claimed | Failing test first for bugs, then the fix, then specs and docs. Opens the PR with `Fixes #N`. |
 | Review | Review agent, never the agent that built it | PR open | Posts a `/ponytail-review` comment ending in `Verdict: Ship.` or `Verdict: fix …`. Fixes go back to the builder. |
 | Merge | `lane:auto`: automation once gates pass. Otherwise a person. | [Gates](#merge-gates) green | Merged; the issue closes through `Fixes #N`. |
@@ -114,7 +115,8 @@ All of these must pass before a merge, by a person or by automation:
 4. The PR body has a `Specs:` line, either naming the spec sections changed or saying `n/a` with a reason.
 5. Bug fixes add a test that fails without the fix.
 6. Data-safety areas: `cargo mutants --in-diff` on the changed functions leaves no new missed mutant, or the PR lists the ones it accepts and why.
-7. Merge rights: a person for `lane:agent-pr`, automation for `lane:auto`.
+7. Features: the linked `type:feature` issue carries `approved`. New behavior a user can see counts as a feature even when its issue was filed under another type; triage corrects the type.
+8. Merge rights: a person for `lane:agent-pr`, automation for `lane:auto`.
 
 ### Audits and other big reports
 1. File the report as one `type:audit` issue.

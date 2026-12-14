@@ -11,7 +11,7 @@ Gdrox syncs people's files with Google Drive, so a wrong fix in the sync engine 
 
 ## 1. Choose
 
-If the user named an issue, take that one, but check it's `status:ready` and not `lane:human`. If it isn't ready, say what's missing instead of starting.
+If the user named an issue, take that one, but check it's `status:ready` and not `lane:human`. A `type:feature` also needs the `approved` label, even when a person names it in chat: the reviewer checks the label, not the chat. If it's missing, ask the person to add it and wait; never add it yourself. If it isn't ready, say what's missing instead of starting.
 
 Otherwise pick it yourself:
 
@@ -19,7 +19,7 @@ Otherwise pick it yourself:
 gh issue list --state open --label status:ready --limit 200 --json number,title,labels,assignees,createdAt
 ```
 
-1. Keep issues with no assignee and `lane:auto` or `lane:agent-pr`. Skip `size:L` (it must be split first).
+1. Keep issues with no assignee and `lane:auto` or `lane:agent-pr`. Skip `size:L` (it must be split first). Skip `type:feature` without the `approved` label: only the owner decides which features get built, and only the owner adds that label. Never add it yourself.
 2. Skip any issue whose data-safety area (`planner`, `executor`, `safety`, `selective`, `conflicts`, `db`) already has an open PR (`gh pr list --state open`). Those files conflict, and the owner reviews them one at a time.
 3. Order the rest by `sev:P0`, `P1`, `P2`, `P3`, then no severity. Among equals, prefer a ticket other tickets wait on (`Blocked by #N` points to it), then the oldest.
 
