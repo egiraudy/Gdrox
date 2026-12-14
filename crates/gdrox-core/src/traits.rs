@@ -206,6 +206,9 @@ pub trait LocalFs: Send + Sync {
     fn create(&self, staged: &Staged, to: &RelPath) -> Result<Installed, FsError>;
     fn create_dir(&self, path: &RelPath) -> Result<Installed, FsError>;
     fn remove_empty_dir(&self, path: &RelPath) -> Result<(), FsError>;
+    /// Swaps `staged` onto `to` if `to` still matches `expected`, keeping the old version. Once
+    /// the swap has happened this returns `Done`, never `Err`: if the old version can't be moved
+    /// into the holding area, `displaced.path` is the staged path, where the swap left it (#311).
     fn replace(
         &self,
         staged: &Staged,

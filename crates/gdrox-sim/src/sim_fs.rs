@@ -60,7 +60,8 @@ struct Inner {
     /// the holding area, leaving it at the staged path (a crash between the two renames).
     crash_after_swap_on_replace: Option<RelPath>,
     /// Optional fault: `replace` on this path swaps, then moving the displaced file into the
-    /// holding area fails (a full disk, or Holding not writable), as `rename_excl` can (#311).
+    /// holding area fails (a full disk, or Holding not writable), so it stays at the staged path
+    /// (#311).
     fail_hold_after_swap_on_replace: Option<RelPath>,
     /// Optional fault: `purge` of this held path fails with `PermissionDenied`.
     fail_purge: Option<PathBuf>,
@@ -669,29 +670,19 @@ impl LocalFs for SimFs {
             return Err(FsError::Io("simulated crash between swap and hold".into()));
         }
 
-        if let Some(fail_path) = g.fail_hold_after_swap_on_replace.take()
+        // Like `MacOsLocalFs::replace`: once swapped, a failed move into Holding leaves the old
+        // version at the staged path and still reports `Done` (#311).
+        let held_path = if let Some(fail_path) = g.fail_hold_after_swap_on_replace.take()
             && norm_key(&fail_path, &g.rules) == key
         {
             g.staged.insert(staged.path.clone(), displaced_bytes);
-            g.entries.insert(
-                key,
-                SimEntry {
-                    rel_path: to.clone(),
-                    kind: EntryKind::File,
-                    local_file_id: new_inode,
-                    bytes: new_bytes,
-                    mtime_nanos: new_mtime,
-                    item_tag: existing.item_tag,
-                },
-            );
-            return Err(FsError::Io(
-                "no space left to move the old version into Holding".into(),
-            ));
-        }
-
-        let held_path = PathBuf::from(format!("/sim/holding/displaced-op-{}", staged.op.0));
-        g.held
-            .insert(held_path.clone(), (to.clone(), displaced_bytes));
+            staged.path.clone()
+        } else {
+            let held_path = PathBuf::from(format!("/sim/holding/displaced-op-{}", staged.op.0));
+            g.held
+                .insert(held_path.clone(), (to.clone(), displaced_bytes));
+            held_path
+        };
 
         g.entries.insert(
             key,
