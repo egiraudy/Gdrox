@@ -59,6 +59,9 @@ label lane:auto     c2e0c6 "An agent may build and merge once every gate passes"
 label lane:agent-pr bfdadc "An agent builds; a person merges"
 label lane:human    e99695 "A person does it or decides"
 
+echo "approval:"
+label approved 0e8a16 "Owner approved this feature to be built (only the owner adds it)"
+
 echo "size:"
 label size:S c2e0c6 "Under 150 changed lines"
 label size:M fef2c0 "Under 600 changed lines"

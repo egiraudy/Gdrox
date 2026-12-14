@@ -83,6 +83,8 @@ Otherwise:
 - **A product or design choice only the owner can make:** `status:needs-decision`, plus a comment asking the question in one sentence, with the options.
 - **Waiting on another ticket:** `status:blocked`, plus a `Blocked by #N` comment.
 
+A `type:feature` still goes to `status:ready` when the list above holds, but no agent builds it until the owner adds the `approved` label. Never add or remove `approved` yourself, and don't read a comment as approval.
+
 If you can fill a gap yourself (find the code location, write the **Done when** from the description), do it in a comment rather than bouncing the ticket.
 
 ## 4. Audit reports (`type:audit`)
@@ -113,7 +115,7 @@ Post one comment on the pinned issue titled **"Status: ticket queue"** (find it 
 **Ready:** <n> (P0 <n>, P1 <n>, P2 <n>, P3 <n>; <n> could run alone in lane:auto)
 **Next up:** #<n> <title> (<sev>, <area>), #<n> …   ← the next three by priority
 **In progress / in review:** #<n> (<who or which PR>) …
-**Waiting on the owner:** #<n> <the question in a few words> …
+**Waiting on the owner:** #<n> <the question in a few words> … ; features to approve: #<n> <title> …   ← ready `type:feature` without `approved`
 **Changed today:** labeled <n>, filed <n>, closed <n> duplicates, returned <n> stale claims
 ```
 

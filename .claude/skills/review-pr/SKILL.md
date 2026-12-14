@@ -44,7 +44,8 @@ Each failed gate is a **Must fix** finding:
    cargo test <the named test>                       # must pass
    ```
 5. **Data-safety areas** (`planner`, `executor`, `safety`, `selective`, `conflicts`, `db`) report a mutation run: no new missed mutant, or each one explained as equivalent. If it's missing, run `cargo mutants -p gdrox-core --in-diff <(git diff origin/main...HEAD) -j 3 --minimum-test-timeout 120`.
-6. **Lane:** for `lane:agent-pr` your verdict is advice, and a person merges. For `lane:auto`, a `Verdict: Ship.` plus green CI is what lets it merge once auto-merge is on.
+6. **Features are approved:** when the linked issue is `type:feature`, it carries the `approved` label (`gh issue view N --json labels`). Only the owner adds it.
+7. **Lane:** for `lane:agent-pr` your verdict is advice, and a person merges. For `lane:auto`, a `Verdict: Ship.` plus green CI is what lets it merge once auto-merge is on.
 
 ## 3. Look for, in order of importance
 
@@ -83,7 +84,7 @@ Post one PR comment (`gh pr comment N --body-file <file>`), in plain words a new
 **Should fix**          ← risky code without a test, real slowness, duplication, code that shouldn't exist
 **Nice to have**        ← small speed-ups, shorter forms
 
-Gates: CI ✅/❌ · Fixes ✅/❌ · Specs ✅/❌ · failing test first ✅/❌/n.a. · mutants ✅/❌/n.a.
+Gates: CI ✅/❌ · Fixes ✅/❌ · Specs ✅/❌ · failing test first ✅/❌/n.a. · mutants ✅/❌/n.a. · approved ✅/❌/n.a.
 Reviewed: <the full ID of the PR's head commit you reviewed (headRefOid)>
 Verdict: Ship.          (or: Verdict: fix 1 and 3 first.)
 Not checked: <one line, if something mattered and you couldn't check it>
