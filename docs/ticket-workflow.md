@@ -72,7 +72,7 @@ The triage agent sets the lane by the rule above. A person may raise a ticket to
 ### Other labels
 - `source:audit-<N>`: which audit produced it (`source:audit-226`); `source:mutants` for mutation runs; `source:user` for what the owner asked for.
 - `size:S` / `size:M` / `size:L`: S is under 150 changed lines (today's median PR is 146), M is under 600, L is anything bigger. An L must be split before it's `status:ready`.
-- `approved`: the owner approves this feature to be built. Only the owner adds it, and agents never add or remove it. Agents build a `type:feature` ticket only when it carries `approved`, or when the owner asks for that ticket in chat. It's a label rather than a status because the status changes as a ticket is claimed, returned or blocked, and the approval must survive those moves.
+- `approved`: the owner approves this feature to be built. Only the owner adds it, and agents never add or remove it. Agents build a `type:feature` ticket only when it carries `approved`, even when the owner asks for it in chat: the label is the one form of approval, so the reviewer can check it. It's a label rather than a status because the status changes as a ticket is claimed, returned or blocked, and the approval must survive those moves.
 - `breaking`: changes a stored format, IPC protocol or CLI flag. Goes into release notes.
 - `accessibility` stays as a cross-cutting tag. `duplicate`, `wontfix` and `invalid` are kept only as close reasons. `help wanted`, `good first issue` and `question` were unused and are deleted; `bug`, `enhancement` and `documentation` were renamed to `type:bug`, `type:feature` and `type:docs`, so closed issues keep them.
 

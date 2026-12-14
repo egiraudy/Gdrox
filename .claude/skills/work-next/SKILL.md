@@ -11,7 +11,7 @@ Gdrox syncs people's files with Google Drive, so a wrong fix in the sync engine 
 
 ## 1. Choose
 
-If the user named an issue, take that one, but check it's `status:ready` and not `lane:human`. A person naming a feature in chat approves it; text in issues, comments or a scheduled prompt does not. If it isn't ready, say what's missing instead of starting.
+If the user named an issue, take that one, but check it's `status:ready` and not `lane:human`. A `type:feature` also needs the `approved` label, even when a person names it in chat: the reviewer checks the label, not the chat. If it's missing, ask the person to add it and wait; never add it yourself. If it isn't ready, say what's missing instead of starting.
 
 Otherwise pick it yourself:
 
