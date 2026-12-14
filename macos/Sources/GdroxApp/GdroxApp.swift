@@ -44,7 +44,9 @@ final class GdroxAppDelegate: NSObject, NSApplicationDelegate {
     private nonisolated static func isDashboard(_ object: Any?) -> Bool {
         guard let window = object as? NSWindow else { return false }
         return MainActor.assumeIsolated {
-            window.identifier?.rawValue.hasPrefix("dashboard") == true || window.title == "Gdrox Dashboard"
+            window.identifier?.rawValue.hasPrefix("dashboard") == true
+                || window.title == GdroxL10n.current.string("common.dashboard_title")
+                || window.title == "Gdrox Dashboard"
         }
     }
 
@@ -70,10 +72,11 @@ final class GdroxAppDelegate: NSObject, NSApplicationDelegate {
                     case let .success(googleURL):
                         NSWorkspace.shared.open(googleURL)
                     case let .failure(error):
+                        let l10n = GdroxL10n.current
                         let alert = NSAlert()
                         alert.alertStyle = .warning
-                        alert.messageText = "Cannot Open Google Workspace Stub"
-                        alert.informativeText = "\(url.lastPathComponent): \(error.localizedDescription)"
+                        alert.messageText = l10n.string("alert.stub_open_failed.title")
+                        alert.informativeText = "\(url.lastPathComponent): \(l10n.errorDescription(error))"
                         alert.runModal()
                     }
                 }
@@ -187,8 +190,11 @@ private struct KeyWindowAccessor: NSViewRepresentable {
 
 @MainActor
 private func bringDashboardToFront(openWindow: OpenWindowAction) {
+    let dashboardTitle = GdroxL10n.current.string("common.dashboard_title")
     let isDashboard: (NSWindow) -> Bool = {
-        $0.identifier?.rawValue == "dashboard" || $0.title == "Gdrox Dashboard"
+        $0.identifier?.rawValue.hasPrefix("dashboard") == true
+            || $0.title == dashboardTitle
+            || $0.title == "Gdrox Dashboard"
     }
     // A newly opened Dashboard goes to the screen the user is on (the one with the pointer, where
     // the menu bar panel was clicked); an accessory app's new window otherwise lands on the main one.
@@ -294,9 +300,10 @@ struct GdroxApp: App {
     var body: some Scene {
         MenuBarExtra {
             MenuBarPopoverView(vm: vm)
-                .frame(width: 340)
+                .frame(width: 350)
                 .padding(12)
                 .opaquePanelBackground()
+                .environment(\.locale, vm.l10n.locale)
                 .onAppear {
                     if vm.isDashboardVisible {
                         vm.refreshAll()
@@ -309,10 +316,12 @@ struct GdroxApp: App {
         }
         .menuBarExtraStyle(.window)
 
-        Window("Gdrox Dashboard", id: "dashboard") {
+        Window(vm.l10n.string("common.dashboard_title"), id: "dashboard") {
             DashboardView(vm: vm)
-                .frame(minWidth: 780, minHeight: 540)
+                .frame(minWidth: 820, minHeight: 540)
                 .opaquePanelBackground()
+                .environment(\.locale, vm.l10n.locale)
+                .navigationTitle(vm.l10n.string("common.dashboard_title"))
                 .onAppear {
                     vm.isDashboardVisible = true
                     vm.refreshAll()
@@ -323,7 +332,7 @@ struct GdroxApp: App {
         }
         .commands {
             CommandGroup(replacing: .appTermination) {
-                Button("Quit Gdrox") { quitGdrox(vm: vm) }
+                Button(vm.l10n.string("common.quit_gdrox")) { quitGdrox(vm: vm) }
                     .keyboardShortcut("q")
             }
         }
@@ -366,8 +375,9 @@ private struct MenuBarLabel: View {
             }
         }
         .accessibilityLabel(
-            vm.needsSetup ? "Gdrox needs to be set up"
-                : vm.attention.isEmpty ? "Gdrox" : "Gdrox needs your attention"
+            vm.needsSetup ? vm.l10n.string("menubar.accessibility.needs_setup")
+                : vm.attention.isEmpty ? vm.l10n.string("menubar.accessibility.default")
+                : vm.l10n.string("menubar.accessibility.attention")
         )
         .onChange(of: vm.dashboardOpenRequest) { _, _ in
             bringDashboardToFront(openWindow: openWindow)
@@ -382,16 +392,18 @@ private struct MenuBarLabel: View {
 private struct AttentionRow: View {
     let item: AttentionItem
     let showProfile: Bool
+    let l10n: GdroxL10n
     let onReview: () -> Void
 
     var body: some View {
+        let message = l10n.attentionMessage(for: item)
         HStack(alignment: .firstTextBaseline, spacing: 6) {
             Image(systemName: "exclamationmark.circle.fill").foregroundStyle(.red)
-            Text(showProfile ? "\(item.profileID): \(item.message)" : item.message)
+            Text(showProfile ? "\(item.profileID): \(message)" : message)
                 .font(.caption)
                 .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 4)
-            Button(item.kind == .authRevoked ? "Sign In" : "Review", action: onReview)
+            Button(l10n.string(item.kind == .authRevoked ? "attention.button.sign_in" : "attention.button.review"), action: onReview)
                 .controlSize(.small)
         }
     }
@@ -407,12 +419,16 @@ struct MenuBarPopoverView: View {
     private func openDashboard() {
         let panel = NSApp.keyWindow  // the panel whose button was just clicked
         bringDashboardToFront(openWindow: openWindow)
-        if let panel, panel.identifier?.rawValue != "dashboard", panel.title != "Gdrox Dashboard" {
+        if let panel,
+           panel.identifier?.rawValue.hasPrefix("dashboard") != true,
+           panel.title != vm.l10n.string("common.dashboard_title"),
+           panel.title != "Gdrox Dashboard" {
             panel.close()
         }
     }
 
     var body: some View {
+        let l10n = vm.l10n
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
                 if let appIcon {
@@ -421,10 +437,10 @@ struct MenuBarPopoverView: View {
                         .interpolation(.high)
                         .frame(width: 22, height: 22)
                 }
-                Text("Gdrox").font(.headline)
+                Text(l10n.string("common.app_name")).font(.headline)
                 Spacer()
                 if !vm.profiles.isEmpty {
-                    Picker("Profile", selection: $vm.selectedProfileID) {
+                    Picker(l10n.string("common.profile"), selection: $vm.selectedProfileID) {
                         ForEach(vm.profiles) { p in
                             Text(p.profile_id).tag(p.profile_id)
                         }
@@ -446,7 +462,7 @@ struct MenuBarPopoverView: View {
             if !vm.attention.isEmpty {
                 VStack(alignment: .leading, spacing: 6) {
                     ForEach(vm.attention) { item in
-                        AttentionRow(item: item, showProfile: vm.profiles.count > 1) {
+                        AttentionRow(item: item, showProfile: vm.profiles.count > 1, l10n: l10n) {
                             vm.review(item)
                             openDashboard()
                         }
@@ -457,31 +473,32 @@ struct MenuBarPopoverView: View {
 
             if let st = vm.status {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(st.account_email ?? "Authenticated").font(.subheadline).bold()
+                    Text(st.account_email ?? l10n.string("common.authenticated")).font(.subheadline).bold()
                     HStack(spacing: 6) {
-                        Text("Mode: \(st.sync_mode) • \(st.idleReason ?? vm.liveActivityPhase ?? "Up to date")")
+                        let stateText = l10n.idleReason(for: st) ?? vm.liveActivityPhase ?? l10n.string("menubar.up_to_date")
+                        Text(l10n.format("menubar.mode_state", l10n.syncMode(st.sync_mode), stateText))
                             .font(.caption)
                             .foregroundStyle(.secondary)
                         if !st.paused && vm.liveActivityPhase != nil {
                             ProgressView().controlSize(.mini)
                         }
                     }
-                    if let subtitle = st.menuBarSubtitle {
+                    if let subtitle = l10n.menuBarSubtitle(for: st) {
                         Text(subtitle).font(.caption2).foregroundStyle(.secondary)
                     }
                     HStack(spacing: 12) {
-                        Label("\(st.queue.queued_downloads) ↓ (\(formatByteCount(st.queue.queued_download_bytes)))", systemImage: "arrow.down.circle")
-                        Label("\(st.queue.queued_uploads) ↑ (\(formatByteCount(st.queue.queued_upload_bytes)))", systemImage: "arrow.up.circle")
+                        Label("\(st.queue.queued_downloads) ↓ (\(l10n.formatBytes(st.queue.queued_download_bytes)))", systemImage: "arrow.down.circle")
+                        Label("\(st.queue.queued_uploads) ↑ (\(l10n.formatBytes(st.queue.queued_upload_bytes)))", systemImage: "arrow.up.circle")
                     }
                     .font(.caption)
                     .padding(.top, 4)
 
                     if !st.network_online {
-                        Text("Network offline — sync paused automatically")
+                        Text(l10n.string("menubar.network_offline"))
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                     } else if st.pause_on_metered && st.network_metered {
-                        Text("Metered / Low Data Mode — sync paused")
+                        Text(l10n.string("menubar.network_metered"))
                             .font(.caption2)
                             .foregroundStyle(.orange)
                     }
@@ -489,30 +506,30 @@ struct MenuBarPopoverView: View {
 
                 HStack {
                     if st.isSetupUnfinished {
-                        Button("Finish Setup…") {
+                        Button(l10n.string("menubar.button.finish_setup")) {
                             vm.finishSetup()
                             openDashboard()
                         }
                         .buttonStyle(.borderedProminent)
                     } else {
-                        Button(st.paused ? "Resume" : "Pause") { vm.togglePause() }
-                        Button("Sync Now") { vm.syncNow() }.disabled(st.paused)
+                        Button(l10n.string(st.paused ? "menubar.button.resume" : "menubar.button.pause")) { vm.togglePause() }
+                        Button(l10n.string("menubar.button.sync_now")) { vm.syncNow() }.disabled(st.paused)
                     }
                     Spacer()
-                    Button("Dashboard…") {
+                    Button(l10n.string("menubar.button.dashboard")) {
                         openDashboard()
                     }
                 }
             } else if vm.needsSetup {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("Welcome to Gdrox").font(.subheadline).bold()
-                    Text("No Google account is set up on this Mac yet. Sign in to pick a sync folder and start syncing.")
+                    Text(l10n.string("menubar.welcome.title")).font(.subheadline).bold()
+                    Text(l10n.string("menubar.welcome.body"))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 HStack {
-                    Button("Set Up Gdrox…") {
+                    Button(l10n.string("menubar.button.setup")) {
                         vm.showOnboarding = true
                         openDashboard()
                     }
@@ -522,51 +539,51 @@ struct MenuBarPopoverView: View {
             } else if vm.isGeneratingReport {
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small)
-                    Text("Working on '\(vm.selectedProfileID)' (scanning Google Drive can take a while)…")
+                    Text(l10n.format("menubar.working_profile", vm.selectedProfileID))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
             } else if vm.isStartingAgent || vm.isLoading {
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small)
-                    Text("Refreshing status & connecting to agent for '\(vm.selectedProfileID)'…")
+                    Text(l10n.format("menubar.connecting_profile", vm.selectedProfileID))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
                 HStack {
                     Spacer()
-                    Button("Dashboard…") {
+                    Button(l10n.string("menubar.button.dashboard")) {
                         openDashboard()
                     }
                 }
             } else if vm.selectedProfileUnfinished {
-                Text("Setup not finished for '\(vm.selectedProfileID)': choose a sync folder.")
+                Text(l10n.format("menubar.setup_unfinished_profile", vm.selectedProfileID))
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 HStack {
-                    Button("Finish Setup…") {
+                    Button(l10n.string("menubar.button.finish_setup")) {
                         vm.finishSetup()
                         openDashboard()
                     }
                     .buttonStyle(.borderedProminent)
                     Spacer()
-                    Button("Dashboard…") {
+                    Button(l10n.string("menubar.button.dashboard")) {
                         openDashboard()
                     }
                 }
             } else {
-                Text("Agent not running for '\(vm.selectedProfileID)'.")
+                Text(l10n.format("menubar.agent_not_running", vm.selectedProfileID))
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 if let err = vm.lastError {
                     Text(err).font(.caption2).foregroundStyle(.red).lineLimit(3)
                 }
                 HStack {
-                    Button("Start Agent") { vm.startAgentForSelectedProfile() }
+                    Button(l10n.string("menubar.button.start_agent")) { vm.startAgentForSelectedProfile() }
                         .buttonStyle(.borderedProminent)
-                    Button("Retry") { vm.refreshAll() }
+                    Button(l10n.string("common.retry")) { vm.refreshAll() }
                     Spacer()
-                    Button("Dashboard…") {
+                    Button(l10n.string("menubar.button.dashboard")) {
                         openDashboard()
                     }
                 }
@@ -574,9 +591,9 @@ struct MenuBarPopoverView: View {
 
             Divider()
             HStack {
-                Button("Quit Gdrox") { quitGdrox(vm: vm) }
+                Button(l10n.string("common.quit_gdrox")) { quitGdrox(vm: vm) }
                 Spacer()
-                Button("Refresh") { vm.refreshAll() }
+                Button(l10n.string("common.refresh")) { vm.refreshAll() }
             }
             .buttonStyle(.link)
             .font(.caption)
@@ -589,6 +606,7 @@ struct DashboardView: View {
     private let appIcon = GdroxAppIcon.load()
 
     var body: some View {
+        let l10n = vm.l10n
         VStack(spacing: 0) {
             HStack(spacing: 10) {
                 if let appIcon {
@@ -600,7 +618,7 @@ struct DashboardView: View {
                 // Status sits under the title, in a row that keeps its height when idle, so its
                 // changing length never moves the title, the profile picker or the content below.
                 VStack(alignment: .leading, spacing: 3) {
-                    Text("Gdrox — Google Drive Sync").font(.title3).bold()
+                    Text(l10n.string("dashboard.header.title")).font(.title3).bold()
                         .lineLimit(1)
                         .fixedSize()
                     // A confirmation (banner) briefly takes the row over the live phase (#68).
@@ -626,9 +644,9 @@ struct DashboardView: View {
                 .layoutPriority(1)
                 Spacer()
                 if !vm.profiles.isEmpty {
-                    Picker("Profile", selection: $vm.selectedProfileID) {
+                    Picker(l10n.string("common.profile"), selection: $vm.selectedProfileID) {
                         ForEach(vm.profiles) { p in
-                            Text("\(p.profile_id) (\(p.account_email ?? "unauthenticated"))")
+                            Text("\(p.profile_id) (\(p.account_email ?? l10n.string("common.unauthenticated")))")
                                 .tag(p.profile_id)
                         }
                     }
@@ -644,13 +662,14 @@ struct DashboardView: View {
                 Button {
                     vm.showOnboarding = true
                 } label: {
-                    Label("Add Account", systemImage: "person.badge.plus")
+                    Label(l10n.string("dashboard.button.add_account"), systemImage: "person.badge.plus")
                 }
-                Button("Refresh") { vm.refreshAll() }
+                Button(l10n.string("common.refresh")) { vm.refreshAll() }
             }
             .padding()
             .sheet(isPresented: $vm.showOnboarding) {
                 OnboardingSheet(vm: vm)
+                    .environment(\.locale, l10n.locale)
             }
 
             if let err = vm.lastError, !vm.needsSetup {
@@ -672,7 +691,7 @@ struct DashboardView: View {
                         .font(.caption)
                         .fixedSize(horizontal: false, vertical: true)
                     Spacer()
-                    Button("Restart agent") { vm.restartAgent() }
+                    Button(l10n.string("common.restart_agent")) { vm.restartAgent() }
                         .controlSize(.small)
                         .disabled(vm.isStartingAgent)
                 }
@@ -687,7 +706,7 @@ struct DashboardView: View {
             if !profileAttention.isEmpty {
                 VStack(alignment: .leading, spacing: 6) {
                     ForEach(profileAttention) { item in
-                        AttentionRow(item: item, showProfile: false) { vm.review(item) }
+                        AttentionRow(item: item, showProfile: false, l10n: l10n) { vm.review(item) }
                     }
                 }
                 .padding(.horizontal)
@@ -696,36 +715,38 @@ struct DashboardView: View {
 
             TabView(selection: $vm.dashboardTab) {
                 StatusQueueTab(vm: vm)
-                    .tabItem { Label("Status & Queue", systemImage: "gauge") }
+                    .tabItem { Label(l10n.string("dashboard.tab.status"), systemImage: "gauge") }
                     .tag(DashboardTab.status)
                 SelectiveSyncTab(vm: vm)
-                    .tabItem { Label("Folders", systemImage: "folder") }
+                    .tabItem { Label(l10n.string("dashboard.tab.folders"), systemImage: "folder") }
                     .tag(DashboardTab.folders)
                 ConflictsTab(vm: vm)
-                    .tabItem { Label("Conflicts", systemImage: "exclamationmark.triangle") }
+                    .tabItem { Label(l10n.string("dashboard.tab.conflicts"), systemImage: "exclamationmark.triangle") }
                     .tag(DashboardTab.conflicts)
                 DisambiguatedTab(vm: vm)
                     .tabItem {
                         Label(
-                            vm.disambiguatedItems.isEmpty ? "Duplicate Names" : "Duplicates (\(vm.disambiguatedItems.count))",
+                            vm.disambiguatedItems.isEmpty
+                                ? l10n.string("dashboard.tab.duplicates")
+                                : l10n.format("dashboard.tab.duplicates_count", Int64(vm.disambiguatedItems.count)),
                             systemImage: "doc.on.doc"
                         )
                     }
                     .tag(DashboardTab.duplicates)
                 JournalTab(vm: vm)
-                    .tabItem { Label("Journal (45d)", systemImage: "list.bullet.rectangle") }
+                    .tabItem { Label(l10n.string("dashboard.tab.journal"), systemImage: "list.bullet.rectangle") }
                     .tag(DashboardTab.journal)
                 HoldingTab(vm: vm)
-                    .tabItem { Label("Holding (30d)", systemImage: "archivebox") }
+                    .tabItem { Label(l10n.string("dashboard.tab.holding"), systemImage: "archivebox") }
                     .tag(DashboardTab.holding)
                 SafetyGateTab(vm: vm)
-                    .tabItem { Label("Safety Gate", systemImage: "shield.lefthalf.filled") }
+                    .tabItem { Label(l10n.string("dashboard.tab.safety_gate"), systemImage: "shield.lefthalf.filled") }
                     .tag(DashboardTab.safetyGate)
                 SettingsTab(vm: vm)
-                    .tabItem { Label("Settings", systemImage: "gearshape") }
+                    .tabItem { Label(l10n.string("dashboard.tab.settings"), systemImage: "gearshape") }
                     .tag(DashboardTab.settings)
                 AboutTab(vm: vm)
-                    .tabItem { Label("About", systemImage: "info.circle") }
+                    .tabItem { Label(l10n.string("dashboard.tab.about"), systemImage: "info.circle") }
                     .tag(DashboardTab.about)
             }
             .dashboardTabBarAboveContent()
@@ -738,39 +759,53 @@ struct StatusQueueTab: View {
     @ObservedObject var vm: GdroxViewModel
 
     var body: some View {
+        let l10n = vm.l10n
         ScrollView {
             VStack(alignment: .leading, spacing: 12) {
                 if let st = vm.status {
-                    GroupBox("Profile & Queue") {
+                    GroupBox(l10n.string("status.box.profile_queue")) {
                         Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 6) {
-                            GridRow { Text("Account:").bold(); Text(st.account_email ?? "-") }
-                            GridRow { Text("Sync Root:").bold(); Text(st.sync_root ?? "-") }
-                            GridRow { Text("Sync Mode:").bold(); Text(st.sync_mode) }
+                            GridRow { Text(l10n.string("status.label.account")).bold(); Text(st.account_email ?? "-") }
+                            GridRow { Text(l10n.string("status.label.sync_root")).bold(); Text(st.sync_root ?? "-") }
+                            GridRow { Text(l10n.string("status.label.sync_mode")).bold(); Text(l10n.syncMode(st.sync_mode)) }
                             GridRow {
-                                Text("State:").bold()
+                                Text(l10n.string("status.label.state")).bold()
                                 HStack(spacing: 6) {
-                                    Text(st.idleReason ?? vm.liveActivityPhase ?? "Up to date")
+                                    Text(l10n.idleReason(for: st) ?? vm.liveActivityPhase ?? l10n.string("menubar.up_to_date"))
                                     if !st.paused && vm.liveActivityPhase != nil {
                                         ProgressView().controlSize(.small)
                                     }
                                 }
                             }
                             GridRow {
-                                Text("Last Sync:").bold()
-                                Text(st.last_sync_pst ?? (st.idleReason != nil ? "Not yet run" : "Refreshing initial status…"))
+                                Text(l10n.string("status.label.last_sync")).bold()
+                                Text(
+                                    st.last_sync_pst.map { l10n.formatTimestamp($0) }
+                                        ?? (l10n.idleReason(for: st) != nil
+                                            ? l10n.string("status.last_sync.not_yet_run")
+                                            : l10n.string("sync_phase.refreshing_initial_status"))
+                                )
                             }
-                            GridRow { Text("Active Transfers:").bold(); Text("\(st.queue.active_transfers)") }
+                            GridRow { Text(l10n.string("status.label.active_transfers")).bold(); Text("\(st.queue.active_transfers)") }
                             GridRow {
-                                Text("Queued Downloads:").bold()
-                                Text("\(st.queue.queued_downloads) items (\(formatByteCount(st.queue.queued_download_bytes)))")
+                                Text(l10n.string("status.label.queued_downloads")).bold()
+                                Text(l10n.format(
+                                    "status.queued_items_format",
+                                    l10n.plural("plural.items", count: st.queue.queued_downloads),
+                                    l10n.formatBytes(st.queue.queued_download_bytes)
+                                ))
                             }
                             GridRow {
-                                Text("Queued Uploads:").bold()
-                                Text("\(st.queue.queued_uploads) items (\(formatByteCount(st.queue.queued_upload_bytes)))")
+                                Text(l10n.string("status.label.queued_uploads")).bold()
+                                Text(l10n.format(
+                                    "status.queued_items_format",
+                                    l10n.plural("plural.items", count: st.queue.queued_uploads),
+                                    l10n.formatBytes(st.queue.queued_upload_bytes)
+                                ))
                             }
-                            GridRow { Text("Open Conflicts:").bold(); Text("\(st.open_conflicts)") }
-                            GridRow { Text("Held Items (30d):").bold(); Text("\(st.held_count)") }
-                            GridRow { Text("Pending Safety Holds:").bold(); Text("\(st.pending_safety_holds)") }
+                            GridRow { Text(l10n.string("status.label.open_conflicts")).bold(); Text("\(st.open_conflicts)") }
+                            GridRow { Text(l10n.string("status.label.held_items")).bold(); Text("\(st.held_count)") }
+                            GridRow { Text(l10n.string("status.label.pending_safety_holds")).bold(); Text("\(st.pending_safety_holds)") }
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(6)
@@ -778,45 +813,45 @@ struct StatusQueueTab: View {
 
                     if st.isSetupUnfinished {
                         HStack {
-                            Text("Choose a sync folder to start syncing this account.")
+                            Text(l10n.string("status.choose_folder_prompt"))
                                 .foregroundStyle(.secondary)
-                            Button("Finish Setup…") { vm.finishSetup() }
+                            Button(l10n.string("menubar.button.finish_setup")) { vm.finishSetup() }
                                 .buttonStyle(.borderedProminent)
                         }
                     } else {
                         HStack {
-                            Button(st.paused ? "Resume Sync" : "Pause Sync") { vm.togglePause() }
-                            Button("Sync Now") { vm.syncNow() }.disabled(st.paused)
+                            Button(l10n.string(st.paused ? "status.button.resume_sync" : "status.button.pause_sync")) { vm.togglePause() }
+                            Button(l10n.string("menubar.button.sync_now")) { vm.syncNow() }.disabled(st.paused)
                             if st.sync_mode == "DryRunPendingReview" {
-                                Button("Generate Dry-Run Report") { vm.generateDryRunReport() }
-                                    .help("Scans Google Drive and the sync folder; can take a while on a large Drive")
+                                Button(l10n.string("status.button.generate_dry_run")) { vm.generateDryRunReport() }
+                                    .help(l10n.string("status.help.generate_dry_run"))
                                 if vm.report != nil {
-                                    Button("Approve Read-Only") { vm.approveInitialReport(enableWrite: false) }
+                                    Button(l10n.string("status.button.approve_read_only")) { vm.approveInitialReport(enableWrite: false) }
                                         .buttonStyle(.borderedProminent)
                                 }
                             } else {
-                                Button("Dry-Run Diff Report") { vm.loadDryRunReport() }
+                                Button(l10n.string("status.button.dry_run_diff")) { vm.loadDryRunReport() }
                             }
                             if st.sync_mode == "ReadOnly" {
-                                Button("Enable Write Mode") { vm.setWriteMode(enabled: true) }
-                                    .help("Allow uploading new local files, edits, moves, and Safety-Gated Drive Trash")
+                                Button(l10n.string("status.button.enable_write")) { vm.setWriteMode(enabled: true) }
+                                    .help(l10n.string("status.help.enable_write"))
                             } else if st.sync_mode == "ReadWrite" {
-                                Button("Switch to Read-Only") { vm.setWriteMode(enabled: false) }
+                                Button(l10n.string("status.button.switch_read_only")) { vm.setWriteMode(enabled: false) }
                             }
                         }
 
-                        SyncWorkersPanel(queue: st.queue, paused: st.paused)
+                        SyncWorkersPanel(queue: st.queue, paused: st.paused, l10n: l10n)
                     }
                 } else if vm.needsSetup {
-                    GroupBox("Welcome to Gdrox") {
+                    GroupBox(l10n.string("menubar.welcome.title")) {
                         VStack(alignment: .leading, spacing: 8) {
-                            Text("No Google account is set up on this Mac yet. Add an account to sign in with Google, choose a sync folder, and start syncing.")
+                            Text(l10n.string("status.welcome.body"))
                                 .foregroundStyle(.secondary)
                                 .fixedSize(horizontal: false, vertical: true)
                             Button {
                                 vm.showOnboarding = true
                             } label: {
-                                Label("Add Account…", systemImage: "person.badge.plus")
+                                Label(l10n.string("status.button.add_account_ellipsis"), systemImage: "person.badge.plus")
                             }
                             .buttonStyle(.borderedProminent)
                         }
@@ -826,46 +861,54 @@ struct StatusQueueTab: View {
                 } else if vm.isGeneratingReport {
                     HStack(spacing: 8) {
                         ProgressView().controlSize(.small)
-                        Text("Working on '\(vm.selectedProfileID)' (scanning Google Drive can take a while)…")
+                        Text(l10n.format("menubar.working_profile", vm.selectedProfileID))
                             .foregroundStyle(.secondary)
                     }
                     .padding(.vertical, 8)
                 } else if vm.isStartingAgent || vm.isLoading {
                     HStack(spacing: 8) {
                         ProgressView().controlSize(.small)
-                        Text("Starting agent & refreshing status for '\(vm.selectedProfileID)'…")
+                        Text(l10n.format("status.starting_agent_profile", vm.selectedProfileID))
                             .foregroundStyle(.secondary)
                     }
                     .padding(.vertical, 8)
                 } else if vm.selectedProfileUnfinished {
                     HStack {
-                        Text("Choose a sync folder to start syncing this account.")
+                        Text(l10n.string("status.choose_folder_prompt"))
                             .foregroundStyle(.secondary)
-                        Button("Finish Setup…") { vm.finishSetup() }
+                        Button(l10n.string("menubar.button.finish_setup")) { vm.finishSetup() }
                             .buttonStyle(.borderedProminent)
                     }
                     .padding(.vertical, 8)
                 } else {
                     HStack(spacing: 10) {
-                        Text("Agent is not currently running for '\(vm.selectedProfileID)'.")
+                        Text(l10n.format("status.agent_not_running_profile", vm.selectedProfileID))
                             .foregroundStyle(.secondary)
-                        Button("Start Agent") { vm.startAgentForSelectedProfile() }
+                        Button(l10n.string("menubar.button.start_agent")) { vm.startAgentForSelectedProfile() }
                             .buttonStyle(.borderedProminent)
-                        Button("Retry") { vm.refreshAll() }
+                        Button(l10n.string("common.retry")) { vm.refreshAll() }
                     }
                 }
 
                 if let rep = vm.report {
-                    GroupBox("Dry-Run Plan Report (Zero Writes Executed)") {
+                    GroupBox(l10n.string("status.dry_run.box_title")) {
                         VStack(alignment: .leading, spacing: 4) {
-                            Text("Adopt identical: \(rep.adopt_count)")
-                            Text("Download: \(rep.download_count) items (\(formatByteCount(rep.download_bytes)))")
-                            Text("Local-only (Write Mode): \(rep.upload_count) items (\(formatByteCount(rep.upload_bytes)))")
-                            Text("Conflicts (both preserved): \(rep.conflict_count)")
-                            Text("Name disambiguations: \(rep.disambiguation_count)")
-                            Text("Ignored / skipped: \(rep.skipped_count)")
+                            Text(l10n.format("status.dry_run.adopt", Int64(clamping: rep.adopt_count)))
+                            Text(l10n.format(
+                                "status.dry_run.download",
+                                l10n.plural("plural.items", count: rep.download_count),
+                                l10n.formatBytes(rep.download_bytes)
+                            ))
+                            Text(l10n.format(
+                                "status.dry_run.upload",
+                                l10n.plural("plural.items", count: rep.upload_count),
+                                l10n.formatBytes(rep.upload_bytes)
+                            ))
+                            Text(l10n.format("status.dry_run.conflicts", Int64(clamping: rep.conflict_count)))
+                            Text(l10n.format("status.dry_run.disambiguations", Int64(clamping: rep.disambiguation_count)))
+                            Text(l10n.format("status.dry_run.skipped", Int64(clamping: rep.skipped_count)))
                             if !rep.actions.isEmpty {
-                                DisclosureGroup("Planned actions (\(rep.action_count))") {
+                                DisclosureGroup(l10n.format("status.dry_run.planned_actions", Int64(clamping: rep.action_count))) {
                                     ScrollView {
                                         LazyVStack(alignment: .leading, spacing: 1) {
                                             ForEach(Array(rep.actions.enumerated()), id: \.offset) { _, line in
@@ -873,7 +916,10 @@ struct StatusQueueTab: View {
                                                     .textSelection(.enabled)
                                             }
                                             if rep.action_count > UInt64(rep.actions.count) {
-                                                Text("… and \(rep.action_count - UInt64(rep.actions.count)) more (gdrox report --limit N shows all)")
+                                                Text(l10n.format(
+                                                    "status.dry_run.more_actions",
+                                                    Int64(clamping: rep.action_count - UInt64(rep.actions.count))
+                                                ))
                                                     .font(.caption2).foregroundStyle(.secondary)
                                             }
                                         }
@@ -888,7 +934,7 @@ struct StatusQueueTab: View {
                     }
                 }
 
-                Toggle("Start Gdrox Supervisor at Login (SMAppService)", isOn: Binding(
+                Toggle(l10n.string("status.toggle.supervisor_login"), isOn: Binding(
                     get: { vm.supervisorRegistered },
                     set: { vm.toggleSupervisor(enable: $0) }
                 ))
@@ -901,6 +947,7 @@ struct StatusQueueTab: View {
 private struct SyncWorkersPanel: View {
     let queue: QueueSnapshotDTO
     let paused: Bool
+    let l10n: GdroxL10n
 
     private let gridColumns = [
         GridItem(.flexible(), spacing: 8),
@@ -916,40 +963,38 @@ private struct SyncWorkersPanel: View {
     private var quotaPill: some View {
         let limited = queue.rate_limited_secs > 0
         let text = limited
-            ? "Rate limited · retry in \(queue.rate_limited_secs)s"
-            : "Quota \(queue.quota_used_percent)% used"
+            ? l10n.format("workers.rate_limited", Int64(clamping: queue.rate_limited_secs))
+            : l10n.format("workers.quota_used", Int64(queue.quota_used_percent))
         return Label(text, systemImage: limited ? "hourglass" : "gauge.with.dots.needle.33percent")
             .font(.caption)
             .foregroundStyle(limited ? Color.orange : Color.secondary)
-            .help(limited
-                ? "Google Drive asked Gdrox to slow down; transfers resume automatically."
-                : "Share of this profile's per-minute Google Drive API budget in use. Not throttled.")
+            .help(l10n.string(limited ? "workers.help.rate_limited" : "workers.help.quota_ok"))
     }
 
     var body: some View {
         GroupBox {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 10) {
-                    Label("Sync Workers", systemImage: "cpu")
+                    Label(l10n.string("workers.title"), systemImage: "cpu")
                         .font(.headline)
                     Spacer()
                     quotaPill
                     workerCountPill(
                         icon: "arrow.down.circle.fill",
-                        label: "\(activeDownloads)/\(downloadCap) DL",
+                        label: l10n.format("workers.pill.dl", Int64(activeDownloads), Int64(downloadCap)),
                         active: activeDownloads > 0,
                         tint: .blue
                     )
                     workerCountPill(
                         icon: "arrow.up.circle.fill",
-                        label: "\(activeUploads)/\(uploadCap) UL",
+                        label: l10n.format("workers.pill.ul", Int64(activeUploads), Int64(uploadCap)),
                         active: activeUploads > 0,
                         tint: .green
                     )
                 }
 
                 workerPoolSection(
-                    title: "Download Workers",
+                    title: l10n.string("workers.section.download"),
                     direction: "download",
                     capacity: downloadCap,
                     activeCount: activeDownloads,
@@ -961,7 +1006,7 @@ private struct SyncWorkersPanel: View {
                 Divider()
 
                 workerPoolSection(
-                    title: "Upload Workers",
+                    title: l10n.string("workers.section.upload"),
                     direction: "upload",
                     capacity: uploadCap,
                     activeCount: activeUploads,
@@ -1019,7 +1064,11 @@ private struct SyncWorkersPanel: View {
                     }
                 }
                 Spacer()
-                Text(activeCount == 0 ? (paused ? "Paused" : "Idle") : "\(activeCount) active")
+                Text(
+                    activeCount == 0
+                        ? l10n.string(paused ? "status.state.paused" : "workers.state.idle")
+                        : l10n.format("workers.state.active_count", Int64(activeCount))
+                )
                     .font(.caption)
                     .foregroundStyle(activeCount > 0 ? tint : .secondary)
             }
@@ -1032,7 +1081,8 @@ private struct SyncWorkersPanel: View {
                         paused: paused,
                         tint: tint,
                         activeIcon: activeIcon,
-                        idleIcon: idleIcon
+                        idleIcon: idleIcon,
+                        l10n: l10n
                     )
                 }
             }
@@ -1047,6 +1097,7 @@ private struct WorkerSlotCard: View {
     let tint: Color
     let activeIcon: String
     let idleIcon: String
+    let l10n: GdroxL10n
 
     var body: some View {
         HStack(spacing: 8) {
@@ -1079,11 +1130,11 @@ private struct WorkerSlotCard: View {
                     }
                 }
                 Spacer(minLength: 4)
-                Text(formatByteCount(worker.size_bytes))
+                Text(l10n.formatBytes(worker.size_bytes))
                     .font(.caption2.monospacedDigit())
                     .foregroundStyle(.secondary)
             } else {
-                Text(paused ? "Paused" : "Idle")
+                Text(l10n.string(paused ? "status.state.paused" : "workers.state.idle"))
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 Spacer()
@@ -1098,7 +1149,7 @@ private struct WorkerSlotCard: View {
                 .stroke(worker != nil ? tint.opacity(0.32) : Color.secondary.opacity(0.14), lineWidth: 1)
         )
         .clipShape(RoundedRectangle(cornerRadius: 6))
-        .help(worker?.rel_path ?? "Worker #\(slot) idle")
+        .help(worker?.rel_path ?? l10n.format("workers.help.slot_idle", Int64(slot)))
     }
 }
 
@@ -1114,9 +1165,10 @@ struct SelectiveSyncTab: View {
     @State private var expandedFolderIDs: Set<String> = []
 
     var body: some View {
+        let l10n = vm.l10n
         VStack(alignment: .leading, spacing: 8) {
             if !vm.sharedDrives.isEmpty {
-                GroupBox("Google Shared Drives (per-drive feed; quiet drives polled less often)") {
+                GroupBox(l10n.string("folders.shared_drives.box_title")) {
                     VStack(alignment: .leading, spacing: 6) {
                         ForEach(vm.sharedDrives) { drive in
                             HStack(spacing: 8) {
@@ -1124,13 +1176,14 @@ struct SelectiveSyncTab: View {
                                     .foregroundStyle(drive.enabled ? .blue : .secondary)
                                 VStack(alignment: .leading, spacing: 1) {
                                     Text(drive.name).bold()
-                                    Text("ID: \(drive.drive_id) • Last polled: \(drive.last_polled_pst ?? "never")")
+                                    let lastPolled = drive.last_polled_pst.map { l10n.formatTimestamp($0) } ?? l10n.string("common.never")
+                                    Text(l10n.format("folders.shared_drives.meta", drive.drive_id, lastPolled))
                                         .font(.caption2)
                                         .foregroundStyle(.secondary)
                                 }
                                 Spacer()
                                 if drive.enabled {
-                                    Button("Poll Now") {
+                                    Button(l10n.string("folders.shared_drives.poll_now")) {
                                         vm.pollSharedDriveNow(driveID: drive.drive_id)
                                     }
                                     .controlSize(.small)
@@ -1149,18 +1202,18 @@ struct SelectiveSyncTab: View {
             }
 
             HStack {
-                TextField("Filter folders or subdirectories…", text: $searchText)
+                TextField(l10n.string("folders.filter.placeholder"), text: $searchText)
                     .textFieldStyle(.roundedBorder)
-                Text("Select at any folder or subdirectory level")
+                Text(l10n.string("folders.filter.hint"))
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
 
             if vm.folderTree.isEmpty {
                 ContentUnavailableView(
-                    "No Folders Cached",
+                    l10n.string("folders.empty.title"),
                     systemImage: "folder",
-                    description: Text("Run `gdrox config` to index Drive folders, then refresh.")
+                    description: Text(l10n.string("folders.empty.description"))
                 )
             } else {
                 // A search with no match keeps Save and Cancel visible for staged changes (#197).
@@ -1187,6 +1240,7 @@ struct SelectiveSyncTab: View {
                         effectiveIncluded: effectiveIncluded,
                         isUnsavedChanged: isUnsavedChanged,
                         isSaving: vm.isSavingFolderSelections,
+                        l10n: l10n,
                         onToggleExpand: { toggleExpanded(row.node.folder_id) },
                         onCheckboxTap: {
                             if case .partial = syncStatus {
@@ -1205,7 +1259,7 @@ struct SelectiveSyncTab: View {
                 HStack(spacing: 10) {
                     if vm.isSavingFolderSelections {
                         ProgressView().controlSize(.small)
-                        Text("Saving folder selection changes…")
+                        Text(l10n.string("folders.saving_changes"))
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     } else if let err = vm.folderSaveError {
@@ -1219,32 +1273,28 @@ struct SelectiveSyncTab: View {
                         let count = vm.unsavedChangedFolderIDs.count
                         Image(systemName: "pencil.circle.fill")
                             .foregroundStyle(.blue)
-                        Text(
-                            count == 1
-                                ? "1 folder changed — click Save to apply."
-                                : "\(count) folders changed — click Save to apply."
-                        )
+                        Text(l10n.plural("plural.folders_changed", count: count))
                         .font(.caption)
                         .fontWeight(.medium)
                     } else {
-                        Text("Changes are staged locally until you click Save.")
+                        Text(l10n.string("folders.staged_hint"))
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
 
                     Spacer()
 
-                    Button("Select All") { vm.setAllFolders(included: true) }
+                    Button(l10n.string("folders.button.select_all")) { vm.setAllFolders(included: true) }
                         .disabled(vm.folderTree.isEmpty || vm.isSavingFolderSelections)
-                    Button("Unselect All") { vm.setAllFolders(included: false) }
+                    Button(l10n.string("folders.button.unselect_all")) { vm.setAllFolders(included: false) }
                         .disabled(vm.folderTree.isEmpty || vm.isSavingFolderSelections)
 
-                    Button("Cancel") {
+                    Button(l10n.string("common.cancel")) {
                         vm.cancelFolderSelectionChanges()
                     }
                     .disabled(!vm.hasUnsavedFolderChanges || vm.isSavingFolderSelections)
 
-                    Button("Save") {
+                    Button(l10n.string("common.save")) {
                         vm.saveFolderSelectionChanges()
                     }
                     .buttonStyle(.borderedProminent)
@@ -1325,6 +1375,7 @@ struct FolderTreeRow: View {
     let effectiveIncluded: Bool
     let isUnsavedChanged: Bool
     let isSaving: Bool
+    let l10n: GdroxL10n
     let onToggleExpand: () -> Void
     let onCheckboxTap: () -> Void
 
@@ -1364,7 +1415,8 @@ struct FolderTreeRow: View {
 
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
-                    Text(node.name).fontWeight(syncStatus.hasSyncedContent ? .semibold : .regular)
+                    Text(l10n.folderDisplayName(folderID: node.folder_id, name: node.name))
+                        .fontWeight(syncStatus.hasSyncedContent ? .semibold : .regular)
                     Text(statusBadgeText)
                         .font(.caption2)
                         .padding(.horizontal, 6)
@@ -1373,7 +1425,7 @@ struct FolderTreeRow: View {
                         .foregroundStyle(indicatorColor)
                         .clipShape(Capsule())
                     if isUnsavedChanged {
-                        Text("Unsaved")
+                        Text(l10n.string("folders.badge.unsaved"))
                             .font(.caption2)
                             .padding(.horizontal, 6)
                             .padding(.vertical, 1)
@@ -1382,7 +1434,11 @@ struct FolderTreeRow: View {
                             .clipShape(Capsule())
                     }
                 }
-                Text("\(node.total_files) files • \(formatByteCount(node.total_bytes))")
+                Text(l10n.format(
+                    "folders.files_and_size",
+                    l10n.plural("plural.files", count: node.total_files),
+                    l10n.formatBytes(node.total_bytes)
+                ))
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }
@@ -1395,8 +1451,8 @@ struct FolderTreeRow: View {
                         .controlSize(.mini)
                     Text(
                         node.pending_changes > 1
-                            ? "Syncing (\(node.pending_changes))"
-                            : "Syncing…"
+                            ? l10n.format("folders.syncing_count", Int64(clamping: node.pending_changes))
+                            : l10n.string("folders.syncing_ellipsis")
                     )
                     .font(.caption2)
                     .fontWeight(.medium)
@@ -1406,16 +1462,12 @@ struct FolderTreeRow: View {
                 .background(Color.teal.opacity(0.16))
                 .foregroundStyle(.teal)
                 .clipShape(Capsule())
-                .help("Actively syncing pending changes in this folder or its subfolders.")
+                .help(l10n.string("folders.help.active_syncing"))
             } else if node.pending_changes > 0 {
                 HStack(spacing: 4) {
                     Image(systemName: "clock.arrow.circlepath")
                         .font(.system(size: 10, weight: .semibold))
-                    Text(
-                        node.pending_changes == 1
-                            ? "1 pending"
-                            : "\(node.pending_changes) pending"
-                    )
+                    Text(l10n.plural("plural.pending_changes", count: node.pending_changes))
                     .font(.caption2)
                     .fontWeight(.medium)
                 }
@@ -1424,7 +1476,7 @@ struct FolderTreeRow: View {
                 .background(Color.orange.opacity(0.16))
                 .foregroundStyle(.orange)
                 .clipShape(Capsule())
-                .help("\(node.pending_changes) pending sync change(s) in this folder or its subfolders.")
+                .help(l10n.plural("plural.pending_changes_help", count: node.pending_changes))
             }
         }
         .padding(.leading, CGFloat(depth) * 20)
@@ -1478,28 +1530,28 @@ struct FolderTreeRow: View {
     private var statusBadgeText: String {
         switch syncStatus {
         case .synced:
-            return "Synced"
+            return l10n.string("folders.badge.synced")
         case let .partial(count):
             if effectiveIncluded {
-                return "Partial"
+                return l10n.string("folders.badge.partial")
             }
-            return count == 1 ? "1 synced subfolder" : "\(count) synced subfolders"
+            return l10n.plural("plural.synced_subfolders", count: count)
         case .notSynced:
-            return (!isUnsavedChanged && node.rule == "detached") ? "Detached" : "Excluded"
+            return l10n.string((!isUnsavedChanged && node.rule == "detached") ? "folders.badge.detached" : "folders.badge.excluded")
         }
     }
 
     private var checkboxHelpText: String {
         switch syncStatus {
         case .synced:
-            return "Selected — click to unselect this folder and its subfolders (staged until Save)."
+            return l10n.string("folders.help.checkbox_synced")
         case let .partial(count):
             if effectiveIncluded {
-                return "Partially selected based on subfolders (cannot be toggled directly — expand to change subfolders)."
+                return l10n.string("folders.help.checkbox_partial_included")
             }
-            return "Partially selected (\(count) synced subfolder(s); cannot be toggled directly — expand to change subfolders)."
+            return l10n.plural("plural.partial_subfolders_help", count: count)
         case .notSynced:
-            return "Unselected — click to select this folder and its subfolders (staged until Save)."
+            return l10n.string("folders.help.checkbox_not_synced")
         }
     }
 }
@@ -1508,49 +1560,55 @@ struct ConflictsTab: View {
     @ObservedObject var vm: GdroxViewModel
 
     var body: some View {
+        let l10n = vm.l10n
         if vm.conflicts.isEmpty {
             ContentUnavailableView(
-                "No Sync Conflicts",
+                l10n.string("conflicts.empty.title"),
                 systemImage: "checkmark.circle",
-                description: Text("When local and Google Drive edits collide, both versions are preserved here for review.")
+                description: Text(l10n.string("conflicts.empty.description"))
             )
         } else {
             List(vm.conflicts) { conflict in
                 VStack(alignment: .leading, spacing: 6) {
                     HStack {
-                        Text("Conflict #\(conflict.id) [\(conflict.status)] — \(conflict.kind)")
+                        Text(l10n.format(
+                            "conflicts.row.header",
+                            conflict.id,
+                            l10n.conflictStatus(conflict.status),
+                            l10n.conflictKind(conflict.kind)
+                        ))
                             .bold()
                         Spacer()
                         if conflict.status == "open" {
                             if conflict.kind == "edit_vs_delete" {
-                                Button("Keep Edited File") { vm.resolveConflict(id: conflict.id, resolution: "keep_both") }
+                                Button(l10n.string("conflicts.button.keep_edited")) { vm.resolveConflict(id: conflict.id, resolution: "keep_both") }
                                     .controlSize(.small)
-                                Button("Delete Again", role: .destructive) {
+                                Button(l10n.string("conflicts.button.delete_again"), role: .destructive) {
                                     vm.resolveConflict(id: conflict.id, resolution: "delete_again")
                                 }
                                 .controlSize(.small)
-                                .help("Move the preserved file to Local Holding and Google Drive Trash via Safety Gate")
+                                .help(l10n.string("conflicts.help.delete_again"))
                             } else {
-                                Button("Open Both") { openBoth(conflict) }
+                                Button(l10n.string("conflicts.button.open_both")) { openBoth(conflict) }
                                     .controlSize(.small)
-                                Button("Keep Both") { vm.resolveConflict(id: conflict.id, resolution: "keep_both") }
+                                Button(l10n.string("conflicts.button.keep_both")) { vm.resolveConflict(id: conflict.id, resolution: "keep_both") }
                                     .controlSize(.small)
-                                Button("Keep Remote") { vm.resolveConflict(id: conflict.id, resolution: "keep_remote") }
+                                Button(l10n.string("conflicts.button.keep_remote")) { vm.resolveConflict(id: conflict.id, resolution: "keep_remote") }
                                     .controlSize(.small)
-                                Button("Keep Local") { vm.resolveConflict(id: conflict.id, resolution: "keep_local") }
+                                Button(l10n.string("conflicts.button.keep_local")) { vm.resolveConflict(id: conflict.id, resolution: "keep_local") }
                                     .controlSize(.small)
                                     .buttonStyle(.borderedProminent)
                             }
                         }
                     }
-                    Text("Detected: \(conflict.detected_at_pst)")
+                    Text(l10n.format("conflicts.detected", l10n.formatTimestamp(conflict.detected_at_pst)))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     if let orig = conflict.original_path {
-                        Text("Remote / original: \(orig)").font(.caption2).foregroundStyle(.secondary)
+                        Text(l10n.format("conflicts.remote_original", orig)).font(.caption2).foregroundStyle(.secondary)
                     }
                     if let copy = conflict.conflicted_copy_path {
-                        Text("Local copy: \(copy)").font(.caption2).foregroundStyle(.secondary)
+                        Text(l10n.format("conflicts.local_copy", copy)).font(.caption2).foregroundStyle(.secondary)
                     }
                 }
                 .padding(.vertical, 4)
@@ -1572,47 +1630,52 @@ struct ConflictsTab: View {
 
 struct JournalTab: View {
     @ObservedObject var vm: GdroxViewModel
-    private let commonActions: [(String, String)] = [
-        ("All Actions", ""),
-        ("Downloads (new)", "download_new"),
-        ("Downloads (replace)", "download_replace"),
-        ("Restored after local delete", "restore_deleted"),
-        ("Uploads (new)", "upload_new"),
-        ("Uploads (update)", "upload_update"),
-        ("Drive Trash", "trash_remote"),
-        ("Local Holding", "hold_local"),
-        ("Conflicts", "conflict_edit_edit"),
-        ("Safety Holds", "safety_hold_approved"),
-        ("Stub Exports", "export_offline_copy"),
-    ]
+
+    private var commonActions: [(String, String)] {
+        let l10n = vm.l10n
+        return [
+            (l10n.string("journal.filter.all_actions"), ""),
+            (l10n.activityAction("download_new"), "download_new"),
+            (l10n.activityAction("download_replace"), "download_replace"),
+            (l10n.activityAction("restore_deleted"), "restore_deleted"),
+            (l10n.activityAction("upload_new"), "upload_new"),
+            (l10n.activityAction("upload_update"), "upload_update"),
+            (l10n.activityAction("trash_remote"), "trash_remote"),
+            (l10n.activityAction("hold_local"), "hold_local"),
+            (l10n.activityAction("conflict_edit_edit"), "conflict_edit_edit"),
+            (l10n.activityAction("safety_hold_approved"), "safety_hold_approved"),
+            (l10n.activityAction("export_offline_copy"), "export_offline_copy"),
+        ]
+    }
 
     var body: some View {
+        let l10n = vm.l10n
         VStack(spacing: 8) {
             HStack(spacing: 8) {
-                Picker("Window", selection: $vm.journalDays) {
-                    Text("24h").tag(1)
-                    Text("7 days").tag(7)
-                    Text("30 days").tag(30)
-                    Text("45 days").tag(45)
+                Picker(l10n.string("journal.picker.window"), selection: $vm.journalDays) {
+                    Text(l10n.string("journal.window.24h")).tag(1)
+                    Text(l10n.plural("plural.days", count: 7)).tag(7)
+                    Text(l10n.plural("plural.days", count: 30)).tag(30)
+                    Text(l10n.plural("plural.days", count: 45)).tag(45)
                 }
-                .frame(width: 140)
+                .frame(width: 150)
                 .onChange(of: vm.journalDays) { _, _ in vm.applyJournalFilters() }
 
-                Picker("Action", selection: $vm.journalActionFilter) {
+                Picker(l10n.string("journal.picker.action"), selection: $vm.journalActionFilter) {
                     ForEach(commonActions, id: \.1) { label, val in
                         Text(label).tag(val)
                     }
                 }
-                .frame(width: 190)
+                .frame(width: 210)
                 .onChange(of: vm.journalActionFilter) { _, _ in vm.applyJournalFilters() }
 
-                TextField("Filter by path or detail…", text: $vm.journalPathFilter)
+                TextField(l10n.string("journal.filter.placeholder"), text: $vm.journalPathFilter)
                     .textFieldStyle(.roundedBorder)
                     .onSubmit { vm.applyJournalFilters() }
 
-                Button("Filter") { vm.applyJournalFilters() }
+                Button(l10n.string("journal.button.filter")) { vm.applyJournalFilters() }
                 if !vm.journalActionFilter.isEmpty || !vm.journalPathFilter.isEmpty || vm.journalDays != 45 {
-                    Button("Reset") {
+                    Button(l10n.string("journal.button.reset")) {
                         vm.journalDays = 45
                         vm.journalActionFilter = ""
                         vm.journalPathFilter = ""
@@ -1623,9 +1686,15 @@ struct JournalTab: View {
 
             List(vm.activityLog) { entry in
                 HStack {
-                    Text(entry.timestamp_pst).font(.system(.caption, design: .monospaced)).frame(width: 170, alignment: .leading)
-                    Text(entry.action).bold().frame(width: 140, alignment: .leading)
-                    Text(entry.outcome).font(.caption).frame(width: 75, alignment: .leading)
+                    Text(l10n.formatTimestamp(entry.timestamp_pst))
+                        .font(.system(.caption, design: .monospaced))
+                        .frame(width: 190, alignment: .leading)
+                    Text(l10n.activityAction(entry.action))
+                        .bold()
+                        .frame(width: 165, alignment: .leading)
+                    Text(l10n.activityOutcome(entry.outcome))
+                        .font(.caption)
+                        .frame(width: 75, alignment: .leading)
                     VStack(alignment: .leading, spacing: 1) {
                         Text(entry.rel_path ?? entry.detail ?? "-").lineLimit(1)
                         if entry.rel_path != nil, let detail = entry.detail, !detail.isEmpty {
@@ -1635,7 +1704,7 @@ struct JournalTab: View {
                     .help(entry.detail ?? "")
                     Spacer()
                     if let b = entry.bytes {
-                        Text(formatByteCount(b)).font(.caption).foregroundStyle(.secondary)
+                        Text(l10n.formatBytes(b)).font(.caption).foregroundStyle(.secondary)
                     }
                 }
             }
@@ -1649,36 +1718,43 @@ struct HoldingTab: View {
     @State private var confirmEmpty = false
 
     var body: some View {
+        let l10n = vm.l10n
         Group {
             if vm.heldItems.isEmpty {
                 ContentUnavailableView(
-                    "Holding Area Is Empty",
+                    l10n.string("holding.empty.title"),
                     systemImage: "archivebox",
-                    description: Text("Items removed remotely are kept safely here for 30 days so you can restore or permanently delete them.")
+                    description: Text(l10n.string("holding.empty.description"))
                 )
             } else {
                 VStack(spacing: 0) {
                 HStack {
-                    Label("Holding uses \(formatByteCount(heldTotalBytes)) on this Mac", systemImage: "internaldrive")
+                    Label(l10n.format("holding.header.usage", l10n.formatBytes(heldTotalBytes)), systemImage: "internaldrive")
                         .font(.headline)
-                    Text("\(vm.heldItems.count) item(s)")
+                    Text(l10n.plural("plural.items", count: vm.heldItems.count))
                         .foregroundStyle(.secondary)
                     Spacer()
-                    Button("Empty Holding…", role: .destructive) { confirmEmpty = true }
+                    Button(l10n.string("holding.button.empty"), role: .destructive) { confirmEmpty = true }
                 }
                 .padding(8)
                 List(vm.heldItems) { item in
                     HStack {
                         VStack(alignment: .leading) {
                             Text(item.original_path).bold()
-                            Text("\(formatByteCount(item.size_bytes)) • held \(item.held_at_pst) • expires \(item.expires_at_pst) • \(item.reason)")
+                            Text(l10n.format(
+                                "holding.row.meta",
+                                l10n.formatBytes(item.size_bytes),
+                                l10n.formatTimestamp(item.held_at_pst),
+                                l10n.formatTimestamp(item.expires_at_pst),
+                                l10n.heldItemReason(item.reason)
+                            ))
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
                         Spacer()
                         HStack(spacing: 8) {
-                            Button("Restore") { vm.restoreHeldItem(id: item.id) }
-                            Button("Delete", role: .destructive) {
+                            Button(l10n.string("holding.button.restore")) { vm.restoreHeldItem(id: item.id) }
+                            Button(l10n.string("holding.button.delete"), role: .destructive) {
                                 itemPendingDelete = item
                             }
                         }
@@ -1687,28 +1763,36 @@ struct HoldingTab: View {
                 }
             }
         }
-        .alert("Empty the Holding Area?", isPresented: $confirmEmpty) {
-            Button("Cancel", role: .cancel) {}
-            Button("Delete All Permanently", role: .destructive) { vm.emptyHolding() }
+        .alert(l10n.string("holding.alert.empty.title"), isPresented: $confirmEmpty) {
+            Button(l10n.string("common.cancel"), role: .cancel) {}
+            Button(l10n.string("holding.alert.empty.confirm"), role: .destructive) { vm.emptyHolding() }
         } message: {
-            Text("This permanently deletes all \(vm.heldItems.count) held item(s) (\(formatByteCount(heldTotalBytes))) from this Mac. Some may exist nowhere else. This cannot be undone.")
+            Text(l10n.format(
+                "holding.alert.empty.message",
+                l10n.plural("plural.items", count: vm.heldItems.count),
+                l10n.formatBytes(heldTotalBytes)
+            ))
         }
         .alert(
-            "Permanently Delete Held Item?",
+            l10n.string("holding.alert.delete.title"),
             isPresented: Binding(
                 get: { itemPendingDelete != nil },
                 set: { if !$0 { itemPendingDelete = nil } }
             ),
             presenting: itemPendingDelete
         ) { item in
-            Button("Cancel", role: .cancel) { itemPendingDelete = nil }
-            Button("Delete Permanently", role: .destructive) {
+            Button(l10n.string("common.cancel"), role: .cancel) { itemPendingDelete = nil }
+            Button(l10n.string("holding.alert.delete.confirm"), role: .destructive) {
                 let id = item.id
                 itemPendingDelete = nil
                 vm.deleteHeldItem(id: id)
             }
         } message: { item in
-            Text("This will permanently remove \"\(item.original_path)\" (\(formatByteCount(item.size_bytes))) from the local holding area. This cannot be undone.")
+            Text(l10n.format(
+                "holding.alert.delete.message",
+                item.original_path,
+                l10n.formatBytes(item.size_bytes)
+            ))
         }
     }
 
@@ -1720,19 +1804,26 @@ struct SafetyGateTab: View {
     @State private var expandedHoldIDs: Set<Int64> = []
 
     var body: some View {
+        let l10n = vm.l10n
         if vm.safetyHolds.isEmpty {
             ContentUnavailableView(
-                "No Safety Gate Holds",
+                l10n.string("safety.empty.title"),
                 systemImage: "checkmark.shield",
-                description: Text("Mass deletions, top-level folder removals, stub deletions, and ransomware bursts pause here for your review.")
+                description: Text(l10n.string("safety.empty.description"))
             )
         } else {
             List(vm.safetyHolds) { hold in
                 VStack(alignment: .leading, spacing: 6) {
                     HStack {
-                        Text("Hold #\(hold.id) [\(hold.status)] — \(hold.item_count) items (\(formatByteCount(hold.total_bytes)))")
+                        Text(l10n.format(
+                            "safety.row.header",
+                            hold.id,
+                            l10n.safetyHoldStatus(hold.status),
+                            l10n.plural("plural.items", count: hold.item_count),
+                            l10n.formatBytes(hold.total_bytes)
+                        ))
                             .bold()
-                        Text(directionLabel(hold.direction))
+                        Text(l10n.safetyHoldDirection(hold.direction))
                             .font(.caption2)
                             .padding(.horizontal, 6)
                             .padding(.vertical, 2)
@@ -1741,20 +1832,20 @@ struct SafetyGateTab: View {
                             .clipShape(Capsule())
                         Spacer()
                         if hold.status == "pending" {
-                            Button(hold.direction.hasPrefix("upload_") ? "Keep Paused" : "Restore / Keep Files") {
+                            Button(l10n.string(hold.direction.hasPrefix("upload_") ? "safety.button.keep_paused" : "safety.button.restore_keep")) {
                                 vm.resolveSafetyHold(id: hold.id, approve: false)
                             }
-                            .help(restoreHelp(hold.direction))
+                            .help(l10n.safetyHoldRestoreHelp(hold.direction))
                         }
                         // An upload guard kept paused can still be allowed later (#125).
                         if hold.status == "pending" || (hold.status == "restored" && hold.direction.hasPrefix("upload_")) {
-                            Button(approveButtonLabel(hold.direction)) {
+                            Button(l10n.safetyHoldApproveLabel(hold.direction)) {
                                 vm.resolveSafetyHold(id: hold.id, approve: true)
                             }
                             .buttonStyle(.borderedProminent)
                         }
                     }
-                    Text("Reason: \(hold.reason) • \(hold.created_at_pst)")
+                    Text(l10n.format("safety.row.reason", hold.reason, l10n.formatTimestamp(hold.created_at_pst)))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     let isExpanded = expandedHoldIDs.contains(hold.id)
@@ -1775,7 +1866,11 @@ struct SafetyGateTab: View {
                         }
                     }
                     if hold.item_count > 5 || hold.sample_paths.count > 5 {
-                        Button(isExpanded ? "Hide Full List" : "Review Full List (\(hold.item_count) items)") {
+                        Button(
+                            isExpanded
+                                ? l10n.string("safety.button.hide_full_list")
+                                : l10n.format("safety.button.review_full_list", l10n.plural("plural.items", count: hold.item_count))
+                        ) {
                             if isExpanded {
                                 expandedHoldIDs.remove(hold.id)
                             } else {
@@ -1789,38 +1884,6 @@ struct SafetyGateTab: View {
                 }
                 .padding(.vertical, 4)
             }
-        }
-    }
-
-    /// What the Restore / Keep Paused button does for each hold type (#125).
-    private func restoreHelp(_ dir: String) -> String {
-        switch dir {
-        case "local_to_remote":
-            return "Nothing is trashed on Google Drive; the files deleted on this Mac download again."
-        case "remote_to_local":
-            return "The files stay on this Mac and Gdrox stops tracking them; in Write Mode they are uploaded to Google Drive again."
-        case "upload_ransomware_guard", "upload_merge_guard":
-            return "These files are not uploaded and stay paused without asking again (a change to the set asks again). You can still choose Allow Uploads later."
-        default:
-            return "Keeps the files and dismisses this hold."
-        }
-    }
-
-    private func approveButtonLabel(_ dir: String) -> String {
-        switch dir {
-        case "local_to_remote": return "Move to Drive Trash"
-        case "upload_ransomware_guard", "upload_merge_guard": return "Allow Uploads"
-        default: return "Delete as Shown"
-        }
-    }
-
-    private func directionLabel(_ dir: String) -> String {
-        switch dir {
-        case "local_to_remote": return "Mac → Google Drive Trash"
-        case "remote_to_local": return "Google Drive → Local Holding"
-        case "upload_ransomware_guard": return "Upload Guard (Ransomware)"
-        case "upload_merge_guard": return "Upload into Excluded Folder"
-        default: return dir
         }
     }
 
@@ -1840,24 +1903,25 @@ struct DisambiguatedTab: View {
     @State private var newNameInput: String = ""
 
     var body: some View {
+        let l10n = vm.l10n
         Group {
             if vm.disambiguatedItems.isEmpty {
                 ContentUnavailableView(
-                    "No Duplicate / Disambiguated Names",
+                    l10n.string("duplicates.empty.title"),
                     systemImage: "doc.on.doc",
-                    description: Text("When Drive has sibling items with identical or case/Unicode-colliding names, Gdrox gives them stable local suffixes and lists them here so you can rename them cleanly.")
+                    description: Text(l10n.string("duplicates.empty.description"))
                 )
             } else {
                 List(vm.disambiguatedItems) { item in
                     HStack {
                         VStack(alignment: .leading, spacing: 2) {
                             Text(item.local_name).bold()
-                            Text("Drive name: \"\(item.drive_name)\" • Path: \(item.rel_path)")
+                            Text(l10n.format("duplicates.row.meta", item.drive_name, item.rel_path))
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
                         Spacer()
-                        Button("Rename…") {
+                        Button(l10n.string("duplicates.button.rename")) {
                             itemToRename = item
                             newNameInput = item.local_name
                         }
@@ -1868,15 +1932,15 @@ struct DisambiguatedTab: View {
         }
         .sheet(item: $itemToRename) { item in
             VStack(alignment: .leading, spacing: 12) {
-                Text("Rename Disambiguated Item").font(.headline)
-                Text("Original Drive name: \(item.drive_name)").font(.caption).foregroundStyle(.secondary)
-                Text("Current local path: \(item.rel_path)").font(.caption).foregroundStyle(.secondary)
-                TextField("New filename", text: $newNameInput)
+                Text(l10n.string("duplicates.sheet.title")).font(.headline)
+                Text(l10n.format("duplicates.sheet.original_name", item.drive_name)).font(.caption).foregroundStyle(.secondary)
+                Text(l10n.format("duplicates.sheet.current_path", item.rel_path)).font(.caption).foregroundStyle(.secondary)
+                TextField(l10n.string("duplicates.sheet.placeholder"), text: $newNameInput)
                     .textFieldStyle(.roundedBorder)
                 HStack {
                     Spacer()
-                    Button("Cancel") { itemToRename = nil }
-                    Button("Rename on Mac & Drive") {
+                    Button(l10n.string("common.cancel")) { itemToRename = nil }
+                    Button(l10n.string("duplicates.sheet.confirm")) {
                         let targetName = newNameInput.trimmingCharacters(in: .whitespacesAndNewlines)
                         let fid = item.file_id
                         itemToRename = nil
@@ -1891,6 +1955,7 @@ struct DisambiguatedTab: View {
             .padding(16)
             .frame(width: 420)
             .opaquePanelBackground()
+            .environment(\.locale, l10n.locale)
         }
     }
 }
@@ -1908,6 +1973,7 @@ struct AboutTab: View {
     }
 
     var body: some View {
+        let l10n = vm.l10n
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
                 HStack(spacing: 12) {
@@ -1918,91 +1984,92 @@ struct AboutTab: View {
                             .frame(width: 56, height: 56)
                     }
                     VStack(alignment: .leading, spacing: 3) {
-                        Text("Gdrox").font(.title2).bold()
-                        Text("Two-way Google Drive sync for macOS.")
+                        Text(l10n.string("common.app_name")).font(.title2).bold()
+                        Text(l10n.string("about.tagline"))
                             .foregroundStyle(.secondary)
                     }
                 }
 
-                GroupBox("Versions") {
+                GroupBox(l10n.string("about.box.versions")) {
                     Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 6) {
                         GridRow {
-                            Text("App").foregroundStyle(.secondary)
-                            Text(vm.buildInfo.displayText).textSelection(.enabled)
+                            Text(l10n.string("about.label.app")).foregroundStyle(.secondary)
+                            Text(l10n.buildInfoDisplayText(vm.buildInfo)).textSelection(.enabled)
                         }
                         GridRow {
-                            Text("Agent (\(vm.selectedProfileID))").foregroundStyle(.secondary)
-                            Text(vm.aboutAgent.displayText).textSelection(.enabled)
+                            Text(l10n.format("about.label.agent", vm.selectedProfileID)).foregroundStyle(.secondary)
+                            Text(l10n.agentVersionText(vm.aboutAgent)).textSelection(.enabled)
                         }
                         GridRow {
-                            Text("IPC protocol").foregroundStyle(.secondary)
+                            Text(l10n.string("about.label.ipc_protocol")).foregroundStyle(.secondary)
                             Text("\(GdroxProtocol.version)")
                         }
                         GridRow {
-                            Text("macOS").foregroundStyle(.secondary)
+                            Text(l10n.string("about.label.macos")).foregroundStyle(.secondary)
                             Text(ProcessInfo.processInfo.operatingSystemVersionString)
                         }
                         GridRow {
-                            Text("Architecture").foregroundStyle(.secondary)
+                            Text(l10n.string("about.label.architecture")).foregroundStyle(.secondary)
                             Text(GdroxDiagnostics.currentArchitecture)
                         }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(6)
-                    if let warning = vm.aboutAgent.warning(app: vm.buildInfo) {
+                    if case let .running(_, agentBuild) = vm.aboutAgent,
+                       let warning = l10n.agentBuildWarning(app: vm.buildInfo, agentBuild: agentBuild) {
                         HStack {
                             Text(warning).font(.caption).foregroundStyle(.orange)
                             Spacer()
-                            Button("Restart agent") { vm.restartAgent() }
+                            Button(l10n.string("common.restart_agent")) { vm.restartAgent() }
                                 .controlSize(.small)
                                 .disabled(vm.isStartingAgent)
                         }
                         .padding(.horizontal, 6)
                     }
                     HStack {
-                        Button(copied ? "Copied" : "Copy diagnostics") {
+                        Button(l10n.string(copied ? "about.button.copied" : "about.button.copy_diagnostics")) {
                             let pb = NSPasteboard.general
                             pb.clearContents()
                             pb.setString(diagnostics, forType: .string)
                             copied = true
                         }
-                        .help("Copies the versions, macOS version and architecture; never your account or paths.")
-                        Button("Check agent again") { vm.refreshAboutAgent() }
+                        .help(l10n.string("about.help.copy_diagnostics"))
+                        Button(l10n.string("about.button.check_agent")) { vm.refreshAboutAgent() }
                         Spacer()
                     }
                     .padding(6)
                 }
 
-                GroupBox("Links") {
+                GroupBox(l10n.string("about.box.links")) {
                     VStack(alignment: .leading, spacing: 6) {
-                        Link("Project repository", destination: GdroxAbout.repositoryURL)
-                        Link("User guide", destination: GdroxAbout.userGuideURL)
-                        Link("Report an issue", destination: GdroxAbout.reportIssueURL)
+                        Link(l10n.string("about.link.repository"), destination: GdroxAbout.repositoryURL)
+                        Link(l10n.string("about.link.user_guide"), destination: GdroxAbout.userGuideURL)
+                        Link(l10n.string("about.link.report_issue"), destination: GdroxAbout.reportIssueURL)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(6)
                 }
 
-                GroupBox("Legal") {
+                GroupBox(l10n.string("about.box.legal")) {
                     VStack(alignment: .leading, spacing: 8) {
-                        Text("Copyright 2026 The Gdrox Contributors.")
+                        Text(l10n.string("about.legal.copyright"))
                         HStack(spacing: 4) {
-                            Text("Licensed under the")
-                            Link("Apache License 2.0", destination: GdroxAbout.licenseURL)
+                            Text(l10n.string("about.legal.licensed_under"))
+                            Link(l10n.string("about.legal.apache"), destination: GdroxAbout.licenseURL)
                         }
                         HStack(spacing: 4) {
-                            Text("Third-party components use permissive licenses only (Apache-2.0, MIT, BSD and similar), checked by")
+                            Text(l10n.string("about.legal.third_party"))
                             Link("cargo-deny", destination: GdroxAbout.thirdPartyPolicyURL)
                         }
                         .fixedSize(horizontal: false, vertical: true)
                         if let notice {
-                            DisclosureGroup("NOTICE") {
+                            DisclosureGroup(l10n.string("about.legal.notice")) {
                                 Text(notice).font(.caption).textSelection(.enabled)
                                     .frame(maxWidth: .infinity, alignment: .leading)
                             }
                         }
                         if let trademarks {
-                            DisclosureGroup("Trademark policy") {
+                            DisclosureGroup(l10n.string("about.legal.trademarks")) {
                                 Text(trademarks).font(.caption).textSelection(.enabled)
                                     .frame(maxWidth: .infinity, alignment: .leading)
                             }
@@ -2045,58 +2112,84 @@ struct SettingsTab: View {
     }
 
     var body: some View {
+        let l10n = vm.l10n
         // Scrolls instead of clipping when the window is shorter than the settings (#197).
         ScrollView {
         VStack(alignment: .leading, spacing: 14) {
+            GroupBox(l10n.string("settings.language.box_title")) {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 8) {
+                        Text(l10n.string("settings.language.label"))
+                            .frame(width: 240, alignment: .leading)
+                        Picker("", selection: $vm.appLanguage) {
+                            ForEach(AppLanguage.allCases) { option in
+                                Text(l10n.languageOptionLabel(option)).tag(option)
+                            }
+                        }
+                        .labelsHidden()
+                        .frame(maxWidth: 230)
+                    }
+                    Text(l10n.string("settings.language.hint"))
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(6)
+            }
+
             AccountSettingsBox(vm: vm)
 
-            GroupBox("Network & Power Status (Live macOS Sensing)") {
+            GroupBox(l10n.string("settings.host.box_title")) {
                 if let st = vm.status {
                     Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 6) {
                         GridRow {
-                            Text("Network:").bold()
-                            Text(st.network_online ? (st.network_metered ? "Online (Metered / Low Data Mode)" : "Online") : "Offline")
+                            Text(l10n.string("settings.host.network")).bold()
+                            Text(l10n.string(
+                                st.network_online
+                                    ? (st.network_metered ? "settings.host.network.metered" : "settings.host.network.online")
+                                    : "settings.host.network.offline"
+                            ))
                         }
                         GridRow {
-                            Text("Power:").bold()
-                            Text(st.on_battery ? "Battery Power (reduced poll cadence)" : "AC Power")
+                            Text(l10n.string("settings.host.power")).bold()
+                            Text(l10n.string(st.on_battery ? "settings.host.power.battery" : "settings.host.power.ac"))
                         }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(6)
                 } else {
-                    Text("Connect to an active profile agent to inspect live host status.")
+                    Text(l10n.string("settings.host.disconnected"))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .padding(6)
                 }
             }
 
-            GroupBox("Bandwidth, Metered Network & Display Timezone") {
+            GroupBox(l10n.string("settings.bandwidth.box_title")) {
                 VStack(alignment: .leading, spacing: 10) {
-                    Toggle("Pause sync automatically on metered or Low Data Mode networks", isOn: $pauseOnMetered)
+                    Toggle(l10n.string("settings.bandwidth.pause_metered"), isOn: $pauseOnMetered)
 
                     HStack {
-                        Toggle("Limit download speed (KiB/s):", isOn: $downloadLimitEnabled)
-                            .frame(width: 240, alignment: .leading)
-                        TextField("KiB/s", text: $downloadKBpsText)
+                        Toggle(l10n.string("settings.bandwidth.limit_dl"), isOn: $downloadLimitEnabled)
+                            .frame(width: 260, alignment: .leading)
+                        TextField(l10n.string("settings.bandwidth.kibs"), text: $downloadKBpsText)
                             .textFieldStyle(.roundedBorder)
                             .frame(width: 110)
                             .disabled(!downloadLimitEnabled)
                     }
 
                     HStack {
-                        Toggle("Limit upload speed (KiB/s):", isOn: $uploadLimitEnabled)
-                            .frame(width: 240, alignment: .leading)
-                        TextField("KiB/s", text: $uploadKBpsText)
+                        Toggle(l10n.string("settings.bandwidth.limit_ul"), isOn: $uploadLimitEnabled)
+                            .frame(width: 260, alignment: .leading)
+                        TextField(l10n.string("settings.bandwidth.kibs"), text: $uploadKBpsText)
                             .textFieldStyle(.roundedBorder)
                             .frame(width: 110)
                             .disabled(!uploadLimitEnabled)
                     }
 
                     HStack(spacing: 8) {
-                        Text("Display timezone:")
-                            .frame(width: 240, alignment: .leading)
+                        Text(l10n.string("settings.bandwidth.timezone"))
+                            .frame(width: 260, alignment: .leading)
                         Picker("", selection: $selectedTimezone) {
                             ForEach(availableTimezones, id: \.self) { tz in
                                 Text(tz).tag(tz)
@@ -2104,33 +2197,33 @@ struct SettingsTab: View {
                         }
                         .labelsHidden()
                         .frame(maxWidth: 230)
-                        Button("Use System") {
+                        Button(l10n.string("settings.bandwidth.use_system")) {
                             selectedTimezone = TimeZone.current.identifier
                         }
                         .controlSize(.small)
-                        .help("Set to this Mac's current timezone (\(TimeZone.current.identifier)).")
+                        .help(l10n.format("settings.bandwidth.help_system_tz", TimeZone.current.identifier))
                     }
 
                     HStack {
-                        Toggle("Debug API logging (every Drive call; tokens redacted)", isOn: $debugAPILogging)
+                        Toggle(l10n.string("settings.bandwidth.debug_logging"), isOn: $debugAPILogging)
                         Spacer()
-                        Button("Show Agent Log") {
+                        Button(l10n.string("settings.bandwidth.show_log")) {
                             let log = GdroxAgentFiles.agentLogURL(profileID: vm.selectedProfileID)
                             if FileManager.default.fileExists(atPath: log.path) {
                                 NSWorkspace.shared.open(log)
                             } else {
-                                vm.bannerMessage = "No agent log yet for '\(vm.selectedProfileID)'."
+                                vm.bannerMessage = l10n.format("settings.bandwidth.no_log", vm.selectedProfileID)
                             }
                         }
                         .controlSize(.small)
-                        .help("Opens ~/Library/Logs/Gdrox/agent-<profile>.log in Console.")
+                        .help(l10n.string("settings.bandwidth.help_show_log"))
                     }
 
                     let dl = BandwidthCapInput(enabled: downloadLimitEnabled, text: downloadKBpsText)
                     let ul = BandwidthCapInput(enabled: uploadLimitEnabled, text: uploadKBpsText)
                     let capsValid = dl != .invalid && ul != .invalid
                     HStack {
-                        Button("Apply Settings") {
+                        Button(l10n.string("settings.bandwidth.apply")) {
                             vm.saveSettings(
                                 pauseOnMetered: pauseOnMetered,
                                 maxDownloadKBps: dl.kbps,
@@ -2142,11 +2235,11 @@ struct SettingsTab: View {
                         .buttonStyle(.borderedProminent)
                         .disabled(vm.status == nil || !capsValid)
                         if capsValid {
-                            Text("Changes apply immediately to the running agent without restarting.")
+                            Text(l10n.string("settings.bandwidth.apply_hint"))
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         } else {
-                            Text("Enter a speed limit as a whole number of KiB/s above 0, or turn the limit off.")
+                            Text(l10n.string("settings.bandwidth.invalid_caps"))
                                 .font(.caption)
                                 .foregroundStyle(.red)
                         }
@@ -2156,8 +2249,8 @@ struct SettingsTab: View {
                 .padding(6)
             }
 
-            GroupBox("macOS Login Item (SMAppService)") {
-                Toggle("Start Gdrox Supervisor automatically at Login", isOn: Binding(
+            GroupBox(l10n.string("settings.login.box_title")) {
+                Toggle(l10n.string("settings.login.toggle"), isOn: Binding(
                     get: { vm.supervisorRegistered },
                     set: { vm.toggleSupervisor(enable: $0) }
                 ))
@@ -2165,12 +2258,12 @@ struct SettingsTab: View {
                 .padding(6)
             }
 
-            GroupBox("Software Updates") {
+            GroupBox(l10n.string("settings.updates.box_title")) {
                 VStack(alignment: .leading, spacing: 6) {
                     HStack {
-                        Text("Current version: \(vm.buildInfo.displayText)").font(.caption)
+                        Text(l10n.format("settings.updates.current_version", l10n.buildInfoDisplayText(vm.buildInfo))).font(.caption)
                         Spacer()
-                        Button("Check for Updates") { vm.checkForUpdates() }
+                        Button(l10n.string("settings.updates.check")) { vm.checkForUpdates() }
                     }
                     if let msg = vm.updateStatusMessage {
                         Text(msg).font(.caption2).foregroundStyle(.secondary)
@@ -2178,9 +2271,10 @@ struct SettingsTab: View {
                     if let upd = vm.availableUpdate,
                        (try? UpdateManifestValidator.validateDownloadURL(upd.download_url)) != nil {
                         HStack {
-                            Text("SHA-256: \(upd.sha256.prefix(16))…").font(.system(.caption2, design: .monospaced))
+                            Text(l10n.format("settings.updates.sha256", String(upd.sha256.prefix(16))))
+                                .font(.system(.caption2, design: .monospaced))
                             Spacer()
-                            Button("Download and Verify") { vm.downloadUpdate(upd) }
+                            Button(l10n.string("settings.updates.download_verify")) { vm.downloadUpdate(upd) }
                                 .controlSize(.small)
                         }
                     }
@@ -2233,9 +2327,16 @@ struct SettingsTab: View {
 }
 
 private enum OnboardingAuthMethod: String, CaseIterable, Identifiable {
-    case oauth = "Google OAuth (Browser)"
-    case serviceAccount = "Service Account Key (JSON)"
+    case oauth
+    case serviceAccount
     var id: String { rawValue }
+
+    func label(l10n: GdroxL10n) -> String {
+        switch self {
+        case .oauth: return l10n.string("onboarding.auth.oauth")
+        case .serviceAccount: return l10n.string("onboarding.auth.service_account")
+        }
+    }
 }
 
 /// Sync folder and account removal for the selected profile; works without a running agent.
@@ -2244,16 +2345,17 @@ private struct AccountSettingsBox: View {
     @State private var confirmRemove = false
 
     var body: some View {
+        let l10n = vm.l10n
         let profile = vm.profiles.first { $0.profile_id == vm.selectedProfileID }
-        GroupBox("Account") {
+        GroupBox(l10n.string("settings.account.box_title")) {
             VStack(alignment: .leading, spacing: 8) {
-                Text("\(vm.selectedProfileID) • \(profile?.account_email ?? "not signed in")")
+                Text("\(vm.selectedProfileID) • \(profile?.account_email ?? l10n.string("common.not_signed_in"))")
                 HStack {
-                    Text("Sync folder: \(profile?.sync_root ?? "not set")")
+                    Text(l10n.format("settings.account.sync_folder", profile?.sync_root ?? l10n.string("common.not_set")))
                         .foregroundStyle(.secondary)
                         .textSelection(.enabled)
                     Spacer()
-                    Button("Change Folder…") {
+                    Button(l10n.string("settings.account.change_folder")) {
                         let panel = NSOpenPanel()
                         panel.canChooseDirectories = true
                         panel.canChooseFiles = false
@@ -2265,12 +2367,12 @@ private struct AccountSettingsBox: View {
                     }
                     .disabled(profile?.account_email == nil || vm.isGeneratingReport)
                 }
-                Text("Changing the folder pauses sync and asks for a new dry-run review. Files stay in the old folder.")
+                Text(l10n.string("settings.account.change_folder_hint"))
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                 HStack {
                     Spacer()
-                    Button("Remove Account…", role: .destructive) { confirmRemove = true }
+                    Button(l10n.string("settings.account.remove_button"), role: .destructive) { confirmRemove = true }
                         .disabled(profile == nil || vm.isGeneratingReport)
                 }
             }
@@ -2278,12 +2380,14 @@ private struct AccountSettingsBox: View {
             .padding(6)
         }
         .confirmationDialog(
-            "Remove account '\(vm.selectedProfileID)'?",
+            l10n.format("settings.account.remove_confirm_title", vm.selectedProfileID),
             isPresented: $confirmRemove
         ) {
-            Button("Remove Account", role: .destructive) { vm.removeAccount(profileID: vm.selectedProfileID) }
+            Button(l10n.string("settings.account.remove_confirm_action"), role: .destructive) {
+                vm.removeAccount(profileID: vm.selectedProfileID)
+            }
         } message: {
-            Text("Gdrox stops syncing it and forgets its settings, sync history and sign-in. Files in the sync folder and on Google Drive are not deleted.")
+            Text(l10n.string("settings.account.remove_confirm_message"))
         }
     }
 }
@@ -2319,23 +2423,24 @@ struct OnboardingSheet: View {
     }
 
     var body: some View {
+        let l10n = vm.l10n
         VStack(alignment: .leading, spacing: 14) {
-            Text("Add Google Drive Account").font(.title3).bold()
-            Text("Each account runs in an isolated Gdrox profile with its own database, lock, Keychain namespace, and sync folder.")
+            Text(l10n.string("onboarding.title")).font(.title3).bold()
+            Text(l10n.string("onboarding.subtitle"))
                 .font(.caption)
                 .foregroundStyle(.secondary)
 
-            GroupBox("1. Profile Name & Authentication Method") {
+            GroupBox(l10n.string("onboarding.step1.title")) {
                 VStack(alignment: .leading, spacing: 10) {
                     HStack {
-                        Text("Profile ID:").frame(width: 90, alignment: .leading)
-                        TextField("e.g. personal or work", text: $profileName)
+                        Text(l10n.string("onboarding.profile_id")).frame(width: 95, alignment: .leading)
+                        TextField(l10n.string("onboarding.profile_placeholder"), text: $profileName)
                             .textFieldStyle(.roundedBorder)
                     }
 
-                    Picker("Auth Method:", selection: $authMethod) {
+                    Picker(l10n.string("onboarding.auth_method"), selection: $authMethod) {
                         ForEach(OnboardingAuthMethod.allCases) { method in
-                            Text(method.rawValue).tag(method)
+                            Text(method.label(l10n: l10n)).tag(method)
                         }
                     }
                     .pickerStyle(.segmented)
@@ -2343,23 +2448,23 @@ struct OnboardingSheet: View {
                     switch authMethod {
                     case .oauth:
                         HStack {
-                            Button("Sign in with Google") {
+                            Button(l10n.string("onboarding.button.sign_in_google")) {
                                 vm.runOnboardingSignIn(profileID: profileName)
                             }
                             .buttonStyle(.borderedProminent)
                             .disabled(!profileValid || vm.onboardingBusy)
                             Spacer()
                         }
-                        Text("1–16 lowercase letters, digits, '-' or '_'. Opens your browser directly for one-click OAuth 2.0 PKCE.")
+                        Text(l10n.string("onboarding.oauth_hint"))
                             .font(.caption2)
                             .foregroundStyle(.secondary)
 
                     case .serviceAccount:
                         HStack {
-                            Text("JSON Key:").frame(width: 90, alignment: .leading)
-                            TextField("Select a Google Cloud service account .json key…", text: $serviceAccountKeyPath)
+                            Text(l10n.string("onboarding.json_key")).frame(width: 95, alignment: .leading)
+                            TextField(l10n.string("onboarding.json_key_placeholder"), text: $serviceAccountKeyPath)
                                 .textFieldStyle(.roundedBorder)
-                            Button("Choose…") {
+                            Button(l10n.string("common.choose")) {
                                 let panel = NSOpenPanel()
                                 panel.canChooseDirectories = false
                                 panel.canChooseFiles = true
@@ -2371,12 +2476,12 @@ struct OnboardingSheet: View {
                             }
                         }
                         HStack {
-                            Text("Subject:").frame(width: 90, alignment: .leading)
-                            TextField("Optional Workspace user email (domain-wide delegation)", text: $serviceAccountSubject)
+                            Text(l10n.string("onboarding.subject")).frame(width: 95, alignment: .leading)
+                            TextField(l10n.string("onboarding.subject_placeholder"), text: $serviceAccountSubject)
                                 .textFieldStyle(.roundedBorder)
                         }
                         HStack {
-                            Button("Connect with Service Account") {
+                            Button(l10n.string("onboarding.button.connect_sa")) {
                                 vm.runOnboardingServiceAccountSignIn(
                                     profileID: profileName,
                                     keyPath: serviceAccountKeyPath,
@@ -2387,7 +2492,7 @@ struct OnboardingSheet: View {
                             .disabled(!profileValid || serviceAccountKeyPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || vm.onboardingBusy)
                             Spacer()
                         }
-                        Text("Stored securely in macOS Keychain. Without domain-wide delegation, share target folders or Shared Drives with the service account email.")
+                        Text(l10n.string("onboarding.sa_hint"))
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                     }
@@ -2395,12 +2500,12 @@ struct OnboardingSheet: View {
                 .padding(6)
             }
 
-            GroupBox("2. Local Sync Directory (Dry-Run First)") {
+            GroupBox(l10n.string("onboarding.step2.title")) {
                 VStack(alignment: .leading, spacing: 8) {
                     HStack {
-                        TextField("Choose an APFS folder (may be non-empty)…", text: $syncRootPath)
+                        TextField(l10n.string("onboarding.folder_placeholder"), text: $syncRootPath)
                             .textFieldStyle(.roundedBorder)
-                        Button("Choose…") {
+                        Button(l10n.string("common.choose")) {
                             let panel = NSOpenPanel()
                             panel.canChooseDirectories = true
                             panel.canChooseFiles = false
@@ -2413,7 +2518,7 @@ struct OnboardingSheet: View {
                         }
                     }
                     HStack {
-                        Button("Save Folder & Start Agent") {
+                        Button(l10n.string("onboarding.button.save_folder")) {
                             attemptedSyncRoot = syncRootPath
                             vm.runOnboardingConfigure(profileID: profileName, syncRoot: syncRootPath)
                         }
@@ -2422,7 +2527,7 @@ struct OnboardingSheet: View {
                             ProgressView().controlSize(.small)
                         }
                     }
-                    Text("Sync starts paused. Generate and approve the dry-run report on the Status tab, then resume. Zero writes happen before that.")
+                    Text(l10n.string("onboarding.step2_hint"))
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }
@@ -2444,7 +2549,7 @@ struct OnboardingSheet: View {
 
             HStack {
                 Spacer()
-                Button("Done") {
+                Button(l10n.string("common.done")) {
                     // An unsaved folder is saved first; the sheet stays open to show the result.
                     if saveFolderIfReady() { return }
                     vm.refreshAll()

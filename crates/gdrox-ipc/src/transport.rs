@@ -312,7 +312,7 @@ mod tests {
             let mut reader = BufReader::new(s_read);
             let req: RequestEnvelope = read_frame(&mut reader).await.unwrap().unwrap();
             assert!(matches!(req.request, Request::Ping));
-            let resp = ResponseEnvelope::ok(Response::Message { text: large_text });
+            let resp = ResponseEnvelope::ok(Response::message(large_text));
             write_frame(&mut s_write, &resp).await.unwrap();
         });
 
@@ -325,7 +325,7 @@ mod tests {
         let resp: ResponseEnvelope = read_frame(&mut c_reader).await.unwrap().unwrap();
         assert!(resp.ok);
         match resp.payload {
-            Some(Response::Message { text }) => assert_eq!(text.len(), expected_len),
+            Some(Response::Message { text, .. }) => assert_eq!(text.len(), expected_len),
             other => panic!("unexpected payload: {other:?}"),
         }
         srv.await.unwrap();

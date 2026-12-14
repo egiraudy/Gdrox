@@ -2112,7 +2112,7 @@ fn agent_build_line(st: &gdrox_ipc::ProfileStatusDto) -> String {
 
 fn print_agent_response(resp: gdrox_ipc::Response) -> Result<()> {
     match resp {
-        gdrox_ipc::Response::Message { text } => println!("{text}"),
+        gdrox_ipc::Response::Message { text, .. } => println!("{text}"),
         gdrox_ipc::Response::Status(st) => {
             println!(
                 "Profile '{}' [mode={:?}, paused={}, queued_down={}, queued_up={}]",

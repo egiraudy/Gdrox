@@ -20,6 +20,38 @@ public enum GdroxProtocol {
     public static let maxSunPathBytes: Int = 103
 }
 
+/// Structured, localizable message sent by `gdrox-agent` alongside an English fallback (#264).
+public struct LocalizedMessageDTO: Codable, Sendable, Equatable {
+    public let code: String
+    public let args: [String: String]
+
+    public init(code: String, args: [String: String] = [:]) {
+        self.code = code
+        self.args = args
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case code, args
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        code = try c.decode(String.self, forKey: .code)
+        args = try c.decodeIfPresent([String: String].self, forKey: .args) ?? [:]
+    }
+}
+
+/// A message returned by `gdrox-agent` carrying both an English fallback and optional structured code (#264).
+public struct AgentMessageResult: Sendable, Equatable {
+    public let text: String
+    public let message: LocalizedMessageDTO?
+
+    public init(text: String, message: LocalizedMessageDTO? = nil) {
+        self.text = text
+        self.message = message
+    }
+}
+
 public enum BadgeState: String, Codable, Sendable {
     case synced
     case syncing
@@ -156,6 +188,8 @@ public struct ProfileStatusDTO: Codable, Sendable, Equatable {
     public let network_metered: Bool
     public let on_battery: Bool
     public let sync_phase: String?
+    /// Machine code matching `sync_phase` for UI localization (#264); nil from older agents.
+    public var sync_phase_code: String? = nil
     /// Why the agent paused itself, e.g. `auth_revoked_paused`; nil when user-paused or running.
     public var pause_reason: String? = nil
     /// The agent's version and build number (#272); nil from agents older than that.
@@ -724,6 +758,7 @@ public struct ResponseEnvelopeDTO: Codable, Sendable {
     public let ok: Bool
     public let payload: ResponsePayloadDTO?
     public let error: String?
+    public let error_message: LocalizedMessageDTO?
 }
 
 public struct ResponsePayloadDTO: Codable, Sendable {
@@ -732,6 +767,7 @@ public struct ResponsePayloadDTO: Codable, Sendable {
     public let state: BadgeState?
     public let url: String?
     public let text: String?
+    public let message: LocalizedMessageDTO?
     public let entries: [ActivityItemDTO]?
     public let nodes: [FolderTreeNodeDTO]?
     public let pending_by_folder: [String: UInt64]?
@@ -757,6 +793,7 @@ public struct ResponsePayloadDTO: Codable, Sendable {
     public let network_metered: Bool?
     public let on_battery: Bool?
     public let sync_phase: String?
+    public let sync_phase_code: String?
     public let pause_reason: String?
     public let agent_version: String?
     public let agent_build: String?
@@ -777,11 +814,11 @@ public struct ResponsePayloadDTO: Codable, Sendable {
     public let actions: [String]?
 
     private enum CodingKeys: String, CodingKey {
-        case kind, profile_id, state, url, text, entries, nodes, items, holds, conflicts, drives
+        case kind, profile_id, state, url, text, message, entries, nodes, items, holds, conflicts, drives
         case pending_by_folder, active_folder_id
         case account_email, sync_root, sync_mode, paused, last_sync_pst, queue
         case open_conflicts, held_count, pending_safety_holds, disambiguated_count
-        case pause_on_metered, network_online, network_metered, on_battery, sync_phase, pause_reason
+        case pause_on_metered, network_online, network_metered, on_battery, sync_phase, sync_phase_code, pause_reason
         case agent_version, agent_build
         case max_download_bytes_per_sec, max_upload_bytes_per_sec, timezone, debug_api_logging
         case generated_at, adopt_count, download_count, download_bytes, upload_count, upload_bytes
@@ -795,6 +832,7 @@ public struct ResponsePayloadDTO: Codable, Sendable {
         state = try c.decodeIfPresent(BadgeState.self, forKey: .state)
         url = try c.decodeIfPresent(String.self, forKey: .url)
         text = try c.decodeIfPresent(String.self, forKey: .text)
+        message = try c.decodeIfPresent(LocalizedMessageDTO.self, forKey: .message)
         entries = try c.decodeIfPresent([ActivityItemDTO].self, forKey: .entries)
         nodes = try c.decodeIfPresent([FolderTreeNodeDTO].self, forKey: .nodes)
         pending_by_folder = try c.decodeIfPresent([String: UInt64].self, forKey: .pending_by_folder)
@@ -824,6 +862,7 @@ public struct ResponsePayloadDTO: Codable, Sendable {
         network_metered = try c.decodeIfPresent(Bool.self, forKey: .network_metered)
         on_battery = try c.decodeIfPresent(Bool.self, forKey: .on_battery)
         sync_phase = try c.decodeIfPresent(String.self, forKey: .sync_phase)
+        sync_phase_code = try c.decodeIfPresent(String.self, forKey: .sync_phase_code)
         pause_reason = try c.decodeIfPresent(String.self, forKey: .pause_reason)
         agent_version = try c.decodeIfPresent(String.self, forKey: .agent_version)
         agent_build = try c.decodeIfPresent(String.self, forKey: .agent_build)
@@ -877,6 +916,7 @@ public struct ResponsePayloadDTO: Codable, Sendable {
             network_metered: network_metered ?? false,
             on_battery: on_battery ?? false,
             sync_phase: sync_phase,
+            sync_phase_code: sync_phase_code,
             pause_reason: pause_reason,
             agent_version: agent_version,
             agent_build: agent_build

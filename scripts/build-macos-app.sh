@@ -153,6 +153,9 @@ main() {
   if [[ -d "${SWIFT_BIN_DIR}/GdroxMacOS_GdroxApp.bundle" ]]; then
     cp -R "${SWIFT_BIN_DIR}/GdroxMacOS_GdroxApp.bundle" "${APP_BUNDLE}/Contents/Resources/"
   fi
+  if [[ -d "${SWIFT_BIN_DIR}/GdroxMacOS_GdroxIPC.bundle" ]]; then
+    cp -R "${SWIFT_BIN_DIR}/GdroxMacOS_GdroxIPC.bundle" "${APP_BUNDLE}/Contents/Resources/"
+  fi
 
   local EMBEDDED_APPEX=""
   if [[ -n "${GDROX_FINDERSYNC_APPEX:-}" ]]; then

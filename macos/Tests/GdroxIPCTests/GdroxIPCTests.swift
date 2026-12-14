@@ -1425,3 +1425,241 @@ import Testing
     #expect(GdroxAbout.legalText("NOTICE", in: bundle)?.hasPrefix("Gdrox\nCopyright") == true)
     #expect(GdroxAbout.legalText("TRADEMARKS.md", in: bundle) == nil)
 }
+
+// MARK: - Localization Tests (#264)
+
+private func extractFormatSpecifiers(_ s: String) -> [String] {
+    let pattern = #"%(\d+\$)?(@|lld|ld|d|u|llu|f|s|%)"#
+    guard let regex = try? NSRegularExpression(pattern: pattern) else { return [] }
+    let range = NSRange(s.startIndex..<s.endIndex, in: s)
+    return regex.matches(in: s, range: range).compactMap { m in
+        guard let r = Range(m.range, in: s) else { return nil }
+        let token = String(s[r])
+        return token == "%%" ? nil : token
+    }
+}
+
+/// #264: every catalog key in English exists in French and Spanish with matching format placeholders
+/// and non-empty translations, and `.stringsdict` plural keys match across all languages.
+@Test func localizationCatalogsHaveMatchingKeysAndPlaceholders() throws {
+    let en = try #require(GdroxL10n.stringsTable(for: "en"))
+    let enKeys = Set(en.keys)
+    #expect(!enKeys.isEmpty)
+
+    let enPlurals = try #require(GdroxL10n.stringsdictKeys(for: "en"))
+    #expect(!enPlurals.isEmpty)
+
+    for code in AppLanguage.supportedCodes {
+        let table = try #require(GdroxL10n.stringsTable(for: code), "missing Localizable.strings for \(code)")
+        let keys = Set(table.keys)
+        let missing = enKeys.subtracting(keys).sorted()
+        let extra = keys.subtracting(enKeys).sorted()
+        #expect(missing.isEmpty, "language '\(code)' is missing keys: \(missing)")
+        #expect(extra.isEmpty, "language '\(code)' has extra keys: \(extra)")
+
+        for (key, enValue) in en {
+            let value = try #require(table[key])
+            #expect(!value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, "\(code).\(key) is empty")
+            let enSpecs = extractFormatSpecifiers(enValue)
+            let specs = extractFormatSpecifiers(value)
+            #expect(
+                specs == enSpecs,
+                "format specifiers mismatch for '\(key)' in '\(code)': expected \(enSpecs), got \(specs)"
+            )
+        }
+
+        let plurals = try #require(GdroxL10n.stringsdictKeys(for: code), "missing Localizable.stringsdict for \(code)")
+        #expect(plurals == enPlurals, "stringsdict keys mismatch for '\(code)'")
+    }
+}
+
+/// #264: every agent message code and sync phase code declared in Rust (`gdrox-ipc`) has a Swift
+/// mapping and renders non-empty localized text in English, French, and Spanish.
+@Test func everyAgentMessageCodeAndSyncPhaseMapsInAllLanguages() throws {
+    // Also cross-check against `crates/gdrox-ipc/src/protocol.rs` so new Rust codes cannot be missed.
+    let testFileURL = URL(fileURLWithPath: #filePath)
+    let protocolRS = testFileURL
+        .deletingLastPathComponent() // GdroxIPCTests
+        .deletingLastPathComponent() // Tests
+        .deletingLastPathComponent() // macos
+        .deletingLastPathComponent() // repo root
+        .appendingPathComponent("crates/gdrox-ipc/src/protocol.rs")
+    if let source = try? String(contentsOf: protocolRS, encoding: .utf8) {
+        func extractRustArray(_ constName: String) -> [String] {
+            guard let startRange = source.range(of: "pub const \(constName): &[&str] = &[") else { return [] }
+            let tail = source[startRange.upperBound...]
+            guard let endIdx = tail.firstIndex(of: "]") else { return [] }
+            let block = String(tail[..<endIdx])
+            let regex = try? NSRegularExpression(pattern: #""([^"]+)""#)
+            let range = NSRange(block.startIndex..<block.endIndex, in: block)
+            return regex?.matches(in: block, range: range).compactMap { m in
+                Range(m.range(at: 1), in: block).map { String(block[$0]) }
+            } ?? []
+        }
+        let rustMsgCodes = extractRustArray("AGENT_MESSAGE_CODES")
+        let rustPhaseCodes = extractRustArray("SYNC_PHASE_CODES")
+        #expect(!rustMsgCodes.isEmpty)
+        #expect(!rustPhaseCodes.isEmpty)
+        #expect(Set(rustMsgCodes) == Set(GdroxL10n.knownAgentMessageCodes))
+        #expect(Set(rustPhaseCodes) == Set(GdroxL10n.knownSyncPhaseCodes))
+    }
+
+    let sampleArgs: [String: String] = [
+        "changes": "2",
+        "purged": "3",
+        "held": "1",
+        "count": "2",
+        "folders": "'Docs': a.txt",
+        "name": "Projects",
+        "id": "42",
+        "path": "Docs/notes.txt",
+        "drive_id": "0ADrive123",
+        "bytes": "2048",
+        "dest_path": "/Users/test/Desktop/out.pdf",
+    ]
+
+    for code in AppLanguage.supportedCodes {
+        let l10n = GdroxL10n(languageCode: code)
+        for msgCode in GdroxL10n.knownAgentMessageCodes {
+            let rendered = l10n.renderAgentMessage(code: msgCode, args: sampleArgs)
+            #expect(rendered != nil, "missing Swift mapping for agent message code '\(msgCode)'")
+            #expect(!(rendered ?? "").isEmpty, "empty rendering for '\(msgCode)' in '\(code)'")
+            #expect(!(rendered ?? "").hasPrefix("agent.msg."), "missing catalog entry for '\(msgCode)' in '\(code)'")
+        }
+        for phaseCode in GdroxL10n.knownSyncPhaseCodes {
+            let rendered = l10n.syncPhaseForCode(phaseCode)
+            #expect(rendered != nil, "missing Swift mapping for sync phase code '\(phaseCode)'")
+            #expect(!(rendered ?? "").isEmpty, "empty rendering for phase '\(phaseCode)' in '\(code)'")
+            #expect(!(rendered ?? "").hasPrefix("sync_phase."), "missing catalog entry for phase '\(phaseCode)' in '\(code)'")
+        }
+    }
+}
+
+/// #264: language defaults to OS language (`Locale.preferredLanguages`), supports user override,
+/// and persists cleanly in `UserDefaults`.
+@Test func appLanguageDefaultsToOSAndSupportsOverride() throws {
+    let suiteName = "com.gdrox.tests.language.\(UUID().uuidString)"
+    let defaults = try #require(UserDefaults(suiteName: suiteName))
+    defer { defaults.removePersistentDomain(forName: suiteName) }
+
+    // Default preference is `.system`.
+    #expect(AppLanguage.load(from: defaults) == .system)
+
+    // System mode follows macOS preferred language order and falls back to English.
+    #expect(AppLanguage.system.resolvedLanguageCode(preferredLanguages: ["fr-CA", "en-US"]) == "fr")
+    #expect(AppLanguage.system.resolvedLanguageCode(preferredLanguages: ["es-419", "en-US"]) == "es")
+    #expect(AppLanguage.system.resolvedLanguageCode(preferredLanguages: ["de-DE", "fr-FR", "en-US"]) == "fr")
+    #expect(AppLanguage.system.resolvedLanguageCode(preferredLanguages: ["ja-JP"]) == "en")
+    #expect(AppLanguage.system.resolvedLanguageCode(preferredLanguages: []) == "en")
+
+    // Explicit user choice overrides OS language.
+    #expect(AppLanguage.french.resolvedLanguageCode(preferredLanguages: ["en-US"]) == "fr")
+    #expect(AppLanguage.spanish.resolvedLanguageCode(preferredLanguages: ["en-US"]) == "es")
+    #expect(AppLanguage.english.resolvedLanguageCode(preferredLanguages: ["fr-FR"]) == "en")
+
+    // Persistence round-trip and reset back to system default.
+    AppLanguage.french.save(to: defaults)
+    #expect(AppLanguage.load(from: defaults) == .french)
+    AppLanguage.spanish.save(to: defaults)
+    #expect(AppLanguage.load(from: defaults) == .spanish)
+    AppLanguage.system.save(to: defaults)
+    #expect(AppLanguage.load(from: defaults) == .system)
+    #expect(defaults.string(forKey: AppLanguage.defaultsKey) == nil)
+}
+
+/// #264: plurals, byte counts, and timestamps follow the active locale in en, fr, and es.
+@Test func localizationFormatsPluralsBytesAndTimestampsPerLocale() {
+    let en = GdroxL10n(languageCode: "en")
+    let fr = GdroxL10n(languageCode: "fr")
+    let es = GdroxL10n(languageCode: "es")
+
+    // Plurals (including French 0 = singular form with 0, not "1").
+    #expect(en.plural("plural.items", count: 1) == "1 item")
+    #expect(en.plural("plural.items", count: 3) == "3 items")
+    #expect(fr.plural("plural.items", count: 0) == "0 élément")
+    #expect(fr.plural("plural.items", count: 1) == "1 élément")
+    #expect(fr.plural("plural.items", count: 3) == "3 éléments")
+    #expect(es.plural("plural.items", count: 1) == "1 elemento")
+    #expect(es.plural("plural.items", count: 3) == "3 elementos")
+
+    // Byte count formatting respects the chosen language locale.
+    let enBytes = en.formatBytes(1_500_000)
+    let frBytes = fr.formatBytes(1_500_000)
+    let esBytes = es.formatBytes(1_500_000)
+    #expect(enBytes.contains("1.5") && enBytes.contains("MB"))
+    #expect(frBytes.contains("1,5") && frBytes.contains("Mo"))
+    #expect(esBytes.contains("1,5") && esBytes.contains("MB"))
+
+    // Timestamps preserve the configured display timezone abbreviation and format per locale.
+    let rawTs = "2026-12-04 21:05:09 CET"
+    let enTs = en.formatTimestamp(rawTs)
+    let frTs = fr.formatTimestamp(rawTs)
+    let esTs = es.formatTimestamp(rawTs)
+    #expect(enTs.hasSuffix(" CET"))
+    #expect(frTs.hasSuffix(" CET"))
+    #expect(esTs.hasSuffix(" CET"))
+    #expect(frTs.contains("04/12/2026"))
+    // Unparseable timestamps are returned verbatim.
+    #expect(fr.formatTimestamp("not-a-date") == "not-a-date")
+}
+
+/// #264: structured IPC messages, errors, sync phases, and attention items decode and render
+/// in en, fr, and es while preserving fallback behavior for older agents.
+@Test func localizedAgentMessagesAndErrorsDecodeAndRenderInAllLanguages() throws {
+    let msgJSON = """
+    {"version":1,"ok":true,"payload":{"kind":"message","text":"Saved 2 folder selection change(s).",
+      "message":{"code":"selection_applied","args":{"changes":"2","purged":"3","held":"1"}}}}
+    """
+    let env = try JSONDecoder().decode(ResponseEnvelopeDTO.self, from: Data(msgJSON.utf8))
+    let payload = try #require(env.payload)
+    #expect(payload.message?.code == "selection_applied")
+
+    let en = GdroxL10n(languageCode: "en")
+    let fr = GdroxL10n(languageCode: "fr")
+    let es = GdroxL10n(languageCode: "es")
+
+    let frRendered = fr.agentMessage(payload.message, fallback: payload.text ?? "")
+    let esRendered = es.agentMessage(payload.message, fallback: payload.text ?? "")
+    #expect(frRendered.contains("2 modifications") && frRendered.contains("3 éléments") && frRendered.contains("1 fichier"))
+    #expect(esRendered.contains("2 cambios") && esRendered.contains("3 elementos") && esRendered.contains("1 archivo"))
+
+    // Unknown code falls back to the English text.
+    let unknown = LocalizedMessageDTO(code: "future_code", args: [:])
+    #expect(fr.agentMessage(unknown, fallback: "English fallback") == "English fallback")
+
+    // Localized error envelope decodes cleanly.
+    let errJSON = """
+    {"version":1,"ok":false,"error":"Nothing was saved: 1 folder(s)...",
+      "error_message":{"code":"selection_blocked_dirty","args":{"count":"1","folders":"'Docs': a.txt"}}}
+    """
+    let errEnv = try JSONDecoder().decode(ResponseEnvelopeDTO.self, from: Data(errJSON.utf8))
+    #expect(errEnv.error_message?.code == "selection_blocked_dirty")
+    let errObj = GdroxIPCError.localizedAgentError(try #require(errEnv.error_message), fallback: errEnv.error ?? "")
+    #expect(fr.agentErrorBody(errObj).contains("Rien n’a été enregistré"))
+    #expect(es.agentErrorBody(errObj).contains("No se guardó nada"))
+
+    // Attention items re-render live in any chosen language.
+    let hold = SafetyHoldDTO(
+        id: 7, status: "pending", direction: "local_to_remote", reason: "mass_delete",
+        item_count: 12, total_bytes: 4096, created_at_pst: "2026-12-04 12:00:00 PST", sample_paths: ["a.txt"]
+    )
+    let stJSON = """
+    {"version":1,"ok":true,"payload":{"kind":"status","profile_id":"p","sync_mode":"ReadWrite","paused":false,
+      "queue":{"paused":false,"queued_downloads":0,"queued_download_bytes":0,"queued_uploads":0,
+      "queued_upload_bytes":0,"queued_metadata_ops":0,"active_transfers":0,"bytes_per_sec_down":0,"bytes_per_sec_up":0},
+      "open_conflicts":2,"held_count":0,"pending_safety_holds":1,"sync_phase":"Checking Google Drive changes…",
+      "sync_phase_code":"checking_drive_changes"}}
+    """
+    let status = try #require(try JSONDecoder().decode(ResponseEnvelopeDTO.self, from: Data(stJSON.utf8)).payload?.asStatus())
+    #expect(status.sync_phase_code == "checking_drive_changes")
+    #expect(fr.syncPhase(code: status.sync_phase_code, fallback: status.sync_phase) == "Vérification des changements Google Drive…")
+    #expect(es.syncPhase(code: status.sync_phase_code, fallback: status.sync_phase) == "Comprobando cambios en Google Drive…")
+
+    let attention = status.attentionItems(holds: [hold])
+    #expect(attention.count == 2)
+    #expect(en.attentionMessage(for: attention[0]).contains("12 deletions on Google Drive"))
+    #expect(fr.attentionMessage(for: attention[0]).contains("12 suppressions sur Google Drive"))
+    #expect(es.attentionMessage(for: attention[0]).contains("12 eliminaciones en Google Drive"))
+    #expect(fr.attentionMessage(for: attention[1]).contains("2 conflits"))
+    #expect(es.attentionMessage(for: attention[1]).contains("2 conflictos"))
+}

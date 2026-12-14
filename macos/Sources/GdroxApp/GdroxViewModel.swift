@@ -24,6 +24,17 @@ enum DashboardTab: Hashable {
 
 @MainActor
 final class GdroxViewModel: ObservableObject {
+    /// UI language preference (defaults to OS language; user-configurable in Settings, #264).
+    @Published var appLanguage: AppLanguage = AppLanguage.load() {
+        didSet {
+            guard oldValue != appLanguage else { return }
+            appLanguage.save()
+            l10n = GdroxL10n(language: appLanguage)
+        }
+    }
+    /// Active localization helper; updates immediately whenever `appLanguage` or the system locale changes.
+    @Published private(set) var l10n: GdroxL10n = GdroxL10n(language: AppLanguage.load())
+
     @Published var dashboardTab: DashboardTab = .status
     @Published var showOnboarding = false
     /// Profile the Add Account sheet opens with, when it is opened to sign a profile back in.
@@ -113,6 +124,15 @@ final class GdroxViewModel: ObservableObject {
         ) { [weak self] _ in
             MainActor.assumeIsolated { self?.stopManagedAgentsIfNotSupervised() }
         }
+        // Refresh `l10n` when macOS language/region changes while set to System Default (#264).
+        NotificationCenter.default.addObserver(
+            forName: NSLocale.currentLocaleDidChangeNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.appLanguage == .system else { return }
+                self.l10n = GdroxL10n(language: .system)
+            }
+        }
         AttentionNotifier.shared.onOpen = { [weak self] profileID, kind in
             guard let self, let item = self.attention.first(where: { $0.profileID == profileID && $0.kind.rawValue == kind })
             else { return }
@@ -165,7 +185,7 @@ final class GdroxViewModel: ObservableObject {
             next += items
             let (post, withdraw) = attentionTracker.update(profileID: pid, current: items)
             AttentionNotifier.shared.withdraw(ids: withdraw)
-            AttentionNotifier.shared.post(post)
+            AttentionNotifier.shared.post(post, l10n: l10n)
         }
         if next != attention { attention = next }
     }
@@ -174,19 +194,19 @@ final class GdroxViewModel: ObservableObject {
     var liveActivityPhase: String? {
         if let st = status {
             if st.paused { return nil }
-            if let phase = st.sync_phase, !phase.isEmpty {
+            if let phase = l10n.syncPhase(code: st.sync_phase_code, fallback: st.sync_phase) {
                 return phase
             }
             if st.queue.active_transfers > 0 {
-                return "Syncing changes…"
+                return l10n.string("sync_phase.syncing_changes")
             }
             if st.last_sync_pst == nil && st.sync_mode != "Unconfigured" && st.sync_mode != "DryRunPendingReview" {
-                return "Refreshing initial status…"
+                return l10n.string("sync_phase.refreshing_initial_status")
             }
             return nil
         }
         if isStartingAgent || isLoading {
-            return "Starting agent & refreshing status…"
+            return l10n.string("sync_phase.starting_agent")
         }
         return nil
     }
@@ -205,7 +225,7 @@ final class GdroxViewModel: ObservableObject {
     func startAgentForSelectedProfile() {
         let pid = selectedProfileID
         isStartingAgent = true
-        bannerMessage = "Starting gdrox-agent for '\(pid)'…"
+        bannerMessage = l10n.format("vm.banner.starting_agent", pid)
         lastError = nil
         startAgentIfNotRunning(profileID: pid, showFeedback: true)
     }
@@ -233,7 +253,7 @@ final class GdroxViewModel: ObservableObject {
     /// Set when the selected profile's agent is another build than this app (#272).
     var agentBuildWarning: String? {
         guard let status else { return nil }
-        return buildInfo.agentBuildWarning(agentBuild: status.agent_build)
+        return l10n.agentBuildWarning(app: buildInfo, agentBuild: status.agent_build)
     }
 
     /// Stops the selected profile's agent and starts this app's build of it (#272). With the
@@ -242,7 +262,7 @@ final class GdroxViewModel: ObservableObject {
         let pid = selectedProfileID
         isStartingAgent = true
         lastError = nil
-        bannerMessage = "Restarting gdrox-agent for '\(pid)'…"
+        bannerMessage = l10n.format("vm.banner.restarting_agent", pid)
         Task.detached { [weak self, pid] in
             let client = GdroxIPCClient(profileID: pid)
             try? client.shutdown()
@@ -259,7 +279,7 @@ final class GdroxViewModel: ObservableObject {
                     guard let self else { return }
                     self.isStartingAgent = false
                     self.bannerMessage = nil
-                    self.lastError = "The agent for '\(pid)' didn't stop within a minute. Try Restart agent again, or quit and reopen Gdrox."
+                    self.lastError = self.l10n.format("vm.error.agent_stop_timeout", pid)
                 }
                 return
             }
@@ -272,7 +292,7 @@ final class GdroxViewModel: ObservableObject {
     private func startAgentIfNotRunning(profileID pid: String, showFeedback: Bool) {
         if let existing = managedAgents[pid], existing.isRunning {
             if showFeedback {
-                bannerMessage = "Agent is already running for '\(pid)'."
+                bannerMessage = l10n.format("vm.banner.agent_already_running", pid)
                 refreshAll()
             }
             return
@@ -285,7 +305,7 @@ final class GdroxViewModel: ObservableObject {
                 if alreadyListening {
                     self.isStartingAgent = false
                     if showFeedback {
-                        self.bannerMessage = "Connected to running agent for '\(pid)'."
+                        self.bannerMessage = self.l10n.format("vm.banner.connected_agent", pid)
                     }
                     self.refreshAll()
                     return
@@ -294,13 +314,13 @@ final class GdroxViewModel: ObservableObject {
                     guard let proc = try Self.spawnProfileAgent(profileID: pid) else {
                         self.isStartingAgent = false
                         if showFeedback {
-                            self.lastError = "Could not locate bundled `gdrox-agent` binary."
+                            self.lastError = self.l10n.string("vm.error.missing_agent_binary")
                         }
                         return
                     }
                     self.managedAgents[pid] = proc
                     if showFeedback {
-                        self.bannerMessage = "Started gdrox-agent for '\(pid)'; refreshing status…"
+                        self.bannerMessage = self.l10n.format("vm.banner.started_agent", pid)
                     }
                     // Poll rapidly until the newly spawned agent binds its Unix socket (up to ~12s).
                     Task { [weak self] in
@@ -323,7 +343,7 @@ final class GdroxViewModel: ObservableObject {
                 } catch {
                     self.isStartingAgent = false
                     if showFeedback {
-                        self.lastError = "Failed to start gdrox-agent: \(error.localizedDescription)"
+                        self.lastError = self.l10n.format("vm.error.start_agent_failed", error.localizedDescription)
                     }
                 }
             }
@@ -471,14 +491,14 @@ final class GdroxViewModel: ObservableObject {
         do {
             if enable {
                 try svc.register()
-                bannerMessage = "Registered Gdrox background supervisor with macOS Login Items."
+                bannerMessage = l10n.string("vm.banner.supervisor_registered")
             } else {
                 try svc.unregister()
-                bannerMessage = "Unregistered Gdrox background supervisor."
+                bannerMessage = l10n.string("vm.banner.supervisor_unregistered")
             }
             refreshSupervisorState()
         } catch {
-            lastError = "SMAppService: \(error.localizedDescription)"
+            lastError = l10n.format("vm.error.smappservice", error.localizedDescription)
         }
     }
 
@@ -549,7 +569,7 @@ final class GdroxViewModel: ObservableObject {
                     self.status = nil
                     self.bannerMessage = nil
                     self.lastError = self.isStartingAgent || self.selectedProfileUnfinished || self.isGeneratingReport
-                        ? nil : error.localizedDescription
+                        ? nil : self.l10n.errorDescription(error)
                     self.isLoading = false
                 }
             }
@@ -580,7 +600,7 @@ final class GdroxViewModel: ObservableObject {
             await MainActor.run {
                 guard self.selectedProfileID == pid else { return }
                 self.status = updated
-                self.bannerMessage = updated.paused ? "Synchronization paused." : "Synchronization resumed."
+                self.bannerMessage = self.l10n.string(updated.paused ? "vm.banner.sync_paused" : "vm.banner.sync_resumed")
             }
         }
     }
@@ -593,7 +613,7 @@ final class GdroxViewModel: ObservableObject {
             await MainActor.run {
                 guard self.selectedProfileID == pid else { return }
                 self.status = updated
-                self.bannerMessage = "Sync cycle triggered."
+                self.bannerMessage = self.l10n.string("vm.banner.sync_triggered")
             }
         }
     }
@@ -618,9 +638,10 @@ final class GdroxViewModel: ObservableObject {
             await MainActor.run {
                 guard self.selectedProfileID == pid else { return }
                 self.status = updated
+                let modeLabel = self.l10n.syncMode(updated.sync_mode)
                 self.bannerMessage = updated.paused
-                    ? "Approved: \(updated.sync_mode). Sync is paused; click Resume Sync to start."
-                    : "Approved profile mode: \(updated.sync_mode)."
+                    ? self.l10n.format("vm.banner.approved_paused", modeLabel)
+                    : self.l10n.format("vm.banner.approved_mode", modeLabel)
             }
         }
     }
@@ -702,12 +723,12 @@ final class GdroxViewModel: ObservableObject {
         Task.detached { [weak self, pid, changes] in
             let client = GdroxIPCClient(profileID: pid)
             do {
-                let msg = try client.applyFolderSelections(changes)
+                let res = try client.applyFolderSelectionsResult(changes)
                 await MainActor.run {
                     guard let self, self.selectedProfileID == pid else { return }
                     self.isSavingFolderSelections = false
                     self.stagedFolderSelections = nil
-                    self.bannerMessage = msg
+                    self.bannerMessage = self.l10n.agentMessage(res.message, fallback: res.text)
                     self.refreshAll()
                 }
             } catch {
@@ -715,11 +736,7 @@ final class GdroxViewModel: ObservableObject {
                     guard let self, self.selectedProfileID == pid else { return }
                     self.isSavingFolderSelections = false
                     // The agent's refusal already reads as a sentence; drop the "Agent error:" prefix.
-                    if case let GdroxIPCError.agentError(msg) = error {
-                        self.folderSaveError = msg
-                    } else {
-                        self.folderSaveError = error.localizedDescription
-                    }
+                    self.folderSaveError = self.l10n.agentErrorBody(error)
                     self.refreshAll()
                 }
             }
@@ -730,10 +747,10 @@ final class GdroxViewModel: ObservableObject {
         let pid = selectedProfileID
         runAgentAction(forProfile: pid) {
             let client = GdroxIPCClient(profileID: pid)
-            let msg = try client.restoreHolding(id: id)
+            let res = try client.restoreHoldingResult(id: id)
             await MainActor.run {
                 guard self.selectedProfileID == pid else { return }
-                self.bannerMessage = msg
+                self.bannerMessage = self.l10n.agentMessage(res.message, fallback: res.text)
                 self.refreshAll()
             }
         }
@@ -743,10 +760,10 @@ final class GdroxViewModel: ObservableObject {
         let pid = selectedProfileID
         runAgentAction(forProfile: pid) {
             let client = GdroxIPCClient(profileID: pid)
-            let msg = try client.deleteHolding(id: id)
+            let res = try client.deleteHoldingResult(id: id)
             await MainActor.run {
                 guard self.selectedProfileID == pid else { return }
-                self.bannerMessage = msg
+                self.bannerMessage = self.l10n.agentMessage(res.message, fallback: res.text)
                 self.refreshAll()
             }
         }
@@ -756,10 +773,10 @@ final class GdroxViewModel: ObservableObject {
         let pid = selectedProfileID
         runAgentAction(forProfile: pid) {
             let client = GdroxIPCClient(profileID: pid)
-            let msg = try client.emptyHolding()
+            let res = try client.emptyHoldingResult()
             await MainActor.run {
                 guard self.selectedProfileID == pid else { return }
-                self.bannerMessage = msg
+                self.bannerMessage = self.l10n.agentMessage(res.message, fallback: res.text)
                 self.refreshAll()
             }
         }
@@ -769,10 +786,10 @@ final class GdroxViewModel: ObservableObject {
         let pid = selectedProfileID
         runAgentAction(forProfile: pid) {
             let client = GdroxIPCClient(profileID: pid)
-            let msg = approve ? try client.approveSafetyHold(id: id) : try client.restoreSafetyHold(id: id)
+            let res = approve ? try client.approveSafetyHoldResult(id: id) : try client.restoreSafetyHoldResult(id: id)
             await MainActor.run {
                 guard self.selectedProfileID == pid else { return }
-                self.bannerMessage = msg
+                self.bannerMessage = self.l10n.agentMessage(res.message, fallback: res.text)
                 self.refreshAll()
             }
         }
@@ -782,10 +799,10 @@ final class GdroxViewModel: ObservableObject {
         let pid = selectedProfileID
         runAgentAction(forProfile: pid) {
             let client = GdroxIPCClient(profileID: pid)
-            let msg = try client.resolveConflict(id: id, resolution: resolution)
+            let res = try client.resolveConflictResult(id: id, resolution: resolution)
             await MainActor.run {
                 guard self.selectedProfileID == pid else { return }
-                self.bannerMessage = msg
+                self.bannerMessage = self.l10n.agentMessage(res.message, fallback: res.text)
                 self.refreshAll()
             }
         }
@@ -795,10 +812,10 @@ final class GdroxViewModel: ObservableObject {
         let pid = selectedProfileID
         runAgentAction(forProfile: pid) {
             let client = GdroxIPCClient(profileID: pid)
-            let msg = try client.renameDisambiguated(fileID: fileID, newName: newName)
+            let res = try client.renameDisambiguatedResult(fileID: fileID, newName: newName)
             await MainActor.run {
                 guard self.selectedProfileID == pid else { return }
-                self.bannerMessage = msg
+                self.bannerMessage = self.l10n.agentMessage(res.message, fallback: res.text)
                 self.refreshAll()
             }
         }
@@ -808,10 +825,10 @@ final class GdroxViewModel: ObservableObject {
         let pid = selectedProfileID
         runAgentAction(forProfile: pid) {
             let client = GdroxIPCClient(profileID: pid)
-            let msg = try client.enableSharedDrive(driveID: driveID, enabled: enabled)
+            let res = try client.enableSharedDriveResult(driveID: driveID, enabled: enabled)
             await MainActor.run {
                 guard self.selectedProfileID == pid else { return }
-                self.bannerMessage = msg
+                self.bannerMessage = self.l10n.agentMessage(res.message, fallback: res.text)
                 self.refreshAll()
             }
         }
@@ -821,10 +838,10 @@ final class GdroxViewModel: ObservableObject {
         let pid = selectedProfileID
         runAgentAction(forProfile: pid) {
             let client = GdroxIPCClient(profileID: pid)
-            let msg = try client.pollSharedDriveNow(driveID: driveID)
+            let res = try client.pollSharedDriveNowResult(driveID: driveID)
             await MainActor.run {
                 guard self.selectedProfileID == pid else { return }
-                self.bannerMessage = msg
+                self.bannerMessage = self.l10n.agentMessage(res.message, fallback: res.text)
                 self.refreshAll()
             }
         }
@@ -835,10 +852,10 @@ final class GdroxViewModel: ObservableObject {
     ) {
         // No made-up version: an unbundled build doesn't know its own, so it can't compare (#235).
         guard let currentVersion = buildInfo.version else {
-            updateStatusMessage = "This build has no version, so it can't check for updates."
+            updateStatusMessage = l10n.string("vm.update.no_version")
             return
         }
-        updateStatusMessage = "Checking signed release manifest…"
+        updateStatusMessage = l10n.string("vm.update.checking")
         availableUpdate = nil
         Task.detached { [manifestURLString, currentVersion] in
             do {
@@ -855,17 +872,22 @@ final class GdroxViewModel: ObservableObject {
                 await MainActor.run {
                     if let upgrade, !UpdateManifestValidator.meetsMinimumMacOS(upgrade.min_macos_version) {
                         // A release this Mac can't run is not offered (#197).
-                        self.updateStatusMessage = "Gdrox v\(upgrade.version) needs macOS \(upgrade.min_macos_version ?? "?") or later; staying on v\(currentVersion)."
+                        self.updateStatusMessage = self.l10n.format(
+                            "vm.update.needs_macos",
+                            upgrade.version,
+                            upgrade.min_macos_version ?? "?",
+                            currentVersion
+                        )
                     } else if let upgrade {
                         self.availableUpdate = upgrade
-                        self.updateStatusMessage = "Update available: v\(upgrade.version) (current v\(currentVersion))."
+                        self.updateStatusMessage = self.l10n.format("vm.update.available", upgrade.version, currentVersion)
                     } else {
-                        self.updateStatusMessage = "Gdrox v\(currentVersion) is up to date."
+                        self.updateStatusMessage = self.l10n.format("vm.update.up_to_date", currentVersion)
                     }
                 }
             } catch {
                 await MainActor.run {
-                    self.updateStatusMessage = "Update check failed: \(error.localizedDescription)"
+                    self.updateStatusMessage = self.l10n.format("vm.update.check_failed", self.l10n.errorDescription(error))
                 }
             }
         }
@@ -874,7 +896,7 @@ final class GdroxViewModel: ObservableObject {
     /// Downloads the release named by the signed manifest, checks its SHA-256, and shows it in
     /// Finder in ~/Downloads. Installing stays the user's step (#196).
     func downloadUpdate(_ manifest: ReleaseManifestDTO) {
-        updateStatusMessage = "Downloading v\(manifest.version)…"
+        updateStatusMessage = l10n.format("vm.update.downloading", manifest.version)
         Task.detached { [manifest] in
             do {
                 let url = try UpdateManifestValidator.validateDownloadURL(manifest.download_url)
@@ -891,12 +913,12 @@ final class GdroxViewModel: ObservableObject {
                 }
                 try data.write(to: dest, options: .withoutOverwriting)
                 await MainActor.run {
-                    self.updateStatusMessage = "Downloaded and verified v\(manifest.version): \(dest.lastPathComponent) in Downloads."
+                    self.updateStatusMessage = self.l10n.format("vm.update.downloaded", manifest.version, dest.lastPathComponent)
                     NSWorkspace.shared.activateFileViewerSelecting([dest])
                 }
             } catch {
                 await MainActor.run {
-                    self.updateStatusMessage = "Update download failed: \(error.localizedDescription)"
+                    self.updateStatusMessage = self.l10n.format("vm.update.download_failed", self.l10n.errorDescription(error))
                 }
             }
         }
@@ -925,7 +947,7 @@ final class GdroxViewModel: ObservableObject {
             await MainActor.run {
                 guard self.selectedProfileID == pid else { return }
                 self.settings = updated
-                self.bannerMessage = "Updated settings."
+                self.bannerMessage = self.l10n.string("vm.banner.settings_updated")
                 self.refreshAll()
             }
         }
@@ -934,7 +956,7 @@ final class GdroxViewModel: ObservableObject {
     func runOnboardingSignIn(profileID: String) {
         let pid = profileID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         onboardingBusy = true
-        onboardingLog = "Opening browser for Google sign-in (profile '\(pid)')…"
+        onboardingLog = l10n.format("vm.onboarding.opening_browser", pid)
         lastError = nil
         Task.detached { [pid] in
             do {
@@ -947,14 +969,14 @@ final class GdroxViewModel: ObservableObject {
                 }
                 await MainActor.run {
                     self.onboardingBusy = false
-                    self.onboardingLog = output.isEmpty ? "Signed in as profile '\(pid)'." : output
+                    self.onboardingLog = output.isEmpty ? self.l10n.format("vm.onboarding.signed_in", pid) : output
                     self.refreshProfiles()
                     self.selectedProfileID = pid
                 }
             } catch {
                 await MainActor.run {
                     self.onboardingBusy = false
-                    self.onboardingLog = "Sign-in failed: \(error.localizedDescription)"
+                    self.onboardingLog = self.l10n.format("vm.onboarding.sign_in_failed", self.l10n.errorDescription(error))
                 }
             }
         }
@@ -965,7 +987,7 @@ final class GdroxViewModel: ObservableObject {
         let trimmedKeyPath = keyPath.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedSubject = subject.trimmingCharacters(in: .whitespacesAndNewlines)
         onboardingBusy = true
-        onboardingLog = "Authenticating profile '\(pid)' with Google Service Account JSON key…"
+        onboardingLog = l10n.format("vm.onboarding.sa_authenticating", pid)
         lastError = nil
         Task.detached { [pid, trimmedKeyPath, trimmedSubject] in
             do {
@@ -991,14 +1013,14 @@ final class GdroxViewModel: ObservableObject {
                 }
                 await MainActor.run {
                     self.onboardingBusy = false
-                    self.onboardingLog = output.isEmpty ? "Signed in as profile '\(pid)' via Service Account." : output
+                    self.onboardingLog = output.isEmpty ? self.l10n.format("vm.onboarding.sa_signed_in", pid) : output
                     self.refreshProfiles()
                     self.selectedProfileID = pid
                 }
             } catch {
                 await MainActor.run {
                     self.onboardingBusy = false
-                    self.onboardingLog = "Service Account sign-in failed: \(error.localizedDescription)"
+                    self.onboardingLog = self.l10n.format("vm.onboarding.sa_failed", self.l10n.errorDescription(error))
                 }
             }
         }
@@ -1015,14 +1037,14 @@ final class GdroxViewModel: ObservableObject {
     func runOnboardingConfigure(profileID: String, syncRoot: String) {
         let pid = profileID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         onboardingBusy = true
-        onboardingLog = "Saving sync folder…"
+        onboardingLog = l10n.string("vm.onboarding.saving_folder")
         Task.detached { [pid, syncRoot] in
             do {
                 _ = try await Self.runGdroxCLIWithAgentStopped(
                     profileID: pid, args: ["config", "--profile", pid, "--root", syncRoot, "--skip-report"])
                 await MainActor.run {
                     self.onboardingBusy = false
-                    self.onboardingLog = "Sync folder saved. Sync is paused: generate the dry-run report from the Status tab, review it, then approve and resume."
+                    self.onboardingLog = self.l10n.string("vm.onboarding.folder_saved")
                     self.selectedProfileID = pid
                     self.startAgentIfNotRunning(profileID: pid, showFeedback: false)
                     self.refreshAll()
@@ -1030,7 +1052,7 @@ final class GdroxViewModel: ObservableObject {
             } catch {
                 await MainActor.run {
                     self.onboardingBusy = false
-                    self.onboardingLog = "Configuration failed: \(error.localizedDescription)"
+                    self.onboardingLog = self.l10n.format("vm.onboarding.config_failed", self.l10n.errorDescription(error))
                 }
             }
         }
@@ -1060,7 +1082,7 @@ final class GdroxViewModel: ObservableObject {
                 await MainActor.run {
                     self.busyProfiles.remove(pid)
                     self.startAgentIfNotRunning(profileID: pid, showFeedback: false)
-                    self.lastError = "Dry-run report for '\(pid)' failed: \(error.localizedDescription)"
+                    self.lastError = self.l10n.format("vm.error.dry_run_failed", pid, self.l10n.errorDescription(error))
                 }
             }
         }
@@ -1081,12 +1103,12 @@ final class GdroxViewModel: ObservableObject {
                     self.startAgentIfNotRunning(profileID: pid, showFeedback: false)
                     guard self.selectedProfileID == pid else { return }
                     self.report = nil
-                    self.bannerMessage = "Sync folder changed. Sync is paused: generate the dry-run report to continue."
+                    self.bannerMessage = self.l10n.string("vm.banner.folder_changed")
                 }
             } catch {
                 await MainActor.run {
                     self.busyProfiles.remove(pid)
-                    self.lastError = "Changing the sync folder of '\(pid)' failed: \(error.localizedDescription)"
+                    self.lastError = self.l10n.format("vm.error.change_folder_failed", pid, self.l10n.errorDescription(error))
                     self.startAgentIfNotRunning(profileID: pid, showFeedback: false)
                 }
             }
@@ -1112,13 +1134,13 @@ final class GdroxViewModel: ObservableObject {
                         self.report = nil
                     }
                     self.refreshProfiles()
-                    self.bannerMessage = "Removed account '\(pid)'. Files in its sync folder were kept."
+                    self.bannerMessage = self.l10n.format("vm.banner.account_removed", pid)
                     self.refreshAll()
                 }
             } catch {
                 await MainActor.run {
                     self.busyProfiles.remove(pid)
-                    self.lastError = "Removing the account failed: \(error.localizedDescription)"
+                    self.lastError = self.l10n.format("vm.error.remove_account_failed", self.l10n.errorDescription(error))
                 }
             }
         }
@@ -1215,9 +1237,7 @@ final class GdroxViewModel: ObservableObject {
             await MainActor.run {
                 guard self.selectedProfileID == pid else { return }
                 self.status = updated
-                self.bannerMessage = enabled
-                    ? "Write Mode enabled (local uploads, edits, moves, and Safety-Gated Drive Trash active)."
-                    : "Switched back to Read-Only mode."
+                self.bannerMessage = self.l10n.string(enabled ? "vm.banner.write_mode_enabled" : "vm.banner.read_only_enabled")
             }
         }
     }
@@ -1248,14 +1268,10 @@ final class GdroxViewModel: ObservableObject {
                 await MainActor.run {
                     guard self.selectedProfileID == pid else { return }
                     self.bannerMessage = nil
-                    self.lastError = error.localizedDescription
+                    self.lastError = self.l10n.errorDescription(error)
                     self.isLoading = false
                 }
             }
         }
     }
-}
-
-func formatByteCount(_ bytes: UInt64) -> String {
-    ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file)
 }
