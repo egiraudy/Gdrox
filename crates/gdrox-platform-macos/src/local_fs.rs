@@ -1129,9 +1129,10 @@ impl LocalFs for MacOsLocalFs {
     }
 
     fn purge(&self, held: &Held, _permit: PurgePermit) -> Result<(), FsError> {
-        // Only ever delete inside Holding, whatever path a held row carries (#195).
-        let inside = held.path != self.holding_dir
-            && held.path.starts_with(&self.holding_dir)
+        // Only ever delete inside Holding, whatever path a held row carries (#195), or inside
+        // staging, where an old version stays when the move into Holding after a swap fails (#311).
+        let inside_dir = |dir: &Path| held.path != dir && held.path.starts_with(dir);
+        let inside = (inside_dir(&self.holding_dir) || inside_dir(&self.staging_dir))
             && !held
                 .path
                 .components()
@@ -1640,6 +1641,22 @@ mod tests {
         let id = db.list_held_items(&acct).unwrap()[0].id;
         gdrox_core::delete_held_item(&acct, id, now, &db, &fs).unwrap();
         assert!(!held.path.exists());
+
+        // So does an old version left at its staging path by a failed move into Holding (#311).
+        let staged = fs.open_staging(OpId(8)).unwrap();
+        fs.write_staged(&staged, 0, b"old").unwrap();
+        db.record_held_item(&row(staged.path.display().to_string()))
+            .unwrap();
+        let id = db.list_held_items(&acct).unwrap()[0].id;
+        gdrox_core::delete_held_item(&acct, id, now, &db, &fs).unwrap();
+        assert!(!staged.path.exists());
+        // But never the staging folder itself.
+        let whole = fs.staging_dir.clone();
+        db.record_held_item(&row(whole.display().to_string()))
+            .unwrap();
+        let id = db.list_held_items(&acct).unwrap()[0].id;
+        assert!(gdrox_core::delete_held_item(&acct, id, now, &db, &fs).is_err());
+        assert!(whole.exists());
     }
 
     /// #195: a modification time before 1970 is written and read back exactly.
