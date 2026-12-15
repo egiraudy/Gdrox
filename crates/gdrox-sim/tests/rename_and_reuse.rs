@@ -16,16 +16,16 @@
 //! #244: Drive renames a synced item and creates a new item under the old name in the same pass.
 //! The new item must not take over the local entry the renamed item still owns.
 
-use chrono::{DateTime, Utc};
 use gdrox_core::{
     AccountId, ExecError, ExecutionSummary, FeedId, FileId, PlanContext, PlannedOp,
     ProfileSyncMode, RelPath, SafetyGate, StateDb, SyncController, SyncPlan, TreeState,
     VolumeRules, execute_plan, name_key, plan,
 };
 use gdrox_sim::{SimFs, SimRemote};
+use jiff::{SignedDuration, Timestamp};
 
-fn t0() -> DateTime<Utc> {
-    DateTime::from_timestamp(1_800_000_000, 0).unwrap()
+fn t0() -> Timestamp {
+    Timestamp::from_second(1_800_000_000).unwrap()
 }
 
 fn rel(segs: &[&str]) -> RelPath {
@@ -81,7 +81,7 @@ impl World {
     }
 
     async fn cycle_with_summary(&mut self) -> Result<(SyncPlan, ExecutionSummary), ExecError> {
-        self.ctx.now += chrono::Duration::seconds(60);
+        self.ctx.now += SignedDuration::from_secs(60);
         let p = self.plan();
         let summary = self.execute(&p).await?;
         Ok((p, summary))
@@ -353,7 +353,7 @@ async fn file_appearing_at_a_new_folders_path_defers_the_folder_and_its_contents
     w.remote
         .put_file("y", "s", "y.txt", "r1", b"y".to_vec(), t0());
 
-    w.ctx.now += chrono::Duration::seconds(60);
+    w.ctx.now += SignedDuration::from_secs(60);
     let p = w.plan();
     w.fs.seed_file(rel(&["N"]), b"mine".to_vec());
     let first = w.execute(&p).await.unwrap();

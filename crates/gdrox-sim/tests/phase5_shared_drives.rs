@@ -13,7 +13,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use chrono::{DateTime, Duration, Utc};
 use gdrox_core::{
     AccountId, EntryKind, FeedId, FileId, LocalFs, PlanContext, ProfileSyncMode, RelPath,
     SafetyGate, SelectionMode, StateDb, SyncController, TreeState, VolumeId, VolumeRules,
@@ -21,14 +20,13 @@ use gdrox_core::{
     should_poll_shared_drive, sync_shared_drives_discovery,
 };
 use gdrox_sim::{SimFs, SimRemote};
+use jiff::{SignedDuration, Timestamp};
 
-fn base_time() -> DateTime<Utc> {
-    DateTime::parse_from_rfc3339("2026-12-03T16:00:00Z")
-        .unwrap()
-        .with_timezone(&Utc)
+fn base_time() -> Timestamp {
+    "2026-12-03T16:00:00Z".parse().unwrap()
 }
 
-fn make_ctx(mode: ProfileSyncMode, now: DateTime<Utc>) -> PlanContext {
+fn make_ctx(mode: ProfileSyncMode, now: Timestamp) -> PlanContext {
     PlanContext {
         now,
         device_name: "MacBook".into(),
@@ -239,7 +237,7 @@ async fn shared_drive_access_revoked_quarantines_local_copies_via_safety_gate() 
     sync_shared_drives_discovery(
         &acct,
         &ctx.root_folder_id,
-        base_time() + Duration::minutes(15),
+        base_time() + SignedDuration::from_mins(15),
         &db,
         &remote,
     )
@@ -276,16 +274,16 @@ fn quiet_shared_drives_poll_less_often_and_force_poll_runs_immediately() {
         drive_id: FileId("sd1".into()),
         name: "Active".into(),
         enabled: true,
-        last_polled_at: Some(now - Duration::seconds(45)),
-        last_activity_at: Some(now - Duration::minutes(2)),
+        last_polled_at: Some(now - SignedDuration::from_secs(45)),
+        last_activity_at: Some(now - SignedDuration::from_mins(2)),
     };
     let quiet_row = gdrox_core::SharedDriveRow {
         account_id: AccountId("a".into()),
         drive_id: FileId("sd2".into()),
         name: "Quiet".into(),
         enabled: true,
-        last_polled_at: Some(now - Duration::seconds(45)),
-        last_activity_at: Some(now - Duration::hours(2)),
+        last_polled_at: Some(now - SignedDuration::from_secs(45)),
+        last_activity_at: Some(now - SignedDuration::from_hours(2)),
     };
 
     assert!(should_poll_shared_drive(&active_row, now, false));
@@ -293,9 +291,19 @@ fn quiet_shared_drives_poll_less_often_and_force_poll_runs_immediately() {
     assert!(should_poll_shared_drive(&quiet_row, now, true));
     assert!(should_poll_shared_drive(
         &quiet_row,
-        now + Duration::minutes(6),
+        now + SignedDuration::from_mins(6),
         false
     ));
+    let at_600 = gdrox_core::SharedDriveRow {
+        last_activity_at: Some(now - SignedDuration::from_secs(600)),
+        ..quiet_row.clone()
+    };
+    let at_599 = gdrox_core::SharedDriveRow {
+        last_activity_at: Some(now - SignedDuration::from_secs(599)),
+        ..quiet_row
+    };
+    assert!(!should_poll_shared_drive(&at_600, now, false));
+    assert!(should_poll_shared_drive(&at_599, now, false));
 }
 
 #[tokio::test]
@@ -381,7 +389,7 @@ async fn shared_drive_uploads_and_edits_preserve_shared_feed_for_revocation_and_
         "brand-new.txt",
         "r1",
         b"fresh-remote-child".to_vec(),
-        base_time() + Duration::seconds(5),
+        base_time() + SignedDuration::from_secs(5),
     );
     remote.push_change(&sd_feed, new_child);
 
@@ -389,7 +397,8 @@ async fn shared_drive_uploads_and_edits_preserve_shared_feed_for_revocation_and_
         .await
         .unwrap();
     for h in db.list_safety_holds(&acct, Some("pending")).unwrap() {
-        SafetyGate::approve_hold(&db, &acct, h.id, base_time() + Duration::seconds(6)).unwrap();
+        SafetyGate::approve_hold(&db, &acct, h.id, base_time() + SignedDuration::from_secs(6))
+            .unwrap();
     }
     execute_plan(&ctx, &acct, &p_trash, &db, &fs, &remote, &ctrl, None)
         .await
@@ -409,7 +418,7 @@ async fn shared_drive_uploads_and_edits_preserve_shared_feed_for_revocation_and_
     sync_shared_drives_discovery(
         &acct,
         &ctx.root_folder_id,
-        base_time() + Duration::minutes(15),
+        base_time() + SignedDuration::from_mins(15),
         &db,
         &remote,
     )
@@ -418,14 +427,20 @@ async fn shared_drive_uploads_and_edits_preserve_shared_feed_for_revocation_and_
 
     let ctx_rev = make_ctx(
         ProfileSyncMode::ReadWrite,
-        base_time() + Duration::minutes(16),
+        base_time() + SignedDuration::from_mins(16),
     );
     let p_rev = plan(&ctx_rev, &build_state(&db, &acct, &fs));
     execute_plan(&ctx_rev, &acct, &p_rev, &db, &fs, &remote, &ctrl, None)
         .await
         .unwrap();
     for h in db.list_safety_holds(&acct, Some("pending")).unwrap() {
-        SafetyGate::approve_hold(&db, &acct, h.id, base_time() + Duration::minutes(16)).unwrap();
+        SafetyGate::approve_hold(
+            &db,
+            &acct,
+            h.id,
+            base_time() + SignedDuration::from_mins(16),
+        )
+        .unwrap();
     }
     execute_plan(&ctx_rev, &acct, &p_rev, &db, &fs, &remote, &ctrl, None)
         .await

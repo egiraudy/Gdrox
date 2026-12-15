@@ -24,7 +24,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
-use chrono::{DateTime, Duration, Utc};
+use jiff::{SignedDuration, Timestamp};
 use rusqlite::{Connection, OptionalExtension, params};
 use thiserror::Error;
 
@@ -118,7 +118,7 @@ pub struct LocalNodeRow {
     pub md5: Option<String>,
     pub item_tag: Option<String>,
     pub last_scan_gen: i64,
-    pub disappeared_at: Option<DateTime<Utc>>,
+    pub disappeared_at: Option<Timestamp>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -181,7 +181,7 @@ pub struct OpJournalRow {
     /// Resumable upload session URI (#82); the column keeps its pre-#82 name `upload_session_key`.
     pub upload_session_uri: Option<String>,
     pub staging_path: Option<String>,
-    pub updated_at: DateTime<Utc>,
+    pub updated_at: Timestamp,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -193,8 +193,8 @@ pub struct HeldItemRow {
     pub held_path: String,
     pub reason: String,
     pub size_bytes: u64,
-    pub held_at: DateTime<Utc>,
-    pub expires_at: DateTime<Utc>,
+    pub held_at: Timestamp,
+    pub expires_at: Timestamp,
     /// What the item held when it was held (`holding::held_stamp`), for holds made because the
     /// item was deleted on Drive. `None`: not watched for edits made in Holding.
     pub content_stamp: Option<String>,
@@ -211,7 +211,7 @@ pub struct ConflictRow {
     pub base_revision: Option<RevisionId>,
     pub local_revision: Option<RevisionId>,
     pub remote_revision: Option<RevisionId>,
-    pub detected_at: DateTime<Utc>,
+    pub detected_at: Timestamp,
     pub status: String,
 }
 
@@ -221,8 +221,8 @@ pub struct SharedDriveRow {
     pub drive_id: FileId,
     pub name: String,
     pub enabled: bool,
-    pub last_polled_at: Option<DateTime<Utc>>,
-    pub last_activity_at: Option<DateTime<Utc>>,
+    pub last_polled_at: Option<Timestamp>,
+    pub last_activity_at: Option<Timestamp>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -234,7 +234,7 @@ pub struct SafetyHoldRow {
     pub item_count: u64,
     pub total_bytes: u64,
     pub manifest_json: String,
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
     pub status: String,
 }
 
@@ -288,7 +288,7 @@ impl StateDb {
         match Self::open(path).and_then(|db| db.quick_check().map(|()| db)) {
             Ok(db) => Ok((db, false)),
             Err(e) if existed && e.is_corruption() => {
-                let ts = Utc::now().timestamp();
+                let ts = Timestamp::now().as_second();
                 move_db_aside(path, &path.with_extension(format!("db.corrupt.{ts}")))?;
                 let fresh = Self::open(path)?;
                 Ok((fresh, true))
@@ -412,7 +412,7 @@ impl StateDb {
 
     /// When a periodic job (`quick_check`, `full_reconcile`) last ran, so its schedule survives
     /// agent restarts.
-    pub fn timer_last_run(&self, name: &str) -> Result<Option<DateTime<Utc>>, DbError> {
+    pub fn timer_last_run(&self, name: &str) -> Result<Option<Timestamp>, DbError> {
         let secs: Option<i64> = self
             .lock_conn()
             .query_row(
@@ -421,14 +421,14 @@ impl StateDb {
                 |r| r.get(0),
             )
             .optional()?;
-        Ok(secs.and_then(|s| DateTime::from_timestamp(s, 0)))
+        Ok(secs.and_then(|s| Timestamp::from_second(s).ok()))
     }
 
-    pub fn set_timer_last_run(&self, name: &str, at: DateTime<Utc>) -> Result<(), DbError> {
+    pub fn set_timer_last_run(&self, name: &str, at: Timestamp) -> Result<(), DbError> {
         self.lock_conn().execute(
             "INSERT INTO agent_timer (name, last_run_at) VALUES (?1, ?2)
              ON CONFLICT(name) DO UPDATE SET last_run_at = excluded.last_run_at",
-            params![name, at.timestamp()],
+            params![name, at.as_second()],
         )?;
         Ok(())
     }
@@ -610,14 +610,14 @@ impl StateDb {
     pub fn commit_adoptions_batch(
         &self,
         account_id: &AccountId,
-        timestamp: DateTime<Utc>,
+        timestamp: Timestamp,
         items: &[AdoptionBatchItem],
     ) -> Result<(usize, Vec<usize>), DbError> {
         if items.is_empty() {
             return Ok((0, Vec::new()));
         }
-        let ts_unix = timestamp.timestamp();
-        let ts_iso = timestamp.to_rfc3339();
+        let ts_unix = timestamp.as_second();
+        let ts_iso = format_rfc3339_utc(timestamp);
         let mut conn = self.lock_conn();
         let tx = conn.transaction()?;
         let index_of: HashMap<&str, usize> = items
@@ -919,10 +919,10 @@ impl StateDb {
         &self,
         account_id: &AccountId,
         drive_id: &FileId,
-        polled_at: DateTime<Utc>,
+        polled_at: Timestamp,
         had_changes: bool,
     ) -> Result<(), DbError> {
-        let ts = polled_at.to_rfc3339();
+        let ts = format_rfc3339_utc(polled_at);
         if had_changes {
             self.lock_conn().execute(
                 "UPDATE shared_drive SET last_polled_at = ?1, last_activity_at = ?1
@@ -957,14 +957,8 @@ impl StateDb {
                     drive_id: FileId(row.get(0)?),
                     name: row.get(1)?,
                     enabled: row.get::<_, i64>(2)? != 0,
-                    last_polled_at: polled
-                        .as_deref()
-                        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-                        .map(|d| d.with_timezone(&Utc)),
-                    last_activity_at: activity
-                        .as_deref()
-                        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-                        .map(|d| d.with_timezone(&Utc)),
+                    last_polled_at: polled.as_deref().and_then(parse_rfc3339_utc),
+                    last_activity_at: activity.as_deref().and_then(parse_rfc3339_utc),
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -1069,7 +1063,7 @@ impl StateDb {
     pub fn record_activity(
         &self,
         account_id: &AccountId,
-        timestamp: DateTime<Utc>,
+        timestamp: Timestamp,
         action: &str,
         file_id: Option<&FileId>,
         rel_path: Option<&RelPath>,
@@ -1087,8 +1081,8 @@ impl StateDb {
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 account_id.0,
-                timestamp.timestamp(),
-                timestamp.to_rfc3339(),
+                timestamp.as_second(),
+                format_rfc3339_utc(timestamp),
                 action,
                 file_id.map(|f| f.0.as_str()),
                 rel_json,
@@ -1125,12 +1119,12 @@ impl StateDb {
     pub fn query_activity(
         &self,
         account_id: &AccountId,
-        since: Option<DateTime<Utc>>,
+        since: Option<Timestamp>,
         action_filter: Option<&str>,
         contains: Option<&str>,
         limit: usize,
     ) -> Result<Vec<ActivityLogEntry>, DbError> {
-        let since_unix = since.map(|t| t.timestamp()).unwrap_or(i64::MIN);
+        let since_unix = since.map(|t| t.as_second()).unwrap_or(i64::MIN);
         let needle = contains
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -1187,9 +1181,7 @@ impl StateDb {
                     .as_deref()
                     .and_then(|j| serde_json::from_str::<Vec<String>>(j).ok())
                     .map(RelPath::new);
-                let timestamp = DateTime::parse_from_rfc3339(&ts_str)
-                    .map(|dt| dt.with_timezone(&Utc))
-                    .unwrap_or_else(|_| Utc::now());
+                let timestamp = parse_rfc3339_utc(&ts_str).unwrap_or_else(Timestamp::now);
                 Ok(ActivityLogEntry {
                     id: row.get(0)?,
                     timestamp,
@@ -1227,8 +1219,9 @@ impl StateDb {
     }
 
     /// Prunes activity_log entries strictly older than `ACTIVITY_LOG_RETENTION_DAYS` (45 days).
-    pub fn prune_expired_activity(&self, now: DateTime<Utc>) -> Result<usize, DbError> {
-        let cutoff = (now - Duration::days(ACTIVITY_LOG_RETENTION_DAYS)).timestamp();
+    pub fn prune_expired_activity(&self, now: Timestamp) -> Result<usize, DbError> {
+        let cutoff =
+            (now - SignedDuration::from_hours(ACTIVITY_LOG_RETENTION_DAYS * 24)).as_second();
         let deleted = self.lock_conn().execute(
             "DELETE FROM activity_log WHERE timestamp_unix < ?1",
             params![cutoff],
@@ -1240,7 +1233,7 @@ impl StateDb {
     pub fn append_audit_log(
         &self,
         account_id: &AccountId,
-        timestamp: DateTime<Utc>,
+        timestamp: Timestamp,
         operation: &str,
         file_id: Option<&FileId>,
         rel_path: Option<&RelPath>,
@@ -1253,7 +1246,7 @@ impl StateDb {
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![
                 account_id.0,
-                timestamp.to_rfc3339(),
+                format_rfc3339_utc(timestamp),
                 operation,
                 file_id.map(|f| f.0.as_str()),
                 rel_str,
@@ -1286,7 +1279,7 @@ impl StateDb {
                 op.reserved_file_id.as_ref().map(|f| f.0.as_str()),
                 op.upload_session_uri,
                 op.staging_path,
-                op.updated_at.to_rfc3339(),
+                format_rfc3339_utc(op.updated_at),
             ],
         )?;
         Ok(())
@@ -1310,9 +1303,7 @@ impl StateDb {
         )?;
         let rows = stmt.query_map(params![account_id.0], |row| {
             let ts: String = row.get(9)?;
-            let updated_at = DateTime::parse_from_rfc3339(&ts)
-                .map(|d| d.with_timezone(&Utc))
-                .unwrap_or_else(|_| Utc::now());
+            let updated_at = parse_rfc3339_utc(&ts).unwrap_or_else(Timestamp::now);
             Ok(OpJournalRow {
                 op_id: row.get(0)?,
                 account_id: AccountId(row.get(1)?),
@@ -1349,8 +1340,8 @@ impl StateDb {
                 item.held_path,
                 item.reason,
                 item.size_bytes as i64,
-                item.held_at.to_rfc3339(),
-                item.expires_at.to_rfc3339(),
+                format_rfc3339_utc(item.held_at),
+                format_rfc3339_utc(item.expires_at),
                 item.content_stamp,
             ],
         )?;
@@ -1612,7 +1603,7 @@ impl StateDb {
         base_rev: Option<&RevisionId>,
         local_rev: Option<&RevisionId>,
         remote_rev: Option<&RevisionId>,
-        detected_at: DateTime<Utc>,
+        detected_at: Timestamp,
     ) -> Result<i64, DbError> {
         let conn = self.lock_conn();
         conn.execute(
@@ -1629,7 +1620,7 @@ impl StateDb {
                 base_rev.map(|r| r.0.as_str()),
                 local_rev.map(|r| r.0.as_str()),
                 remote_rev.map(|r| r.0.as_str()),
-                detected_at.to_rfc3339(),
+                format_rfc3339_utc(detected_at),
             ],
         )?;
         Ok(conn.last_insert_rowid())
@@ -1644,7 +1635,7 @@ impl StateDb {
         kind: &str,
         base_rev: Option<&RevisionId>,
         remote_rev: Option<&RevisionId>,
-        detected_at: DateTime<Utc>,
+        detected_at: Timestamp,
     ) -> Result<i64, DbError> {
         self.record_conflict_full(
             account_id,
@@ -1795,16 +1786,19 @@ impl StateDb {
     pub fn list_expired_held_items(
         &self,
         account_id: &AccountId,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<Vec<HeldItemRow>, DbError> {
-        // `expires_at` is always written with `to_rfc3339()` in UTC, so text order is time order
-        // and the comparison can use `idx_held_expires` (#194).
+        // `expires_at` is always written with `format_rfc3339_utc()` in UTC, so text order is time
+        // order and the comparison can use `idx_held_expires` (#194).
         let conn = self.lock_conn();
         let mut stmt = conn.prepare(
             "SELECT id, account_id, file_id, original_rel_path_json, held_path, reason, size_bytes, held_at, expires_at, content_stamp
              FROM held_item WHERE account_id = ?1 AND expires_at <= ?2 ORDER BY id DESC",
         )?;
-        let rows = stmt.query_map(params![account_id.0, now.to_rfc3339()], row_to_held_item)?;
+        let rows = stmt.query_map(
+            params![account_id.0, format_rfc3339_utc(now)],
+            row_to_held_item,
+        )?;
         rows.collect::<Result<Vec<_>, _>>().map_err(DbError::from)
     }
 
@@ -1817,7 +1811,7 @@ impl StateDb {
         item_count: u64,
         total_bytes: u64,
         manifest_json: &str,
-        created_at: DateTime<Utc>,
+        created_at: Timestamp,
     ) -> Result<i64, DbError> {
         let conn = self.lock_conn();
         conn.execute(
@@ -1830,7 +1824,7 @@ impl StateDb {
                 item_count as i64,
                 total_bytes as i64,
                 manifest_json,
-                created_at.to_rfc3339(),
+                format_rfc3339_utc(created_at),
             ],
         )?;
         Ok(conn.last_insert_rowid())
@@ -1906,7 +1900,7 @@ impl StateDb {
         &self,
         account_id: &AccountId,
         direction: &str,
-        timestamp: DateTime<Utc>,
+        timestamp: Timestamp,
         item_count: u64,
         total_bytes: u64,
     ) -> Result<(), DbError> {
@@ -1916,7 +1910,7 @@ impl StateDb {
             params![
                 account_id.0,
                 direction,
-                timestamp.timestamp(),
+                timestamp.as_second(),
                 item_count as i64,
                 total_bytes as i64,
             ],
@@ -1928,13 +1922,13 @@ impl StateDb {
         &self,
         account_id: &AccountId,
         direction: &str,
-        since: DateTime<Utc>,
+        since: Timestamp,
     ) -> Result<(u64, u64), DbError> {
         let (items, bytes): (Option<i64>, Option<i64>) = self.lock_conn().query_row(
             "SELECT SUM(item_count), SUM(total_bytes)
              FROM delete_ledger
              WHERE account_id = ?1 AND direction = ?2 AND timestamp_unix >= ?3",
-            params![account_id.0, direction, since.timestamp()],
+            params![account_id.0, direction, since.as_second()],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
         Ok((items.unwrap_or(0) as u64, bytes.unwrap_or(0) as u64))
@@ -2055,8 +2049,8 @@ fn exec_upsert_remote_node(
         item.head_revision_id.as_ref().map(|r| r.0.as_str()),
         item.version,
         i64::from(item.trashed),
-        item.created_time.map(|t| t.to_rfc3339()),
-        item.modified_time.map(|t| t.to_rfc3339()),
+        item.created_time.map(format_rfc3339_utc),
+        item.modified_time.map(format_rfc3339_utc),
         i64::from(item.can_trash),
         i64::from(item.can_edit),
         i64::from(item.owned_by_me),
@@ -2095,7 +2089,7 @@ fn exec_upsert_local_node(
         row.md5,
         row.item_tag,
         row.last_scan_gen,
-        row.disappeared_at.map(|t| t.to_rfc3339()),
+        row.disappeared_at.map(format_rfc3339_utc),
     ])?;
     Ok(())
 }
@@ -2137,14 +2131,8 @@ fn row_to_remote_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<RemoteItem> {
         head_revision_id: row.get::<_, Option<String>>(7)?.map(RevisionId),
         version: row.get(8)?,
         trashed: row.get::<_, i64>(9)? != 0,
-        created_time: created_raw
-            .as_deref()
-            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-            .map(|dt| dt.with_timezone(&Utc)),
-        modified_time: modified_raw
-            .as_deref()
-            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-            .map(|dt| dt.with_timezone(&Utc)),
+        created_time: created_raw.as_deref().and_then(parse_rfc3339_utc),
+        modified_time: modified_raw.as_deref().and_then(parse_rfc3339_utc),
         can_trash: row.get::<_, i64>(12)? != 0,
         can_edit: row.get::<_, i64>(13)? != 0,
         owned_by_me: row.get::<_, i64>(14)? != 0,
@@ -2183,10 +2171,7 @@ fn row_to_local_node(
         md5: row.get(10)?,
         item_tag: row.get(11)?,
         last_scan_gen: row.get(12)?,
-        disappeared_at: disappeared_raw
-            .as_deref()
-            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-            .map(|dt| dt.with_timezone(&Utc)),
+        disappeared_at: disappeared_raw.as_deref().and_then(parse_rfc3339_utc),
     })
 }
 
@@ -2225,9 +2210,7 @@ fn row_to_conflict(row: &rusqlite::Row<'_>) -> rusqlite::Result<ConflictRow> {
         base_revision: row.get::<_, Option<String>>(6)?.map(RevisionId),
         local_revision: row.get::<_, Option<String>>(7)?.map(RevisionId),
         remote_revision: row.get::<_, Option<String>>(8)?.map(RevisionId),
-        detected_at: DateTime::parse_from_rfc3339(&det_str)
-            .map(|d| d.with_timezone(&Utc))
-            .unwrap_or_else(|_| Utc::now()),
+        detected_at: parse_rfc3339_utc(&det_str).unwrap_or_else(Timestamp::now),
         status: row.get(10)?,
     })
 }
@@ -2245,12 +2228,8 @@ fn row_to_held_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<HeldItemRow> {
         held_path: row.get(4)?,
         reason: row.get(5)?,
         size_bytes: row.get::<_, i64>(6)? as u64,
-        held_at: DateTime::parse_from_rfc3339(&held_str)
-            .map(|d| d.with_timezone(&Utc))
-            .unwrap_or_else(|_| Utc::now()),
-        expires_at: DateTime::parse_from_rfc3339(&exp_str)
-            .map(|d| d.with_timezone(&Utc))
-            .unwrap_or_else(|_| Utc::now()),
+        held_at: parse_rfc3339_utc(&held_str).unwrap_or_else(Timestamp::now),
+        expires_at: parse_rfc3339_utc(&exp_str).unwrap_or_else(Timestamp::now),
         content_stamp: row.get(9)?,
     })
 }
@@ -2265,11 +2244,39 @@ fn row_to_safety_hold(row: &rusqlite::Row<'_>) -> rusqlite::Result<SafetyHoldRow
         item_count: row.get::<_, i64>(4)? as u64,
         total_bytes: row.get::<_, i64>(5)? as u64,
         manifest_json: row.get(6)?,
-        created_at: DateTime::parse_from_rfc3339(&ts)
-            .map(|d| d.with_timezone(&Utc))
-            .unwrap_or_else(|_| Utc::now()),
+        created_at: parse_rfc3339_utc(&ts).unwrap_or_else(Timestamp::now),
         status: row.get(8)?,
     })
+}
+
+/// Formats a UTC timestamp in the exact RFC 3339 form `chrono::DateTime::to_rfc3339()` wrote
+/// (`+00:00` with 0/3/6/9 subsecond digits), so SQLite text comparisons (`expires_at <= ?`)
+/// preserve chronological order across both new and existing rows (#194, #344).
+fn format_rfc3339_utc(ts: Timestamp) -> String {
+    let dt = jiff::tz::TimeZone::UTC.to_datetime(ts);
+    let nanos = dt.subsec_nanosecond();
+    let base = format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}",
+        dt.year(),
+        dt.month(),
+        dt.day(),
+        dt.hour(),
+        dt.minute(),
+        dt.second(),
+    );
+    if nanos == 0 {
+        format!("{base}+00:00")
+    } else if nanos % 1_000_000 == 0 {
+        format!("{base}.{:03}+00:00", nanos / 1_000_000)
+    } else if nanos % 1_000 == 0 {
+        format!("{base}.{:06}+00:00", nanos / 1_000)
+    } else {
+        format!("{base}.{:09}+00:00", nanos)
+    }
+}
+
+fn parse_rfc3339_utc(s: &str) -> Option<Timestamp> {
+    s.parse::<Timestamp>().ok()
 }
 
 const SCHEMA_V1: &str = "
@@ -2546,9 +2553,7 @@ mod tests {
     fn expired_held_items_are_selected_by_time() {
         let db = StateDb::open_in_memory().unwrap();
         let acct = AccountId("a".into());
-        let base = DateTime::parse_from_rfc3339("2026-05-01T10:00:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
+        let base: Timestamp = "2026-05-01T10:00:00Z".parse().unwrap();
         for (i, offset_ms) in [-1500i64, 0, 500, 60_000].into_iter().enumerate() {
             db.record_held_item(&HeldItemRow {
                 id: 0,
@@ -2559,12 +2564,12 @@ mod tests {
                 reason: "test".into(),
                 size_bytes: 1,
                 held_at: base,
-                expires_at: base + Duration::milliseconds(offset_ms),
+                expires_at: base + SignedDuration::from_millis(offset_ms),
                 content_stamp: None,
             })
             .unwrap();
         }
-        let now = base + Duration::milliseconds(200);
+        let now = base + SignedDuration::from_millis(200);
         let mut names: Vec<String> = db
             .list_expired_held_items(&acct, now)
             .unwrap()
@@ -2573,6 +2578,67 @@ mod tests {
             .collect();
         names.sort();
         assert_eq!(names, ["f0", "f1"]);
+    }
+
+    #[test]
+    fn rfc3339_utc_formatting_preserves_sqlite_text_order_and_precision() {
+        let t0 = Timestamp::from_second(1_777_629_600).unwrap();
+        let t_ms = t0 + SignedDuration::from_millis(200);
+        let t_us = t0 + SignedDuration::from_micros(200_500);
+        let t_ns = t0 + SignedDuration::from_nanos(200_500_007);
+
+        let s0 = format_rfc3339_utc(t0);
+        let s_ms = format_rfc3339_utc(t_ms);
+        let s_us = format_rfc3339_utc(t_us);
+        let s_ns = format_rfc3339_utc(t_ns);
+
+        assert_eq!(s0, "2026-05-01T10:00:00+00:00");
+        assert_eq!(s_ms, "2026-05-01T10:00:00.200+00:00");
+        assert_eq!(s_us, "2026-05-01T10:00:00.200500+00:00");
+        assert_eq!(s_ns, "2026-05-01T10:00:00.200500007+00:00");
+        assert!(s0 < s_ms && s_ms < s_us && s_us < s_ns);
+        assert_eq!(parse_rfc3339_utc(&s0), Some(t0));
+        assert_eq!(parse_rfc3339_utc(&s_ns), Some(t_ns));
+        assert_eq!(parse_rfc3339_utc("2026-05-01T10:00:00Z"), Some(t0));
+    }
+
+    #[test]
+    fn shared_drive_poll_and_audit_log_persist_timestamps() {
+        let db = StateDb::open_in_memory().unwrap();
+        let acct = AccountId("a".into());
+        let drive = FileId("sd1".into());
+        let t1 = Timestamp::from_second(1_800_000_000).unwrap();
+        let t2 = t1 + SignedDuration::from_secs(60);
+
+        db.upsert_shared_drive(&acct, &drive, "Team", true).unwrap();
+        db.touch_shared_drive_poll(&acct, &drive, t1, false)
+            .unwrap();
+        let rows = db.list_shared_drives(&acct).unwrap();
+        assert_eq!(rows[0].last_polled_at, Some(t1));
+        assert_eq!(rows[0].last_activity_at, None);
+
+        db.touch_shared_drive_poll(&acct, &drive, t2, true).unwrap();
+        let rows = db.list_shared_drives(&acct).unwrap();
+        assert_eq!(rows[0].last_polled_at, Some(t2));
+        assert_eq!(rows[0].last_activity_at, Some(t2));
+
+        let id1 = db
+            .append_audit_log(&acct, t1, "op_a", Some(&drive), None, "cause_a")
+            .unwrap();
+        let id2 = db
+            .append_audit_log(&acct, t2, "op_b", None, None, "cause_b")
+            .unwrap();
+        assert_eq!(id1, 1);
+        assert_eq!(id2, 2);
+        let stored_ts: String = db
+            .lock_conn()
+            .query_row(
+                "SELECT timestamp_iso FROM audit_log WHERE id = ?1",
+                params![id2],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(parse_rfc3339_utc(&stored_ts), Some(t2));
     }
 
     /// #189: a batch of rule changes is all or nothing.
@@ -2639,11 +2705,11 @@ mod tests {
     fn timer_last_run_survives_reopen() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("state.db");
-        let at = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        let at = Timestamp::from_second(1_800_000_000).unwrap();
         {
             let db = StateDb::open(&path).unwrap();
             assert_eq!(db.timer_last_run("full_reconcile").unwrap(), None);
-            db.set_timer_last_run("full_reconcile", at - chrono::Duration::days(1))
+            db.set_timer_last_run("full_reconcile", at - SignedDuration::from_hours(24))
                 .unwrap();
             db.set_timer_last_run("full_reconcile", at).unwrap();
         }
@@ -2836,7 +2902,7 @@ mod tests {
             action: "adopt_file",
             bytes: Some(1),
         };
-        let now = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        let now = Timestamp::from_second(1_800_000_000).unwrap();
         let (committed, held) = db
             .commit_adoptions_batch(
                 &acct,
@@ -2891,7 +2957,7 @@ mod tests {
             action: "adopt_file",
             bytes: Some(1),
         };
-        let now = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        let now = Timestamp::from_second(1_800_000_000).unwrap();
         // fa wants fx's name; fb wants fa's; fd takes a free name.
         let (committed, held) = db
             .commit_adoptions_batch(
@@ -2921,12 +2987,12 @@ mod tests {
     fn activity_log_retains_45_days_and_prunes_older_entries() {
         let db = StateDb::open_in_memory().unwrap();
         let acct = AccountId("acct1".into());
-        let now = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        let now = Timestamp::from_second(1_800_000_000).unwrap();
 
         // 46 days old -> must be pruned
         db.record_activity(
             &acct,
-            now - Duration::days(46),
+            now - SignedDuration::from_hours(46 * 24),
             "download",
             Some(&FileId("old".into())),
             Some(&RelPath::new(vec!["old.txt".into()])),
@@ -2939,7 +3005,7 @@ mod tests {
         // 44 days old -> must survive
         db.record_activity(
             &acct,
-            now - Duration::days(44),
+            now - SignedDuration::from_hours(44 * 24),
             "download",
             Some(&FileId("recent".into())),
             Some(&RelPath::new(vec!["recent.txt".into()])),
@@ -2964,8 +3030,8 @@ mod tests {
     fn activity_search_finds_old_matches_behind_many_newer_rows() {
         let db = StateDb::open_in_memory().unwrap();
         let acct = AccountId("acct1".into());
-        let now = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
-        let rec = |at: DateTime<Utc>, path: &[&str]| {
+        let now = Timestamp::from_second(1_800_000_000).unwrap();
+        let rec = |at: Timestamp, path: &[&str]| {
             db.record_activity(
                 &acct,
                 at,
@@ -2978,12 +3044,21 @@ mod tests {
             )
             .unwrap();
         };
-        rec(now - Duration::days(3), &["Taxes", "2026.pdf"]);
-        rec(now - Duration::days(2), &["Taxes", "old.pdf"]);
+        rec(
+            now - SignedDuration::from_hours(3 * 24),
+            &["Taxes", "2026.pdf"],
+        );
+        rec(
+            now - SignedDuration::from_hours(2 * 24),
+            &["Taxes", "old.pdf"],
+        );
         for i in 0..600 {
-            rec(now - Duration::hours(1), &["Photos", &format!("{i}.jpg")]);
+            rec(
+                now - SignedDuration::from_hours(1),
+                &["Photos", &format!("{i}.jpg")],
+            );
         }
-        let since = Some(now - Duration::days(7));
+        let since = Some(now - SignedDuration::from_hours(7 * 24));
 
         let hits = db
             .query_activity(&acct, since, None, Some("taxes/2026"), 50)
@@ -3006,9 +3081,18 @@ mod tests {
         );
 
         // LIKE wildcards in the search are literal, and characters JSON escapes still match.
-        rec(now - Duration::days(4), &["Notes", "100%_done.txt"]);
-        rec(now - Duration::days(4), &["Notes", "say \"hi\".txt"]);
-        rec(now - Duration::days(4), &["Notes", "100xxdone.txt"]);
+        rec(
+            now - SignedDuration::from_hours(4 * 24),
+            &["Notes", "100%_done.txt"],
+        );
+        rec(
+            now - SignedDuration::from_hours(4 * 24),
+            &["Notes", "say \"hi\".txt"],
+        );
+        rec(
+            now - SignedDuration::from_hours(4 * 24),
+            &["Notes", "100xxdone.txt"],
+        );
         let pct = db
             .query_activity(&acct, since, None, Some("100%_"), 50)
             .unwrap();
@@ -3051,7 +3135,7 @@ mod tests {
                                 1,
                                 10,
                                 "{}",
-                                Utc::now(),
+                                Timestamp::now(),
                             )
                             .unwrap();
                         hold_ids.push(hid);
@@ -3059,7 +3143,7 @@ mod tests {
                     let _ = db
                         .record_activity(
                             &acct,
-                            Utc::now(),
+                            Timestamp::now(),
                             "test_op",
                             None,
                             None,
@@ -3102,7 +3186,7 @@ mod tests {
         let db = StateDb::open(&dir.path().join("batch.db")).unwrap();
         let acct = AccountId("acct-batch".into());
         let vol = VolumeId(vec![7]);
-        let now = Utc::now();
+        let now = Timestamp::now();
 
         let remotes: Vec<RemoteItem> = (0..500u64)
             .map(|i| RemoteItem {

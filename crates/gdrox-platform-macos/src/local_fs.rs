@@ -85,6 +85,14 @@ pub struct LocalScanOutput {
     pub cached: usize,
 }
 
+fn chrono_to_jiff(dt: chrono::DateTime<chrono::Utc>) -> jiff::Timestamp {
+    jiff::Timestamp::new(
+        dt.timestamp(),
+        dt.timestamp_subsec_nanos().min(999_999_999) as i32,
+    )
+    .expect("valid UTC timestamp")
+}
+
 /// Scans the local sync root reusing cached hashes from `synced_node` and `local_node`, persists
 /// only new/changed rows in a single batched SQLite transaction, and stamps `disappeared_at` on
 /// any synced node missing from disk so the planner's 30 s deletion hold window is enforced
@@ -97,6 +105,7 @@ pub fn scan_local_cached_into_db(
     now: chrono::DateTime<chrono::Utc>,
     mode: ScanMode<'_>,
 ) -> Result<LocalScanOutput, gdrox_core::ExecError> {
+    let now_ts = chrono_to_jiff(now);
     let synced_nodes = db.list_synced_nodes(acct)?;
     let prev_local_rows = db.list_local_nodes(acct)?;
 
@@ -213,7 +222,7 @@ pub fn scan_local_cached_into_db(
         }
         let missing_row = if let Some(mut prev) = prev_local_by_id.remove(&s.local_file_id) {
             if prev.disappeared_at.is_none() {
-                prev.disappeared_at = Some(now);
+                prev.disappeared_at = Some(now_ts);
                 to_upsert.push(prev.clone());
             }
             prev
@@ -233,7 +242,7 @@ pub fn scan_local_cached_into_db(
                 md5: s.content_md5.clone(),
                 item_tag: None,
                 last_scan_gen: now.timestamp(),
-                disappeared_at: Some(now),
+                disappeared_at: Some(now_ts),
             };
             to_upsert.push(synthetic.clone());
             synthetic
@@ -1601,7 +1610,7 @@ mod tests {
         let fs = MacOsLocalFs::with_internal_dirs(tmp.path().to_path_buf()).unwrap();
         let db = gdrox_core::StateDb::open_in_memory().unwrap();
         let acct = gdrox_core::AccountId("a".into());
-        let now = chrono::Utc::now();
+        let now = jiff::Timestamp::now();
         let row = |held_path: String| gdrox_core::db::HeldItemRow {
             id: 0,
             account_id: acct.clone(),
@@ -2276,7 +2285,7 @@ mod tests {
             .iter()
             .find(|r| r.local_file_id == entry.fingerprint.local_file_id)
             .expect("disappeared synced row must be returned for planner");
-        assert_eq!(missing.disappeared_at, Some(t1));
+        assert_eq!(missing.disappeared_at, Some(chrono_to_jiff(t1)));
 
         // A subsequent scan at t2 MUST preserve t1 so the 30s hold window advances instead of resetting.
         let t2 = t1 + chrono::Duration::seconds(15);
@@ -2286,7 +2295,7 @@ mod tests {
             .iter()
             .find(|r| r.local_file_id == entry.fingerprint.local_file_id)
             .expect("still-disappeared row must remain tracked");
-        assert_eq!(still_missing.disappeared_at, Some(t1));
+        assert_eq!(still_missing.disappeared_at, Some(chrono_to_jiff(t1)));
 
         // Moving the same file back clears disappeared_at back to None in SQLite.
         std::fs::rename(&moved_out, &file_path).unwrap();
@@ -2372,7 +2381,7 @@ mod held_edit_tests {
         fn hold(&self, name: &str) -> Held {
             let rel = RelPath::new(vec![name.into()]);
             let held = self.fs.hold(&rel, OpId(7)).unwrap();
-            let now = chrono::Utc::now();
+            let now = jiff::Timestamp::now();
             self.db
                 .record_held_item(&HeldItemRow {
                     id: 0,
@@ -2394,7 +2403,7 @@ mod held_edit_tests {
             return_edited_held_items(
                 &self.acct,
                 false,
-                chrono::Utc::now(),
+                jiff::Timestamp::now(),
                 255,
                 &self.db,
                 &self.fs,

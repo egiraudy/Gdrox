@@ -17,7 +17,6 @@
 //! crash, for each state Drive and the disk can be in afterwards. Each test crashes a real
 //! `execute_plan` at a `CrashPoint` (or drops its upload), then runs `recover_on_launch`.
 
-use chrono::{DateTime, Duration, Utc};
 use gdrox_core::db::OpJournalRow;
 use gdrox_core::{
     AccountId, CrashPoint, ExecError, ExecOptions, FeedId, FileId, HeldItemRow, LocalFs, OpId,
@@ -25,9 +24,10 @@ use gdrox_core::{
     VolumeRules, execute_plan_with_options, plan, recover_on_launch,
 };
 use gdrox_sim::{RemoteErrorKind, SimFs, SimRemote, sha256_hex};
+use jiff::{SignedDuration, Timestamp};
 
-fn t0() -> DateTime<Utc> {
-    DateTime::from_timestamp(1_796_400_000, 0).unwrap()
+fn t0() -> Timestamp {
+    Timestamp::from_second(1_796_400_000).unwrap()
 }
 
 fn rel(name: &str) -> RelPath {
@@ -205,7 +205,7 @@ async fn hold_recovery_records_the_item_next_to_earlier_ones() {
         reason: "drive_deleted".into(),
         size_bytes: 1,
         held_at: t0(),
-        expires_at: t0() + Duration::days(30),
+        expires_at: t0() + SignedDuration::from_hours(30 * 24),
         content_stamp: None,
     })
     .unwrap();
@@ -219,7 +219,10 @@ async fn hold_recovery_records_the_item_next_to_earlier_ones() {
         .iter()
         .find(|h| h.original_rel_path == rel("a.txt"))
         .unwrap();
-    assert_eq!(new.expires_at, new.held_at + Duration::days(30));
+    assert_eq!(
+        new.expires_at,
+        new.held_at + SignedDuration::from_hours(30 * 24)
+    );
 }
 
 // ---- upload_new --------------------------------------------------------------------------

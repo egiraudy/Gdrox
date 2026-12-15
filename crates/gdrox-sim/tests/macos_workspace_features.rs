@@ -13,21 +13,19 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use chrono::{DateTime, Duration, Utc};
 use gdrox_core::{
     AccountId, EntryKind, FeedId, FileId, LocalFs, PlanContext, ProfileSyncMode, RelPath,
     SafetyGate, SelectionMode, StateDb, StubKind, StubPayload, SyncController, TreeState, VolumeId,
     VolumeRules, db::LocalNodeRow, execute_plan, name_key, plan,
 };
 use gdrox_sim::{SimFs, SimRemote};
+use jiff::{SignedDuration, Timestamp};
 
-fn base_time() -> DateTime<Utc> {
-    DateTime::parse_from_rfc3339("2026-12-03T15:00:00Z")
-        .unwrap()
-        .with_timezone(&Utc)
+fn base_time() -> Timestamp {
+    "2026-12-03T15:00:00Z".parse().unwrap()
 }
 
-fn make_ctx(mode: ProfileSyncMode, now: DateTime<Utc>) -> PlanContext {
+fn make_ctx(mode: ProfileSyncMode, now: Timestamp) -> PlanContext {
     PlanContext {
         now,
         device_name: "MacBook".into(),
@@ -177,7 +175,7 @@ async fn single_stub_deletion_always_triggers_safety_gate_confirmation() {
     // Even a SINGLE stub deletion inside a subfolder MUST pause in Safety Gate for confirmation!
     let ctx2 = make_ctx(
         ProfileSyncMode::ReadWrite,
-        base_time() + Duration::seconds(60),
+        base_time() + SignedDuration::from_secs(60),
     );
     let p1 = plan(&ctx2, &build_state(&db, &acct, &fs));
     execute_plan(&ctx2, &acct, &p1, &db, &fs, &remote, &ctrl, None)

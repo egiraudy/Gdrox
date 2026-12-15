@@ -28,7 +28,7 @@ use std::sync::{Arc, Mutex};
 use std::task::Poll;
 use std::time::{Duration as StdDuration, Instant};
 
-use chrono::{DateTime, Duration, Utc};
+use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -618,7 +618,7 @@ struct DownloadPreconditions {
     base_sha256: Option<String>,
     base_md5: Option<String>,
     size: u64,
-    modified_time: Option<DateTime<Utc>>,
+    modified_time: Option<Timestamp>,
     is_replace: bool,
     displaced_path: Option<PathBuf>,
     /// Drive's side of a conflict whose local side was set aside: never a restore (#173).
@@ -632,7 +632,7 @@ struct HoldLocalPreconditions {
     rel_path: RelPath,
     size: u64,
     reason: String,
-    held_at: DateTime<Utc>,
+    held_at: Timestamp,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1783,7 +1783,8 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                         reason: reason.clone(),
                         size_bytes: *size,
                         held_at: ctx.now,
-                        expires_at: ctx.now + Duration::days(HOLDING_RETENTION_DAYS),
+                        expires_at: ctx.now
+                            + SignedDuration::from_hours(HOLDING_RETENTION_DAYS * 24),
                         // An app with the document open follows it into Holding (#276). If
                         // it can't be read now, the item is held but not watched for edits.
                         content_stamp: crate::holding::held_stamp(fs, &held).ok().flatten(),
@@ -3047,7 +3048,7 @@ fn free_conflicted_copy_path(
     fs: &dyn LocalFs,
     original: &RelPath,
     device_name: &str,
-    now: DateTime<Utc>,
+    now: Timestamp,
     max_name_bytes: usize,
 ) -> Result<RelPath, ExecError> {
     // shortcut: gives up after 999 copies of one file in one day, which no real use reaches.
@@ -3972,10 +3973,7 @@ async fn run_journaled_download<R: RemoteProvider>(
 
     // 3. Verify size + SHA-256 (or MD5) and make durable
     let (actual_size, actual_sha256, actual_md5) = verify_staged(&pre, fs, &staged)?;
-    let mtime_nanos = pre
-        .modified_time
-        .and_then(|t| t.timestamp_nanos_opt())
-        .map(i128::from);
+    let mtime_nanos = pre.modified_time.map(|t| t.as_nanosecond());
     fs.prepare_staged_metadata(
         &staged,
         if pre.is_replace {
@@ -4097,7 +4095,7 @@ async fn run_journaled_download<R: RemoteProvider>(
 /// recovery (#138). Returns the number of conflicts recorded.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn recover_missed_revisions<R: RemoteProvider>(
-    now: DateTime<Utc>,
+    now: Timestamp,
     max_name_bytes: usize,
     account_id: &AccountId,
     file_id: &FileId,
@@ -4214,10 +4212,7 @@ fn recover_install(
     db: &StateDb,
     fs: &dyn LocalFs,
 ) -> Result<(), ExecError> {
-    let mtime_nanos = pre
-        .modified_time
-        .and_then(|t| t.timestamp_nanos_opt())
-        .map(i128::from);
+    let mtime_nanos = pre.modified_time.map(|t| t.as_nanosecond());
     // Only work up to and including the swap is caught below: once swapped, the staging path
     // holds the displaced old version, so an error must keep the row ("swapped") for next launch.
     let attempt = (|| -> Result<Option<(crate::types::Fingerprint, Option<crate::types::Held>)>, ExecError> {
@@ -4388,7 +4383,7 @@ fn handle_displaced_after_swap(
             reason: held_reason.into(),
             size_bytes: disp_size,
             held_at: ctx.now,
-            expires_at: ctx.now + Duration::days(HOLDING_RETENTION_DAYS),
+            expires_at: ctx.now + SignedDuration::from_hours(HOLDING_RETENTION_DAYS * 24),
             content_stamp: None,
         })?;
         Ok(false)
@@ -4641,7 +4636,8 @@ pub async fn recover_on_launch<R: RemoteProvider>(
                         reason: pre.reason,
                         size_bytes: pre.size,
                         held_at: pre.held_at,
-                        expires_at: pre.held_at + Duration::days(HOLDING_RETENTION_DAYS),
+                        expires_at: pre.held_at
+                            + SignedDuration::from_hours(HOLDING_RETENTION_DAYS * 24),
                         content_stamp,
                     })?;
                 }
@@ -5326,7 +5322,7 @@ pub async fn rebuild_remote_index_no_deletes<R: RemoteProvider>(
     account_id: &AccountId,
     feed: &FeedId,
     watcher_token: Option<&str>,
-    now: DateTime<Utc>,
+    now: Timestamp,
     db: &StateDb,
     remote: &R,
 ) -> Result<u64, ExecError> {
@@ -5340,7 +5336,7 @@ async fn relist_feed<R: RemoteProvider>(
     account_id: &AccountId,
     feed: &FeedId,
     watcher_token: Option<&str>,
-    now: DateTime<Utc>,
+    now: Timestamp,
     db: &StateDb,
     remote: &R,
 ) -> Result<(u64, bool), ExecError> {
@@ -5348,7 +5344,7 @@ async fn relist_feed<R: RemoteProvider>(
     let mut page_tok = None;
     let mut total = 0u64;
     let mut incomplete = false;
-    let listing_gen = now.timestamp();
+    let listing_gen = now.as_second();
 
     loop {
         let page = remote.list(feed, page_tok.as_ref()).await?;
@@ -5392,7 +5388,7 @@ pub async fn poll_feed_changes<R: RemoteProvider>(
     feed: &FeedId,
     watcher_token: Option<&str>,
     echo: Option<&EchoTracker>,
-    now: DateTime<Utc>,
+    now: Timestamp,
     db: &StateDb,
     remote: &R,
 ) -> Result<usize, ExecError> {
@@ -5418,7 +5414,7 @@ async fn pull_feed_changes<R: RemoteProvider>(
     feed: &FeedId,
     watcher_token: Option<&str>,
     echo: Option<&EchoTracker>,
-    now: DateTime<Utc>,
+    now: Timestamp,
     db: &StateDb,
     remote: &R,
 ) -> Result<(usize, PullEnd), ExecError> {
@@ -5477,7 +5473,7 @@ async fn pull_feed_changes<R: RemoteProvider>(
 /// - Always polls immediately when `force == true` or never polled before.
 pub fn should_poll_shared_drive(
     row: &crate::db::SharedDriveRow,
-    now: DateTime<Utc>,
+    now: Timestamp,
     force: bool,
 ) -> bool {
     if !row.enabled {
@@ -5489,10 +5485,10 @@ pub fn should_poll_shared_drive(
     let Some(last_polled) = row.last_polled_at else {
         return true;
     };
-    let elapsed_secs = (now - last_polled).num_seconds();
+    let elapsed_secs = now.duration_since(last_polled).as_secs();
     let is_active = row
         .last_activity_at
-        .is_some_and(|act| (now - act).num_seconds() < 600);
+        .is_some_and(|act| now.duration_since(act).as_secs() < 600);
     let interval_secs = if is_active { 30 } else { 300 };
     elapsed_secs >= interval_secs
 }
@@ -5504,7 +5500,7 @@ pub fn should_poll_shared_drive(
 pub async fn sync_shared_drives_discovery<R: RemoteProvider>(
     account_id: &AccountId,
     root_folder_id: &FileId,
-    now: DateTime<Utc>,
+    now: Timestamp,
     db: &StateDb,
     remote: &R,
 ) -> Result<Vec<crate::db::SharedDriveRow>, ExecError> {

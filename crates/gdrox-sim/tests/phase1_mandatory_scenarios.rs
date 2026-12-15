@@ -16,7 +16,6 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use chrono::{DateTime, Utc};
 use gdrox_core::{
     AccountId, CrashPoint, ExecError, FeedId, FileId, LocalFs, PageToken, PlanContext,
     ProfileSyncMode, RelPath, RemoteError, RemoteProvider, StateDb, SyncController, TreeState,
@@ -24,10 +23,11 @@ use gdrox_core::{
 };
 use gdrox_sim::sim_remote::RemoteErrorKind;
 use gdrox_sim::{SimFs, SimRemote};
+use jiff::Timestamp;
 
 fn base_ctx(mode: ProfileSyncMode) -> PlanContext {
     PlanContext {
-        now: DateTime::from_timestamp(1_796_169_600, 0).unwrap(),
+        now: Timestamp::from_second(1_796_169_600).unwrap(),
         device_name: "MacBook".into(),
         account_email: "user@example.com".into(),
         volume_rules: VolumeRules::macos_apfs_default(),
@@ -36,8 +36,8 @@ fn base_ctx(mode: ProfileSyncMode) -> PlanContext {
     }
 }
 
-fn ts(sec: i64) -> DateTime<Utc> {
-    DateTime::from_timestamp(sec, 0).unwrap()
+fn ts(sec: i64) -> Timestamp {
+    Timestamp::from_second(sec).unwrap()
 }
 
 #[tokio::test]

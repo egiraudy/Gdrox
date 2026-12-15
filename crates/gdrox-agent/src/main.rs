@@ -21,7 +21,6 @@ use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use chrono::{DateTime, Utc};
 use clap::Parser;
 use gdrox_core::{
     AccountId, ConflictResolution, DisplayTimeZone, EchoTracker, ExecOptions, ExportType, FeedId,
@@ -46,6 +45,7 @@ use gdrox_platform_macos::{
     DirtyScan, MacOsHost, MacOsLocalFs, MacOsWatcher, ProfileLock, ProfileStore, ScanMode,
     scan_local_cached_into_db,
 };
+use jiff::{SignedDuration, Timestamp};
 use tokio::io::BufReader;
 use tokio::net::{UnixListener, UnixStream};
 use tokio::signal::unix::{SignalKind, signal};
@@ -94,7 +94,7 @@ struct AgentState {
     /// can rescan only the paths the watcher reported.
     scan_baseline: std::sync::Mutex<Option<(Vec<gdrox_core::db::LocalNodeRow>, Instant)>>,
     sync_lock: Mutex<()>,
-    last_sync: Mutex<Option<DateTime<Utc>>>,
+    last_sync: Mutex<Option<Timestamp>>,
     /// `(code, english_fallback)` for the active sync phase (#264).
     sync_phase: std::sync::Mutex<Option<(&'static str, &'static str)>>,
     last_shared_drive_discovery: Mutex<Option<Instant>>,
@@ -128,7 +128,7 @@ impl AgentState {
             && cfg.root_folder_id.as_ref() != Some(&resolved)
         {
             cfg.root_folder_id = Some(resolved.clone());
-            cfg.updated_at = Utc::now();
+            cfg.updated_at = Timestamp::now();
             let _ = self.profiles.save(&cfg);
         }
         Ok(resolved)
@@ -320,7 +320,7 @@ async fn main() -> Result<()> {
     })?;
     if cfg.timezone.is_none() {
         cfg.timezone = Some(detect_system_timezone());
-        cfg.updated_at = Utc::now();
+        cfg.updated_at = Timestamp::now();
         let _ = profiles.save(&cfg);
     }
     set_current_timezone(resolve_timezone(cfg.timezone.as_deref()));
@@ -368,7 +368,7 @@ async fn main() -> Result<()> {
         match provider.resolve_my_drive_root_id().await {
             Ok(resolved) => {
                 cfg.root_folder_id = Some(resolved.clone());
-                cfg.updated_at = Utc::now();
+                cfg.updated_at = Timestamp::now();
                 let _ = profiles.save(&cfg);
                 (resolved, true)
             }
@@ -936,12 +936,12 @@ async fn dispatch_request(
             tokio::task::spawn_blocking(move || -> Result<()> {
                 if let Some(mut cfg) = st.profiles.load(&st.profile_id)? {
                     cfg.paused = true;
-                    cfg.updated_at = Utc::now();
+                    cfg.updated_at = Timestamp::now();
                     st.profiles.save(&cfg)?;
                     if let Some(acct) = &cfg.account_id {
                         st.db.record_activity(
                             acct,
-                            Utc::now(),
+                            Timestamp::now(),
                             "pause",
                             None,
                             None,
@@ -981,12 +981,12 @@ async fn dispatch_request(
                 if let Some(mut cfg) = st.profiles.load(&st.profile_id)? {
                     cfg.paused = false;
                     cfg.pause_reason = None;
-                    cfg.updated_at = Utc::now();
+                    cfg.updated_at = Timestamp::now();
                     st.profiles.save(&cfg)?;
                     if let Some(acct) = &cfg.account_id {
                         st.db.record_activity(
                             acct,
-                            Utc::now(),
+                            Timestamp::now(),
                             "resume",
                             None,
                             None,
@@ -1068,12 +1068,12 @@ async fn dispatch_request(
                 } else {
                     ProfileSyncMode::ReadOnly
                 };
-                cfg.updated_at = Utc::now();
+                cfg.updated_at = Timestamp::now();
                 st.profiles.save(&cfg)?;
                 if let Some(acct) = &cfg.account_id {
                     st.db.record_activity(
                         acct,
-                        Utc::now(),
+                        Timestamp::now(),
                         "mode_approved",
                         None,
                         None,
@@ -1098,7 +1098,7 @@ async fn dispatch_request(
             let entries = tokio::task::spawn_blocking(move || -> Result<_> {
                 let cfg = load_cfg(&st)?;
                 let acct = cfg.account_id.as_ref().context("account_id missing")?;
-                let since = Utc::now() - chrono::Duration::days(days.clamp(1, 45));
+                let since = Timestamp::now() - SignedDuration::from_hours(days.clamp(1, 45) * 24);
                 let rows = st.db.query_activity(
                     acct,
                     Some(since),
@@ -1170,7 +1170,7 @@ async fn dispatch_request(
                 let fs = MacOsLocalFs::with_internal_dirs(root.clone())?;
                 let remote = st.db.list_remote_nodes(acct)?;
                 let (folder_id, name) = gdrox_core::find_selectable_folder(&remote, &folder)?;
-                let now = Utc::now();
+                let now = Timestamp::now();
                 // Exclude, inherit and applied include share the app's Save path (#147).
                 let change_mode = match mode.as_str() {
                     "exclude" => gdrox_core::FolderSelectionChangeMode::Exclude,
@@ -1284,7 +1284,7 @@ async fn dispatch_request(
                     acct,
                     &st.root_folder_id(),
                     &parsed,
-                    Utc::now(),
+                    Timestamp::now(),
                     &st.db,
                     &fs,
                 )?;
@@ -1326,7 +1326,14 @@ async fn dispatch_request(
                 let acct = cfg.account_id.as_ref().context("account_id missing")?;
                 let root = cfg.sync_root.as_ref().context("sync_root missing")?;
                 let fs = MacOsLocalFs::with_internal_dirs(root.clone())?;
-                Ok(restore_held_item(acct, id, Utc::now(), 255, &st.db, &fs)?)
+                Ok(restore_held_item(
+                    acct,
+                    id,
+                    Timestamp::now(),
+                    255,
+                    &st.db,
+                    &fs,
+                )?)
             })
             .await??;
             Ok(Response::localized_message(
@@ -1346,7 +1353,7 @@ async fn dispatch_request(
                 let acct = cfg.account_id.as_ref().context("account_id missing")?;
                 let root = cfg.sync_root.as_ref().context("sync_root missing")?;
                 let fs = MacOsLocalFs::with_internal_dirs(root.clone())?;
-                Ok(delete_held_item(acct, id, Utc::now(), &st.db, &fs)?)
+                Ok(delete_held_item(acct, id, Timestamp::now(), &st.db, &fs)?)
             })
             .await??;
             Ok(Response::localized_message(
@@ -1366,7 +1373,7 @@ async fn dispatch_request(
                 let acct = cfg.account_id.as_ref().context("account_id missing")?;
                 let root = cfg.sync_root.as_ref().context("sync_root missing")?;
                 let fs = MacOsLocalFs::with_internal_dirs(root.clone())?;
-                Ok(empty_holding(acct, Utc::now(), &st.db, &fs)?)
+                Ok(empty_holding(acct, Timestamp::now(), &st.db, &fs)?)
             })
             .await??;
             Ok(Response::localized_message(
@@ -1409,7 +1416,7 @@ async fn dispatch_request(
             tokio::task::spawn_blocking(move || -> Result<()> {
                 let cfg = load_cfg(&st)?;
                 let acct = cfg.account_id.as_ref().context("account_id missing")?;
-                SafetyGate::approve_hold(&st.db, acct, id, Utc::now())?;
+                SafetyGate::approve_hold(&st.db, acct, id, Timestamp::now())?;
                 Ok(())
             })
             .await??;
@@ -1424,7 +1431,7 @@ async fn dispatch_request(
             tokio::task::spawn_blocking(move || -> Result<()> {
                 let cfg = load_cfg(&st)?;
                 let acct = cfg.account_id.as_ref().context("account_id missing")?;
-                SafetyGate::restore_hold(&st.db, acct, id, Utc::now())?;
+                SafetyGate::restore_hold(&st.db, acct, id, Timestamp::now())?;
                 Ok(())
             })
             .await??;
@@ -1490,7 +1497,7 @@ async fn dispatch_request(
                     rebuild_in_progress: state.rebuild_in_progress.load(Ordering::SeqCst),
                     ..SafetyPreconditions::default()
                 },
-                Utc::now(),
+                Timestamp::now(),
                 &state.db,
                 &fs,
                 state.provider.as_ref(),
@@ -1593,7 +1600,7 @@ async fn dispatch_request(
             }
             state.db.record_activity(
                 &acct,
-                Utc::now(),
+                Timestamp::now(),
                 "rename_disambiguated",
                 Some(&fid),
                 Some(&new_rel),
@@ -1616,7 +1623,7 @@ async fn dispatch_request(
             let rows = match sync_shared_drives_discovery(
                 &acct,
                 &state.root_folder_id(),
-                Utc::now(),
+                Timestamp::now(),
                 &state.db,
                 state.provider.as_ref(),
             )
@@ -1656,7 +1663,7 @@ async fn dispatch_request(
                 let _ = sync_shared_drives_discovery(
                     &acct,
                     &state.root_folder_id(),
-                    Utc::now(),
+                    Timestamp::now(),
                     &state.db,
                     state.provider.as_ref(),
                 )
@@ -1697,7 +1704,7 @@ async fn dispatch_request(
                     acct,
                     &st.root_folder_id(),
                     &[change],
-                    Utc::now(),
+                    Timestamp::now(),
                     &st.db,
                     &fs,
                 )?)
@@ -1713,7 +1720,7 @@ async fn dispatch_request(
             if enabled {
                 let _ = state
                     .db
-                    .touch_shared_drive_poll(&acct, &did, Utc::now(), true);
+                    .touch_shared_drive_poll(&acct, &did, Timestamp::now(), true);
                 state.sync_trigger.notify_one();
                 Ok(Response::localized_message(
                     format!("Enabled Shared Drive '{drive_id}' and queued sync."),
@@ -1753,7 +1760,7 @@ async fn dispatch_request(
                     .await?;
             state
                 .db
-                .touch_shared_drive_poll(&acct, &did, Utc::now(), had_changes)?;
+                .touch_shared_drive_poll(&acct, &did, Timestamp::now(), had_changes)?;
             state.sync_trigger.notify_one();
             Ok(Response::localized_message(
                 format!("Polled Shared Drive '{drive_id}' now."),
@@ -1805,12 +1812,12 @@ async fn dispatch_request(
                     .timezone
                     .clone()
                     .unwrap_or_else(|| current_timezone().name().to_string());
-                cfg.updated_at = Utc::now();
+                cfg.updated_at = Timestamp::now();
                 st.profiles.save(&cfg)?;
                 if let Some(acct) = &cfg.account_id {
                     st.db.record_activity(
                         acct,
-                        Utc::now(),
+                        Timestamp::now(),
                         "settings_updated",
                         None,
                         None,
@@ -1856,12 +1863,12 @@ async fn dispatch_request(
                 } else {
                     ProfileSyncMode::ReadOnly
                 };
-                cfg.updated_at = Utc::now();
+                cfg.updated_at = Timestamp::now();
                 st.profiles.save(&cfg)?;
                 if let Some(acct) = &cfg.account_id {
                     st.db.record_activity(
                         acct,
-                        Utc::now(),
+                        Timestamp::now(),
                         "mode_changed",
                         None,
                         None,
@@ -1940,7 +1947,7 @@ async fn dispatch_request(
             let tmp_dir = parent.join(".gdrox-export-tmp");
             let local_fs =
                 MacOsLocalFs::new(parent.to_path_buf(), tmp_dir.clone(), tmp_dir.clone())?;
-            let staged = local_fs.open_staging(OpId(Utc::now().timestamp_millis() as u64))?;
+            let staged = local_fs.open_staging(OpId(Timestamp::now().as_millisecond() as u64))?;
             let bytes = match state
                 .provider
                 .export(&file_id, kind, &local_fs, &staged)
@@ -1975,7 +1982,7 @@ async fn dispatch_request(
             let _ = fs::remove_dir(&tmp_dir);
             let _ = state.db.record_activity(
                 &acct,
-                Utc::now(),
+                Timestamp::now(),
                 "export_offline_copy",
                 Some(&file_id),
                 Some(&RelPath::new(
@@ -2162,20 +2169,22 @@ async fn run_sync_cycle(
     }
 
     // Periodic PRAGMA quick_check (every 24h) to catch database corruption early.
-    if timer_due(&state.db, "quick_check", chrono::Duration::hours(24))? {
+    if timer_due(&state.db, "quick_check", SignedDuration::from_hours(24))? {
         if let Err(e) = state.db.quick_check() {
             warn!(error = %e, "periodic SQLite quick_check failed; pausing profile");
             pause_profile_due_to_error(state, &acct, "db_corrupt_paused", &e.to_string())?;
             return Ok(SyncCycleOutcome::IdleOrComplete);
         }
-        state.db.set_timer_last_run("quick_check", Utc::now())?;
+        state
+            .db
+            .set_timer_last_run("quick_check", Timestamp::now())?;
     }
 
-    state.db.prune_expired_activity(Utc::now())?;
+    state.db.prune_expired_activity(Timestamp::now())?;
 
     let resolved_root_id = state.ensure_root_folder_id_resolved().await?;
     let ctx = PlanContext {
-        now: Utc::now(),
+        now: Timestamp::now(),
         device_name: gdrox_platform_macos::device_name(),
         account_email: email,
         volume_rules: cfg.volume_rules(info.volume_rules.clone()),
@@ -2218,7 +2227,11 @@ async fn run_sync_cycle(
 
     // Weekly full listing reconciliation of My Drive and enabled Shared Drives (no inferred
     // deletes). A feed that fails is retried at the next weekly run.
-    if timer_due(&state.db, "full_reconcile", chrono::Duration::days(7))? {
+    if timer_due(
+        &state.db,
+        "full_reconcile",
+        SignedDuration::from_hours(7 * 24),
+    )? {
         let watcher_tok = watcher.map(|w| w.latest_event_id().to_string());
         let mut feeds = vec![FeedId::MyDrive];
         feeds.extend(
@@ -2234,7 +2247,7 @@ async fn run_sync_cycle(
                 &acct,
                 feed,
                 watcher_tok.as_deref(),
-                Utc::now(),
+                Timestamp::now(),
                 &state.db,
                 &remote,
             )
@@ -2262,7 +2275,9 @@ async fn run_sync_cycle(
                 }
             }
         }
-        state.db.set_timer_last_run("full_reconcile", Utc::now())?;
+        state
+            .db
+            .set_timer_last_run("full_reconcile", Timestamp::now())?;
     }
 
     phase.set("checking_drive_changes", "Checking Google Drive changes…");
@@ -2433,7 +2448,7 @@ async fn run_sync_cycle(
         let max_name_bytes = ctx.volume_rules.max_name_bytes;
         // Each check rescans every watched held item, so it runs every 10 minutes rather than
         // every cycle; expiry still never purges an edited item in between (#276).
-        let check_edits = timer_due(&state.db, HOLDING_EDIT_CHECK, chrono::Duration::minutes(10))?;
+        let check_edits = timer_due(&state.db, HOLDING_EDIT_CHECK, SignedDuration::from_mins(10))?;
         let purge = tokio::task::spawn_blocking(move || -> Result<_> {
             let pfs = MacOsLocalFs::with_internal_dirs(purge_root)?;
             // Before expiry: an item edited in Holding comes back instead (#276).
@@ -2441,7 +2456,7 @@ async fn run_sync_cycle(
                 let returned = return_edited_held_items(
                     &purge_acct,
                     is_paused,
-                    Utc::now(),
+                    Timestamp::now(),
                     max_name_bytes,
                     &purge_db,
                     &pfs,
@@ -2449,12 +2464,12 @@ async fn run_sync_cycle(
                 if let Err(e) = returned {
                     warn!(error = %e, "an item edited in Holding could not be brought back");
                 }
-                purge_db.set_timer_last_run(HOLDING_EDIT_CHECK, Utc::now())?;
+                purge_db.set_timer_last_run(HOLDING_EDIT_CHECK, Timestamp::now())?;
             }
             Ok(purge_expired_held_items(
                 &purge_acct,
                 is_paused,
-                Utc::now(),
+                Timestamp::now(),
                 &purge_db,
                 &pfs,
             )?)
@@ -2465,7 +2480,7 @@ async fn run_sync_cycle(
         if let Err(e) = purge {
             warn!(error = %e, "Holding expiry purge left items behind");
         }
-        *state.last_sync.lock().await = Some(Utc::now());
+        *state.last_sync.lock().await = Some(Timestamp::now());
     }
     Ok(SyncCycleOutcome::IdleOrComplete)
 }
@@ -2475,10 +2490,10 @@ const HOLDING_EDIT_CHECK: &str = "holding_edit_check";
 
 /// True when the periodic job `name` last ran at least `every` ago. The first time, it records
 /// now and waits a full interval, as the agent always did at startup.
-fn timer_due(db: &StateDb, name: &str, every: chrono::Duration) -> Result<bool> {
-    let now = Utc::now();
+fn timer_due(db: &StateDb, name: &str, every: SignedDuration) -> Result<bool> {
+    let now = Timestamp::now();
     match db.timer_last_run(name)? {
-        Some(last) => Ok(now - last >= every),
+        Some(last) => Ok(now.duration_since(last) >= every),
         None => {
             db.set_timer_last_run(name, now)?;
             Ok(false)
@@ -2497,12 +2512,12 @@ fn pause_profile_due_to_error(
     if let Ok(Some(mut cfg)) = state.profiles.load(&state.profile_id) {
         cfg.paused = true;
         cfg.pause_reason = Some(action.to_string());
-        cfg.updated_at = Utc::now();
+        cfg.updated_at = Timestamp::now();
         let _ = state.profiles.save(&cfg);
     }
     let _ = state.db.record_activity(
         acct,
-        Utc::now(),
+        Timestamp::now(),
         action,
         None,
         None,
@@ -2534,7 +2549,9 @@ async fn poll_changes_into_db<R: RemoteProvider>(
     };
     if should_discover {
         let root_id = state.root_folder_id();
-        match sync_shared_drives_discovery(acct, &root_id, Utc::now(), &state.db, provider).await {
+        match sync_shared_drives_discovery(acct, &root_id, Timestamp::now(), &state.db, provider)
+            .await
+        {
             Ok(_) => {
                 *state.last_shared_drive_discovery.lock().await = Some(Instant::now());
             }
@@ -2547,7 +2564,7 @@ async fn poll_changes_into_db<R: RemoteProvider>(
         }
     }
 
-    let now = Utc::now();
+    let now = Timestamp::now();
     let drives = state.db.list_shared_drives(acct)?;
     for sd in drives {
         if !should_poll_shared_drive(&sd, now, false) {
@@ -2556,10 +2573,12 @@ async fn poll_changes_into_db<R: RemoteProvider>(
         let feed = FeedId::SharedDrive(sd.drive_id.0.clone());
         match poll_feed_changes_into_db(state, provider, acct, &feed, None).await {
             Ok(had_changes) => {
-                let _ =
-                    state
-                        .db
-                        .touch_shared_drive_poll(acct, &sd.drive_id, Utc::now(), had_changes);
+                let _ = state.db.touch_shared_drive_poll(
+                    acct,
+                    &sd.drive_id,
+                    Timestamp::now(),
+                    had_changes,
+                );
             }
             Err(e) if is_auth_revoked(&e) => return Err(e),
             Err(e) => {
@@ -2583,7 +2602,7 @@ async fn poll_feed_changes_into_db<R: RemoteProvider>(
         feed,
         watcher_tok.as_deref(),
         Some(&state.echo),
-        Utc::now(),
+        Timestamp::now(),
         &state.db,
         provider,
     )
@@ -2797,7 +2816,7 @@ fn scan_local_cached(
     mode: ScanMode<'_>,
 ) -> Result<Vec<gdrox_core::db::LocalNodeRow>> {
     let started = Instant::now();
-    let out = scan_local_cached_into_db(acct, db, fs, info, Utc::now(), mode)?;
+    let out = scan_local_cached_into_db(acct, db, fs, info, chrono::Utc::now(), mode)?;
     debug!(
         entries = out.rows.len(),
         hashed = out.hashed,
@@ -2827,7 +2846,7 @@ fn compute_plan_cached(
         shared_drive_items: db.list_shared_drive_item_ids(acct)?,
     };
     let ctx = PlanContext {
-        now: Utc::now(),
+        now: Timestamp::now(),
         device_name: gdrox_platform_macos::device_name(),
         account_email: cfg.account_email.clone().unwrap_or_default(),
         volume_rules: cfg.volume_rules(info.volume_rules.clone()),
@@ -2868,7 +2887,7 @@ fn set_current_timezone(tz: DisplayTimeZone) {
     }
 }
 
-fn format_pst(ts: DateTime<Utc>) -> String {
+fn format_pst(ts: Timestamp) -> String {
     current_timezone().format_timestamp(ts)
 }
 
@@ -2908,7 +2927,7 @@ impl tracing_subscriber::fmt::time::FormatTime for ConfiguredTzTimer {
         write!(
             w,
             "{}",
-            current_timezone().format_timestamp_millis(Utc::now())
+            current_timezone().format_timestamp_millis(Timestamp::now())
         )
     }
 }

@@ -26,7 +26,7 @@
 
 use std::collections::{BTreeSet, HashSet};
 
-use chrono::{DateTime, Duration, Utc};
+use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 
 use crate::db::{DbError, HeldItemRow, StateDb};
@@ -202,7 +202,7 @@ impl AllowedDeletes {
         &self,
         db: &StateDb,
         account_id: &AccountId,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<(), DbError> {
         if let Some(id) = self.approved_hold {
             db.update_safety_hold_status(id, "executed")?;
@@ -253,7 +253,7 @@ impl SafetyGate {
         &self,
         db: &StateDb,
         account_id: &AccountId,
-        now: DateTime<Utc>,
+        now: Timestamp,
         preconditions: SafetyPreconditions,
         ops: &[PlannedOp],
     ) -> Result<GateDecision, DbError> {
@@ -439,7 +439,7 @@ impl SafetyGate {
         &self,
         db: &StateDb,
         account_id: &AccountId,
-        now: DateTime<Utc>,
+        now: Timestamp,
         ops: &[PlannedOp],
         first_hold_id: &mut Option<i64>,
         first_hold_reason: &mut Option<String>,
@@ -526,7 +526,7 @@ impl SafetyGate {
         &self,
         db: &StateDb,
         account_id: &AccountId,
-        now: DateTime<Utc>,
+        now: Timestamp,
         preconditions: SafetyPreconditions,
         direction: DeleteDirection,
         batch: &[PlannedOp],
@@ -570,8 +570,9 @@ impl SafetyGate {
         // 3. Evaluate thresholds against rolling 10-minute and 24-hour persisted ledgers.
         let total_synced = db.count_synced_items(account_id)?.max(batch_items);
         let (items_10m, bytes_10m) =
-            db.sum_delete_ledger(account_id, dir, now - Duration::minutes(10))?;
-        let (items_24h, _) = db.sum_delete_ledger(account_id, dir, now - Duration::hours(24))?;
+            db.sum_delete_ledger(account_id, dir, now - SignedDuration::from_mins(10))?;
+        let (items_24h, _) =
+            db.sum_delete_ledger(account_id, dir, now - SignedDuration::from_hours(24))?;
 
         let proj_10m_items = items_10m + batch_items;
         let proj_10m_bytes = bytes_10m + batch_bytes;
@@ -658,7 +659,7 @@ impl SafetyGate {
         db: &StateDb,
         account_id: &AccountId,
         hold_id: i64,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<(), DbError> {
         let hold = db
             .get_safety_hold(hold_id)?
@@ -710,7 +711,7 @@ impl SafetyGate {
         db: &StateDb,
         account_id: &AccountId,
         hold_id: i64,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<(), DbError> {
         let hold = db
             .get_safety_hold(hold_id)?
@@ -810,7 +811,7 @@ impl SafetyGate {
         account_id: &AccountId,
         item: &HeldItemRow,
         paused: bool,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<Option<PurgePermit>, DbError> {
         if paused || db.has_pending_safety_holds(account_id)? {
             return Ok(None);
@@ -1046,7 +1047,7 @@ fn create_or_reuse_hold(
     item_count: u64,
     total_bytes: u64,
     manifest: &SafetyHoldManifest,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Result<i64, DbError> {
     let manifest_json =
         serde_json::to_string(manifest).map_err(|e| DbError::InvalidData(e.to_string()))?;
@@ -1241,13 +1242,13 @@ mod tests {
     ) -> Option<String> {
         let db = StateDb::open_in_memory().unwrap();
         let acct = AccountId("acct-1".into());
-        let now = DateTime::from_timestamp(1_796_400_000, 0).unwrap();
+        let now = Timestamp::from_second(1_796_400_000).unwrap();
         add_synced(&db, &acct, synced);
         for &(ago, items, bytes) in earlier {
             db.record_delete_ledger(
                 &acct,
                 "remote_to_local",
-                now - Duration::minutes(ago),
+                now - SignedDuration::from_mins(ago),
                 items,
                 bytes,
             )
@@ -1417,7 +1418,7 @@ mod tests {
     fn expiry_permit_checks_for_itself() {
         let db = StateDb::open_in_memory().unwrap();
         let acct = AccountId("acct-1".into());
-        let now = DateTime::from_timestamp(1_796_400_000, 0).unwrap();
+        let now = Timestamp::from_second(1_796_400_000).unwrap();
         let item = |expires_at| crate::db::HeldItemRow {
             id: 1,
             account_id: acct.clone(),
@@ -1426,7 +1427,7 @@ mod tests {
             held_path: "h".into(),
             reason: "r".into(),
             size_bytes: 1,
-            held_at: now - Duration::days(31),
+            held_at: now - SignedDuration::from_hours(31 * 24),
             expires_at,
             content_stamp: None,
         };
@@ -1436,12 +1437,15 @@ mod tests {
                 .is_some()
         };
         assert!(mint(&item(now), false), "expires now");
-        assert!(mint(&item(now - Duration::days(1)), false));
+        assert!(mint(&item(now - SignedDuration::from_hours(24)), false));
         assert!(
-            !mint(&item(now + Duration::seconds(1)), false),
+            !mint(&item(now + SignedDuration::from_secs(1)), false),
             "not yet expired"
         );
-        assert!(!mint(&item(now - Duration::days(1)), true), "paused");
+        assert!(
+            !mint(&item(now - SignedDuration::from_hours(24)), true),
+            "paused"
+        );
         create_or_reuse_hold(
             &db,
             &acct,
@@ -1453,7 +1457,10 @@ mod tests {
             now,
         )
         .unwrap();
-        assert!(!mint(&item(now - Duration::days(1)), false), "a hold waits");
+        assert!(
+            !mint(&item(now - SignedDuration::from_hours(24)), false),
+            "a hold waits"
+        );
     }
 
     #[test]
@@ -1528,7 +1535,7 @@ mod tests {
         ];
         let gate = SafetyGate::default();
         let d = gate
-            .evaluate_plan(&db, &acct, Utc::now(), pre, &revoked)
+            .evaluate_plan(&db, &acct, Timestamp::now(), pre, &revoked)
             .unwrap();
         let reason = d.hold_reason.unwrap();
         assert!(
@@ -1538,7 +1545,7 @@ mod tests {
 
         let deleted = vec![hold("w", vec!["Work"], true, "remote_deleted_or_excluded")];
         let d = gate
-            .evaluate_plan(&db, &acct, Utc::now(), pre, &deleted)
+            .evaluate_plan(&db, &acct, Timestamp::now(), pre, &deleted)
             .unwrap();
         assert_eq!(
             d.hold_reason.as_deref(),
@@ -1572,7 +1579,7 @@ mod tests {
             reason: "remote_deleted_or_excluded".into(),
         }));
         let id = SafetyGate::default()
-            .evaluate_plan(&db, &acct, Utc::now(), pre, &ops)
+            .evaluate_plan(&db, &acct, Timestamp::now(), pre, &ops)
             .unwrap()
             .hold_id
             .expect("a top-level folder delete is held");
@@ -1586,7 +1593,7 @@ mod tests {
     fn growing_batch_reuses_the_pending_hold() {
         let db = StateDb::open_in_memory().unwrap();
         let acct = AccountId("acct-1".into());
-        let now = Utc::now();
+        let now = Timestamp::now();
         let pre = SafetyPreconditions {
             root_verified: true,
             scan_complete: true,
@@ -1667,7 +1674,7 @@ mod tests {
     fn top_level_folder_hold_uses_is_dir_not_zero_size() {
         let db = StateDb::open_in_memory().unwrap();
         let acct = AccountId("acct-1".into());
-        let now = Utc::now();
+        let now = Timestamp::now();
         let pre = SafetyPreconditions {
             root_verified: true,
             scan_complete: true,
@@ -1756,7 +1763,7 @@ mod tests {
     fn evaluate(limits: SafetyThresholds, ops: &[PlannedOp]) -> GateDecision {
         let db = StateDb::open_in_memory().unwrap();
         let acct = AccountId("acct-1".into());
-        let now = DateTime::from_timestamp(1_796_400_000, 0).unwrap();
+        let now = Timestamp::from_second(1_796_400_000).unwrap();
         SafetyGate::new(limits)
             .evaluate_plan(&db, &acct, now, ready(), ops)
             .unwrap()
@@ -1838,7 +1845,7 @@ mod tests {
     fn kept_paused_delete_hold_cannot_be_approved() {
         let db = StateDb::open_in_memory().unwrap();
         let acct = AccountId("acct-1".into());
-        let now = DateTime::from_timestamp(1_796_400_000, 0).unwrap();
+        let now = Timestamp::from_second(1_796_400_000).unwrap();
         let manifest = SafetyHoldManifest {
             file_ids: vec!["a".into()],
             sample_paths: vec!["a".into()],

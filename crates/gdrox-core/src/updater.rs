@@ -23,7 +23,7 @@
 //! before staging any macOS `.app` update (which is further verified with `codesign`
 //! and Gatekeeper `spctl` on macOS).
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use url::Url;
@@ -171,7 +171,7 @@ pub struct ReleaseManifest {
     #[serde(default)]
     pub release_notes: String,
     #[serde(default)]
-    pub published_at: Option<DateTime<Utc>>,
+    pub published_at: Option<Timestamp>,
     #[serde(default)]
     pub min_macos_version: Option<String>,
 }

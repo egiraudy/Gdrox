@@ -21,7 +21,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use chrono::Utc;
 use clap::{Parser, Subcommand};
 use gdrox_core::{
     AccountId, Host, LocalFs, ProfileConfig, ProfileId, ProfileSyncMode, detect_system_timezone,
@@ -33,6 +32,7 @@ use gdrox_drive::{
     authenticate_service_account,
 };
 use gdrox_platform_macos::{MacOsHost, MacOsLocalFs, ProfileLock, ProfileStore};
+use jiff::Timestamp;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -718,7 +718,7 @@ async fn main() -> Result<()> {
                 cfg.oauth_client_id = Some(resolved_client_id);
                 cfg.account_email = Some(about.user.email_address.clone());
                 cfg.account_id = about.user.permission_id.clone().map(AccountId);
-                cfg.updated_at = Utc::now();
+                cfg.updated_at = Timestamp::now();
                 profiles.save(&cfg)?;
 
                 println!("Signed in successfully!");
@@ -1269,13 +1269,13 @@ async fn main() -> Result<()> {
                 } else {
                     ProfileSyncMode::ReadOnly
                 };
-                cfg.updated_at = Utc::now();
+                cfg.updated_at = Timestamp::now();
                 profiles.save(&cfg)?;
                 if let Some(acct) = &cfg.account_id {
                     let db = sync_ops::open_profile_db(&profiles, &profile_id)?;
                     db.record_activity(
                         acct,
-                        Utc::now(),
+                        Timestamp::now(),
                         "mode_approved",
                         None,
                         None,
@@ -1392,7 +1392,7 @@ async fn main() -> Result<()> {
                         if let Some(v) = debug_api_logging {
                             cfg.debug_api_logging = v;
                         }
-                        cfg.updated_at = Utc::now();
+                        cfg.updated_at = Timestamp::now();
                         profiles.save(&cfg)?;
                     }
                     gdrox_ipc::ProfileSettingsDto {
@@ -1572,13 +1572,13 @@ async fn main() -> Result<()> {
                     );
                 }
                 cfg.sync_mode = new_mode;
-                cfg.updated_at = chrono::Utc::now();
+                cfg.updated_at = Timestamp::now();
                 profiles.save(&cfg)?;
                 if let Some(acct) = &cfg.account_id {
                     let db = sync_ops::open_profile_db(&profiles, &profile_id)?;
                     db.record_activity(
                         acct,
-                        chrono::Utc::now(),
+                        Timestamp::now(),
                         "mode_changed",
                         None,
                         None,
@@ -1712,7 +1712,7 @@ async fn main() -> Result<()> {
                     .as_ref()
                     .context("profile missing account_id")?;
                 let db = sync_ops::open_profile_db(&profiles, &profile_id)?;
-                db.prune_expired_activity(Utc::now())?;
+                db.prune_expired_activity(Timestamp::now())?;
                 sync_ops::print_activity_log(
                     &db,
                     acct,
@@ -1734,11 +1734,20 @@ async fn main() -> Result<()> {
                     .load(&profile_id)?
                     .with_context(|| format!("profile '{profile_id}' not found"))?;
                 cfg.paused = true;
-                cfg.updated_at = Utc::now();
+                cfg.updated_at = Timestamp::now();
                 profiles.save(&cfg)?;
                 if let Some(acct) = &cfg.account_id {
                     let db = sync_ops::open_profile_db(&profiles, &profile_id)?;
-                    db.record_activity(acct, Utc::now(), "pause", None, None, None, "ok", None)?;
+                    db.record_activity(
+                        acct,
+                        Timestamp::now(),
+                        "pause",
+                        None,
+                        None,
+                        None,
+                        "ok",
+                        None,
+                    )?;
                 }
                 println!("Paused synchronization for profile '{}'.", profile_id);
             }
@@ -1754,11 +1763,20 @@ async fn main() -> Result<()> {
                     .with_context(|| format!("profile '{profile_id}' not found"))?;
                 cfg.paused = false;
                 cfg.pause_reason = None;
-                cfg.updated_at = Utc::now();
+                cfg.updated_at = Timestamp::now();
                 profiles.save(&cfg)?;
                 if let Some(acct) = &cfg.account_id {
                     let db = sync_ops::open_profile_db(&profiles, &profile_id)?;
-                    db.record_activity(acct, Utc::now(), "resume", None, None, None, "ok", None)?;
+                    db.record_activity(
+                        acct,
+                        Timestamp::now(),
+                        "resume",
+                        None,
+                        None,
+                        None,
+                        "ok",
+                        None,
+                    )?;
                 }
                 println!("Resumed synchronization for profile '{}'.", profile_id);
             }
@@ -1805,7 +1823,7 @@ async fn main() -> Result<()> {
                     let drives = gdrox_core::sync_shared_drives_discovery(
                         acct,
                         &root_id,
-                        Utc::now(),
+                        Timestamp::now(),
                         &db,
                         &provider,
                     )
@@ -2032,7 +2050,7 @@ impl tracing_subscriber::fmt::time::FormatTime for LocalTzTimer {
         write!(
             w,
             "{}",
-            cached_local_timezone().format_timestamp_millis(Utc::now())
+            cached_local_timezone().format_timestamp_millis(Timestamp::now())
         )
     }
 }
@@ -2168,7 +2186,7 @@ fn save_service_account_sign_in(
     cfg.oauth_client_id = None;
     cfg.account_email = Some(user.email_address.clone());
     cfg.account_id = signed_in;
-    cfg.updated_at = Utc::now();
+    cfg.updated_at = Timestamp::now();
     profiles.save(&cfg)?;
     Ok(())
 }
@@ -2315,7 +2333,7 @@ mod tests {
         let first = cached_local_timezone() as *const gdrox_core::DisplayTimeZone;
         let second = cached_local_timezone() as *const gdrox_core::DisplayTimeZone;
         assert_eq!(first, second, "timezone must be cached in OnceLock");
-        let rendered = cached_local_timezone().format_timestamp_millis(Utc::now());
+        let rendered = cached_local_timezone().format_timestamp_millis(Timestamp::now());
         assert!(!rendered.is_empty());
     }
 
@@ -2393,7 +2411,7 @@ mod tests {
             token_uri: "https://oauth2.googleapis.com/token".into(),
             subject: None,
             access_token: "tok".into(),
-            expires_at: Utc::now(),
+            expires_at: chrono::Utc::now(),
             scope: None,
         };
         let user = |perm: &str, email: &str| gdrox_drive::client::AboutUser {
