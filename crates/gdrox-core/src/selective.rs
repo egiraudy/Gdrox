@@ -606,7 +606,6 @@ pub fn uncheck_folder(
             &db.list_remote_nodes(account_id)?,
             folder_id,
             folder_rel_path,
-            false,
             &[],
             &synced_rows,
             fs,
@@ -682,7 +681,6 @@ pub fn uncheck_folder(
         &db.list_remote_nodes(account_id)?,
         folder_id,
         folder_rel_path,
-        true,
         &synced_descendant_ids,
         &synced_rows,
         fs,
@@ -877,15 +875,15 @@ pub fn recheck_folder_preview(
 }
 
 /// For a single-folder uncheck: the first synced item under `folder_id` on Drive, other than
-/// the folder and the `in_place` rows already found inside it, that sits on disk outside the
-/// folder (anywhere at all when the folder's local copy is gone). It was moved out before the
-/// move synced; dropping its row would upload it again as a new file, so the caller blocks at the
-/// returned path until the move syncs (#339). An incomplete scan blocks at `folder_path`.
+/// the folder and the `in_place` rows already found clean inside it, that is still on disk. The
+/// scan of the folder found every such item inside it (a dirty one blocks before this), so one
+/// found now was moved out before the move synced; dropping its row would upload it again as a
+/// new file, so the caller blocks at the returned path until the move syncs (#339). An
+/// incomplete scan blocks at `folder_path`.
 fn find_moved_out(
     remote: &[RemoteItem],
     folder_id: &FileId,
     folder_path: &RelPath,
-    folder_present: bool,
     in_place: &[FileId],
     synced_rows: &[crate::db::SyncedNodeRow],
     fs: &dyn LocalFs,
@@ -897,12 +895,8 @@ fn find_moved_out(
         s.file_id != *folder_id && subtree.contains(&s.file_id) && !in_place.contains(&s.file_id)
     }) {
         match lookup.find_synced(None, &s.local_file_id)? {
-            FoundLocal::Present(entry)
-                if !folder_present || !is_within(&entry.rel_path, folder_path) =>
-            {
-                return Ok(Some(entry.rel_path));
-            }
-            FoundLocal::Present(_) | FoundLocal::Absent => {}
+            FoundLocal::Present(entry) => return Ok(Some(entry.rel_path)),
+            FoundLocal::Absent => {}
             FoundLocal::IncompleteScan => return Ok(Some(folder_path.clone())),
         }
     }

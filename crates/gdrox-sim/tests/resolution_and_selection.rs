@@ -20,9 +20,9 @@ use gdrox_core::db::SelectionMode;
 use gdrox_core::{
     AccountId, ApplySelectionBatchOutcome, ConflictError, ConflictResolution, FeedId, FileId,
     FolderSelectionChange, FolderSelectionChangeMode, LocalFs, OpId, PlanContext, ProfileSyncMode,
-    RelPath, SafetyPreconditions, StateDb, SyncController, TreeState, VolumeRules,
-    apply_folder_selection_batch, execute_plan, plan, resolve_conflict, resolve_conflict_paths,
-    restore_held_item, root_files_rule_id, selection_download_bytes,
+    ROOT_FILES_ROW_NAME, RelPath, SafetyPreconditions, StateDb, SyncController, TreeState,
+    VolumeRules, apply_folder_selection_batch, execute_plan, plan, resolve_conflict,
+    resolve_conflict_paths, restore_held_item, root_files_rule_id, selection_download_bytes,
 };
 use gdrox_sim::{SimFs, SimRemote};
 use jiff::{SignedDuration, Timestamp};
@@ -1201,14 +1201,16 @@ async fn uncheck_after_moving_items_out_into_kept_folder_blocks_until_the_move_s
     let ApplySelectionBatchOutcome::BlockedDirty { blocked } = out else {
         panic!("expected BlockedDirty, got {out:?}");
     };
-    let mut blocked_at: Vec<RelPath> = blocked
+    let blocked_at: Vec<(&str, Vec<RelPath>)> = blocked
         .iter()
-        .flat_map(|b| b.dirty_paths.iter().cloned())
+        .map(|b| (b.folder_name.as_str(), b.dirty_paths.clone()))
         .collect();
-    blocked_at.sort();
     assert_eq!(
         blocked_at,
-        vec![rel(&["Keep", "b.txt"]), rel(&["Keep", "y.txt"])]
+        vec![
+            (ROOT_FILES_ROW_NAME, vec![rel(&["Keep", "b.txt"])]),
+            ("D", vec![rel(&["Keep", "y.txt"])]),
+        ]
     );
     assert_eq!(w.db.list_selection_rules(&w.acct).unwrap(), rules_before);
     assert_eq!(w.db.list_synced_nodes(&w.acct).unwrap(), synced_before);
@@ -1252,9 +1254,10 @@ async fn uncheck_after_moving_items_out_into_kept_folder_blocks_until_the_move_s
     assert_eq!(w.fs.read_file(&rel(&["Keep", "b.txt"])).unwrap(), b"b");
 }
 
-/// #339: the same holds for a file moved into a subfolder kept by the same Save (`D/y.txt` to
-/// `D/K/y.txt` while `D` is unchecked and `K` stays checked), and for a single-folder uncheck of
-/// a folder whose local copy is already gone.
+/// #339: the same holds for files moved into a subfolder kept by the same Save (`D/y.txt` and
+/// `D/x.txt` to `D/K/`, while `D` is unchecked and `K` stays checked) or to the top level when
+/// top-level files stay checked (`D/w.txt` to `w.txt`), and for a single-folder uncheck of a
+/// folder whose local copy is already gone.
 #[tokio::test]
 async fn uncheck_blocks_on_items_moved_into_a_kept_subfolder_or_out_of_an_absent_folder() {
     let w = World::new();
@@ -1262,11 +1265,17 @@ async fn uncheck_blocks_on_items_moved_into_a_kept_subfolder_or_out_of_an_absent
     w.remote.put_folder("k", "d", "K", t0());
     w.remote
         .put_file("y", "d", "y.txt", "r1", b"y".to_vec(), t0());
+    w.remote
+        .put_file("x", "d", "x.txt", "r1", b"x".to_vec(), t0());
+    w.remote
+        .put_file("w", "d", "w.txt", "r1", b"w".to_vec(), t0());
     w.remote.put_folder("e", "root", "E", t0());
     w.remote
         .put_file("z", "e", "z.txt", "r1", b"z".to_vec(), t0());
     w.cycle().await;
     w.fs.user_rename(&rel(&["D", "y.txt"]), &rel(&["D", "K", "y.txt"]));
+    w.fs.user_rename(&rel(&["D", "x.txt"]), &rel(&["D", "K", "x.txt"]));
+    w.fs.user_rename(&rel(&["D", "w.txt"]), &rel(&["w.txt"]));
     let rules_before = w.db.list_selection_rules(&w.acct).unwrap();
     let synced_before = w.db.list_synced_nodes(&w.acct).unwrap();
 
@@ -1293,7 +1302,14 @@ async fn uncheck_blocks_on_items_moved_into_a_kept_subfolder_or_out_of_an_absent
     };
     assert_eq!(blocked.len(), 1);
     assert_eq!(blocked[0].folder_name, "D");
-    assert_eq!(blocked[0].dirty_paths, vec![rel(&["D", "K", "y.txt"])]);
+    assert_eq!(
+        blocked[0].dirty_paths,
+        vec![
+            rel(&["w.txt"]),
+            rel(&["D", "K", "x.txt"]),
+            rel(&["D", "K", "y.txt"]),
+        ]
+    );
     assert_eq!(w.db.list_selection_rules(&w.acct).unwrap(), rules_before);
     assert_eq!(w.db.list_synced_nodes(&w.acct).unwrap(), synced_before);
 
