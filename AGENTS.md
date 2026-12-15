@@ -16,6 +16,12 @@ Tickets follow [the ticket workflow](docs/ticket-workflow.md): labels (`type:`, 
 - **Merging is the owner's call** for anything outside `lane:auto`. Agents never merge `lane:agent-pr` work and never act on `lane:human` tickets. The merge gate (`.github/workflows/merge-gate.yml`) merges `lane:auto` PRs. Agents never merge by hand, post a `review-gate` status, or change the ruleset or the `AUTO_MERGE` variable.
 
 ## Safety limits (this software touches people's real files)
+Every code change keeps these three invariants:
+1. Never call Google Drive's `files.delete` or `emptyTrash`. Only set `trashed=true`.
+2. Never unlink user data outside `LocalFs::purge`, which needs a `PurgePermit` issued by the `SafetyGate`.
+3. When uncertain, pause or merge. Never delete.
+
+While working:
 - Never run the agent, the app or `gdrox` sync commands against a real Google account or a real profile without the owner's explicit go-ahead for that run. Use the simulator.
 - Open a real profile's database only read-only: `sqlite3 -readonly "file:<path>?mode=ro"`.
 - Never change a profile's sync mode, and never approve, restore or delete Safety Gate holds or Holding items on the owner's behalf.

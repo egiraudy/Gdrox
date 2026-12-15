@@ -179,6 +179,13 @@ L=/Library/Developer/CommandLineTools/Library/Developer/usr/lib
 cd macos && swift test -Xswiftc -F -Xswiftc "$F" -Xlinker -rpath -Xlinker "$F" -Xlinker -rpath -Xlinker "$L"
 ```
 
+In a restricted sandbox (some coding agents run in one), add `--offline` to the `cargo` commands when the dependencies are already downloaded, and run the Swift tests from the repo root with their caches in `/tmp`:
+
+```zsh
+TMPDIR=/tmp CLANG_MODULE_CACHE_PATH=/tmp/swift-module-cache \
+  swift test --package-path macos --disable-sandbox --scratch-path /tmp/gdrox-swift-build
+```
+
 ### Dependency and test-quality checks
 
 Install once with `cargo install --locked cargo-deny cargo-mutants`.
