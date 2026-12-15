@@ -7,7 +7,7 @@ on:
   pull_request:
     types: [opened, edited, synchronize, reopened, ready_for_review]
   issues:
-    types: [opened, reopened, closed]
+    types: [opened, reopened, closed, labeled]
   schedule:
     - cron: "17 6 * * *"
   workflow_dispatch:
@@ -70,10 +70,13 @@ jobs:
             [ -n "$old" ] && args+=(--remove-label "$old")
             gh issue edit "$n" "${args[@]}" >/dev/null
             echo "#$n: status:in-review${old:+ (was $old)}"
+            # A label set with this token starts no workflow, so native-status won't run for it.
+            gh api -X PATCH "repos/$GH_REPO/issues/$n" -f status='In review' --silent \
+              || echo "::warning::#$n: native status not set; the daily sweep retries"
           done
 
   triage-sweep:
-    if: github.event_name != 'pull_request'
+    if: github.event_name != 'pull_request' && github.event.action != 'labeled'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     # One sweep at a time: a run for a close must not finish after the run for a quick reopen.
@@ -227,3 +230,51 @@ jobs:
             gh issue comment "$n" --body "Unblocked ($list closed). Moved to status:triage." >/dev/null
             echo "#$n: status:triage (was status:blocked; $list closed)"
           done <<< "$blocked"
+
+  # Labels are the source of truth; GitHub's native issue status (public preview) is a copy of them
+  # (docs/ticket-workflow.md, Native status). Its own job, so a failure here never stops the labels.
+  native-status:
+    needs: triage-sweep
+    # Runs after the sweep, or on its own for a new status: label (the sweep is skipped then).
+    if: >-
+      !cancelled() && github.event_name != 'pull_request' &&
+      (github.event.action != 'labeled' || startsWith(github.event.label.name, 'status:'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    concurrency:
+      group: native-status
+      cancel-in-progress: false
+    permissions:
+      issues: write
+    steps:
+      - name: Copy status labels to the native issue status
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          # An issue with no status label (the pinned tracker), or caught between two, is left alone.
+          todo="$(gh api --paginate "repos/$GH_REPO/issues?state=open&per_page=100" --jq '
+              {"status:ready": "Todo", "status:in-progress": "In progress", "status:in-review": "In review",
+               "status:backlog": "Backlog", "status:triage": "Backlog", "status:needs-info": "Backlog",
+               "status:needs-decision": "Backlog", "status:blocked": "Backlog"} as $native
+              | .[] | select(.pull_request == null)
+              | [.labels[].name | select(startswith("status:"))] as $labels
+              | select($labels | length == 1)
+              | $native[$labels[0]] as $want
+              | select($want != null and $want != .status.name)
+              | [.number, $labels[0], $want, (.status.name // "none")] | @tsv')"
+          failed=0
+          while IFS=$'\t' read -r n label want was; do
+            [ -n "$n" ] || continue
+            # Setting an open status reopens a closed issue, and the list may be stale: re-read.
+            now="$(gh api "repos/$GH_REPO/issues/$n" \
+              --jq '[.state, (.labels[].name | select(startswith("status:")))] | join(",")')" || now=unreadable
+            if [ "$now" != "open,$label" ]; then echo "#$n: is $now now, left alone"; continue; fi
+            if gh api -X PATCH "repos/$GH_REPO/issues/$n" -f status="$want" --silent; then
+              echo "#$n: $want (was $was)"
+            else
+              echo "::error::#$n: could not set $want"; failed=1
+            fi
+          done <<< "$todo"
+          exit "$failed"

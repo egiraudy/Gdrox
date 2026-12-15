@@ -47,6 +47,7 @@ done
 
 echo "status:"
 label status:triage         fbca04 "New, not checked yet"
+label status:backlog        bfd4f2 "Valid, but not now; the owner decides when"
 label status:needs-info     f9d0c4 "Something required is missing; see the latest comment"
 label status:needs-decision d876e3 "Waiting for an owner decision"
 label status:ready          0e8a16 "Can be picked up"
