@@ -2460,4 +2460,757 @@ mod tests {
             .collect();
         assert_eq!(paths, vec!["Work", "Work/spec.txt"]);
     }
+
+    fn r_dir(id: &str, parent: &str, name: &str) -> RemoteItem {
+        let mut r = remote_file(id, parent, name, "", 0);
+        r.mime_type = crate::stubs::FOLDER_MIME_TYPE.into();
+        r.sha256 = None;
+        r.size = None;
+        r
+    }
+
+    fn r_stub(id: &str, parent: &str, name: &str) -> RemoteItem {
+        let mut r = remote_file(id, parent, name, "", 0);
+        r.mime_type = "application/vnd.google-apps.document".into();
+        r.sha256 = None;
+        r.size = None;
+        r
+    }
+
+    fn l_dir(id: u8, path: &[&str]) -> LocalNodeRow {
+        let mut l = local_file(id, path, "", 0);
+        l.kind = EntryKind::Directory;
+        l.sha256 = None;
+        l
+    }
+
+    fn s_row(
+        fid: &str,
+        lid: u8,
+        parent: &str,
+        name: &str,
+        sha: Option<&str>,
+        size: u64,
+    ) -> SyncedNodeRow {
+        SyncedNodeRow {
+            account_id: AccountId("a1".into()),
+            file_id: FileId(fid.into()),
+            local_file_id: LocalFileId(vec![lid]),
+            agreed_parent_file_id: Some(FileId(parent.into())),
+            agreed_drive_name: name.into(),
+            agreed_local_name: name.into(),
+            name_key: name.to_lowercase(),
+            is_stub: false,
+            was_disambiguated: false,
+            content_sha256: sha.map(Into::into),
+            content_md5: None,
+            revision_id: Some(RevisionId("r1".into())),
+            size,
+            mtime_nanos: 1000,
+        }
+    }
+
+    #[test]
+    fn pure_helpers_format_bytes_package_root_prefix_and_hash_diffs() {
+        assert_eq!(format_bytes(512), "512 B");
+        assert_eq!(format_bytes(4096), "4.0 KiB");
+        assert_eq!(format_bytes(1024 * 1024), "1.00 MiB");
+        assert_eq!(format_bytes(2 * 1024 * 1024), "2.00 MiB");
+        assert_eq!(format_bytes(1024 * 1024 * 1024), "1.00 GiB");
+
+        let rel = |p: &str| RelPath::new(p.split('/').map(String::from).collect());
+        assert_eq!(package_root(&rel("Report.pages")), None);
+        assert_eq!(package_root(&rel("Docs/Report.pages")), None);
+        assert_eq!(
+            package_root(&rel("Report.pages/index.xml")).as_deref(),
+            Some("Report.pages")
+        );
+        assert_eq!(
+            package_root(&rel("Docs/Report.pages/index.xml")).as_deref(),
+            Some("Docs/Report.pages")
+        );
+
+        // package_group_key clusters macOS package members by package root and leaves other ops ungrouped.
+        let pkg_op = PlannedOp::DownloadNew {
+            file_id: FileId("p".into()),
+            parent_file_id: None,
+            rel_path: rel("Docs/Report.pages/index.xml"),
+            drive_name: "index.xml".into(),
+            local_name: "index.xml".into(),
+            name_key: "index.xml".into(),
+            was_disambiguated: false,
+            revision_id: RevisionId("r1".into()),
+            expected_sha256: None,
+            expected_md5: None,
+            size: 1,
+            modified_time: None,
+        };
+        assert_eq!(
+            package_group_key(&pkg_op),
+            (
+                "Docs/Report.pages".into(),
+                "Docs/Report.pages/index.xml".into()
+            )
+        );
+        let plain_op = PlannedOp::UploadNew {
+            rel_path: rel("notes.txt"),
+            local_file_id: LocalFileId(vec![1]),
+            parent_file_id: None,
+            parent_rel_path: RelPath::root(),
+            drive_name: "notes.txt".into(),
+            local_name: "notes.txt".into(),
+            name_key: "notes.txt".into(),
+            size: 1,
+            is_dir: false,
+        };
+        assert_eq!(
+            package_group_key(&plain_op),
+            ("".into(), "notes.txt".into())
+        );
+        assert_eq!(
+            package_group_key(&PlannedOp::PruneOrphanSynced {
+                file_id: FileId("x".into()),
+            }),
+            ("".into(), "".into())
+        );
+
+        let k = |s: &[&str]| s.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+        assert!(!is_under_prefix(&k(&["a"]), &[vec![]]));
+        assert!(is_under_prefix(&k(&["det"]), &[k(&["det"])]));
+        assert!(is_under_prefix(&k(&["det", "sub", "f"]), &[k(&["det"])]));
+        assert!(!is_under_prefix(&k(&["det"]), &[k(&["det", "sub"])]));
+        assert!(!is_under_prefix(&k(&["other", "f"]), &[k(&["det"])]));
+
+        // MD5 and size/mtime fallback paths in content_differs_from_synced / local_content_differs_from_synced.
+        let mut r = remote_file("f", "root", "a.txt", "", 10);
+        r.head_revision_id = None;
+        r.sha256 = None;
+        r.md5 = Some("abc".into());
+        let mut s = s_row("f", 1, "root", "a.txt", None, 10);
+        s.revision_id = None;
+        s.content_md5 = Some("ABC".into());
+        assert!(!content_differs_from_synced(&r, &s));
+        r.md5 = Some("def".into());
+        assert!(content_differs_from_synced(&r, &s));
+
+        let mut l = local_file(1, &["a.txt"], "", 10);
+        l.sha256 = None;
+        l.md5 = Some("abc".into());
+        assert!(!local_content_differs_from_synced(&l, &s));
+        l.md5 = Some("def".into());
+        assert!(local_content_differs_from_synced(&l, &s));
+
+        l.md5 = None;
+        s.content_md5 = None;
+        assert!(!local_content_differs_from_synced(&l, &s));
+        l.mtime_nanos = 2000;
+        assert!(local_content_differs_from_synced(&l, &s));
+        l.mtime_nanos = 1000;
+        l.size = 20;
+        assert!(local_content_differs_from_synced(&l, &s));
+    }
+
+    #[test]
+    fn rebase_nested_renames_ignores_unrelated_siblings_and_exact_equal_paths() {
+        let mk = |id: &str, from: &[&str], to: &[&str]| PlannedOp::RenameLocal {
+            file_id: FileId(id.into()),
+            parent_file_id: None,
+            from: RelPath::new(from.iter().map(|s| s.to_string()).collect()),
+            to: RelPath::new(to.iter().map(|s| s.to_string()).collect()),
+            drive_name: String::new(),
+            local_name: String::new(),
+            name_key: String::new(),
+            was_disambiguated: false,
+        };
+        let rules = VolumeRules::macos_apfs_default();
+        let ops = vec![
+            mk("p", &["P"], &["P2"]),
+            mk("u", &["Other", "x"], &["Other", "y"]),
+            mk("q", &["Q"], &["P2"]),
+        ];
+        let got: Vec<(String, String)> = rebase_nested_renames(ops, &rules)
+            .into_iter()
+            .map(|op| match op {
+                PlannedOp::RenameLocal { from, to, .. } => (from.to_string(), to.to_string()),
+                _ => unreachable!(),
+            })
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("P".into(), "P2".into()),
+                ("Other/x".into(), "Other/y".into()),
+                ("Q".into(), "P2".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn project_remote_tree_bridges_multi_level_excludes_and_caps_ancestor_depth() {
+        // Multi-level bridge (`root -> Outer -> Inner -> Leaf`) projects Leaf; an included folder
+        // is not marked as a bridge (no MergeIntoExcluded for new local files inside it).
+        let state = TreeState {
+            remote: vec![
+                r_dir("outer", "root", "Outer"),
+                r_dir("inner", "outer", "Inner"),
+                r_dir("leaf", "inner", "Leaf"),
+                remote_file("f1", "leaf", "a.txt", "s1", 10),
+                r_dir("inc", "root", "Included"),
+            ],
+            local: vec![
+                l_dir(1, &["Included"]),
+                local_file(2, &["Included", "new.txt"], "s2", 20),
+            ],
+            synced: vec![s_row("inc", 1, "root", "Included", None, 0)],
+            selection_rules: HashMap::from([
+                (FileId("root".into()), SelectionMode::Exclude),
+                (FileId("leaf".into()), SelectionMode::Include),
+                (FileId("inc".into()), SelectionMode::Include),
+            ]),
+            ..Default::default()
+        };
+        let p = plan(&ctx(ProfileSyncMode::ReadWrite), &state);
+        assert!(
+            p.ops
+                .iter()
+                .any(|o| matches!(o, PlannedOp::DownloadNew { file_id, .. } if file_id.0 == "f1"))
+        );
+        assert!(
+            !p.ops
+                .iter()
+                .any(|o| matches!(o, PlannedOp::MergeIntoExcluded { .. }))
+        );
+
+        // Non-folder remote item with a bogus child in corrupt metadata is not traversed.
+        let corrupt = TreeState {
+            remote: vec![
+                remote_file("not-dir", "root", "doc.txt", "s1", 5),
+                remote_file("ghost", "not-dir", "child.txt", "s2", 5),
+            ],
+            ..Default::default()
+        };
+        let pc = plan(&ctx(ProfileSyncMode::ReadOnly), &corrupt);
+        assert!(
+            !pc.ops.iter().any(
+                |o| matches!(o, PlannedOp::DownloadNew { file_id, .. } if file_id.0 == "ghost")
+            )
+        );
+
+        // Ancestor walk guard > 256: 259-folder chain bridges d0 at guard=257; 260 stops before d0.
+        let chain = |len: usize| -> Vec<RemoteItem> {
+            (0..len)
+                .map(|i| {
+                    let parent = if i == 0 {
+                        "root".into()
+                    } else {
+                        format!("d{}", i - 1)
+                    };
+                    r_dir(&format!("d{i}"), &parent, &format!("D{i}"))
+                })
+                .collect()
+        };
+        let deep_ok = TreeState {
+            remote: chain(259),
+            selection_rules: HashMap::from([
+                (FileId("root".into()), SelectionMode::Exclude),
+                (FileId("d258".into()), SelectionMode::Include),
+            ]),
+            ..Default::default()
+        };
+        assert!(plan(&ctx(ProfileSyncMode::ReadOnly), &deep_ok)
+            .ops
+            .iter()
+            .any(|o| matches!(o, PlannedOp::CreateLocalDir { file_id, .. } if file_id.0 == "d258")));
+        let deep_stop = TreeState {
+            remote: chain(260),
+            selection_rules: HashMap::from([
+                (FileId("root".into()), SelectionMode::Exclude),
+                (FileId("d259".into()), SelectionMode::Include),
+            ]),
+            ..Default::default()
+        };
+        assert!(
+            plan(&ctx(ProfileSyncMode::ReadOnly), &deep_stop)
+                .ops
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn unseen_descendant_ancestor_walk_protects_grandparent_and_caps_at_256() {
+        let state = TreeState {
+            remote: vec![
+                r_dir("outer", "root", "Outer"),
+                r_dir("inner", "outer", "Inner"),
+                remote_file("secret", "inner", "secret.txt", "s", 10),
+            ],
+            synced: vec![
+                s_row("outer", 1, "root", "Outer", None, 0),
+                s_row("inner", 2, "outer", "Inner", None, 0),
+            ],
+            selection_rules: HashMap::from([(FileId("secret".into()), SelectionMode::Exclude)]),
+            ..Default::default()
+        };
+        let p = plan(&ctx(ProfileSyncMode::ReadWrite), &state);
+        assert!(
+            !p.ops.iter().any(
+                |o| matches!(o, PlannedOp::TrashRemote { file_id, .. } if file_id.0 == "outer")
+            )
+        );
+        assert_eq!(p.report.download_count, 2);
+
+        // Deep chain (260 folders + excluded leaf at d259): guard=257 protects d2, stops before d1.
+        let mut remote = Vec::with_capacity(261);
+        let mut synced = Vec::with_capacity(260);
+        for i in 0..260u32 {
+            let parent = if i == 0 {
+                "root".into()
+            } else {
+                format!("d{}", i - 1)
+            };
+            let name = format!("D{i}");
+            remote.push(r_dir(&format!("d{i}"), &parent, &name));
+            let mut row = s_row(&format!("d{i}"), 1, &parent, &name, None, 0);
+            row.local_file_id = LocalFileId(i.to_be_bytes().to_vec());
+            synced.push(row);
+        }
+        remote.push(remote_file("ex", "d259", "x.txt", "s", 1));
+        let deep = TreeState {
+            remote,
+            synced,
+            selection_rules: HashMap::from([(FileId("ex".into()), SelectionMode::Exclude)]),
+            ..Default::default()
+        };
+        let pd = plan(&ctx(ProfileSyncMode::ReadWrite), &deep);
+        assert!(
+            pd.ops.iter().any(
+                |o| matches!(o, PlannedOp::CreateLocalDir { file_id, .. } if file_id.0 == "d2")
+            )
+        );
+        assert!(
+            pd.ops
+                .iter()
+                .any(|o| matches!(o, PlannedOp::TrashRemote { file_id, .. } if file_id.0 == "d1"))
+        );
+    }
+
+    #[test]
+    fn save_by_rename_type_guards_inode_replacement_and_disappearance_boundary() {
+        let base_ctx = ctx(ProfileSyncMode::ReadWrite);
+        // 1. Type mismatch at same path must never trigger save-by-rename adoption.
+        let mismatch = TreeState {
+            remote: vec![
+                r_dir("d1", "root", "DirName"),
+                remote_file("f1", "root", "FileName", "s1", 10),
+            ],
+            local: vec![
+                local_file(10, &["DirName"], "x", 5),
+                l_dir(11, &["FileName"]),
+            ],
+            synced: vec![
+                s_row("d1", 1, "root", "DirName", None, 0),
+                s_row("f1", 2, "root", "FileName", Some("s1"), 10),
+            ],
+            ..Default::default()
+        };
+        let pm = plan(&base_ctx, &mismatch);
+        assert!(
+            !pm.ops
+                .iter()
+                .any(|o| matches!(o, PlannedOp::AdoptDir { .. } | PlannedOp::AdoptFile { .. }))
+        );
+
+        // 2. Replaced inodes with matching types/content -> AdoptDir + AdoptFile + adopt_count == 2.
+        let replaced = TreeState {
+            remote: vec![
+                r_dir("d1", "root", "Folder"),
+                remote_file("f1", "root", "same.txt", "s1", 10),
+            ],
+            local: vec![
+                l_dir(10, &["Folder"]),
+                local_file(11, &["same.txt"], "s1", 10),
+            ],
+            synced: vec![
+                s_row("d1", 1, "root", "Folder", None, 0),
+                s_row("f1", 2, "root", "same.txt", Some("s1"), 10),
+            ],
+            ..Default::default()
+        };
+        let pr = plan(&base_ctx, &replaced);
+        assert!(pr.ops.iter().any(|o| matches!(o, PlannedOp::AdoptDir { local_file_id, .. } if *local_file_id == LocalFileId(vec![10]))));
+        assert!(pr.ops.iter().any(|o| matches!(o, PlannedOp::AdoptFile { local_file_id, .. } if *local_file_id == LocalFileId(vec![11]))));
+        assert_eq!(pr.report.adopt_count, 2);
+
+        // 3. Exact 30s disappearance hold boundary: 29s holds, 30s trashes.
+        let mut g29 = local_file(2, &["g29.txt"], "s1", 10);
+        g29.disappeared_at =
+            Some(base_ctx.now - chrono::Duration::seconds(LOCAL_DISAPPEARANCE_HOLD_SECS - 1));
+        let mut g30 = local_file(3, &["g30.txt"], "s2", 10);
+        g30.disappeared_at =
+            Some(base_ctx.now - chrono::Duration::seconds(LOCAL_DISAPPEARANCE_HOLD_SECS));
+        let hold_state = TreeState {
+            remote: vec![
+                remote_file("f29", "root", "g29.txt", "s1", 10),
+                remote_file("f30", "root", "g30.txt", "s2", 10),
+            ],
+            local: vec![g29, g30],
+            synced: vec![
+                s_row("f29", 2, "root", "g29.txt", Some("s1"), 10),
+                s_row("f30", 3, "root", "g30.txt", Some("s2"), 10),
+            ],
+            ..Default::default()
+        };
+        let ph = plan(&base_ctx, &hold_state);
+        assert!(
+            !ph.ops
+                .iter()
+                .any(|o| matches!(o, PlannedOp::TrashRemote { file_id, .. } if file_id.0 == "f29"))
+        );
+        assert!(
+            ph.ops
+                .iter()
+                .any(|o| matches!(o, PlannedOp::TrashRemote { file_id, .. } if file_id.0 == "f30"))
+        );
+
+        // 4. Content-match move must not match a Drive stub or a synced dir (unique hashes so gone_by_content == 1).
+        let mut stub_sync = s_row("st", 4, "root", "Doc", Some("sha-stub"), 10);
+        stub_sync.agreed_local_name = "Doc.gdoc".into();
+        let content_guard = TreeState {
+            remote: vec![r_stub("st", "root", "Doc"), r_dir("d-sha", "root", "DirX")],
+            local: vec![
+                local_file(20, &["moved-stub.txt"], "sha-stub", 10),
+                local_file(21, &["moved-dir.txt"], "sha-dir", 10),
+            ],
+            synced: vec![
+                stub_sync,
+                s_row("d-sha", 5, "root", "DirX", Some("sha-dir"), 10),
+            ],
+            ..Default::default()
+        };
+        let pcg = plan(&base_ctx, &content_guard);
+        assert!(!pcg.ops.iter().any(|o| matches!(o, PlannedOp::MoveOrRenameRemote { file_id, .. } if file_id.0 == "st" || file_id.0 == "d-sha")));
+    }
+
+    #[test]
+    fn move_flags_post_move_disambiguation_and_detached_effective_path() {
+        let base_ctx = ctx(ProfileSyncMode::ReadWrite);
+        let mut s_dr = s_row("f-dr", 4, "root", "dup.txt", Some("old"), 10);
+        s_dr.agreed_local_name = "dup (2).txt".into();
+        s_dr.was_disambiguated = true;
+        let mut s_dm = s_row("f-dm", 5, "root", "dup.txt", Some("old"), 10);
+        s_dm.agreed_local_name = "dup (3).txt".into();
+        s_dm.was_disambiguated = true;
+
+        let state = TreeState {
+            remote: vec![
+                r_dir("sub", "root", "Sub"),
+                remote_file("f-case", "root", "a.txt", "s", 10),
+                remote_file("f-ren", "root", "b.txt", "s", 10),
+                remote_file("f-mvcase", "root", "c.txt", "s", 10),
+                remote_file("f-dr", "root", "dup.txt", "old", 10),
+                remote_file("f-dm", "root", "dup.txt", "old", 10),
+            ],
+            local: vec![
+                l_dir(1, &["Sub"]),
+                local_file(2, &["A.txt"], "s", 10),
+                local_file(3, &["b2.txt"], "s", 10),
+                local_file(6, &["Sub", "C.txt"], "s", 10),
+                local_file(4, &["unique.txt"], "new1", 15),
+                local_file(5, &["Sub", "dup (3).txt"], "new2", 25),
+            ],
+            synced: vec![
+                s_row("sub", 1, "root", "Sub", None, 0),
+                s_row("f-case", 2, "root", "a.txt", Some("s"), 10),
+                s_row("f-ren", 3, "root", "b.txt", Some("s"), 10),
+                s_row("f-mvcase", 6, "root", "c.txt", Some("s"), 10),
+                s_dr,
+                s_dm,
+            ],
+            ..Default::default()
+        };
+        let p = plan(&base_ctx, &state);
+        let case_flag = |id: &str| {
+            p.ops.iter().find_map(|o| match o {
+                PlannedOp::MoveOrRenameRemote {
+                    file_id,
+                    is_case_only,
+                    ..
+                } if file_id.0 == id => Some(*is_case_only),
+                _ => None,
+            })
+        };
+        assert_eq!(case_flag("f-case"), Some(true));
+        assert_eq!(case_flag("f-ren"), Some(false));
+        assert_eq!(case_flag("f-mvcase"), Some(false));
+
+        let disamb_flag = |id: &str| {
+            p.ops.iter().find_map(|o| match o {
+                PlannedOp::UploadUpdate {
+                    file_id,
+                    was_disambiguated,
+                    ..
+                } if file_id.0 == id => Some(*was_disambiguated),
+                _ => None,
+            })
+        };
+        assert_eq!(disamb_flag("f-dr"), Some(false));
+        assert_eq!(disamb_flag("f-dm"), Some(true));
+
+        // File moved locally into a detached folder while edited on Drive downloads to node.rel_path.
+        let mut det = l_dir(10, &["Detached"]);
+        det.item_tag = Some("detached=1".into());
+        let mut rem_ed = remote_file("f-det", "root", "report.txt", "new-sha", 50);
+        rem_ed.head_revision_id = Some(RevisionId("r2".into()));
+        let det_state = TreeState {
+            remote: vec![rem_ed],
+            local: vec![
+                det,
+                local_file(11, &["Detached", "report.txt"], "old-sha", 10),
+            ],
+            synced: vec![s_row(
+                "f-det",
+                11,
+                "root",
+                "report.txt",
+                Some("old-sha"),
+                10,
+            )],
+            ..Default::default()
+        };
+        let pd = plan(&base_ctx, &det_state);
+        assert!(pd.ops.iter().any(|o| matches!(o, PlannedOp::DownloadReplace { rel_path, .. } if rel_path.to_string() == "report.txt")));
+    }
+
+    #[test]
+    fn synced_stub_tampering_rename_and_same_name_stub_skip_adoption() {
+        let mk_s = |fid: &str, lid: u8, name: &str, is_stub: bool| {
+            let mut s = s_row(fid, lid, "root", name, None, 120);
+            s.agreed_local_name = format!("{name}.gdoc");
+            s.name_key = s.agreed_local_name.to_lowercase();
+            s.is_stub = is_stub;
+            s
+        };
+        let mk_l = |lid: u8, name: &str, size: u64, mtime: i128| {
+            let mut l = local_file(lid, &[name], "", size);
+            l.sha256 = None;
+            l.mtime_nanos = mtime;
+            l
+        };
+        let state = TreeState {
+            remote: vec![
+                r_stub("s-clean", "root", "Clean"),
+                r_stub("s-size", "root", "BadSize"),
+                r_stub("s-mtime", "root", "BadMtime"),
+                r_stub("s-ren", "root", "Renamed"),
+                r_stub("s-conv", "root", "Converted"),
+            ],
+            local: vec![
+                mk_l(1, "Clean.gdoc", 120, 1000),
+                mk_l(2, "BadSize.gdoc", 999, 1000),
+                mk_l(3, "BadMtime.gdoc", 120, 9999),
+                mk_l(4, "Renamed.gdoc", 120, 1000),
+                mk_l(5, "Converted.gdoc", 120, 1000),
+            ],
+            synced: vec![
+                mk_s("s-clean", 1, "Clean", true),
+                mk_s("s-size", 2, "BadSize", true),
+                mk_s("s-mtime", 3, "BadMtime", true),
+                mk_s("s-ren", 4, "OldName", true),
+                mk_s("s-conv", 5, "Converted", false),
+            ],
+            ..Default::default()
+        };
+        let p = plan(&ctx(ProfileSyncMode::ReadWrite), &state);
+        let written: HashSet<&str> = p
+            .ops
+            .iter()
+            .filter_map(|o| match o {
+                PlannedOp::WriteLocalStub { file_id, .. } => Some(file_id.0.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            written,
+            HashSet::from(["s-size", "s-mtime", "s-ren", "s-conv"])
+        );
+        assert!(
+            !p.ops
+                .iter()
+                .any(|o| matches!(o, PlannedOp::AdoptFile { .. }))
+        );
+        assert_eq!(p.report.download_count, 4);
+    }
+
+    #[test]
+    fn report_counters_and_queue_preview_cover_every_branch() {
+        let base_ctx = ctx(ProfileSyncMode::ReadWrite);
+        let r2 = |id: &str, name: &str, sha: &str, sz: u64| {
+            let mut r = remote_file(id, "root", name, sha, sz);
+            r.head_revision_id = Some(RevisionId("r2".into()));
+            r
+        };
+        let mut s_touch = s_row("f-touch", 4, "root", "touch.txt", None, 40);
+        s_touch.mtime_nanos = 500;
+        let mut det = l_dir(20, &["Det"]);
+        det.item_tag = Some("detached=1".into());
+        let mut sym = local_file(22, &["link"], "", 0);
+        sym.kind = EntryKind::Symlink;
+
+        let state = TreeState {
+            remote: vec![
+                r2("f-rest", "rest.txt", "sha-new", 111),
+                r2("f-same", "same.txt", "sha-both", 20),
+                r2("f-conf", "conf.txt", "sha-rem", 200),
+                r2("f-dl", "dl.txt", "sha-r2", 300),
+                remote_file("f-touch", "root", "touch.txt", "sha-t", 40),
+                remote_file("f-up", "root", "up.txt", "sha-old", 50),
+                remote_file("f-mv", "root", "mv.txt", "sha-mv", 10),
+                r_dir("d-new", "root", "NewDir"),
+                r_dir("d-clash", "root", "ClashDir"),
+                r_stub("s-new", "root", "NewDoc"),
+            ],
+            local: vec![
+                local_file(2, &["same.txt"], "sha-both", 20),
+                local_file(3, &["conf.txt"], "sha-loc", 75),
+                local_file(12, &["dl.txt"], "sha-r1", 10),
+                local_file(4, &["touch.txt"], "sha-t", 40),
+                local_file(5, &["up.txt"], "sha-edited", 80),
+                local_file(6, &["mv-renamed.txt"], "sha-mv", 10),
+                local_file(7, &["ClashDir"], "clash", 12),
+                det,
+                local_file(21, &["Det", "in-det.txt"], "x", 5),
+                sym,
+                local_file(23, &[".DS_Store"], "x", 5),
+                local_file(24, &["GhostParent", "orphan.txt"], "x", 5),
+            ],
+            synced: vec![
+                s_row("f-rest", 1, "root", "rest.txt", Some("sha-old"), 10),
+                s_row("f-same", 2, "root", "same.txt", Some("sha-old"), 10),
+                s_row("f-conf", 3, "root", "conf.txt", Some("sha-old"), 10),
+                s_row("f-dl", 12, "root", "dl.txt", Some("sha-r1"), 10),
+                s_touch,
+                s_row("f-up", 5, "root", "up.txt", Some("sha-old"), 50),
+                s_row("f-mv", 6, "root", "mv.txt", Some("sha-mv"), 10),
+            ],
+            ..Default::default()
+        };
+
+        let rw = plan(&base_ctx, &state);
+        assert_eq!(rw.report.generated_at, Some(base_ctx.now));
+        assert_eq!(rw.report.adopt_count, 2);
+        assert_eq!(rw.report.conflict_count, 2);
+        assert_eq!(rw.report.download_count, 6);
+        assert_eq!(rw.report.download_bytes, 611);
+        assert_eq!(rw.report.upload_count, 2);
+        assert_eq!(rw.report.upload_bytes, 155);
+        assert_eq!(rw.report.skipped_count, 5);
+        assert_eq!(rw.queue_preview.queued_downloads, 6);
+        assert_eq!(rw.queue_preview.queued_download_bytes, 611);
+        assert_eq!(rw.queue_preview.queued_uploads, 2);
+        assert_eq!(rw.queue_preview.queued_upload_bytes, 155);
+        assert_eq!(rw.queue_preview.queued_metadata_ops, 1);
+        assert_eq!(
+            rw.queue_preview.max_download_workers,
+            crate::executor::DEFAULT_CONCURRENT_DOWNLOADS
+        );
+        assert_eq!(
+            rw.queue_preview.max_upload_workers,
+            crate::executor::DEFAULT_CONCURRENT_UPLOADS
+        );
+
+        let ro = plan(&ctx(ProfileSyncMode::ReadOnly), &state);
+        assert_eq!(ro.queue_preview.queued_uploads, 0);
+        assert_eq!(ro.queue_preview.queued_upload_bytes, 0);
+        assert_eq!(ro.queue_preview.queued_metadata_ops, 0);
+    }
+
+    #[test]
+    fn step3_root_save_by_rename_guards_and_excluded_non_owned_hold_reason() {
+        let trashed = |id: &str, name: &str| {
+            let mut r = remote_file(id, "root", name, "old", 10);
+            r.trashed = true;
+            r
+        };
+        let mut shared_excl = remote_file("f-shared", "d-ex", "sh.txt", "s", 10);
+        shared_excl.owned_by_me = false;
+        let mut t_work = r_dir("d-work", "root", "Work");
+        t_work.trashed = true;
+        let mut t_other = r_dir("d-other", "root", "Other");
+        t_other.trashed = true;
+        let mut t_freed = remote_file("f-freed", "root", "freed.txt", "s", 10);
+        t_freed.trashed = true;
+
+        let state = TreeState {
+            remote: vec![
+                trashed("f-root", "root.txt"),
+                trashed("f-dc", "nowdir"),
+                trashed("f-tm", "taken.txt"),
+                remote_file("f-winner", "root", "taken.txt", "win", 15),
+                r_dir("d-ex", "root", "Ex"),
+                shared_excl,
+                t_work,
+                remote_file("f-we", "d-work", "edit.txt", "old", 10),
+                t_other,
+                t_freed,
+                remote_file("f-into", "root", "freed.txt", "mv", 10),
+            ],
+            local: vec![
+                local_file(10, &["root.txt"], "edited", 42),
+                l_dir(11, &["nowdir"]),
+                local_file(12, &["taken.txt"], "win", 15),
+                local_file(13, &["Ex", "sh.txt"], "s", 10),
+                l_dir(14, &["Work"]),
+                local_file(15, &["Work", "edit.txt"], "edited2", 18),
+                l_dir(16, &["Other"]),
+                local_file(17, &["freed.txt"], "s", 10),
+                local_file(18, &["src.txt"], "mv", 10),
+            ],
+            synced: vec![
+                s_row("f-root", 1, "root", "root.txt", Some("old"), 10),
+                s_row("f-dc", 2, "root", "nowdir", Some("old"), 10),
+                s_row("f-tm", 3, "root", "taken.txt", Some("old"), 10),
+                s_row("f-shared", 13, "d-ex", "sh.txt", Some("s"), 10),
+                s_row("d-work", 14, "root", "Work", None, 0),
+                s_row("f-we", 15, "d-work", "edit.txt", Some("old"), 10),
+                s_row("d-other", 16, "root", "Other", None, 0),
+                s_row("f-freed", 17, "root", "freed.txt", Some("s"), 10),
+                s_row("f-into", 18, "root", "src.txt", Some("mv"), 10),
+            ],
+            selection_rules: HashMap::from([(FileId("d-ex".into()), SelectionMode::Exclude)]),
+            ..Default::default()
+        };
+        let p = plan(&ctx(ProfileSyncMode::ReadWrite), &state);
+        assert!(p.ops.iter().any(|o| matches!(o, PlannedOp::ResolveEditVsDelete { original_file_id, local_file_id, .. } if original_file_id.0 == "f-root" && *local_file_id == LocalFileId(vec![10]))));
+        assert_eq!(p.report.conflict_count, 2);
+        assert_eq!(p.report.upload_count, 4);
+        assert_eq!(p.report.upload_bytes, 60);
+        assert!(
+            p.ops.iter().any(
+                |o| matches!(o, PlannedOp::PruneOrphanSynced { file_id } if file_id.0 == "f-dc")
+            )
+        );
+        assert!(
+            p.ops.iter().any(
+                |o| matches!(o, PlannedOp::PruneOrphanSynced { file_id } if file_id.0 == "f-tm")
+            )
+        );
+        assert!(p.ops.iter().any(|o| matches!(o, PlannedOp::HoldLocal { file_id, reason, .. } if file_id.0 == "f-shared" && reason == "remote_deleted_or_excluded")));
+        assert!(
+            p.ops.iter().any(
+                |o| matches!(o, PlannedOp::HoldLocal { file_id, .. } if file_id.0 == "d-other")
+            )
+        );
+        let into_renames: Vec<_> = p
+            .ops
+            .iter()
+            .filter(
+                |o| matches!(o, PlannedOp::RenameLocal { file_id, .. } if file_id.0 == "f-into"),
+            )
+            .collect();
+        assert_eq!(
+            into_renames.len(),
+            1,
+            "plain rename into freed slot must wait directly, not split via temp: {into_renames:?}"
+        );
+    }
 }
