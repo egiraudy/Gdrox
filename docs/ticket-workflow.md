@@ -73,7 +73,7 @@ The triage agent sets the lane by the rule above. A person may raise a ticket to
 - `source:audit-<N>`: which audit produced it (`source:audit-226`); `source:mutants` for mutation runs; `source:user` for what the owner asked for.
 - `size:S` / `size:M` / `size:L`: S is under 150 changed lines (today's median PR is 146), M is under 600, L is anything bigger. An L must be split before it's `status:ready`.
 - `approved`: the owner approves this feature to be built. Only the owner adds it, and agents never add or remove it. Agents build a `type:feature` ticket only when it carries `approved`, even when the owner asks for it in chat: the label is the one form of approval, so the reviewer can check it. It's a label rather than a status because the status changes as a ticket is claimed, returned or blocked, and the approval must survive those moves.
-- `breaking`: changes a stored format, IPC protocol or CLI flag. Goes into release notes.
+- `breaking`: changes a stored format, IPC protocol or CLI flag. Goes into release notes: put it on the PR as well as the issue, because `scripts/release.sh` reads the PR's labels.
 - `accessibility` stays as a cross-cutting tag. `duplicate`, `wontfix` and `invalid` are kept only as close reasons. `help wanted`, `good first issue` and `question` were unused and are deleted; `bug`, `enhancement` and `documentation` were renamed to `type:bug`, `type:feature` and `type:docs`, so closed issues keep them.
 
 ## Lifecycle
@@ -171,7 +171,7 @@ Phase 4 (#326). `.github/workflows/merge-gate.yml` runs when the owner's account
 - One milestone per version (`v0.2.0`). Triage puts every `sev:P0`/`P1` in the next milestone.
 - Release notes come from merged PR titles, grouped by type (`feat` → New, `fix` → Fixed, `perf` → Faster), plus `breaking` PRs on top.
 - A release is ready when its milestone has no open P0 or P1 and CI on `main` is green.
-- The Release agent then opens a PR that bumps versions, writes the changelog and updates `dist/update-manifest.json`. A person builds, signs, notarizes and publishes. That is #77; #78 (installing updates) comes after.
+- `scripts/release.sh major|minor|patch` (#77) opens the release PR: version bump, `CHANGELOG.md` entry, and a `Release vX.Y.Z` issue. After the owner merges it, `scripts/release.sh finish vX.Y.Z` tags the merge commit and creates the GitHub release. See `docs/development.md` §6. Binaries, signing, notarization and `dist/update-manifest.json` uploads come with #345; #78 (installing updates) comes after.
 
 ## Implementation plan
 

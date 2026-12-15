@@ -65,6 +65,7 @@ Push the branch, then open the PR from `.github/pull_request_template.md`:
 - the **Tests** line names the test that fails without the fix;
 - the **Specs** line names the sections changed, or says `n/a` and why;
 - for data-safety areas, the mutation result.
+- if the issue is labeled `breaking`, add `--label breaking` to the PR too: the release notes read it there.
 
 ```bash
 gh issue edit N --remove-label status:in-progress --add-label status:in-review
