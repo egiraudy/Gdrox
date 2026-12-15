@@ -23,7 +23,8 @@ Work on, in this order:
 1. issues with `status:triage`, or with no `status:` label at all;
 2. `type:audit` issues still open;
 3. `status:in-progress` and `status:in-review` issues, for the stale check;
-4. `status:needs-info` / `status:blocked` issues whose comments changed since the last summary (the gap may be filled, or the blocker closed).
+4. every open `status:blocked` issue, regardless of whether its comments changed since the last summary (closing a blocker does not update the blocked issue; check both the body and comments for `Blocked by #N`);
+5. `status:needs-info` issues whose comments changed since the last summary (the gap may be filled).
 
 ## 2. Label each new issue
 
@@ -83,7 +84,7 @@ An issue is `status:ready` only when all of these hold:
 Otherwise:
 - **Something is missing:** `status:needs-info`, plus one comment listing exactly what's missing. For a `size:L` ticket, say it must be split into sub-issues of size S or M, each with its own **Done when**. The big ticket stays open as their parent.
 - **A product or design choice only the owner can make:** `status:needs-decision`, plus a comment asking the question in one sentence, with the options.
-- **Waiting on another ticket:** `status:blocked`, plus a `Blocked by #N` comment.
+- **Waiting on another ticket:** `status:blocked`, plus a comment with one `Blocked by #N` per blocker, each on its own line and not in backticks, so `tickets.yml` sees them all.
 
 A `type:feature` still goes to `status:ready` when the list above holds, but no agent builds it until the owner adds the `approved` label. Never add or remove `approved` yourself, and don't read a comment as approval.
 
@@ -105,7 +106,7 @@ Filing many issues at once is fine; the owner has asked for this. Changing code 
 
 - **`status:in-progress`, no push to its branch and no comment for 24 h:** unassign, set `status:ready`, and comment that the claim lapsed. Check first with `gh pr list --search "<N>"` and the branch's last commit.
 - **`status:in-review` with no PR activity for 72 h:** comment on the PR asking the owner for a decision, and list it in the summary under "Waiting on the owner".
-- **`status:blocked` whose blocker is closed:** move it back to `status:triage` and run it through steps 2–3 again.
+- **`status:blocked` whose blocker is closed:** check every open `status:blocked` issue (both body and comments for `Blocked by #N`, ignoring quoted or fenced examples), even when its `updatedAt` hasn't changed. `tickets.yml` already returns issues to `status:triage` once all owner-authored `Blocked by #N` references are closed; if any still slipped through, move it back to `status:triage` and run it through steps 2–3 again.
 
 ## 6. Daily summary
 

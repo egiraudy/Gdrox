@@ -2,7 +2,7 @@
 
 How Gdrox issues move from "reported" to "released", written so that a person or any AI agent can follow it. Labels are the single source of truth for a ticket's state, so every tool (the `gh` CLI, GitHub Actions, any agent) can read and change them.
 
-Status: **phase 0 applied** (#266); **phase 1 in trial** (#268): the `triage`, `work-next` and `review-pr` skills are in `.claude/skills/`, the repo rules in `AGENTS.md`, and triage posts its summary on the pinned #269. **Phase 2 applied** (#286): `.github/workflows/tickets.yml` checks every PR's title, issue link and `Specs:` line (`scripts/check-pr.sh`), moves the issues a PR fixes to `status:in-review`, gives `status:triage` to open issues with no status, and removes the `status:` labels of closed issues (#288). **Phase 3 applied** (#301): cloud scheduled tasks run triage, work-next and review from `.claude/scheduled/`, on since 2026-12-13, started before the trial ends at the owner's request. **Phase 4 on** (#326, since 2026-12-14): the [merge gate](#merge-gate) posts a `review-gate` status on every PR and merges `lane:auto` PRs, and the ruleset on `main` requires a PR and the gate checks (#319). Phase 5 comes after; see [Implementation plan](#implementation-plan) and [Decisions needed](#decisions-needed).
+Status: **phase 0 applied** (#266); **phase 1 in trial** (#268): the `triage`, `work-next` and `review-pr` skills are in `.claude/skills/`, the repo rules in `AGENTS.md`, and triage posts its summary on the pinned #269. **Phase 2 applied** (#286): `.github/workflows/tickets.yml` checks every PR's title, issue link and `Specs:` line (`scripts/check-pr.sh`), moves the issues a PR fixes to `status:in-review`, gives `status:triage` to open issues with no status, removes the `status:` labels of closed issues (#288), and returns `status:blocked` issues to `status:triage` once all owner-authored `Blocked by #N` blockers close (#349). **Phase 3 applied** (#301): cloud scheduled tasks run triage, work-next and review from `.claude/scheduled/`, on since 2026-12-13, started before the trial ends at the owner's request. **Phase 4 on** (#326, since 2026-12-14): the [merge gate](#merge-gate) posts a `review-gate` status on every PR and merges `lane:auto` PRs, and the ruleset on `main` requires a PR and the gate checks (#319). Phase 5 comes after; see [Implementation plan](#implementation-plan) and [Decisions needed](#decisions-needed).
 
 ## What the history says (144 issues, 117 PRs, as of 2026-12-11)
 
@@ -57,7 +57,7 @@ Each label belongs to one group. A ticket carries **exactly one** label from `ty
 | `status:ready` | Can be picked up. | Triage agent, once [Ready](#definition-of-ready) holds. |
 | `status:in-progress` | Claimed. A branch exists. | The worker that claims it. |
 | `status:in-review` | A PR is open and linked. | Automation, when a PR with `Fixes #N` opens. |
-| `status:blocked` | Waiting on another ticket (named in a comment, `Blocked by #N`). | Anyone. |
+| `status:blocked` | Waiting on another ticket (named in the body or an owner comment: one `Blocked by #N` per blocker, each on its own line, so `tickets.yml` sees them all). | Anyone (`tickets.yml` moves it back to `status:triage` once all named blockers close). |
 | *(closed)* | Done, or rejected with a reason. | The merge, via `Fixes #N`; or a person. |
 
 ### `lane:` (how much an AI may do on its own)
@@ -85,7 +85,7 @@ new ──► triage ──► ready ──► in-progress ──► in-review �
             │        ▲  ▲           │              │
             │        │  └─ stale ───┘              │
             └─► needs-decision ─(owner answers)────┘ (changes requested → in-progress)
-   any state ──► blocked ──► back to where it was, once the blocker closes
+   any state ──► blocked ──► triage, once all its blockers close
 ```
 
 | Step | Who | Entry check | Exit |
