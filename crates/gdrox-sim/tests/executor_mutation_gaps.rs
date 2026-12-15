@@ -1,0 +1,432 @@
+// Copyright 2026 The Gdrox Contributors
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! #238: executor branches that write files or the database and that no other test pinned down
+//! (each test here fails under at least one `cargo mutants` mutant of `executor.rs`).
+
+use std::collections::HashMap;
+
+use gdrox_core::db::SyncedNodeRow;
+use gdrox_core::types::LocalFileId;
+use gdrox_core::{
+    AccountId, ExecError, ExecOptions, ExecutionSummary, FeedId, FileId, PlanContext, PlannedOp,
+    ProfileSyncMode, RelPath, SelectionMode, StateDb, SyncController, SyncPlan, TreeState,
+    VolumeRules, compute_pending_by_folder, execute_plan_with_options, hash_bytes, plan,
+    recover_on_launch, sync_shared_drives_discovery,
+};
+use gdrox_sim::{SimFs, SimRemote, sha256_hex};
+use jiff::Timestamp;
+
+fn t0() -> Timestamp {
+    Timestamp::from_second(1_796_400_000).unwrap()
+}
+
+fn rel(segs: &[&str]) -> RelPath {
+    RelPath::new(segs.iter().map(|s| s.to_string()).collect())
+}
+
+struct World {
+    acct: AccountId,
+    ctx: PlanContext,
+    db: StateDb,
+    fs: SimFs,
+    remote: SimRemote,
+    ctrl: std::sync::Arc<SyncController>,
+}
+
+impl World {
+    fn new() -> Self {
+        Self {
+            acct: AccountId("acct-1".into()),
+            ctx: PlanContext {
+                now: t0(),
+                device_name: "MacBook".into(),
+                account_email: "user@example.com".into(),
+                volume_rules: VolumeRules::macos_apfs_default(),
+                sync_mode: ProfileSyncMode::ReadWrite,
+                root_folder_id: FileId("root".into()),
+            },
+            db: StateDb::open_in_memory().unwrap(),
+            fs: SimFs::new(VolumeRules::macos_apfs_default()),
+            remote: SimRemote::new(),
+            ctrl: SyncController::new(),
+        }
+    }
+
+    /// Indexes Drive and plans from the current state.
+    fn plan(&self) -> SyncPlan {
+        for item in self.remote.all_items() {
+            self.db
+                .upsert_remote_node(&self.acct, &FeedId::MyDrive, &item, None)
+                .unwrap();
+        }
+        let state = TreeState {
+            shared_drive_items: Default::default(),
+            remote: self.db.list_remote_nodes(&self.acct).unwrap(),
+            local: self.fs.snapshot_local_rows(&self.acct, 1),
+            synced: self.db.list_synced_nodes(&self.acct).unwrap(),
+            selection_rules: self.db.list_selection_rules(&self.acct).unwrap(),
+        };
+        plan(&self.ctx, &state)
+    }
+
+    async fn exec(&self, p: &SyncPlan) -> Result<ExecutionSummary, ExecError> {
+        execute_plan_with_options(
+            &self.ctx,
+            &self.acct,
+            p,
+            &self.db,
+            &self.fs,
+            &self.remote,
+            &self.ctrl,
+            &ExecOptions::default(),
+        )
+        .await
+    }
+
+    async fn run(&self) -> Result<ExecutionSummary, ExecError> {
+        self.exec(&self.plan()).await
+    }
+
+    fn id(s: &str) -> FileId {
+        FileId(s.into())
+    }
+
+    fn activity(&self, action: &str) -> usize {
+        self.db
+            .query_activity(&self.acct, None, Some(action), None, 50)
+            .unwrap()
+            .len()
+    }
+
+    fn conflict_kinds(&self) -> Vec<String> {
+        self.db
+            .list_conflicts(&self.acct, Some("open"))
+            .unwrap()
+            .into_iter()
+            .map(|c| c.kind)
+            .collect()
+    }
+}
+
+// ---- run_journaled_download ----------------------------------------------------------------
+
+/// An empty Drive file is still fetched: the zero-size branch must not skip the transfer.
+#[tokio::test]
+async fn empty_drive_file_is_downloaded() {
+    let w = World::new();
+    w.remote
+        .put_file("f-e", "root", "empty.txt", "r1", Vec::new(), t0());
+    let s = w.run().await.unwrap();
+    assert_eq!(s.completed_ops, 1, "{s:?}");
+    assert_eq!(w.remote.download_calls(), 1);
+    assert_eq!(w.fs.read_file(&rel(&["empty.txt"])), Some(Vec::new()));
+    let synced = w.db.get_synced_node(&w.acct, &World::id("f-e")).unwrap();
+    let synced = synced.unwrap();
+    assert_eq!(synced.content_sha256, Some(sha256_hex(b"")));
+    assert_eq!(synced.content_md5, Some(hash_bytes(b"").2));
+}
+
+/// A replacement that stops midway is kept for inspection and counted as waiting, not done.
+#[tokio::test]
+async fn partial_replace_is_counted_as_deferred() {
+    let w = World::new();
+    w.remote
+        .put_file("f-a", "root", "a.txt", "r1", b"v1".to_vec(), t0());
+    w.run().await.unwrap();
+    w.remote
+        .put_file("f-a", "root", "a.txt", "r2", b"v2".to_vec(), t0());
+    w.fs.inject_partial_on_next_replace();
+    let s = w.run().await.unwrap();
+    assert_eq!((s.completed_ops, s.deferred_ops), (0, 1), "{s:?}");
+    assert_eq!(w.activity("replace_partial"), 1);
+}
+
+/// The path of a new Drive file got taken after planning: the download waits for a later cycle
+/// without fetching anything.
+#[tokio::test]
+async fn new_download_onto_a_taken_path_is_deferred_without_a_transfer() {
+    let w = World::new();
+    w.remote
+        .put_file("f-a", "root", "a.txt", "r1", b"drive".to_vec(), t0());
+    let p = w.plan();
+    w.fs.seed_file(rel(&["a.txt"]), b"local".to_vec());
+    let s = w.exec(&p).await.unwrap();
+    assert_eq!((s.completed_ops, s.deferred_ops), (0, 1), "{s:?}");
+    assert_eq!(w.remote.download_calls(), 0);
+    assert_eq!(w.fs.read_file(&rel(&["a.txt"])), Some(b"local".to_vec()));
+}
+
+// ---- commit_download_synced ----------------------------------------------------------------
+
+/// Deleted here while Drive got a new revision with the same bytes: the restore still counts as
+/// "edit beat delete", because the revision alone changed (#173).
+#[tokio::test]
+async fn new_revision_alone_makes_a_restore_an_edit_vs_delete_conflict() {
+    let w = World::new();
+    w.remote
+        .put_file("f-a", "root", "a.txt", "r1", b"same".to_vec(), t0());
+    w.run().await.unwrap();
+    w.fs.user_delete(&rel(&["a.txt"]));
+    w.remote
+        .put_file("f-a", "root", "a.txt", "r2", b"same".to_vec(), t0());
+    w.run().await.unwrap();
+    assert_eq!(w.fs.read_file(&rel(&["a.txt"])), Some(b"same".to_vec()));
+    assert_eq!(w.activity("restore_deleted"), 1);
+    assert_eq!(w.conflict_kinds(), ["edit_vs_delete"]);
+}
+
+// ---- compute_pending_by_folder -------------------------------------------------------------
+
+fn synced_dir(id: &str, parent: &str, name: &str) -> SyncedNodeRow {
+    SyncedNodeRow {
+        account_id: AccountId("acct-1".into()),
+        file_id: FileId(id.into()),
+        local_file_id: LocalFileId(id.as_bytes().to_vec()),
+        agreed_parent_file_id: Some(FileId(parent.into())),
+        agreed_drive_name: name.into(),
+        agreed_local_name: name.into(),
+        name_key: name.to_lowercase(),
+        is_stub: false,
+        was_disambiguated: false,
+        content_sha256: None,
+        content_md5: None,
+        revision_id: None,
+        size: 0,
+        mtime_nanos: 0,
+    }
+}
+
+/// A new item in a folder Drive doesn't know yet counts toward its nearest synced ancestor,
+/// found by the full path from the sync root.
+#[test]
+fn pending_upload_without_a_drive_parent_counts_toward_its_nearest_synced_folder() {
+    let synced = [
+        synced_dir("d-a", "root", "A"),
+        synced_dir("d-b", "d-a", "B"),
+        // A broken parent loop must not hang the count.
+        synced_dir("d-x", "d-y", "X"),
+        synced_dir("d-y", "d-x", "Y"),
+    ];
+    let ops = [PlannedOp::UploadNew {
+        rel_path: rel(&["A", "B", "New", "n.txt"]),
+        local_file_id: LocalFileId(vec![9]),
+        parent_file_id: None,
+        parent_rel_path: rel(&["A", "B", "New"]),
+        drive_name: "n.txt".into(),
+        local_name: "n.txt".into(),
+        name_key: "n.txt".into(),
+        size: 1,
+        is_dir: false,
+    }];
+    let (counts, per_op) = compute_pending_by_folder(&ops, &[], &synced, &World::id("root"));
+    assert_eq!(per_op, [Some(World::id("d-b"))]);
+    assert_eq!(counts, HashMap::from([(World::id("d-b"), 1)]));
+}
+
+// ---- run_journaled_trash_remote ------------------------------------------------------------
+
+/// Deleted here, then changed on Drive between planning and the trash: the edit wins.
+async fn trash_after_drive_change(md5_only: bool, change: impl FnOnce(&SimRemote)) -> World {
+    let w = World::new();
+    if md5_only {
+        w.remote
+            .put_md5_only_file("f-a", "root", "a.txt", "r1", b"base".to_vec(), t0());
+    } else {
+        w.remote
+            .put_file("f-a", "root", "a.txt", "r1", b"base".to_vec(), t0());
+    }
+    w.run().await.unwrap();
+    w.fs.user_delete(&rel(&["a.txt"]));
+    let p = w.plan();
+    assert!(
+        p.ops
+            .iter()
+            .any(|op| matches!(op, PlannedOp::TrashRemote { .. })),
+        "{:?}",
+        p.ops
+    );
+    change(&w.remote);
+    let writes = w.remote.write_calls();
+    w.exec(&p).await.unwrap();
+    assert_eq!(w.remote.write_calls(), writes, "nothing trashed");
+    assert!(w.remote.all_items().iter().all(|r| !r.trashed));
+    assert_eq!(w.activity("trash_remote_aborted"), 1);
+    w
+}
+
+#[tokio::test]
+async fn trash_is_aborted_when_only_the_drive_revision_changed() {
+    trash_after_drive_change(false, |r| {
+        r.put_file("f-a", "root", "a.txt", "r2", b"base".to_vec(), t0());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn trash_is_aborted_when_only_the_drive_checksum_changed() {
+    trash_after_drive_change(false, |r| {
+        r.put_file("f-a", "root", "a.txt", "r1", b"edit".to_vec(), t0());
+    })
+    .await;
+}
+
+// ---- ensure_included_if_parent_excluded ----------------------------------------------------
+
+/// Only chosen folders sync (the root is excluded, `Docs` included). New folders made inside
+/// `Docs` inherit its rule through every level, so none gets a rule of its own.
+#[tokio::test]
+async fn new_nested_folders_in_an_included_folder_get_no_rule_of_their_own() {
+    let w = World::new();
+    w.remote.put_folder("d-docs", "root", "Docs", t0());
+    w.db.set_selection_rule(&w.acct, &World::id("root"), SelectionMode::Exclude, None)
+        .unwrap();
+    w.db.set_selection_rule(&w.acct, &World::id("d-docs"), SelectionMode::Include, None)
+        .unwrap();
+    w.run().await.unwrap();
+    w.fs.seed_dir(rel(&["Docs", "A"]));
+    w.fs.seed_dir(rel(&["Docs", "A", "B"]));
+    w.fs.seed_file(rel(&["Docs", "A", "B", "c.txt"]), b"c".to_vec());
+    for _ in 0..3 {
+        w.run().await.unwrap();
+    }
+    let names: Vec<String> = w.remote.all_items().into_iter().map(|r| r.name).collect();
+    assert!(names.contains(&"c.txt".to_string()), "{names:?}");
+    let rules = w.db.list_selection_rules(&w.acct).unwrap();
+    assert_eq!(rules.len(), 2, "{rules:?}");
+}
+
+// ---- sync_shared_drives_discovery ----------------------------------------------------------
+
+/// A new Shared Drive starts excluded, a choice made earlier survives rediscovery, and only a
+/// lost drive that had synced items is reported as revoked.
+#[tokio::test]
+async fn shared_drive_discovery_keeps_choices_and_reports_only_revoked_drives_with_items() {
+    let w = World::new();
+    let root = World::id("root");
+    w.remote.put_shared_drive("0ANew", "New", t0());
+    w.remote.put_shared_drive("0AKept", "Kept", t0());
+    w.remote.put_shared_drive("0ALost", "Lost", t0());
+    w.db.set_selection_rule(&w.acct, &World::id("0AKept"), SelectionMode::Include, None)
+        .unwrap();
+    // Known from an earlier run, but nothing of it was ever indexed.
+    w.db.upsert_shared_drive(&w.acct, &World::id("0AEmpty"), "Empty", false)
+        .unwrap();
+    sync_shared_drives_discovery(&w.acct, &root, t0(), &w.db, &w.remote)
+        .await
+        .unwrap();
+    let rules = w.db.list_selection_rules(&w.acct).unwrap();
+    assert_eq!(
+        rules.get(&World::id("0ANew")),
+        Some(&SelectionMode::Exclude)
+    );
+    assert_eq!(
+        rules.get(&World::id("0AKept")),
+        Some(&SelectionMode::Include)
+    );
+
+    w.remote.revoke_shared_drive("0ALost");
+    sync_shared_drives_discovery(&w.acct, &root, t0(), &w.db, &w.remote)
+        .await
+        .unwrap();
+    let revoked: Vec<Option<FileId>> =
+        w.db.query_activity(&w.acct, None, Some("shared_drive_access_revoked"), None, 10)
+            .unwrap()
+            .into_iter()
+            .map(|a| a.file_id)
+            .collect();
+    assert_eq!(revoked, [Some(World::id("0ALost"))]);
+}
+
+// ---- verify_staged -------------------------------------------------------------------------
+
+/// Drive gave no checksum, only a size: a download of another size is never installed.
+#[tokio::test]
+async fn unhashed_download_of_the_wrong_size_is_not_installed() {
+    let w = World::new();
+    w.remote
+        .put_unhashed_file("f-u", "root", "u.bin", "r1", b"12345".to_vec(), t0());
+    let p = w.plan();
+    w.remote
+        .put_unhashed_file("f-u", "root", "u.bin", "r1", b"1234567".to_vec(), t0());
+    let res = w.exec(&p).await;
+    assert!(w.fs.read_file(&rel(&["u.bin"])).is_none(), "{res:?}");
+    assert!(
+        w.db.get_synced_node(&w.acct, &World::id("f-u"))
+            .unwrap()
+            .is_none()
+    );
+}
+
+/// Deleted here but not ours to trash, and unchanged on Drive: it comes back as a plain restore,
+/// with no conflict to resolve.
+#[tokio::test]
+async fn unchanged_file_restored_after_a_denied_trash_is_no_conflict() {
+    let w = World::new();
+    w.remote
+        .put_file("f-a", "root", "a.txt", "r1", b"same".to_vec(), t0());
+    w.run().await.unwrap();
+    w.remote.mark_not_owned("f-a");
+    w.fs.user_delete(&rel(&["a.txt"]));
+    for _ in 0..2 {
+        w.run().await.unwrap();
+    }
+    assert_eq!(w.fs.read_file(&rel(&["a.txt"])), Some(b"same".to_vec()));
+    assert_eq!(w.activity("restore_deleted"), 1);
+    assert!(w.conflict_kinds().is_empty(), "{:?}", w.conflict_kinds());
+}
+
+#[tokio::test]
+async fn trash_is_aborted_when_only_the_drive_md5_changed() {
+    trash_after_drive_change(true, |r| {
+        r.put_md5_only_file("f-a", "root", "a.txt", "r1", b"edit".to_vec(), t0());
+    })
+    .await;
+}
+
+// ---- recover_interrupted_swap --------------------------------------------------------------
+
+/// A replacement cut off mid-transfer, where the old and new versions have the same size: the
+/// partial staging file is not mistaken for a displaced old version, and recovery finishes the
+/// download instead of marking the old bytes as the new revision.
+#[tokio::test]
+async fn partial_replace_of_a_same_size_file_resumes_on_launch() {
+    let w = World::new();
+    w.remote
+        .put_file("f-a", "root", "a.txt", "r1", b"old-version".to_vec(), t0());
+    w.run().await.unwrap();
+    w.remote
+        .put_file("f-a", "root", "a.txt", "r2", b"new-version".to_vec(), t0());
+    w.remote.set_disconnect_after_bytes(Some(4));
+    assert!(w.run().await.is_err());
+    w.remote.set_disconnect_after_bytes(None);
+    assert_eq!(
+        w.fs.read_file(&rel(&["a.txt"])),
+        Some(b"old-version".to_vec())
+    );
+
+    recover_on_launch(&w.ctx, &w.acct, &w.db, &w.fs, &w.remote)
+        .await
+        .unwrap();
+    assert_eq!(
+        w.fs.read_file(&rel(&["a.txt"])),
+        Some(b"new-version".to_vec())
+    );
+    let synced = w.db.get_synced_node(&w.acct, &World::id("f-a")).unwrap();
+    assert_eq!(
+        synced.unwrap().content_sha256,
+        Some(sha256_hex(b"new-version"))
+    );
+}

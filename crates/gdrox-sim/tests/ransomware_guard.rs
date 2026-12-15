@@ -155,6 +155,22 @@ async fn files_encrypted_in_place_wait_in_the_safety_gate() {
     );
 }
 
+/// #238: more encrypted rewrites than the burst are held too, not only exactly the burst.
+#[tokio::test]
+async fn more_files_encrypted_than_the_burst_wait_in_the_safety_gate() {
+    let w = World::with_synced_files().await;
+    for i in 0..N {
+        w.fs.edit_file_in_place(&rel(&format!("doc{i}.txt")), noise(i as u64, 4096));
+    }
+    for i in 0..5 {
+        w.fs.edit_file_in_place(&rel(&format!("Keep/k{i}.txt")), noise(100 + i, 4096));
+    }
+    let writes = w.remote.write_calls();
+    w.cycle().await;
+    assert_eq!(w.ransomware_holds(), 1);
+    assert_eq!(w.remote.write_calls(), writes);
+}
+
 #[tokio::test]
 async fn ordinary_bulk_edits_upload() {
     let w = World::with_synced_files().await;
