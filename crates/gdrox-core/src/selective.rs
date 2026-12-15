@@ -581,8 +581,9 @@ pub fn uncheck_folder(
         .map(|s| (s.local_file_id.clone(), s))
         .collect();
 
+    let mut local_lookup = LocalLookup::new(fs);
     let folder_entry = if let Some(s) = synced_rows.iter().find(|s| s.file_id == *folder_id) {
-        match LocalLookup::new(fs).find_synced(Some(folder_rel_path), &s.local_file_id)? {
+        match local_lookup.find_synced(Some(folder_rel_path), &s.local_file_id)? {
             FoundLocal::Present(entry)
                 if moved_to_other_parent(folder_rel_path, &entry.rel_path) =>
             {
@@ -608,7 +609,7 @@ pub fn uncheck_folder(
             folder_rel_path,
             &[],
             &synced_rows,
-            fs,
+            &mut local_lookup,
         )? {
             return Ok(UncheckOutcome::BlockedDirty {
                 dirty_paths: vec![moved],
@@ -683,7 +684,7 @@ pub fn uncheck_folder(
         folder_rel_path,
         &synced_descendant_ids,
         &synced_rows,
-        fs,
+        &mut local_lookup,
     )? {
         return Ok(UncheckOutcome::BlockedDirty {
             dirty_paths: vec![moved],
@@ -886,11 +887,10 @@ fn find_moved_out(
     folder_path: &RelPath,
     in_place: &[FileId],
     synced_rows: &[crate::db::SyncedNodeRow],
-    fs: &dyn LocalFs,
+    lookup: &mut LocalLookup<'_>,
 ) -> Result<Option<RelPath>, SelectiveError> {
     let subtree = remote_subtree_ids(remote, folder_id);
     let in_place: HashSet<&FileId> = in_place.iter().collect();
-    let mut lookup = LocalLookup::new(fs);
     for s in synced_rows.iter().filter(|s| {
         s.file_id != *folder_id && subtree.contains(&s.file_id) && !in_place.contains(&s.file_id)
     }) {
@@ -1201,10 +1201,8 @@ pub fn apply_folder_selection_batch(
     let mut purge_targets: Vec<VerifiedPurgeTarget> = Vec::new();
     let mut folders_to_clean_synced: Vec<(FileId, bool)> = Vec::new();
     let mut root_files_to_clean: HashSet<FileId> = HashSet::new();
-    // Local paths the Save removes from disk: each unchecked folder, and top-level files when
-    // "Files at the top of My Drive" is unchecked.
-    let mut excluded_roots: Vec<RelPath> = Vec::new();
-    let root_files_unchecked = top_transitioning_set.contains(&root_files_rule_id());
+    // Every local path Phase 1 checked for removal (purged, held, or reported as dirty).
+    let mut checked_paths: Vec<RelPath> = Vec::new();
 
     // Phase 1: Collect every candidate target (splitting around kept subtrees) and verify
     // dirtiness across the ENTIRE batch before mutating any DB row or touching disk.
@@ -1281,7 +1279,6 @@ pub fn apply_folder_selection_batch(
                 .unwrap_or(agreed_rel);
             let keep_folder_itself = has_kept_descendant(&folder_rel);
             folders_to_clean_synced.push((fid.clone(), keep_folder_itself));
-            excluded_roots.push(folder_rel.clone());
 
             let Some(root_entry) = root_entry else {
                 continue;
@@ -1293,6 +1290,7 @@ pub fn apply_folder_selection_batch(
                 while let Some(dir) = stack.pop() {
                     let scan = fs.scan(&dir, Depth::One)?;
                     if !scan.complete {
+                        checked_paths.push(dir.clone());
                         blocked.push(BlockedFolder {
                             folder_name: item.name.clone(),
                             dirty_paths: vec![dir],
@@ -1330,6 +1328,7 @@ pub fn apply_folder_selection_batch(
 
         let mut dirty_paths = Vec::new();
         for (target_path, is_dir) in candidate_paths {
+            checked_paths.push(target_path.clone());
             let Some(entry) = fs.stat(&target_path)? else {
                 continue;
             };
@@ -1404,9 +1403,10 @@ pub fn apply_folder_selection_batch(
             });
         }
     }
-    // Rows the Save drops. An item among them that was moved locally to a place the Save keeps
-    // (outside every unchecked folder, or into a kept subfolder) would be uploaded again as a new
-    // file once its row is gone, so block at its new path until the move syncs (#339).
+    // Rows the Save drops. An item among them still on disk outside every path checked above was
+    // moved locally to a place the Save keeps (a kept folder or subfolder, the top level, or a
+    // new folder at an unchecked folder's path): once its row is gone it would be uploaded again
+    // as a new file, so block at its new path until the move syncs (#339).
     let mut to_remove = root_files_to_clean;
     subtree_rows_to_drop(
         &remote,
@@ -1415,11 +1415,7 @@ pub fn apply_folder_selection_batch(
         &mut to_remove,
     );
     let in_place: HashSet<&FileId> = purge_targets.iter().flat_map(|t| &t.synced_ids).collect();
-    let stays_on_disk = |p: &RelPath| {
-        kept_paths.iter().any(|k| is_within(p, k))
-            || !(excluded_roots.iter().any(|r| is_within(p, r))
-                || (root_files_unchecked && p.segments().len() == 1))
-    };
+    let stays_on_disk = |p: &RelPath| !checked_paths.iter().any(|c| is_within(p, c));
     let mut leaving: Vec<&FileId> = to_remove
         .iter()
         .filter(|id| !in_place.contains(id))
@@ -1435,8 +1431,12 @@ pub fn apply_folder_selection_batch(
             FoundLocal::Present(_) | FoundLocal::Absent => continue,
             FoundLocal::IncompleteScan => agreed.unwrap_or_else(RelPath::root),
         };
-        let folder_name = find_ancestor_in(&remote_by_id, id, &top_transitioning_set)
-            .map_or(ROOT_FILES_ROW_NAME, |anc| remote_by_id[anc].name.as_str());
+        let owner = if top_transitioning_set.contains(id) {
+            Some(id)
+        } else {
+            find_ancestor_in(&remote_by_id, id, &top_transitioning_set)
+        };
+        let folder_name = owner.map_or(ROOT_FILES_ROW_NAME, |o| remote_by_id[o].name.as_str());
         match blocked.iter_mut().find(|b| b.folder_name == folder_name) {
             Some(b) => b.dirty_paths.push(at),
             None => blocked.push(BlockedFolder {
