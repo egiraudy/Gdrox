@@ -171,7 +171,7 @@ Phase 4 (#326). `.github/workflows/merge-gate.yml` runs when the owner's account
 - One milestone per version (`v0.2.0`). Triage puts every `sev:P0`/`P1` in the next milestone.
 - Release notes come from merged PR titles, grouped by type (`feat` → New, `fix` → Fixed, `perf` → Faster), plus `breaking` PRs on top.
 - A release is ready when its milestone has no open P0 or P1 and CI on `main` is green.
-- The Release agent then opens a PR that bumps versions, writes the changelog and updates `dist/update-manifest.json`. A person builds, signs, notarizes and publishes. That is #77; #78 (installing updates) comes after.
+- `scripts/release.sh major|minor|patch` (#77) opens the release PR: version bump, `CHANGELOG.md` entry, and a `Release vX.Y.Z` issue. After the owner merges it, `scripts/release.sh finish vX.Y.Z` tags the merge commit and creates the GitHub release. See `docs/development.md` §6. Binaries, signing, notarization and `dist/update-manifest.json` uploads come with #345; #78 (installing updates) comes after.
 
 ## Implementation plan
 
