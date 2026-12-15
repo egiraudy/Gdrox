@@ -122,7 +122,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          R: ${{ github.repository }}
           OWNER: ${{ github.repository_owner }}
         run: |
           set -euo pipefail
@@ -147,7 +146,7 @@ jobs:
           err_file="$(mktemp)"
           trap 'rm -f "$err_file"' EXIT
 
-          blocked="$(gh api --paginate "repos/$R/issues?state=open&labels=status:blocked&per_page=100" \
+          blocked="$(gh api --paginate "repos/$GH_REPO/issues?state=open&labels=status:blocked&per_page=100" \
             --jq '.[] | select(.pull_request == null) | [.number, .user.login, (.body // "")] | @json')"
           while IFS= read -r row; do
             [ -n "$row" ] || continue
@@ -160,7 +159,7 @@ jobs:
               raw="$(printf '%s' "$body" | extract_blockers)"
             fi
 
-            comments="$(gh api --paginate "repos/$R/issues/$n/comments?per_page=100" \
+            comments="$(gh api --paginate "repos/$GH_REPO/issues/$n/comments?per_page=100" \
               --jq '.[] | [.user.login, (.created_at // ""), (.body // "")] | @json')"
             last_unblock=""
             while IFS= read -r crow; do
@@ -190,7 +189,7 @@ jobs:
             max_closed_at=""
             list=""
             for b in $blockers; do
-              if bjson="$(gh api "repos/$R/issues/$b" 2>"$err_file")"; then
+              if bjson="$(gh api "repos/$GH_REPO/issues/$b" 2>"$err_file")"; then
                 bstate="$(printf '%s' "$bjson" | jq -r '.state')"
                 bclosed="$(printf '%s' "$bjson" | jq -r '.closed_at // ""')"
               elif grep -qE 'HTTP (404|410)' "$err_file"; then
@@ -220,6 +219,10 @@ jobs:
               continue
             fi
 
+            # The list may be stale: triage relabels tickets too, and its closes start this sweep.
+            now="$(gh issue view "$n" --json state,labels \
+              --jq '[.state, (.labels[].name | select(startswith("status:")))] | join(",")')"
+            if [ "$now" != OPEN,status:blocked ]; then echo "#$n: is $now now, left alone"; continue; fi
             gh issue edit "$n" --remove-label status:blocked --add-label status:triage >/dev/null
             gh issue comment "$n" --body "Unblocked ($list closed). Moved to status:triage." >/dev/null
             echo "#$n: status:triage (was status:blocked; $list closed)"

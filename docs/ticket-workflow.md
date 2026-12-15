@@ -57,7 +57,7 @@ Each label belongs to one group. A ticket carries **exactly one** label from `ty
 | `status:ready` | Can be picked up. | Triage agent, once [Ready](#definition-of-ready) holds. |
 | `status:in-progress` | Claimed. A branch exists. | The worker that claims it. |
 | `status:in-review` | A PR is open and linked. | Automation, when a PR with `Fixes #N` opens. |
-| `status:blocked` | Waiting on another ticket (named in the body or an owner comment, `Blocked by #N`). | Anyone (`tickets.yml` moves it back to `status:triage` once all named blockers close). |
+| `status:blocked` | Waiting on another ticket (named in the body or an owner comment: one `Blocked by #N` per blocker, each on its own line, so `tickets.yml` sees them all). | Anyone (`tickets.yml` moves it back to `status:triage` once all named blockers close). |
 | *(closed)* | Done, or rejected with a reason. | The merge, via `Fixes #N`; or a person. |
 
 ### `lane:` (how much an AI may do on its own)
@@ -85,7 +85,7 @@ new ──► triage ──► ready ──► in-progress ──► in-review �
             │        ▲  ▲           │              │
             │        │  └─ stale ───┘              │
             └─► needs-decision ─(owner answers)────┘ (changes requested → in-progress)
-   any state ──► blocked ──► back to where it was, once the blocker closes
+   any state ──► blocked ──► triage, once all its blockers close
 ```
 
 | Step | Who | Entry check | Exit |

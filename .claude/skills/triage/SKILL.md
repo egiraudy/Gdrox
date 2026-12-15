@@ -84,7 +84,7 @@ An issue is `status:ready` only when all of these hold:
 Otherwise:
 - **Something is missing:** `status:needs-info`, plus one comment listing exactly what's missing. For a `size:L` ticket, say it must be split into sub-issues of size S or M, each with its own **Done when**. The big ticket stays open as their parent.
 - **A product or design choice only the owner can make:** `status:needs-decision`, plus a comment asking the question in one sentence, with the options.
-- **Waiting on another ticket:** `status:blocked`, plus a `Blocked by #N` comment.
+- **Waiting on another ticket:** `status:blocked`, plus a comment with one `Blocked by #N` per blocker, each on its own line and not in backticks, so `tickets.yml` sees them all.
 
 A `type:feature` still goes to `status:ready` when the list above holds, but no agent builds it until the owner adds the `approved` label. Never add or remove `approved` yourself, and don't read a comment as approval.
 
