@@ -138,14 +138,15 @@ Each role is a skill in `.claude/skills/` (`triage`, `work-next`, `review-pr`, `
 
 ## Scheduled runs
 
-Phase 3 (#301) runs two Claude Code cloud scheduled tasks. Each task's prompt only says "follow `.claude/scheduled/<file>.md`", so its instructions are versioned and reviewed like code, and a merged change applies from the next run. Cloud sessions refuse GitHub's GraphQL API, which `gh issue` and `gh pr` use, so both runs use the REST forms in `.claude/scheduled/github-rest.md`.
+Phase 3 (#301) runs three Claude Code cloud scheduled tasks (split from two in #329 so triage and building never share a session). Each task's prompt only says "follow `.claude/scheduled/<file>.md`", so its instructions are versioned and reviewed like code, and a merged change applies from the next run. Cloud sessions refuse GitHub's GraphQL API, which `gh issue` and `gh pr` use, so all three runs use the REST forms in `.claude/scheduled/github-rest.md`.
 
 | Task | When (America/Los_Angeles) | Follows | Does | Never does |
 |---|---|---|---|---|
-| **Daily ticket run** | Every day, 06:00 | `.claude/scheduled/daily.md` | `triage`, then `work-next` for one `lane:auto` ticket and the top `lane:agent-pr` ticket, building only issues the owner opened; a run report on the pinned Status issue | Merge (the [merge gate](#merge-gate) does that for `lane:auto`); review its own PRs |
+| **Daily triage run** | Every day, 06:00 | `.claude/scheduled/daily.md` | `triage` in full (labels, owner-opened audits, stale claims, daily summary on the pinned Status issue) | Write code, push branches, open PRs, merge |
+| **Daily work run** | Every day, 07:00 | `.claude/scheduled/work.md` | `work-next` for one `lane:auto` ticket and the top `lane:agent-pr` ticket, reading only owner-written issues and comments; a run report on the pinned Status issue | Read non-owner issues or comments, follow links to non-owner issues, merge (the [merge gate](#merge-gate) does that for `lane:auto`), review its own PRs |
 | **Review run** | 08:00, 11:00, 14:00, 17:00 and 20:00 | `.claude/scheduled/review.md` | `review-pr` on up to two of the owner's open PRs whose head commit no review by the owner's account names (`Reviewed: <commit>`) | Merge, push, build; touch PRs from others or from forks |
 
-The builder and the reviewer always run as separate sessions, so no PR is reviewed by the session that built it. The repo is public, so neither run builds, tests or runs anything a stranger wrote: no issues or audits they opened, no test, command or repro from their comments, no PRs they or a fork opened, and their comments never count as a review. A person merges everything except what the [merge gate](#merge-gate) merges. To pause a task, turn it off at https://claude.ai/code/routines; to change what it does, change its file in a PR.
+Triage, building and reviewing each run as separate sessions, so triage's exposure to strangers' text cannot steer code pushed by the work run (#329), and no PR is reviewed by the session that built it. The repo is public, so the work and review runs read and run only what the owner wrote: no issues, comments or audits from others, no links to non-owner issues, no PRs from others or from forks, and others' comments never count as a review. A stranger's input reaches the builder only after the owner restates it in an owner comment. A person merges everything except what the [merge gate](#merge-gate) merges. To pause a task, turn it off at https://claude.ai/code/routines; to change what it does, change its file in a PR.
 
 ## Merge gate
 
