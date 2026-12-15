@@ -1464,15 +1464,32 @@ pub fn apply_folder_selection_batch(
 
     // Phase 2: Commit ALL SQLite selection rules FIRST (invariant: crash afterwards never emits
     // remote deletes).
-    // Collect local paths of changed folders becoming `Include` (leaving `Detached`, or explicitly
-    // included even after a DB rebuild) BEFORE `apply_selection_rules` clears `detached_local_file_id`.
+    // Collect local paths of every folder becoming `Include` (either explicitly targeted in
+    // `changes`—including post-DB-rebuild re-includes—or transitioning from non-`Include` via an
+    // ancestor change, such as a descendant that previously went `Detached -> Inherit` under an
+    // `Exclude` parent) BEFORE `apply_selection_rules` clears `detached_local_file_id` (#221).
+    let mut untag_ids: HashSet<&FileId> = HashSet::new();
+    for ch in changes {
+        if ch.folder_id.0 != ROOT_FILES_RULE_ID
+            && new_effective.get(&ch.folder_id) == Some(&SelectionMode::Include)
+        {
+            untag_ids.insert(&ch.folder_id);
+        }
+    }
+    for (fid, mode) in &new_effective {
+        if fid.0 != ROOT_FILES_RULE_ID
+            && *mode == SelectionMode::Include
+            && prev_effective.get(fid) != Some(&SelectionMode::Include)
+        {
+            untag_ids.insert(fid);
+        }
+    }
+    let mut untag_ids_sorted: Vec<&FileId> = untag_ids.into_iter().collect();
+    untag_ids_sorted.sort_by(|a, b| a.0.cmp(&b.0));
+
     let mut untag_paths: Vec<RelPath> = Vec::new();
     let mut untag_seen: HashSet<RelPath> = HashSet::new();
-    for ch in changes {
-        let fid = &ch.folder_id;
-        if fid.0 == ROOT_FILES_RULE_ID || new_effective.get(fid) != Some(&SelectionMode::Include) {
-            continue;
-        }
+    for fid in untag_ids_sorted {
         let agreed = paths.resolve(root_folder_id, fid);
         let target_path = if let Some(lid) = detached_local_ids.get(fid) {
             match local_lookup.find_synced(agreed.as_ref(), lid)? {

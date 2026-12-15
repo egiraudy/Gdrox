@@ -254,6 +254,100 @@ async fn moved_in_synced_file_drops_synced_node_and_stays_untouched() {
 
     assert_eq!(w.fs.read_file(&rel(&["D", "m.txt"])).unwrap(), b"m-v1");
     assert_eq!(w.fs.read_file(&rel(&["D", "e.txt"])).unwrap(), b"e-v1");
+    // Drive copies must NOT re-download at their old paths on follow-up cycles (#221).
+    assert!(
+        w.fs.stat(&rel(&["m.txt"])).unwrap().is_none(),
+        "moved-in file m.txt must not re-download at its old path"
+    );
+    assert!(
+        w.fs.stat(&rel(&["renamed.txt"])).unwrap().is_none(),
+        "moved-in file renamed on Drive must not re-download at its new Drive path"
+    );
+    assert!(
+        w.fs.stat(&rel(&["e.txt"])).unwrap().is_none(),
+        "moved-in file e.txt must not re-download at its old path"
+    );
+
+    // Moving a detached copy back out into a synced folder uploads it as a new file.
+    w.fs.user_rename(&rel(&["D", "m.txt"]), &rel(&["m-back.txt"]));
+    w.cycle().await;
+    assert!(
+        w.remote.all_items().iter().any(|i| i.name == "m-back.txt"),
+        "moving an item out of a detached folder must upload it as a new file"
+    );
+}
+
+/// P1-2: Moving a synced folder (including children and explicitly Included subfolders) into a
+/// detached folder stops tracking the subtree without re-downloading it, skips concurrent remote
+/// additions under it, and allows cleanly re-including the Drive folder later.
+#[tokio::test]
+async fn moved_in_synced_folder_stays_detached_and_does_not_redownload() {
+    let w = setup_detached_d().await;
+    w.remote.put_folder("f", "root", "F", t0());
+    w.remote
+        .put_file("fa", "f", "a.txt", "r1", b"a-v1".to_vec(), t0());
+    w.remote.put_folder("fsub", "f", "Sub", t0());
+    w.remote
+        .put_file("fb", "fsub", "b.txt", "r1", b"b-v1".to_vec(), t0());
+    w.cycle().await;
+
+    // Explicitly Include nested subfolder F/Sub to ensure moving F detaches it too.
+    w.db.set_selection_rule(
+        &w.acct,
+        &FileId("fsub".into()),
+        SelectionMode::Include,
+        None,
+    )
+    .unwrap();
+
+    // Move F into detached D, while Drive concurrently adds a new file under F.
+    w.fs.user_rename_tree(&rel(&["F"]), &rel(&["D", "F"]));
+    w.remote
+        .put_file("fnew", "f", "remote-new.txt", "r1", b"rn".to_vec(), t0());
+
+    w.cycle().await;
+    w.cycle().await;
+
+    assert_eq!(w.fs.read_file(&rel(&["D", "F", "a.txt"])).unwrap(), b"a-v1");
+    assert_eq!(
+        w.fs.read_file(&rel(&["D", "F", "Sub", "b.txt"])).unwrap(),
+        b"b-v1"
+    );
+    assert!(
+        w.fs.stat(&rel(&["F"])).unwrap().is_none(),
+        "moved-in folder F must not re-download at its old path"
+    );
+    assert!(
+        w.fs.stat(&rel(&["F", "a.txt"])).unwrap().is_none(),
+        "moved-in folder child must not re-download"
+    );
+    assert!(
+        w.fs.stat(&rel(&["F", "remote-new.txt"])).unwrap().is_none(),
+        "concurrent remote addition under moved-in folder must not download"
+    );
+    assert!(
+        w.fs.stat(&rel(&["F", "Sub", "b.txt"])).unwrap().is_none(),
+        "explicitly Included subfolder inside moved-in folder must not re-download"
+    );
+    // Drive copies remain intact.
+    assert_eq!(w.remote.read_head_bytes("fa").unwrap(), b"a-v1");
+    assert_eq!(w.remote.read_head_bytes("fb").unwrap(), b"b-v1");
+
+    // Re-including F later must bring back F/a.txt (children did not get redundant Detached rules).
+    apply_folder_selection_batch(
+        &w.acct,
+        &w.ctx.root_folder_id,
+        &[FolderSelectionChange {
+            folder_id: FileId("f".into()),
+            mode: FolderSelectionChangeMode::Include,
+        }],
+        t0(),
+        &w.db,
+        &w.fs,
+    )
+    .unwrap();
+    w.cycle().await;
+    assert_eq!(w.fs.read_file(&rel(&["F", "a.txt"])).unwrap(), b"a-v1");
 }
 
 /// Pass 2 point 2: A local folder sharing a name with a detached Drive folder must neither
@@ -660,5 +754,232 @@ async fn detached_collision_reports_once_and_covers_renamed_and_nested_cases() {
         activity.len(),
         2,
         "each colliding folder is reported once across cycles: {activity:?}"
+    );
+}
+
+/// Pass 2 point 4: An explicitly `Include`d child under a locally absent `Detached` parent creates
+/// missing bridge ancestor directories on disk without triggering `SkipDetachedCollision`, keeps
+/// stray files in the detached parent unsynced, and defers cleanly if a regular file occupies an
+/// ancestor path.
+#[tokio::test]
+async fn included_child_under_absent_detached_parent_creates_bridge_and_syncs() {
+    let w = World::new();
+    w.remote.put_folder("p", "root", "Parent", t0());
+    w.remote.put_folder("mid", "p", "Mid", t0());
+    w.remote.put_folder("keep", "mid", "Keep", t0());
+    w.remote
+        .put_file("k", "keep", "keep.txt", "r1", b"k-v1".to_vec(), t0());
+    w.index();
+
+    // Detach Parent while absent locally, explicitly Include Parent/Mid/Keep.
+    w.detach("p", &["Parent"]);
+    w.db.set_selection_rule(
+        &w.acct,
+        &FileId("keep".into()),
+        SelectionMode::Include,
+        None,
+    )
+    .unwrap();
+
+    // If a regular file sits at Parent, CreateLocalDir defers without overwriting it (deferring
+    // both `Keep` and its child `keep.txt`).
+    w.fs.seed_file(rel(&["Parent"]), b"user-file".to_vec());
+    let (_, s_blocked) = w.cycle().await;
+    assert_eq!(s_blocked.deferred_ops, 2);
+    assert_eq!(w.fs.read_file(&rel(&["Parent"])).unwrap(), b"user-file");
+
+    // When Parent already exists as a directory while Mid is missing, ensure_parent_dirs keeps
+    // Parent, creates Parent/Mid, and downloads Keep.
+    w.fs.user_delete(&rel(&["Parent"]));
+    w.fs.seed_dir(rel(&["Parent"]));
+    w.cycle().await;
+    assert_eq!(
+        w.fs.stat(&rel(&["Parent"])).unwrap().map(|e| e.kind),
+        Some(gdrox_core::EntryKind::Directory),
+        "bridge directory Parent must exist on disk so MacOsLocalFs::create_dir succeeds"
+    );
+    assert_eq!(
+        w.fs.stat(&rel(&["Parent", "Mid"])).unwrap().map(|e| e.kind),
+        Some(gdrox_core::EntryKind::Directory),
+        "nested bridge directory Parent/Mid must be created on disk"
+    );
+    assert_eq!(
+        w.fs.read_file(&rel(&["Parent", "Mid", "Keep", "keep.txt"]))
+            .unwrap(),
+        b"k-v1"
+    );
+    assert!(
+        w.db.get_synced_node(&w.acct, &FileId("p".into()))
+            .unwrap()
+            .is_none(),
+        "detached bridge Parent must not be adopted into synced_node"
+    );
+
+    // Follow-up cycle: no bogus SkipDetachedCollision; stray files in Parent stay unsynced;
+    // edits and additions in Keep sync normally.
+    w.fs.seed_file(rel(&["Parent", "stray.txt"]), b"stay".to_vec());
+    w.fs.edit_file_in_place(
+        &rel(&["Parent", "Mid", "Keep", "keep.txt"]),
+        b"k-v2".to_vec(),
+    );
+    w.fs.seed_file(
+        rel(&["Parent", "Mid", "Keep", "added.txt"]),
+        b"added".to_vec(),
+    );
+    w.cycle().await;
+
+    let collisions =
+        w.db.query_activity(&w.acct, None, Some("skip_detached_collision"), None, 50)
+            .unwrap();
+    assert!(
+        collisions.is_empty(),
+        "detached bridge ancestor must not emit SkipDetachedCollision: {collisions:?}"
+    );
+    assert!(!w.remote.all_items().iter().any(|i| i.name == "stray.txt"));
+    assert_eq!(w.remote.read_head_bytes("k").unwrap(), b"k-v2");
+    assert!(w.remote.all_items().iter().any(|i| i.name == "added.txt"));
+}
+
+/// Pass 2 point 4: Renaming a detached parent locally keeps its explicitly `Include`d child
+/// subtree synced at the renamed local path (no spurious DetachSyncedItem or re-download).
+#[tokio::test]
+async fn renaming_detached_parent_keeps_explicitly_included_child_synced() {
+    let w = World::new();
+    w.remote.put_folder("p", "root", "Parent", t0());
+    w.remote
+        .put_file("a", "p", "a.txt", "r1", b"a-v1".to_vec(), t0());
+    w.remote.put_folder("keep", "p", "Keep", t0());
+    w.remote
+        .put_file("k", "keep", "keep.txt", "r1", b"k-v1".to_vec(), t0());
+    w.cycle().await;
+
+    w.db.set_selection_rule(
+        &w.acct,
+        &FileId("keep".into()),
+        SelectionMode::Include,
+        None,
+    )
+    .unwrap();
+    w.detach("p", &["Parent"]);
+
+    // Rename detached Parent locally.
+    w.fs.user_rename_tree(&rel(&["Parent"]), &rel(&["Parent-renamed"]));
+    w.fs.edit_file_in_place(&rel(&["Parent-renamed", "a.txt"]), b"a-v2".to_vec());
+    w.fs.edit_file_in_place(
+        &rel(&["Parent-renamed", "Keep", "keep.txt"]),
+        b"k-v2".to_vec(),
+    );
+    w.fs.seed_file(
+        rel(&["Parent-renamed", "Keep", "added.txt"]),
+        b"added".to_vec(),
+    );
+    w.remote
+        .put_file("cloud", "keep", "cloud.txt", "r1", b"cloud".to_vec(), t0());
+
+    w.cycle().await;
+
+    assert!(
+        w.db.get_synced_node(&w.acct, &FileId("keep".into()))
+            .unwrap()
+            .is_some(),
+        "explicitly Included child Keep must stay synced when detached parent is renamed"
+    );
+    assert!(
+        w.fs.stat(&rel(&["Parent"])).unwrap().is_none(),
+        "old Parent path must not be recreated"
+    );
+    assert_eq!(w.remote.read_head_bytes("a").unwrap(), b"a-v1");
+    assert_eq!(w.remote.read_head_bytes("k").unwrap(), b"k-v2");
+    assert!(w.remote.all_items().iter().any(|i| i.name == "added.txt"));
+    assert_eq!(
+        w.fs.read_file(&rel(&["Parent-renamed", "Keep", "cloud.txt"]))
+            .unwrap(),
+        b"cloud"
+    );
+}
+
+/// P1-1: Re-including an ancestor clears `com.gdrox.detached` tags on descendants whose effective
+/// rule transitions to `Include` (e.g., `Detached -> Inherit` under an `Exclude` parent, then
+/// parent `Exclude -> Include`).
+#[tokio::test]
+async fn reincluding_ancestor_clears_descendant_detached_tag() {
+    let w = World::new();
+    w.remote.put_folder("p", "root", "P", t0());
+    w.remote.put_folder("d", "p", "D", t0());
+    w.remote
+        .put_file("x", "d", "x.txt", "r1", b"x-v1".to_vec(), t0());
+    w.cycle().await;
+
+    // 1. Detach P/D, exclude P (P/D stays detached on disk).
+    w.detach("d", &["P", "D"]);
+    apply_folder_selection_batch(
+        &w.acct,
+        &w.ctx.root_folder_id,
+        &[FolderSelectionChange {
+            folder_id: FileId("p".into()),
+            mode: FolderSelectionChangeMode::Exclude,
+        }],
+        t0(),
+        &w.db,
+        &w.fs,
+    )
+    .unwrap();
+    // 2. Switch P/D to Inherit (inherits Exclude from P, so detached tag stays on P/D).
+    apply_folder_selection_batch(
+        &w.acct,
+        &w.ctx.root_folder_id,
+        &[FolderSelectionChange {
+            folder_id: FileId("d".into()),
+            mode: FolderSelectionChangeMode::Inherit,
+        }],
+        t0(),
+        &w.db,
+        &w.fs,
+    )
+    .unwrap();
+    assert!(
+        w.fs.stat(&rel(&["P", "D"]))
+            .unwrap()
+            .unwrap()
+            .item_tag
+            .is_some(),
+        "detached tag must remain while P/D inherits Exclude"
+    );
+
+    // 3. Re-include P: P/D now inherits Include and must have its detached tag cleared.
+    apply_folder_selection_batch(
+        &w.acct,
+        &w.ctx.root_folder_id,
+        &[FolderSelectionChange {
+            folder_id: FileId("p".into()),
+            mode: FolderSelectionChangeMode::Include,
+        }],
+        t0(),
+        &w.db,
+        &w.fs,
+    )
+    .unwrap();
+    assert!(
+        w.fs.stat(&rel(&["P", "D"]))
+            .unwrap()
+            .unwrap()
+            .item_tag
+            .is_none(),
+        "re-including ancestor P must clear leftover detached tag on P/D"
+    );
+
+    w.fs.seed_file(rel(&["P", "D", "local.txt"]), b"local".to_vec());
+    w.remote
+        .put_file("cloud", "d", "cloud.txt", "r1", b"cloud".to_vec(), t0());
+    w.cycle().await;
+    w.cycle().await;
+
+    assert!(
+        w.remote.all_items().iter().any(|i| i.name == "local.txt"),
+        "local file in P/D must upload once ancestor P is re-included"
+    );
+    assert_eq!(
+        w.fs.read_file(&rel(&["P", "D", "cloud.txt"])).unwrap(),
+        b"cloud"
     );
 }
