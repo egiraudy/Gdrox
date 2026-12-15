@@ -17,7 +17,7 @@ Use the `gh` CLI for everything (`gh issue list/view/edit/comment/close`, `gh pr
 gh issue list --state open --limit 200 --json number,title,labels,assignees,updatedAt,body
 ```
 
-Leave the pinned **"Status: ticket queue"** issue out of every step except the summary: it is a permanent tracker with no `status:` label.
+Leave the pinned **"Status: ticket queue"** issue out of every step except the summary: it is a permanent tracker with no `status:` label. Leave `status:backlog` issues alone too: the owner parked them, and only the owner brings them back.
 
 Work on, in this order:
 1. issues with `status:triage`, or with no `status:` label at all;
@@ -85,6 +85,9 @@ Otherwise:
 - **Something is missing:** `status:needs-info`, plus one comment listing exactly what's missing. For a `size:L` ticket, say it must be split into sub-issues of size S or M, each with its own **Done when**. The big ticket stays open as their parent.
 - **A product or design choice only the owner can make:** `status:needs-decision`, plus a comment asking the question in one sentence, with the options.
 - **Waiting on another ticket:** `status:blocked`, plus a comment with one `Blocked by #N` per blocker, each on its own line and not in backticks, so `tickets.yml` sees them all.
+- **Valid, but probably not worth doing now:** give it the status it would otherwise have, and suggest `status:backlog` in the summary under "Waiting on the owner". Never set or remove `status:backlog` yourself unless the owner asks for it in chat.
+
+Change the labels only, never GitHub's native issue status: `tickets.yml` copies it from them.
 
 A `type:feature` still goes to `status:ready` when the list above holds, but no agent builds it until the owner adds the `approved` label. Never add or remove `approved` yourself, and don't read a comment as approval.
 
@@ -118,6 +121,7 @@ Post one comment on the pinned issue titled **"Status: ticket queue"** (find it 
 **Ready:** <n> (P0 <n>, P1 <n>, P2 <n>, P3 <n>; <n> could run alone in lane:auto)
 **Next up:** #<n> <title> (<sev>, <area>), #<n> …   ← the next three by priority
 **In progress / in review:** #<n> (<who or which PR>) …
+**Backlog:** <n>
 **Waiting on the owner:** #<n> <the question in a few words> … ; features to approve: #<n> <title> …   ← ready `type:feature` without `approved`
 **Changed today:** labeled <n>, filed <n>, closed <n> duplicates, returned <n> stale claims
 ```
