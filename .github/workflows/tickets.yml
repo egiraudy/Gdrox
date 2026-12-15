@@ -118,3 +118,109 @@ jobs:
               gh issue edit "$n" --remove-label "$old" >/dev/null
               echo "#$n: removed $old"
             done
+      - name: Return status:blocked issues to status:triage when all blockers close
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          R: ${{ github.repository }}
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          set -euo pipefail
+          # Only owner-authored text counts (body when opened by the owner, plus owner comments),
+          # stripped of HTML comments, fenced code blocks, quoted lines and inline code. Moves to
+          # status:triage (not ready) so triage re-checks readiness and any non-issue blockers.
+          extract_blockers() {
+            perl -0ne '
+              s/\r\n?/\n/g;
+              s/<!--.*?-->//gs;
+              s/^[ ]{0,3}(`{3,}|~{3,})[^\n]*(?:\n.*?(?:^[ ]{0,3}\1[ \t]*$|\z)|\z)//gms;
+              s/^[ ]{0,3}>[^\n]*$//gm;
+              s/`[^`\n]*`//g;
+              while (/(?:^|[^A-Za-z0-9_])blocked[ \t]+by[ \t]+(#[0-9]+(?:[ \t]*(?:,[ \t]*(?:(?:and|&)[ \t]+)?(?:by[ \t]+)?|(?:and|&)[ \t]+(?:by[ \t]+)?|\/[ \t]*)#[0-9]+)*)/gi) {
+                my $span = $1;
+                while ($span =~ /#([0-9]+)/g) { print "$1\n"; }
+              }
+            '
+          }
+
+          nl=$'\n'
+          err_file="$(mktemp)"
+          trap 'rm -f "$err_file"' EXIT
+
+          blocked="$(gh api --paginate "repos/$R/issues?state=open&labels=status:blocked&per_page=100" \
+            --jq '.[] | select(.pull_request == null) | [.number, .user.login, (.body // "")] | @json')"
+          while IFS= read -r row; do
+            [ -n "$row" ] || continue
+            n="$(printf '%s' "$row" | jq -r '.[0]')"
+            author="$(printf '%s' "$row" | jq -r '.[1]')"
+            body="$(printf '%s' "$row" | jq -r '.[2]')"
+
+            raw=""
+            if [ "$author" = "$OWNER" ]; then
+              raw="$(printf '%s' "$body" | extract_blockers)"
+            fi
+
+            comments="$(gh api --paginate "repos/$R/issues/$n/comments?per_page=100" \
+              --jq '.[] | [.user.login, (.created_at // ""), (.body // "")] | @json')"
+            last_unblock=""
+            while IFS= read -r crow; do
+              [ -n "$crow" ] || continue
+              cauthor="$(printf '%s' "$crow" | jq -r '.[0]')"
+              ccreated="$(printf '%s' "$crow" | jq -r '.[1]')"
+              cbody="$(printf '%s' "$crow" | jq -r '.[2]')"
+              if [ "$cauthor" = "$OWNER" ]; then
+                found="$(printf '%s' "$cbody" | extract_blockers)"
+                if [ -n "$found" ]; then
+                  raw="${raw:+$raw$nl}$found"
+                fi
+              elif [ "$cauthor" = "github-actions[bot]" ] && printf '%s' "$cbody" | grep -qE '^Unblocked \('; then
+                if [ -z "$last_unblock" ] || [[ "$ccreated" > "$last_unblock" ]]; then
+                  last_unblock="$ccreated"
+                fi
+              fi
+            done <<< "$comments"
+
+            blockers="$(printf '%s\n' "$raw" | grep -E '^[0-9]+$' | sort -nu || true)"
+            if [ -z "$blockers" ]; then
+              echo "#$n: no owner-authored Blocked by #N reference, left blocked"
+              continue
+            fi
+
+            all_closed=true
+            max_closed_at=""
+            list=""
+            for b in $blockers; do
+              if bjson="$(gh api "repos/$R/issues/$b" 2>"$err_file")"; then
+                bstate="$(printf '%s' "$bjson" | jq -r '.state')"
+                bclosed="$(printf '%s' "$bjson" | jq -r '.closed_at // ""')"
+              elif grep -qE 'HTTP (404|410)' "$err_file"; then
+                echo "#$n: blocker #$b not found (404/410), left blocked"
+                all_closed=false
+                break
+              else
+                cat "$err_file" >&2
+                exit 1
+              fi
+              if [ "$bstate" != closed ]; then
+                echo "#$n: still blocked by #$b ($bstate)"
+                all_closed=false
+                break
+              fi
+              if [ -n "$bclosed" ] && { [ -z "$max_closed_at" ] || [[ "$bclosed" > "$max_closed_at" ]]; }; then
+                max_closed_at="$bclosed"
+              fi
+              list="${list:+$list, }#$b"
+            done
+            [ "$all_closed" = true ] || continue
+
+            # Avoid ping-ponging if triage later re-applied status:blocked for a non-issue reason
+            # without removing an older closed Blocked by #N reference.
+            if [ -n "$last_unblock" ] && { [ -z "$max_closed_at" ] || ! [[ "$max_closed_at" > "$last_unblock" ]]; }; then
+              echo "#$n: already unblocked at $last_unblock and no blocker closed since, left blocked"
+              continue
+            fi
+
+            gh issue edit "$n" --remove-label status:blocked --add-label status:triage >/dev/null
+            gh issue comment "$n" --body "Unblocked ($list closed). Moved to status:triage." >/dev/null
+            echo "#$n: status:triage (was status:blocked; $list closed)"
+          done <<< "$blocked"
