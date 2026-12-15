@@ -74,6 +74,7 @@ impl World {
     async fn cycle(&self) {
         self.index();
         let state = TreeState {
+            detached_local_ids: self.db.list_detached_local_ids(&self.acct).unwrap(),
             shared_drive_items: Default::default(),
             remote: self.db.list_remote_nodes(&self.acct).unwrap(),
             local: self.fs.snapshot_local_rows(&self.acct, 1),
@@ -451,6 +452,7 @@ async fn recheck_after_uncheck_downloads_instead_of_trashing() {
         .put_file("h", "dir", "new.txt", "r1", b"new".to_vec(), t0());
     w.index();
     let state = TreeState {
+        detached_local_ids: w.db.list_detached_local_ids(&w.acct).unwrap(),
         shared_drive_items: Default::default(),
         remote: w.db.list_remote_nodes(&w.acct).unwrap(),
         local: w.fs.snapshot_local_rows(&w.acct, 2),
@@ -506,6 +508,7 @@ async fn single_folder_uncheck_drops_pending_downloads() {
         .put_file("h", "dir", "new.txt", "r1", b"new".to_vec(), t0());
     w.index();
     let state = TreeState {
+        detached_local_ids: w.db.list_detached_local_ids(&w.acct).unwrap(),
         shared_drive_items: Default::default(),
         remote: w.db.list_remote_nodes(&w.acct).unwrap(),
         local: w.fs.snapshot_local_rows(&w.acct, 2),

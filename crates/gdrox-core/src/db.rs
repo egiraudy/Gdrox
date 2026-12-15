@@ -1592,6 +1592,29 @@ impl StateDb {
         Ok(map)
     }
 
+    /// Returns the recorded `detached_local_file_id` for each `Detached` selection rule that has
+    /// one, so the planner and selective-sync helpers can follow a detached folder across local
+    /// renames/moves or missing xattrs (#221).
+    pub fn list_detached_local_ids(
+        &self,
+        account_id: &AccountId,
+    ) -> Result<std::collections::HashMap<FileId, LocalFileId>, DbError> {
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare(
+            "SELECT folder_id, detached_local_file_id FROM selection_rule
+             WHERE account_id = ?1 AND mode = 'detached' AND detached_local_file_id IS NOT NULL",
+        )?;
+        let rows = stmt.query_map(params![account_id.0], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
+        })?;
+        let mut map = std::collections::HashMap::new();
+        for r in rows {
+            let (folder_id, local_id) = r?;
+            map.insert(FileId(folder_id), LocalFileId(local_id));
+        }
+        Ok(map)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn record_conflict_full(
         &self,
@@ -2674,6 +2697,39 @@ mod tests {
         let rules = db.list_selection_rules(&acct).unwrap();
         assert_eq!(rules.len(), 3);
         assert_eq!(rules.get(&id("f3")), Some(&SelectionMode::Exclude));
+    }
+
+    /// #221: `list_detached_local_ids` returns only `Detached` rows with a recorded local ID.
+    #[test]
+    fn list_detached_local_ids_filters_and_clears_on_rule_change() {
+        let db = StateDb::open_in_memory().unwrap();
+        let acct = AccountId("a".into());
+        let id = |s: &str| FileId(s.into());
+        let lid1 = LocalFileId(vec![1, 2, 3, 4]);
+        let lid2 = LocalFileId(vec![5, 6, 7, 8]);
+
+        db.set_selection_rule(
+            &acct,
+            &id("det-with-id"),
+            SelectionMode::Detached,
+            Some(&lid1),
+        )
+        .unwrap();
+        db.set_selection_rule(&acct, &id("det-absent"), SelectionMode::Detached, None)
+            .unwrap();
+        db.set_selection_rule(&acct, &id("inc"), SelectionMode::Include, Some(&lid2))
+            .unwrap();
+        db.set_selection_rule(&acct, &id("exc"), SelectionMode::Exclude, None)
+            .unwrap();
+
+        let map = db.list_detached_local_ids(&acct).unwrap();
+        assert_eq!(map.len(), 1);
+        assert_eq!(map.get(&id("det-with-id")), Some(&lid1));
+
+        // Switching the detached rule to Include clears `detached_local_file_id`.
+        db.apply_selection_rules(&acct, &[(id("det-with-id"), Some(SelectionMode::Include))])
+            .unwrap();
+        assert!(db.list_detached_local_ids(&acct).unwrap().is_empty());
     }
 
     fn rule_count(path: &Path) -> i64 {

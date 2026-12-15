@@ -862,6 +862,9 @@ mod tests {
         fn set_tag(&self, _path: &RelPath, _tag: &ItemTag) -> Result<(), FsError> {
             Ok(())
         }
+        fn remove_tag(&self, _path: &RelPath, _key: &str) -> Result<(), FsError> {
+            Ok(())
+        }
         fn make_durable(&self, _items: &[DurableItem]) -> Result<(), FsError> {
             Ok(())
         }

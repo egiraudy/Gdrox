@@ -54,6 +54,8 @@ pub enum SelectiveError {
     NotExcluded(FileId),
     #[error("{1} folders are named '{0}'; use the folder ID instead")]
     AmbiguousFolderName(String, usize),
+    #[error("files at the top of My Drive can't be detached; exclude them instead")]
+    CannotDetachRootFiles,
 }
 
 /// Selection-rule key for the files directly in My Drive (not in any folder). Stored with the
@@ -766,6 +768,9 @@ pub fn detach_folder(
     db: &StateDb,
     fs: &dyn LocalFs,
 ) -> Result<DetachOutcome, SelectiveError> {
+    if folder_id.0 == ROOT_FILES_RULE_ID {
+        return Err(SelectiveError::CannotDetachRootFiles);
+    }
     let maybe_entry = if let Some(s) = db.get_synced_node(account_id, folder_id)? {
         match LocalLookup::new(fs).find_synced(Some(folder_rel_path), &s.local_file_id)? {
             FoundLocal::Present(entry) => Some(entry),
@@ -815,8 +820,12 @@ pub fn detach_folder(
         )?;
     }
 
-    // 3. Remove synced rows for the folder and its descendants; local files stay intact.
-    let removed = remove_subtree_synced_rows(account_id, folder_id, db, fs)?;
+    // 3. Remove synced rows for the detached folder and its non-included descendants while
+    //    preserving explicitly `Include`d child subtrees; local files stay intact.
+    let remote = db.list_remote_nodes(account_id)?;
+    let rules = db.list_selection_rules(account_id)?;
+    let to_remove = detached_subtree_rows_to_drop(&remote, folder_id, &rules);
+    let removed = drop_synced_rows(account_id, &to_remove, db, fs)?;
 
     let detail = if local_copy_present {
         "kept local copies, stopped syncing"
@@ -863,12 +872,15 @@ pub fn recheck_folder_preview(
 ) -> Result<SyncPlan, DbError> {
     let mut rules = db.list_selection_rules(account_id)?;
     rules.insert(folder_id.clone(), SelectionMode::Include);
+    let mut detached_local_ids = db.list_detached_local_ids(account_id)?;
+    detached_local_ids.remove(folder_id);
 
     let state = TreeState {
         remote: db.list_remote_nodes(account_id)?,
         local: local_rows,
         synced: db.list_synced_nodes(account_id)?,
         selection_rules: rules,
+        detached_local_ids,
         shared_drive_items: db.list_shared_drive_item_ids(account_id)?,
     };
 
@@ -1078,6 +1090,7 @@ pub fn apply_folder_selection_batch(
     let remote = db.list_remote_nodes(account_id)?;
     let synced = db.list_synced_nodes(account_id)?;
     let rules = db.list_selection_rules(account_id)?;
+    let detached_local_ids = db.list_detached_local_ids(account_id)?;
     let remote_by_id: HashMap<&FileId, &RemoteItem> = remote.iter().map(|r| (&r.id, r)).collect();
 
     for ch in changes {
@@ -1451,6 +1464,31 @@ pub fn apply_folder_selection_batch(
 
     // Phase 2: Commit ALL SQLite selection rules FIRST (invariant: crash afterwards never emits
     // remote deletes).
+    // Collect local paths of changed folders becoming `Include` (leaving `Detached`, or explicitly
+    // included even after a DB rebuild) BEFORE `apply_selection_rules` clears `detached_local_file_id`.
+    let mut untag_paths: Vec<RelPath> = Vec::new();
+    let mut untag_seen: HashSet<RelPath> = HashSet::new();
+    for ch in changes {
+        let fid = &ch.folder_id;
+        if fid.0 == ROOT_FILES_RULE_ID || new_effective.get(fid) != Some(&SelectionMode::Include) {
+            continue;
+        }
+        let agreed = paths.resolve(root_folder_id, fid);
+        let target_path = if let Some(lid) = detached_local_ids.get(fid) {
+            match local_lookup.find_synced(agreed.as_ref(), lid)? {
+                FoundLocal::Present(entry) => Some(entry.rel_path),
+                FoundLocal::Absent | FoundLocal::IncompleteScan => agreed,
+            }
+        } else {
+            agreed
+        };
+        if let Some(p) = target_path
+            && untag_seen.insert(p.clone())
+        {
+            untag_paths.push(p);
+        }
+    }
+
     // One transaction: a failure part-way leaves every rule as it was (#189).
     let rule_changes: Vec<(FileId, Option<SelectionMode>)> = changes
         .iter()
@@ -1464,6 +1502,12 @@ pub fn apply_folder_selection_batch(
         })
         .collect();
     db.apply_selection_rules(account_id, &rule_changes)?;
+    for path in &untag_paths {
+        match fs.remove_tag(path, "detached") {
+            Ok(()) | Err(FsError::NotFound) => {}
+            Err(e) => return Err(SelectiveError::Fs(e)),
+        }
+    }
     for ch in changes {
         match ch.mode {
             FolderSelectionChangeMode::Include => {
@@ -1766,6 +1810,38 @@ fn subtree_rows_to_drop(
             }
         }
     }
+}
+
+/// Collects every item under `folder_id` (including `folder_id` itself) whose effective selection
+/// rule under the newly detached `folder_id` is not `Include`, so explicitly `Include`d child
+/// subtrees keep their `synced_node` rows and pending downloads (#221).
+fn detached_subtree_rows_to_drop(
+    remote: &[RemoteItem],
+    folder_id: &FileId,
+    rules: &HashMap<FileId, SelectionMode>,
+) -> HashSet<FileId> {
+    let mut children_by_parent: HashMap<&FileId, Vec<&RemoteItem>> = HashMap::new();
+    for r in remote {
+        if let Some(p) = &r.parent_id {
+            children_by_parent.entry(p).or_default().push(r);
+        }
+    }
+    let mut to_remove = HashSet::from([folder_id.clone()]);
+    let mut visited = HashSet::from([folder_id]);
+    let mut stack = vec![(folder_id, SelectionMode::Detached)];
+    while let Some((cur, cur_mode)) = stack.pop() {
+        for child in children_by_parent.get(cur).into_iter().flatten() {
+            if !visited.insert(&child.id) {
+                continue;
+            }
+            let child_mode = rules.get(&child.id).copied().unwrap_or(cur_mode);
+            if child_mode != SelectionMode::Include {
+                to_remove.insert(child.id.clone());
+            }
+            stack.push((&child.id, child_mode));
+        }
+    }
+    to_remove
 }
 
 /// Drops pending downloads and `synced_node` rows for items leaving the selection, so crash
