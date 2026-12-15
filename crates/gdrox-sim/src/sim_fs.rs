@@ -889,9 +889,10 @@ impl LocalFs for SimFs {
         let mut g = self.inner.lock().unwrap();
         g.ensure_mounted()?;
         let norm = norm_key(path, &g.rules);
-        if let Some(e) = g.entries.get_mut(&norm)
-            && e.item_tag.as_ref().is_some_and(|t| t.key == key)
-        {
+        let Some(e) = g.entries.get_mut(&norm) else {
+            return Err(FsError::NotFound);
+        };
+        if e.item_tag.as_ref().is_some_and(|t| t.key == key) {
             e.item_tag = None;
         }
         Ok(())

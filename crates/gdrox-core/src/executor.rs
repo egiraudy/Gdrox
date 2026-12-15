@@ -1687,8 +1687,14 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                 local_name,
                 name_key,
                 was_disambiguated,
+                ensure_parents,
             } => {
                 if let Some(entry) = fs.stat(from)? {
+                    if *ensure_parents && !ensure_parent_dirs(fs, to)? {
+                        deferred_dirs.insert(file_id.clone());
+                        summary.deferred_ops += 1;
+                        continue;
+                    }
                     match fs.rename(from, to, &entry.fingerprint) {
                         Ok(()) => {}
                         // Still occupied (its hold is waiting in the Safety Gate, or a new local

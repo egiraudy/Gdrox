@@ -983,3 +983,417 @@ async fn reincluding_ancestor_clears_descendant_detached_tag() {
         b"cloud"
     );
 }
+
+/// Review #1: Explicitly `Include`d subfolders and files inside a `Detached` parent survive Drive
+/// renames, local renames, and Drive move-outs without being falsely detached or deferred.
+#[tokio::test]
+async fn explicitly_included_subfolder_and_file_in_detached_parent_survive_renames_and_moves() {
+    let w = World::new();
+    w.remote.put_folder("p", "root", "Parent", t0());
+    w.remote
+        .put_file("a", "p", "a.txt", "r1", b"a-v1".to_vec(), t0());
+    w.remote
+        .put_file("pinned", "p", "pinned.txt", "r1", b"pin-v1".to_vec(), t0());
+    w.remote.put_folder("keep", "p", "Keep", t0());
+    w.remote
+        .put_file("k", "keep", "keep.txt", "r1", b"k-v1".to_vec(), t0());
+    w.cycle().await;
+
+    // Explicitly Include both folder `Keep` and file `pinned.txt`, then detach `Parent`.
+    w.db.set_selection_rule(
+        &w.acct,
+        &FileId("keep".into()),
+        SelectionMode::Include,
+        None,
+    )
+    .unwrap();
+    w.db.set_selection_rule(
+        &w.acct,
+        &FileId("pinned".into()),
+        SelectionMode::Include,
+        None,
+    )
+    .unwrap();
+    w.detach("p", &["Parent"]);
+
+    // 1. Explicitly Included file inside Detached parent stays synced across edits and renames.
+    w.fs.edit_file_in_place(&rel(&["Parent", "pinned.txt"]), b"pin-v2".to_vec());
+    w.cycle().await;
+    assert_eq!(
+        w.db.list_selection_rules(&w.acct)
+            .unwrap()
+            .get(&FileId("pinned".into())),
+        Some(&SelectionMode::Include),
+        "explicitly Included file inside Detached parent must keep Include rule"
+    );
+    assert_eq!(w.remote.read_head_bytes("pinned").unwrap(), b"pin-v2");
+
+    // Local rename of explicitly Included file inside Detached parent pushes to Drive.
+    w.fs.user_rename(
+        &rel(&["Parent", "pinned.txt"]),
+        &rel(&["Parent", "pinned-local.txt"]),
+    );
+    let (_, s_pin) = w.cycle().await;
+    assert_eq!(s_pin.deferred_ops, 0);
+    assert_eq!(
+        w.remote
+            .all_items()
+            .into_iter()
+            .find(|i| i.id.0 == "pinned")
+            .map(|i| i.name),
+        Some("pinned-local.txt".into())
+    );
+
+    // 2. Drive renames Keep -> Keep-remote: must RenameLocal, not DetachSyncedItem.
+    w.remote.put_folder("keep", "p", "Keep-remote", t0());
+    w.cycle().await;
+    assert_eq!(
+        w.db.list_selection_rules(&w.acct)
+            .unwrap()
+            .get(&FileId("keep".into())),
+        Some(&SelectionMode::Include)
+    );
+    assert!(w.fs.stat(&rel(&["Parent", "Keep"])).unwrap().is_none());
+    assert_eq!(
+        w.fs.read_file(&rel(&["Parent", "Keep-remote", "keep.txt"]))
+            .unwrap(),
+        b"k-v1"
+    );
+
+    // 3. User renames Keep-remote -> Keep-local locally and adds a file: must MoveOrRenameRemote
+    //    without deferring and upload the new file.
+    w.fs.user_rename_tree(
+        &rel(&["Parent", "Keep-remote"]),
+        &rel(&["Parent", "Keep-local"]),
+    );
+    w.fs.seed_file(
+        rel(&["Parent", "Keep-local", "added.txt"]),
+        b"added".to_vec(),
+    );
+    let (_, s_loc) = w.cycle().await;
+    assert_eq!(
+        s_loc.deferred_ops, 0,
+        "local rename inside detached bridge must not defer"
+    );
+    assert_eq!(
+        w.remote
+            .all_items()
+            .into_iter()
+            .find(|i| i.id.0 == "keep")
+            .map(|i| i.name),
+        Some("Keep-local".into())
+    );
+    assert!(
+        w.remote.all_items().iter().any(|i| i.name == "added.txt"),
+        "new file added inside locally renamed Included subfolder must upload"
+    );
+
+    // 4. Drive moves Keep-local out of detached Parent to root: must RenameLocal to root/Keep-local.
+    w.remote.put_folder("keep", "root", "Keep-local", t0());
+    w.cycle().await;
+    assert_eq!(
+        w.db.list_selection_rules(&w.acct)
+            .unwrap()
+            .get(&FileId("keep".into())),
+        Some(&SelectionMode::Include)
+    );
+    assert!(
+        w.fs.stat(&rel(&["Parent", "Keep-local"]))
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        w.fs.read_file(&rel(&["Keep-local", "keep.txt"])).unwrap(),
+        b"k-v1"
+    );
+
+    // 5. Moving an explicitly Included folder from root into detached Parent MUST detach it
+    //    (its agreed parent is now root, not Parent).
+    w.fs.user_rename_tree(&rel(&["Keep-local"]), &rel(&["Parent", "Keep-local"]));
+    w.cycle().await;
+    w.cycle().await;
+    assert_eq!(
+        w.db.list_selection_rules(&w.acct)
+            .unwrap()
+            .get(&FileId("keep".into())),
+        Some(&SelectionMode::Detached),
+        "explicitly Included folder moved from root into detached Parent must become Detached"
+    );
+    assert!(
+        w.db.get_synced_node(&w.acct, &FileId("keep".into()))
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        w.fs.stat(&rel(&["Keep-local"])).unwrap().is_none(),
+        "detached Keep-local must not re-download at root"
+    );
+}
+
+/// Review #2: Moving an already-synced explicitly `Include`d folder on Drive into a locally absent
+/// `Detached` folder creates the missing detached bridge parent before `RenameLocal` (or defers
+/// cleanly if a non-directory occupies the ancestor path).
+#[tokio::test]
+async fn remote_move_of_included_folder_into_absent_detached_parent_creates_bridge() {
+    let w = World::new();
+    w.remote.put_folder("p", "root", "Parent", t0());
+    w.remote.put_folder("keep", "root", "Keep", t0());
+    w.remote
+        .put_file("k", "keep", "keep.txt", "r1", b"k-v1".to_vec(), t0());
+    w.index();
+
+    // Detach Parent while absent locally; sync Keep at root with an explicit Include rule.
+    w.detach("p", &["Parent"]);
+    w.db.set_selection_rule(
+        &w.acct,
+        &FileId("keep".into()),
+        SelectionMode::Include,
+        None,
+    )
+    .unwrap();
+    w.cycle().await;
+    assert!(w.fs.stat(&rel(&["Parent"])).unwrap().is_none());
+    assert_eq!(
+        w.fs.read_file(&rel(&["Keep", "keep.txt"])).unwrap(),
+        b"k-v1"
+    );
+
+    // Drive moves Keep into locally absent detached Parent.
+    w.remote.put_folder("keep", "p", "Keep", t0());
+
+    // If a regular file sits at Parent, RenameLocal defers without overwriting it.
+    w.fs.seed_file(rel(&["Parent"]), b"blocker".to_vec());
+    let (_, s_blocked) = w.cycle().await;
+    assert_eq!(s_blocked.deferred_ops, 1);
+    assert_eq!(w.fs.read_file(&rel(&["Parent"])).unwrap(), b"blocker");
+    assert_eq!(
+        w.fs.read_file(&rel(&["Keep", "keep.txt"])).unwrap(),
+        b"k-v1"
+    );
+
+    // Once Parent is free, RenameLocal creates the bridge directory Parent and moves Keep in.
+    w.fs.user_delete(&rel(&["Parent"]));
+    w.cycle().await;
+    assert_eq!(
+        w.fs.stat(&rel(&["Parent"])).unwrap().map(|e| e.kind),
+        Some(gdrox_core::EntryKind::Directory),
+        "RenameLocal into absent detached parent must create the bridge directory first"
+    );
+    assert!(w.fs.stat(&rel(&["Keep"])).unwrap().is_none());
+    assert_eq!(
+        w.fs.read_file(&rel(&["Parent", "Keep", "keep.txt"]))
+            .unwrap(),
+        b"k-v1"
+    );
+    assert!(
+        w.db.get_synced_node(&w.acct, &FileId("p".into()))
+            .unwrap()
+            .is_none(),
+        "detached bridge Parent must not be adopted into synced_node"
+    );
+}
+
+/// Review #3: A post-commit `remove_tag` error in a mixed selection batch must not abort purging
+/// unchecked folders or untagging other re-included folders.
+#[tokio::test]
+async fn mixed_selection_batch_completes_purge_even_if_remove_tag_fails() {
+    use gdrox_core::{
+        ApplySelectionBatchOutcome, Depth, DurableItem, Entry, Fingerprint, FsError, Held,
+        Installed, ItemTag, OpId, PurgePermit, Replaced, RootInfo, Scan, Snapshot, Staged,
+    };
+
+    struct FailRemoveTagOn<'a> {
+        inner: &'a SimFs,
+        fail_path: RelPath,
+    }
+
+    impl LocalFs for FailRemoveTagOn<'_> {
+        fn probe(&self, root: &std::path::Path) -> Result<RootInfo, FsError> {
+            self.inner.probe(root)
+        }
+        fn available_bytes(&self) -> Result<u64, FsError> {
+            self.inner.available_bytes()
+        }
+        fn scan(&self, dir: &RelPath, depth: Depth) -> Result<Scan, FsError> {
+            self.inner.scan(dir, depth)
+        }
+        fn stat(&self, path: &RelPath) -> Result<Option<Entry>, FsError> {
+            self.inner.stat(path)
+        }
+        fn open_staging(&self, op: OpId) -> Result<Staged, FsError> {
+            self.inner.open_staging(op)
+        }
+        fn write_staged(&self, staged: &Staged, offset: u64, data: &[u8]) -> Result<(), FsError> {
+            self.inner.write_staged(staged, offset, data)
+        }
+        fn staged_len(&self, staged: &Staged) -> Result<u64, FsError> {
+            self.inner.staged_len(staged)
+        }
+        fn hash_staged(&self, staged: &Staged) -> Result<(u64, String, String), FsError> {
+            self.inner.hash_staged(staged)
+        }
+        fn hash_held(&self, held: &Held) -> Result<(u64, String, String), FsError> {
+            self.inner.hash_held(held)
+        }
+        fn scan_held(&self, held: &Held) -> Result<Scan, FsError> {
+            self.inner.scan_held(held)
+        }
+        fn prepare_staged_metadata(
+            &self,
+            staged: &Staged,
+            copy_from: Option<&RelPath>,
+            mtime_nanos: Option<i128>,
+        ) -> Result<(), FsError> {
+            self.inner
+                .prepare_staged_metadata(staged, copy_from, mtime_nanos)
+        }
+        fn discard_staged(&self, staged: &Staged) -> Result<(), FsError> {
+            self.inner.discard_staged(staged)
+        }
+        fn snapshot(&self, path: &RelPath, op: OpId) -> Result<Snapshot, FsError> {
+            self.inner.snapshot(path, op)
+        }
+        fn hash_snapshot(&self, snapshot: &Snapshot) -> Result<(u64, String, String), FsError> {
+            self.inner.hash_snapshot(snapshot)
+        }
+        fn read_snapshot_range(
+            &self,
+            snapshot: &Snapshot,
+            offset: u64,
+            max_len: usize,
+        ) -> Result<Vec<u8>, FsError> {
+            self.inner.read_snapshot_range(snapshot, offset, max_len)
+        }
+        fn discard_snapshot(&self, snapshot: &Snapshot) -> Result<(), FsError> {
+            self.inner.discard_snapshot(snapshot)
+        }
+        fn create(&self, staged: &Staged, to: &RelPath) -> Result<Installed, FsError> {
+            self.inner.create(staged, to)
+        }
+        fn create_dir(&self, path: &RelPath) -> Result<Installed, FsError> {
+            self.inner.create_dir(path)
+        }
+        fn remove_empty_dir(&self, path: &RelPath) -> Result<(), FsError> {
+            self.inner.remove_empty_dir(path)
+        }
+        fn replace(
+            &self,
+            staged: &Staged,
+            to: &RelPath,
+            expected: &Fingerprint,
+        ) -> Result<Replaced, FsError> {
+            self.inner.replace(staged, to, expected)
+        }
+        fn rename(
+            &self,
+            from: &RelPath,
+            to: &RelPath,
+            expected: &Fingerprint,
+        ) -> Result<(), FsError> {
+            self.inner.rename(from, to, expected)
+        }
+        fn hold(&self, path: &RelPath, op: OpId) -> Result<Held, FsError> {
+            self.inner.hold(path, op)
+        }
+        fn restore(&self, held: &Held, to: &RelPath) -> Result<(), FsError> {
+            self.inner.restore(held, to)
+        }
+        fn purge(&self, held: &Held, permit: PurgePermit) -> Result<(), FsError> {
+            self.inner.purge(held, permit)
+        }
+        fn set_tag(&self, path: &RelPath, tag: &ItemTag) -> Result<(), FsError> {
+            self.inner.set_tag(path, tag)
+        }
+        fn remove_tag(&self, path: &RelPath, key: &str) -> Result<(), FsError> {
+            if path == &self.fail_path {
+                return Err(FsError::PermissionDenied);
+            }
+            self.inner.remove_tag(path, key)
+        }
+        fn make_durable(&self, items: &[DurableItem]) -> Result<(), FsError> {
+            self.inner.make_durable(items)
+        }
+    }
+
+    let w = World::new();
+    w.remote.put_folder("d1", "root", "D1", t0());
+    w.remote
+        .put_file("x1", "d1", "x1.txt", "r1", b"x1".to_vec(), t0());
+    w.remote.put_folder("d2", "root", "D2", t0());
+    w.remote
+        .put_file("x2", "d2", "x2.txt", "r1", b"x2".to_vec(), t0());
+    w.remote.put_folder("other", "root", "Other", t0());
+    w.remote
+        .put_file("o1", "other", "o1.txt", "r1", b"o1".to_vec(), t0());
+    w.cycle().await;
+
+    w.detach("d1", &["D1"]);
+    w.detach("d2", &["D2"]);
+
+    let wrapped = FailRemoveTagOn {
+        inner: &w.fs,
+        fail_path: rel(&["D1"]),
+    };
+    let outcome = apply_folder_selection_batch(
+        &w.acct,
+        &w.ctx.root_folder_id,
+        &[
+            FolderSelectionChange {
+                folder_id: FileId("d1".into()),
+                mode: FolderSelectionChangeMode::Include,
+            },
+            FolderSelectionChange {
+                folder_id: FileId("d2".into()),
+                mode: FolderSelectionChangeMode::Include,
+            },
+            FolderSelectionChange {
+                folder_id: FileId("other".into()),
+                mode: FolderSelectionChangeMode::Exclude,
+            },
+        ],
+        t0(),
+        &w.db,
+        &wrapped,
+    )
+    .expect("remove_tag permission error must not abort a committed selection batch");
+
+    assert!(matches!(
+        outcome,
+        ApplySelectionBatchOutcome::Applied {
+            changes_applied: 3,
+            purged_items,
+            held_items: 0,
+        } if purged_items >= 1
+    ));
+    assert!(
+        w.fs.stat(&rel(&["Other"])).unwrap().is_none(),
+        "unchecked folder Other must still be purged"
+    );
+    assert!(
+        w.db.get_synced_node(&w.acct, &FileId("other".into()))
+            .unwrap()
+            .is_none(),
+        "unchecked folder Other must have its synced_node dropped"
+    );
+    assert!(
+        w.fs.stat(&rel(&["D2"]))
+            .unwrap()
+            .unwrap()
+            .item_tag
+            .is_none(),
+        "subsequent re-included folder D2 must still have its tag cleared"
+    );
+}
+
+/// Review #4: `SimFs::remove_tag` matches `MacOsLocalFs::remove_tag` by returning `NotFound` for
+/// missing paths while remaining idempotent on existing paths without the attribute.
+#[test]
+fn sim_fs_remove_tag_returns_not_found_for_missing_path() {
+    let fs = SimFs::new(VolumeRules::macos_apfs_default());
+    assert!(matches!(
+        fs.remove_tag(&rel(&["DoesNotExist"]), "detached"),
+        Err(gdrox_core::FsError::NotFound)
+    ));
+    fs.seed_dir(rel(&["Exists"]));
+    fs.remove_tag(&rel(&["Exists"]), "detached").unwrap();
+}

@@ -1519,12 +1519,6 @@ pub fn apply_folder_selection_batch(
         })
         .collect();
     db.apply_selection_rules(account_id, &rule_changes)?;
-    for path in &untag_paths {
-        match fs.remove_tag(path, "detached") {
-            Ok(()) | Err(FsError::NotFound) => {}
-            Err(e) => return Err(SelectiveError::Fs(e)),
-        }
-    }
     for ch in changes {
         match ch.mode {
             FolderSelectionChangeMode::Include => {
@@ -1640,6 +1634,12 @@ pub fn apply_folder_selection_batch(
     // kept subtrees and bridge folder rows that remain on disk for kept descendants.
     // Collected from the tables loaded above, then dropped in one pass (#189).
     drop_synced_rows(account_id, &to_remove, db, fs)?;
+
+    // Best-effort tag cleanup after rules, purges and synced-row drops succeed: an explicit
+    // `Include` rule already overrides any leftover `detached=` tag in the planner (#221).
+    for path in &untag_paths {
+        let _ = fs.remove_tag(path, "detached");
+    }
 
     Ok(ApplySelectionBatchOutcome::Applied {
         changes_applied: changes.len(),
