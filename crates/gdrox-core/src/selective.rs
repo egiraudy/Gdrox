@@ -267,6 +267,98 @@ struct FolderPathResolver<'a> {
     synced_name: HashMap<&'a FileId, &'a str>,
 }
 
+/// Resolves the current on-disk entry of a synced item by its `local_file_id` so local renames
+/// or moves that have not synced yet are still found (#256). Stats the agreed path first and
+/// falls back to a single cached root scan only when the item is missing or another entry now
+/// sits at that path.
+struct LocalLookup<'a> {
+    fs: &'a dyn LocalFs,
+    root_scan: Option<RootScan>,
+}
+
+struct RootScan {
+    by_local_id: HashMap<crate::types::LocalFileId, crate::types::Entry>,
+    complete: bool,
+}
+
+enum FoundLocal {
+    Present(crate::types::Entry),
+    Absent,
+    IncompleteScan,
+}
+
+impl<'a> LocalLookup<'a> {
+    fn new(fs: &'a dyn LocalFs) -> Self {
+        Self {
+            fs,
+            root_scan: None,
+        }
+    }
+
+    fn find_synced(
+        &mut self,
+        agreed_path: Option<&RelPath>,
+        local_id: &crate::types::LocalFileId,
+    ) -> Result<FoundLocal, FsError> {
+        if let Some(path) = agreed_path
+            && let Some(entry) = self.fs.stat(path)?
+            && entry.fingerprint.local_file_id == *local_id
+        {
+            return Ok(FoundLocal::Present(entry));
+        }
+        let scan = match &self.root_scan {
+            Some(s) => s,
+            None => {
+                let scanned = self.fs.scan(&RelPath::root(), Depth::Infinite)?;
+                let by_local_id = scanned
+                    .entries
+                    .into_iter()
+                    .map(|e| (e.fingerprint.local_file_id.clone(), e))
+                    .collect();
+                self.root_scan.insert(RootScan {
+                    by_local_id,
+                    complete: scanned.complete,
+                })
+            }
+        };
+        if let Some(entry) = scan.by_local_id.get(local_id) {
+            Ok(FoundLocal::Present(entry.clone()))
+        } else if scan.complete {
+            Ok(FoundLocal::Absent)
+        } else {
+            Ok(FoundLocal::IncompleteScan)
+        }
+    }
+}
+
+/// True when a synced item was found under a different parent than the one Drive knows: a local
+/// move, not a rename. Unchecking must not purge it from its new place, which may be a kept
+/// (Included or Detached) folder, so the caller blocks until the move syncs.
+fn moved_to_other_parent(agreed: &RelPath, found: &RelPath) -> bool {
+    let parent = |p: &RelPath| p.segments()[..p.segments().len().saturating_sub(1)].to_vec();
+    parent(agreed) != parent(found)
+}
+
+/// Returns the first remote ancestor of `start` that belongs to `targets`, if any.
+fn find_ancestor_in<'a>(
+    remote_by_id: &'a HashMap<&'a FileId, &'a RemoteItem>,
+    start: &FileId,
+    targets: &HashSet<&FileId>,
+) -> Option<&'a FileId> {
+    let mut visited = HashSet::new();
+    let mut cur = remote_by_id.get(start).and_then(|r| r.parent_id.as_ref());
+    while let Some(pid) = cur {
+        if targets.contains(pid) {
+            return Some(pid);
+        }
+        if !visited.insert(pid) {
+            break;
+        }
+        cur = remote_by_id.get(pid).and_then(|r| r.parent_id.as_ref());
+    }
+    None
+}
+
 impl<'a> FolderPathResolver<'a> {
     fn new(remote_items: &'a [RemoteItem], synced_rows: &'a [crate::db::SyncedNodeRow]) -> Self {
         Self {
@@ -464,7 +556,27 @@ pub fn uncheck_folder(
         .map(|s| (s.local_file_id.clone(), s))
         .collect();
 
-    let Some(folder_entry) = fs.stat(folder_rel_path)? else {
+    let folder_entry = if let Some(s) = synced_rows.iter().find(|s| s.file_id == *folder_id) {
+        match LocalLookup::new(fs).find_synced(Some(folder_rel_path), &s.local_file_id)? {
+            FoundLocal::Present(entry)
+                if moved_to_other_parent(folder_rel_path, &entry.rel_path) =>
+            {
+                return Ok(UncheckOutcome::BlockedDirty {
+                    dirty_paths: vec![entry.rel_path],
+                });
+            }
+            FoundLocal::Present(entry) => Some(entry),
+            FoundLocal::Absent => None,
+            FoundLocal::IncompleteScan => {
+                return Ok(UncheckOutcome::BlockedDirty {
+                    dirty_paths: vec![folder_rel_path.clone()],
+                });
+            }
+        }
+    } else {
+        fs.stat(folder_rel_path)?
+    };
+    let Some(folder_entry) = folder_entry else {
         db.set_selection_rule(account_id, folder_id, SelectionMode::Exclude, None)?;
         remove_subtree_synced_rows(account_id, folder_id, db, fs)?;
         db.record_activity(
@@ -479,6 +591,7 @@ pub fn uncheck_folder(
         )?;
         return Ok(UncheckOutcome::ExcludedAlreadyAbsent);
     };
+    let folder_rel_path = &folder_entry.rel_path;
 
     // 1. Verify every local descendant is clean & synced (ignoring disposable OS metadata).
     let scan = fs.scan(folder_rel_path, Depth::Infinite)?;
@@ -603,7 +716,23 @@ pub fn detach_folder(
     db: &StateDb,
     fs: &dyn LocalFs,
 ) -> Result<DetachOutcome, SelectiveError> {
-    let maybe_entry = fs.stat(folder_rel_path)?;
+    let maybe_entry = if let Some(s) = db.get_synced_node(account_id, folder_id)? {
+        match LocalLookup::new(fs).find_synced(Some(folder_rel_path), &s.local_file_id)? {
+            FoundLocal::Present(entry) => Some(entry),
+            FoundLocal::Absent => None,
+            FoundLocal::IncompleteScan => {
+                return Err(SelectiveError::Fs(FsError::Io(format!(
+                    "incomplete scan while locating '{folder_rel_path}'"
+                ))));
+            }
+        }
+    } else {
+        fs.stat(folder_rel_path)?
+    };
+    let folder_rel_path = maybe_entry
+        .as_ref()
+        .map(|e| e.rel_path.clone())
+        .unwrap_or_else(|| folder_rel_path.clone());
     let (local_copy_present, local_id, tag_value) = if let Some(entry) = maybe_entry {
         let lid = entry.fingerprint.local_file_id;
         let mut local_hex = String::with_capacity(lid.0.len() * 2);
@@ -628,7 +757,7 @@ pub fn detach_folder(
     // 2. Write item tag (`com.gdrox.detached`) if a local copy exists on disk.
     if let Some(ref tag) = tag_value {
         fs.set_tag(
-            folder_rel_path,
+            &folder_rel_path,
             &ItemTag {
                 key: "detached".into(),
                 value: tag.as_bytes().to_vec(),
@@ -649,7 +778,7 @@ pub fn detach_folder(
         now,
         "selective_detach",
         Some(folder_id),
-        Some(folder_rel_path),
+        Some(&folder_rel_path),
         detail,
     )?;
     db.record_activity(
@@ -657,7 +786,7 @@ pub fn detach_folder(
         now,
         "selective_detach",
         Some(folder_id),
-        Some(folder_rel_path),
+        Some(&folder_rel_path),
         None,
         "ok",
         Some(detail),
@@ -665,7 +794,7 @@ pub fn detach_folder(
 
     Ok(DetachOutcome {
         folder_id: folder_id.clone(),
-        rel_path: folder_rel_path.clone(),
+        rel_path: folder_rel_path,
         local_copy_present,
         tag_value,
         detached_synced_entries: removed,
@@ -930,26 +1059,6 @@ pub fn apply_folder_selection_batch(
     let mut new_effective: HashMap<FileId, SelectionMode> = HashMap::new();
     collect_effective(&new_tree, &mut new_effective);
 
-    // Subtrees whose final effective rule is Include or Detached must never be touched on disk.
-    let kept_folder_ids: HashSet<FileId> = new_effective
-        .iter()
-        .filter(|(_, mode)| matches!(mode, SelectionMode::Include | SelectionMode::Detached))
-        .map(|(fid, _)| fid.clone())
-        .collect();
-    let paths = FolderPathResolver::new(&remote, &synced);
-    let kept_paths: HashSet<RelPath> = kept_folder_ids
-        .iter()
-        .filter_map(|fid| paths.resolve(root_folder_id, fid))
-        .collect();
-    // Every proper ancestor of a kept path, so the descendant check is one lookup.
-    let kept_ancestors: HashSet<RelPath> = kept_paths
-        .iter()
-        .flat_map(|kp| (0..kp.segments().len()).map(|n| RelPath::new(kp.segments()[..n].to_vec())))
-        .collect();
-
-    let is_kept_path = |p: &RelPath| -> bool { kept_paths.contains(p) };
-    let has_kept_descendant = |p: &RelPath| -> bool { kept_ancestors.contains(p) };
-
     // Folders transitioning Include -> Exclude. Keep every transitioning folder whose direct
     // parent is NOT itself transitioning (handles alternating Include/Exclude nesting cleanly).
     let transitioning: HashSet<FileId> = prev_effective
@@ -980,6 +1089,46 @@ pub fn apply_folder_selection_batch(
         .collect();
     let synced_by_file: HashMap<&FileId, &crate::db::SyncedNodeRow> =
         synced.iter().map(|s| (&s.file_id, s)).collect();
+
+    // Subtrees whose final effective rule is Include or Detached must never be touched on disk.
+    let kept_folder_ids: HashSet<FileId> = new_effective
+        .iter()
+        .filter(|(_, mode)| matches!(mode, SelectionMode::Include | SelectionMode::Detached))
+        .map(|(fid, _)| fid.clone())
+        .collect();
+    let paths = FolderPathResolver::new(&remote, &synced);
+    let mut local_lookup = LocalLookup::new(fs);
+    let top_transitioning_set: HashSet<&FileId> = top_transitioning.iter().collect();
+    let mut kept_paths: HashSet<RelPath> = HashSet::new();
+    let mut kept_scan_blocked: HashSet<FileId> = HashSet::new();
+    for fid in &kept_folder_ids {
+        let agreed = paths.resolve(root_folder_id, fid);
+        // Only kept folders under a transitioning folder can be reached by the uncheck walk,
+        // so only those need live local-ID resolution if their parent was renamed locally (#256).
+        if let Some(anc) = find_ancestor_in(&remote_by_id, fid, &top_transitioning_set)
+            && let Some(s) = synced_by_file.get(fid)
+        {
+            match local_lookup.find_synced(agreed.as_ref(), &s.local_file_id)? {
+                FoundLocal::Present(entry) => {
+                    kept_paths.insert(entry.rel_path);
+                }
+                FoundLocal::Absent => {}
+                FoundLocal::IncompleteScan => {
+                    kept_scan_blocked.insert(anc.clone());
+                }
+            }
+        } else if let Some(p) = agreed {
+            kept_paths.insert(p);
+        }
+    }
+    // Every proper ancestor of a kept path, so the descendant check is one lookup.
+    let kept_ancestors: HashSet<RelPath> = kept_paths
+        .iter()
+        .flat_map(|kp| (0..kp.segments().len()).map(|n| RelPath::new(kp.segments()[..n].to_vec())))
+        .collect();
+
+    let is_kept_path = |p: &RelPath| -> bool { kept_paths.contains(p) };
+    let has_kept_descendant = |p: &RelPath| -> bool { kept_ancestors.contains(p) };
 
     struct VerifiedPurgeTarget {
         owner_folder_id: FileId,
@@ -1012,21 +1161,66 @@ pub fn apply_folder_selection_batch(
                 let Some(s) = synced_by_file.get(&r.id) else {
                     continue;
                 };
-                let path = RelPath::new(vec![s.agreed_local_name.clone()]);
-                if let Some(entry) = fs.stat(&path)? {
-                    candidate_paths.push((path, entry.kind == EntryKind::Directory));
+                let agreed = RelPath::new(vec![s.agreed_local_name.clone()]);
+                match local_lookup.find_synced(Some(&agreed), &s.local_file_id)? {
+                    FoundLocal::Present(entry) if entry.rel_path.segments().len() == 1 => {
+                        candidate_paths.push((entry.rel_path, entry.kind == EntryKind::Directory));
+                    }
+                    FoundLocal::Present(_) | FoundLocal::Absent => {}
+                    FoundLocal::IncompleteScan => {
+                        blocked.push(BlockedFolder {
+                            folder_name: ROOT_FILES_ROW_NAME.to_string(),
+                            dirty_paths: vec![agreed],
+                        });
+                        continue 'folders;
+                    }
                 }
             }
             (ROOT_FILES_ROW_NAME.to_string(), RelPath::root())
         } else {
             let item = remote_by_id[fid];
-            let folder_rel = paths
+            let agreed_rel = paths
                 .resolve(root_folder_id, fid)
                 .unwrap_or_else(|| RelPath::new(vec![item.name.clone()]));
+            if kept_scan_blocked.contains(fid) {
+                blocked.push(BlockedFolder {
+                    folder_name: item.name.clone(),
+                    dirty_paths: vec![agreed_rel],
+                });
+                continue 'folders;
+            }
+            let root_entry = if let Some(s) = synced_by_file.get(fid) {
+                match local_lookup.find_synced(Some(&agreed_rel), &s.local_file_id)? {
+                    FoundLocal::Present(entry)
+                        if moved_to_other_parent(&agreed_rel, &entry.rel_path) =>
+                    {
+                        blocked.push(BlockedFolder {
+                            folder_name: item.name.clone(),
+                            dirty_paths: vec![entry.rel_path],
+                        });
+                        continue 'folders;
+                    }
+                    FoundLocal::Present(entry) => Some(entry),
+                    FoundLocal::Absent => None,
+                    FoundLocal::IncompleteScan => {
+                        blocked.push(BlockedFolder {
+                            folder_name: item.name.clone(),
+                            dirty_paths: vec![agreed_rel],
+                        });
+                        continue 'folders;
+                    }
+                }
+            } else {
+                fs.stat(&agreed_rel)?
+            };
+            let folder_rel = root_entry
+                .as_ref()
+                .map(|e| e.rel_path.clone())
+                .unwrap_or(agreed_rel);
             let keep_folder_itself = has_kept_descendant(&folder_rel);
             folders_to_clean_synced.push((fid.clone(), keep_folder_itself));
 
-            let Some(root_entry) = fs.stat(&folder_rel)? else {
+            let Some(root_entry) = root_entry else {
                 continue;
             };
             if !keep_folder_itself {
@@ -1775,5 +1969,14 @@ mod tests {
             folder("k", "a", "K"),
         ];
         assert_eq!(drop(&looped, &[("b", true)], &["k"]), Vec::<String>::new());
+
+        // #256: `find_ancestor_in` also terminates on a parent loop.
+        let by_id: HashMap<&FileId, &RemoteItem> = looped.iter().map(|r| (&r.id, r)).collect();
+        let target = FileId("other".into());
+        let targets = HashSet::from([&target]);
+        assert_eq!(
+            find_ancestor_in(&by_id, &FileId("k".into()), &targets),
+            None
+        );
     }
 }
