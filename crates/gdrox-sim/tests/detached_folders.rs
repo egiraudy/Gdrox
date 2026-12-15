@@ -1397,3 +1397,179 @@ fn sim_fs_remove_tag_returns_not_found_for_missing_path() {
     fs.seed_dir(rel(&["Exists"]));
     fs.remove_tag(&rel(&["Exists"]), "detached").unwrap();
 }
+
+/// Review #1a: Explicitly `Include`d subfolders under a sanitized detached bridge (both absent
+/// locally and nested under a detached parent) survive Drive renames, local renames, and Drive
+/// move-outs without being falsely detached.
+#[tokio::test]
+async fn sanitized_detached_bridge_preserves_included_child_across_renames_and_move_out() {
+    let w = World::new();
+    w.remote.put_folder("p", "root", "Client:A", t0());
+    w.remote.put_folder("keep", "p", "Keep", t0());
+    w.remote
+        .put_file("k", "keep", "keep.txt", "r1", b"k-v1".to_vec(), t0());
+    w.index();
+
+    // Detach `Client:A` while absent locally, explicitly Include `Keep`.
+    w.detach("p", &["Client:A"]);
+    w.db.set_selection_rule(
+        &w.acct,
+        &FileId("keep".into()),
+        SelectionMode::Include,
+        None,
+    )
+    .unwrap();
+    w.cycle().await;
+
+    let sanitized_parent = "Client\u{A789}A";
+    assert_eq!(
+        w.fs.read_file(&rel(&[sanitized_parent, "Keep", "keep.txt"]))
+            .unwrap(),
+        b"k-v1"
+    );
+
+    // 1. Drive renames Keep -> Keep-remote inside sanitized absent detached bridge.
+    w.remote.put_folder("keep", "p", "Keep-remote", t0());
+    w.cycle().await;
+    assert_eq!(
+        w.db.list_selection_rules(&w.acct)
+            .unwrap()
+            .get(&FileId("keep".into())),
+        Some(&SelectionMode::Include),
+        "Drive rename inside sanitized detached bridge must keep Include rule"
+    );
+    assert_eq!(
+        w.fs.read_file(&rel(&[sanitized_parent, "Keep-remote", "keep.txt"]))
+            .unwrap(),
+        b"k-v1"
+    );
+
+    // 2. Local rename Keep-remote -> Keep-local pushes to Drive cleanly.
+    w.fs.user_rename_tree(
+        &rel(&[sanitized_parent, "Keep-remote"]),
+        &rel(&[sanitized_parent, "Keep-local"]),
+    );
+    let (_, s_loc) = w.cycle().await;
+    assert_eq!(s_loc.deferred_ops, 0);
+    assert_eq!(
+        w.remote
+            .all_items()
+            .into_iter()
+            .find(|i| i.id.0 == "keep")
+            .map(|i| i.name),
+        Some("Keep-local".into())
+    );
+
+    // 3. Present detached parent with a sanitized intermediate folder `Sub:1` inheriting Detached:
+    //    moving `Nested` out on Drive (so `Sub:1` is no longer a bridge) must still RenameLocal.
+    w.remote.put_folder("par", "root", "Parent", t0());
+    w.remote.put_folder("sub", "par", "Sub:1", t0());
+    w.remote.put_folder("nested", "sub", "Nested", t0());
+    w.remote
+        .put_file("nf", "nested", "n.txt", "r1", b"n-v1".to_vec(), t0());
+    w.cycle().await;
+    w.db.set_selection_rule(
+        &w.acct,
+        &FileId("nested".into()),
+        SelectionMode::Include,
+        None,
+    )
+    .unwrap();
+    w.detach("par", &["Parent"]);
+
+    let sanitized_sub = "Sub\u{A789}1";
+    w.remote.put_folder("nested", "root", "Nested", t0());
+    w.cycle().await;
+    assert_eq!(
+        w.db.list_selection_rules(&w.acct)
+            .unwrap()
+            .get(&FileId("nested".into())),
+        Some(&SelectionMode::Include),
+        "moving Nested out of sanitized detached intermediate folder must not detach it"
+    );
+    assert!(
+        w.fs.stat(&rel(&["Parent", sanitized_sub, "Nested"]))
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(w.fs.read_file(&rel(&["Nested", "n.txt"])).unwrap(), b"n-v1");
+}
+
+/// Review #1b: Moving an inherited child to a shallower Drive path in the same cycle its
+/// explicitly `Include`d parent (under a `Detached` folder) is renamed locally or moved deeper on
+/// Drive must move the child rather than falsely detaching it due to BFS ordering.
+#[tokio::test]
+async fn shallow_remote_move_of_child_under_renamed_included_parent_in_detached_folder_stays_synced()
+ {
+    let w = World::new();
+    w.remote.put_folder("p", "root", "Parent", t0());
+    w.remote.put_folder("keep", "p", "Keep", t0());
+    w.remote
+        .put_file("c1", "keep", "child1.txt", "r1", b"c1".to_vec(), t0());
+    w.remote.put_folder("keep2", "p", "Keep2", t0());
+    w.remote
+        .put_file("c2", "keep2", "child2.txt", "r1", b"c2".to_vec(), t0());
+    w.remote.put_folder("arch", "root", "Archive", t0());
+    w.remote.put_folder("sub", "arch", "Sub", t0());
+    w.cycle().await;
+
+    w.db.set_selection_rule(
+        &w.acct,
+        &FileId("keep".into()),
+        SelectionMode::Include,
+        None,
+    )
+    .unwrap();
+    w.db.set_selection_rule(
+        &w.acct,
+        &FileId("keep2".into()),
+        SelectionMode::Include,
+        None,
+    )
+    .unwrap();
+    w.detach("p", &["Parent"]);
+
+    // 1. Local rename of Parent/Keep -> Parent/Keep-local while Drive moves child1.txt to root.
+    w.fs.user_rename_tree(&rel(&["Parent", "Keep"]), &rel(&["Parent", "Keep-local"]));
+    w.remote
+        .put_file("c1", "root", "child1.txt", "r1", b"c1".to_vec(), t0());
+    // 2. Drive moves Parent/Keep2 deeper to Archive/Sub/Keep2 while moving child2.txt to root.
+    w.remote.put_folder("keep2", "sub", "Keep2", t0());
+    w.remote
+        .put_file("c2", "root", "child2.txt", "r1", b"c2".to_vec(), t0());
+
+    w.cycle().await;
+
+    let rules = w.db.list_selection_rules(&w.acct).unwrap();
+    assert_eq!(
+        rules.get(&FileId("c1".into())),
+        None,
+        "child1.txt must stay synced, not become Detached"
+    );
+    assert_eq!(
+        rules.get(&FileId("c2".into())),
+        None,
+        "child2.txt must stay synced, not become Detached"
+    );
+    assert_eq!(w.fs.read_file(&rel(&["child1.txt"])).unwrap(), b"c1");
+    assert_eq!(w.fs.read_file(&rel(&["child2.txt"])).unwrap(), b"c2");
+    assert!(
+        w.fs.stat(&rel(&["Parent", "Keep-local", "child1.txt"]))
+            .unwrap()
+            .is_none()
+    );
+    assert!(w.fs.stat(&rel(&["Parent", "Keep2"])).unwrap().is_none());
+    assert!(
+        w.fs.stat(&rel(&["Archive", "Sub", "Keep2"]))
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(
+        w.remote
+            .all_items()
+            .into_iter()
+            .find(|i| i.id.0 == "keep")
+            .map(|i| i.name),
+        Some("Keep-local".into())
+    );
+}

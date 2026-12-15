@@ -27,7 +27,8 @@ use serde::{Deserialize, Serialize};
 use crate::db::{LocalNodeRow, SelectionMode, SyncedNodeRow};
 use crate::naming::{
     AssignedName, CYCLE_TEMP_PREFIX, IgnoreKind, SiblingCandidate, classify_ignore,
-    local_name_to_drive_name, name_key, resolve_sibling_names, truncate_with_suffix,
+    local_name_to_drive_name, name_key, resolve_sibling_names, sanitize_drive_name,
+    truncate_with_suffix,
 };
 use crate::profile::ProfileSyncMode;
 use crate::stubs::{StubKind, is_drive_folder};
@@ -431,6 +432,38 @@ pub fn plan(ctx: &PlanContext, state: &TreeState) -> SyncPlan {
         .collect();
     let mut included_override_prefixes: Vec<Vec<String>> =
         explicitly_included_paths.iter().cloned().collect();
+    // Pre-populate live local paths of explicitly `Include`d synced items that stayed under their
+    // agreed detached parent (e.g. locally renamed, or moved/renamed on Drive). Computing these
+    // before Step 2 avoids BFS depth-order races when an inherited child moves to a shallower
+    // Drive path in the same cycle (#221).
+    for node in &projected {
+        if state.selection_rules.get(&node.item.id) != Some(&SelectionMode::Include) {
+            continue;
+        }
+        let Some(synced) = synced_by_file.get(&node.item.id) else {
+            continue;
+        };
+        let Some(loc) = local_by_id.get(&synced.local_file_id) else {
+            continue;
+        };
+        let Some(pid) = synced.agreed_parent_file_id.as_ref() else {
+            continue;
+        };
+        let loc_path_key = normalized_path_key(&loc.rel_path, &ctx.volume_rules);
+        let loc_parent_key = &loc_path_key[..loc_path_key.len().saturating_sub(1)];
+        if detached_folder_local_key(
+            pid,
+            ctx,
+            &remote_by_id,
+            &detached_bridges,
+            &detached_local_path_by_id,
+        )
+        .as_deref()
+            == Some(loc_parent_key)
+        {
+            included_override_prefixes.push(loc_path_key);
+        }
+    }
 
     // Collect normalized path keys of all detached local directories (from persisted
     // `detached_local_file_id`, detached bridge folders above explicitly `Include`d children, and
@@ -617,35 +650,16 @@ pub fn plan(ctx: &PlanContext, state: &TreeState) -> SyncPlan {
                     &detached_prefixes,
                     &included_override_prefixes,
                 ) {
-                    let stayed_in_agreed_detached_parent = !parent_detaching
-                        && state.selection_rules.get(&node.item.id)
-                            == Some(&SelectionMode::Include)
-                        && synced.agreed_parent_file_id.as_ref().is_some_and(|pid| {
-                            let loc_parent_key =
-                                &loc_path_key[..loc_path_key.len().saturating_sub(1)];
-                            detached_folder_local_key(
-                                pid,
-                                ctx,
-                                &remote_by_id,
-                                &detached_local_path_by_id,
-                            )
-                            .as_deref()
-                                == Some(loc_parent_key)
-                        });
-                    if stayed_in_agreed_detached_parent {
-                        included_override_prefixes.push(loc_path_key.clone());
-                    } else {
-                        detaching_moved_ids.insert(node.item.id.clone());
-                        let set_detached_rule = !parent_detaching
-                            || state.selection_rules.get(&node.item.id)
-                                == Some(&SelectionMode::Include);
-                        adoptions.push(PlannedOp::DetachSyncedItem {
-                            file_id: node.item.id.clone(),
-                            rel_path: loc.rel_path.clone(),
-                            set_detached_rule,
-                        });
-                        continue;
-                    }
+                    detaching_moved_ids.insert(node.item.id.clone());
+                    let set_detached_rule = !parent_detaching
+                        || state.selection_rules.get(&node.item.id)
+                            == Some(&SelectionMode::Include);
+                    adoptions.push(PlannedOp::DetachSyncedItem {
+                        file_id: node.item.id.clone(),
+                        rel_path: loc.rel_path.clone(),
+                        set_detached_rule,
+                    });
+                    continue;
                 }
 
                 // A cycle-breaking temp name left by a crash is our own half-done rename, not
@@ -2032,12 +2046,14 @@ fn effective_folder_mode(
         .unwrap_or(SelectionMode::Include)
 }
 
-/// Resolves the normalized local path key of an agreed detached parent folder, following persisted
-/// `detached_local_file_id` / `detached=` tag paths and walking up Drive ancestors if needed (#221).
+/// Resolves the normalized local path key of an agreed detached parent folder, following projected
+/// detached bridge paths and persisted `detached_local_file_id` / `detached=` tag paths, and
+/// walking up Drive ancestors if needed (#221).
 fn detached_folder_local_key(
     folder_id: &FileId,
     ctx: &PlanContext,
     remote_by_id: &HashMap<&FileId, &RemoteItem>,
+    detached_bridges: &HashMap<FileId, Vec<String>>,
     detached_local_path_by_id: &HashMap<FileId, RelPath>,
 ) -> Option<Vec<String>> {
     let mut tail: Vec<String> = Vec::new();
@@ -2045,6 +2061,8 @@ fn detached_folder_local_key(
     for _ in 0..256 {
         let base = if cur == &ctx.root_folder_id {
             Some(Vec::new())
+        } else if let Some(pk) = detached_bridges.get(cur) {
+            Some(pk.clone())
         } else {
             detached_local_path_by_id
                 .get(cur)
@@ -2056,7 +2074,8 @@ fn detached_folder_local_key(
             return Some(full);
         }
         let item = remote_by_id.get(cur)?;
-        tail.push(name_key(&item.name, &ctx.volume_rules));
+        let sanitized = sanitize_drive_name(&item.name, None, &item.id, &ctx.volume_rules);
+        tail.push(name_key(&sanitized, &ctx.volume_rules));
         cur = item.parent_id.as_ref()?;
     }
     None
