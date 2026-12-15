@@ -153,9 +153,9 @@ GDROX_CREATE_DMG=1 \
 
 **Releases (#77).** `main` is protected, so a release is a pull request plus a tag on its merge commit, made by `scripts/release.sh`. Add `--dry-run` to either step to print what it would do and change nothing.
 
-1. From a clean checkout of an up-to-date `main`, run `scripts/release.sh minor` (or `major` or `patch`). It files a `Release vX.Y.Z` issue, makes the branch `release/vX.Y.Z`, and bumps the workspace version in `Cargo.toml` and `Cargo.lock` and `CFBundleShortVersionString` in both `Info.plist` files. It then adds a `CHANGELOG.md` entry and opens the PR `chore: release vX.Y.Z (#N)`. The entry is built from the titles of the PRs merged since the last `v*` tag: `feat` goes under New, `fix` under Fixed, `perf` under Faster, and PRs labeled `breaking` go under Breaking, on top.
+1. From a clean checkout of an up-to-date `main`, run `scripts/release.sh minor` (or `major` or `patch`). It files a `Release vX.Y.Z` issue, makes the branch `release/vX.Y.Z`, and bumps the workspace version in `Cargo.toml` and `Cargo.lock` and `CFBundleShortVersionString` in both `Info.plist` files. It then adds a `CHANGELOG.md` entry and opens the PR `chore: release vX.Y.Z (#N)`. The entry is built from the titles of the PRs merged since the last release was cut (its version-bump commit, so a PR merged while a release PR is open is listed in the next release): `feat` goes under New, `fix` under Fixed, `perf` under Faster, and PRs labeled `breaking` go under Breaking, on top.
 2. The PR goes through CI, a review and the owner's merge like any other. The script never merges.
-3. After the merge, run `scripts/release.sh finish vX.Y.Z`. It tags the merge commit on `origin/main` with `vX.Y.Z`, pushes the tag, and creates the GitHub release with the changelog entry as its notes. A build of that commit gets a plain build number.
+3. After the merge, run `scripts/release.sh finish vX.Y.Z`. It tags the merge commit on `origin/main` with `vX.Y.Z`, pushes the tag, and creates the GitHub release with the changelog entry as its notes. A build of that commit gets a plain build number. If it stops halfway, run it again.
 
 Releases carry no binaries yet: signing, notarization and uploads are #345.
 

@@ -20,10 +20,11 @@
 #   scripts/release.sh [--dry-run] major|minor|patch
 #       From a clean checkout of origin/main: files a release issue, makes branch
 #       release/vX.Y.Z, bumps the version (Cargo.toml, Cargo.lock, both Info.plists), adds a
-#       CHANGELOG.md entry from the PRs merged since the last tag, and opens the release PR.
+#       CHANGELOG.md entry from the PRs merged since the last release was cut, and opens the release PR.
 #   scripts/release.sh [--dry-run] finish vX.Y.Z
 #       After the release PR is merged: tags the commit on origin/main that brought in vX.Y.Z,
 #       pushes the tag, and creates the GitHub release with the changelog entry as notes.
+#       Safe to run again if it stops halfway.
 #
 # --dry-run prints what would happen and changes nothing (no files, branches, issues or tags).
 # Changelog: PR titles `feat: …` go under New, `fix: …` under Fixed, `perf: …` under Faster, and
@@ -53,10 +54,19 @@ cargo_version() { # [rev]: the workspace version, from the working tree or a com
             if ($in && /^version = "([^"]+)"/) { print $1; exit }' <<<"$toml"
 }
 
-# Prints the changelog sections for the PRs merged into origin/main since the last v* tag.
+# Prints the changelog sections for the PRs merged into origin/main since the last release was
+# cut: since the parent of its version-bump commit, not its tag, so a PR merged while the
+# release PR was open is listed next time. --no-merges: GitHub puts the PR title in the merge
+# commit's body, which --grep would match too.
 changelog_body() {
-  local since range prs
-  since="$(git describe --tags --abbrev=0 --match 'v*' origin/main 2>/dev/null || true)"
+  local bump since range prs
+  bump="$(git log -1 --no-merges --format=%H -E \
+    --grep '^chore: release v[0-9]+\.[0-9]+\.[0-9]+ \(#[0-9]+\)$' origin/main)"
+  if [[ -n "$bump" ]]; then
+    since="$bump^"
+  else
+    since="$(git describe --tags --abbrev=0 --match 'v*' origin/main 2>/dev/null || true)"
+  fi
   range="origin/main"
   [[ -n "$since" ]] && range="$since..origin/main"
   prs="$(git log --first-parent --format=%s "$range" |
@@ -100,6 +110,8 @@ start() {
   esac
   branch="release/v$new"
   git rev-parse -q --verify "refs/tags/v$new" >/dev/null && die "tag v$new already exists"
+  git rev-parse -q --verify "refs/heads/$branch" >/dev/null &&
+    die "branch $branch already exists here, from a run that stopped halfway? Push it and open its PR by hand, or delete it and close its release issue, then retry"
   git ls-remote --exit-code --heads origin "$branch" >/dev/null && die "branch $branch already exists on origin"
   body="$(changelog_body)"
 
@@ -131,7 +143,7 @@ start() {
 
 **What changes**
 - Version $old -> $new in \`Cargo.toml\`, \`Cargo.lock\` and both \`Info.plist\` files.
-- \`CHANGELOG.md\` entry for v$new, from the PRs merged since the last tag.
+- \`CHANGELOG.md\` entry for v$new, from the PRs merged since the last release was cut.
 
 After this merges: \`scripts/release.sh finish v$new\` tags the merge commit and creates the GitHub release.
 
@@ -141,9 +153,8 @@ After this merges: \`scripts/release.sh finish v$new\` tags the merge commit and
 }
 
 finish() {
-  local tag="$1" want="${1#v}" commit="" c notes
+  local tag="$1" want="${1#v}" commit="" tagged=0 c notes
   [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "expected a tag like v1.2.3, got '$tag'"
-  git rev-parse -q --verify "refs/tags/$tag" >/dev/null && die "tag $tag already exists"
   # The oldest commit of the newest run of first-parent commits on main at this version: the
   # merge that brought the release in.
   for c in $(git rev-list --first-parent origin/main); do
@@ -154,6 +165,12 @@ finish() {
     fi
   done
   [[ -n "$commit" ]] || die "no commit on origin/main has version $want; is the release PR merged?"
+  # A tag already on this commit is from a run that stopped halfway: carry on from there.
+  if git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
+    [[ "$(git rev-parse "refs/tags/$tag^{commit}")" == "$commit" ]] ||
+      die "tag $tag already exists on another commit than the release's, $commit"
+    tagged=1
+  fi
   notes="$(git show "$commit:CHANGELOG.md" | awk -v h="## $tag " '
     index($0, h) == 1 { on = 1; next }
     on && /^## v/ { exit }
@@ -162,13 +179,13 @@ finish() {
   echo "Tag: $tag on $(git log -1 --format='%h %s' "$commit")"
   printf 'Release notes:\n%s\n' "$notes"
   [[ "$dry" -eq 0 ]] || { echo "Dry run: nothing changed."; return; }
-  git tag -a "$tag" -m "$tag" "$commit"
+  [[ "$tagged" -eq 1 ]] || git tag -a "$tag" -m "$tag" "$commit"
   git push -q origin "refs/tags/$tag"
   gh release create "$tag" --verify-tag --title "$tag" --notes "$notes"
 }
 
 case "$cmd" in
-  major | minor | patch) start "$cmd" ;;
+  major | minor | patch) [[ $# -eq 1 ]] || die "usage: release.sh [--dry-run] $cmd"; start "$cmd" ;;
   finish) [[ $# -eq 2 ]] || die "usage: release.sh [--dry-run] finish vX.Y.Z"; finish "$2" ;;
   *) die "usage: release.sh [--dry-run] major|minor|patch | finish vX.Y.Z" ;;
 esac

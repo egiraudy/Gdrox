@@ -44,8 +44,9 @@ fn git(dir: &Path, args: &[&str]) -> String {
 
 const STUB_GH: &str = r#"#!/usr/bin/env bash
 case "$1 $2" in
-  "pr list") printf '5\tfeat: add thing (#1)\t\n6\tfix: broken (#2)\tbreaking,type:bug\n7\tdocs: words (#3)\t\n4\tfix: older (#4)\t\n8\tperf: not merged (#8)\t\n10\tperf: quicker (#10)\t\n' ;;
-  "issue create") echo "issue create $*" >>"$GH_LOG"; echo "https://github.com/o/r/issues/99" ;;
+  "pr list") printf '5\tfeat: add thing (#1)\t\n6\tfix: broken (#2)\tbreaking,type:bug\n7\tdocs: words (#3)\t\n4\tfix: older (#4)\t\n8\tperf: not merged (#8)\t\n10\tperf: quicker (#10)\t\n12\tfix: landed meanwhile (#12)\t\n' ;;
+  "issue create") echo "$*" >>"$GH_LOG"; echo "https://github.com/o/r/issues/99" ;;
+  "release create") echo "$*" >>"$GH_LOG"; [[ ! -e "$GH_LOG.fail" ]] ;;
   *) echo "$*" >>"$GH_LOG" ;;
 esac
 "#;
@@ -255,7 +256,7 @@ fn release_opens_a_pr_and_finish_tags_the_merge_commit() {
     );
     let merge = git(&w, &["rev-parse", "HEAD"]);
     git(&w, &["push", "-q", "origin", "main"]);
-    r.merge_pr(12);
+    r.merge_pr(13);
 
     let dry = r.ok(&["--dry-run", "finish", "v0.1.1"]);
     assert!(
@@ -306,4 +307,90 @@ fn refuses_a_dirty_or_stale_checkout_and_an_unknown_release() {
     assert!(
         String::from_utf8_lossy(&out.stderr).contains("no commit on origin/main has version 9.9.9")
     );
+}
+
+/// Merges `release/v0.1.1` the way GitHub does: the PR title is the merge commit's body.
+fn merge_release(r: &Repo) -> String {
+    let w = r.work();
+    git(&w, &["checkout", "-q", "main"]);
+    let subject = "Merge pull request #11 from o/release/v0.1.1";
+    let body = "chore: release v0.1.1 (#99)";
+    let branch = "release/v0.1.1";
+    git(
+        &w,
+        &["merge", "-q", "--no-ff", "-m", subject, "-m", body, branch],
+    );
+    git(&w, &["push", "-q", "origin", "main"]);
+    git(&w, &["rev-parse", "HEAD"])
+}
+
+#[test]
+fn a_pr_merged_while_the_release_pr_is_open_is_in_the_next_entry() {
+    let r = repo();
+    r.ok(&["patch"]);
+    git(&r.work(), &["checkout", "-q", "main"]);
+    r.merge_pr(12);
+    merge_release(&r);
+    r.ok(&["finish", "v0.1.1"]);
+
+    let next = r.ok(&["--dry-run", "patch"]);
+    assert!(next.contains("- landed meanwhile (#12)"), "{next}");
+    assert!(!next.contains("quicker"), "already in v0.1.1: {next}");
+}
+
+#[test]
+fn finish_can_be_rerun_after_the_github_release_fails() {
+    let r = repo();
+    r.ok(&["patch"]);
+    let merge = merge_release(&r);
+    let fail = r.tmp.path().join("gh.log.fail");
+    std::fs::write(&fail, "").unwrap();
+    assert!(!r.run(&["finish", "v0.1.1"]).status.success());
+    assert_eq!(git(&r.origin(), &["rev-parse", "v0.1.1^{commit}"]), merge);
+
+    std::fs::remove_file(&fail).unwrap();
+    r.ok(&["finish", "v0.1.1"]);
+    assert_eq!(r.gh_log().matches("release create v0.1.1").count(), 2);
+
+    // A tag on any other commit is never reused.
+    git(&r.work(), &["tag", "-f", "v0.1.1", "HEAD~1"]);
+    let out = r.run(&["finish", "v0.1.1"]);
+    assert!(!out.status.success());
+    assert_eq!(r.gh_log().matches("release create v0.1.1").count(), 2);
+}
+
+#[test]
+fn a_rerun_after_a_failed_push_files_no_second_issue() {
+    let r = repo();
+    let hook = r.origin().join("hooks/pre-receive");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    std::fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(!r.run(&["patch"]).status.success());
+    std::fs::remove_file(&hook).unwrap();
+    git(&r.work(), &["checkout", "-q", "main"]);
+
+    let out = r.run(&["patch"]);
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(err.contains("release/v0.1.1 already exists here"), "{err}");
+    assert_eq!(r.gh_log().matches("issue create").count(), 1);
+}
+
+#[test]
+fn dry_run_in_the_wrong_place_is_refused() {
+    let r = repo();
+    for args in [
+        &["minor", "--dry-run"][..],
+        &["finish", "v0.1.0", "--dry-run"],
+    ] {
+        let out = r.run(args);
+        assert!(!out.status.success(), "{args:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("usage:"),
+            "{args:?}"
+        );
+    }
+    assert_eq!(r.gh_log(), "");
+    assert_eq!(git(&r.work(), &["branch", "--show-current"]), "main");
 }
