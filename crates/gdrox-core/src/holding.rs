@@ -17,7 +17,7 @@
 
 use std::path::PathBuf;
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use thiserror::Error;
 
 use crate::db::{DbError, HeldItemRow, StateDb};
@@ -45,7 +45,7 @@ pub enum HoldingError {
 pub fn restore_held_item(
     account_id: &AccountId,
     held_id: i64,
-    now: DateTime<Utc>,
+    now: Timestamp,
     max_name_bytes: usize,
     db: &StateDb,
     fs: &dyn LocalFs,
@@ -92,7 +92,7 @@ pub fn restore_held_item(
 pub fn delete_held_item(
     account_id: &AccountId,
     held_id: i64,
-    now: DateTime<Utc>,
+    now: Timestamp,
     db: &StateDb,
     fs: &dyn LocalFs,
 ) -> Result<HeldItemRow, HoldingError> {
@@ -141,7 +141,7 @@ pub fn delete_held_item(
 /// [`delete_held_item`] each so every deletion is gated and logged. Returns the item count.
 pub fn empty_holding(
     account_id: &AccountId,
-    now: DateTime<Utc>,
+    now: Timestamp,
     db: &StateDb,
     fs: &dyn LocalFs,
 ) -> Result<u64, HoldingError> {
@@ -162,7 +162,7 @@ pub fn empty_holding(
 pub fn purge_expired_held_items(
     account_id: &AccountId,
     paused: bool,
-    now: DateTime<Utc>,
+    now: Timestamp,
     db: &StateDb,
     fs: &dyn LocalFs,
 ) -> Result<u64, HoldingError> {
@@ -265,7 +265,7 @@ fn stamp_entries(entries: &[Entry]) -> String {
 pub fn return_edited_held_items(
     account_id: &AccountId,
     paused: bool,
-    now: DateTime<Utc>,
+    now: Timestamp,
     max_name_bytes: usize,
     db: &StateDb,
     fs: &dyn LocalFs,
@@ -305,7 +305,7 @@ fn return_edited(
     account_id: &AccountId,
     row: &HeldItemRow,
     held: &Held,
-    now: DateTime<Utc>,
+    now: Timestamp,
     max_name_bytes: usize,
     db: &StateDb,
     fs: &dyn LocalFs,
@@ -358,7 +358,7 @@ fn held_of(row: &HeldItemRow) -> Held {
 
 fn choose_non_clobbering_dest(
     original: &RelPath,
-    now: DateTime<Utc>,
+    now: Timestamp,
     max_name_bytes: usize,
     fs: &dyn LocalFs,
 ) -> Result<RelPath, FsError> {
@@ -369,7 +369,7 @@ fn choose_non_clobbering_dest(
     let Some((last, prefix)) = segs.split_last() else {
         return Ok(original.clone());
     };
-    let date = now.format("%Y-%m-%d");
+    let date = jiff::tz::TimeZone::UTC.to_datetime(now).date();
     for idx in 0..100u32 {
         let suffix = if idx == 0 {
             format!(" (restored {date})")

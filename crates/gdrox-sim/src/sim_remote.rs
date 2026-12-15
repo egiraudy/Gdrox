@@ -16,12 +16,12 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 
-use chrono::{DateTime, Utc};
 use gdrox_core::{
     ChangeEntry, ChangePage, ExportType, FOLDER_MIME_TYPE, FeedId, FileId, ItemPage, LocalFs,
     MetadataChange, PageToken, RemoteError, RemoteItem, RemoteProvider, Revision, RevisionId,
     SessionJournal, SharedDriveInfo, Staged, UploadRequest, UploadTarget, hash_bytes,
 };
+use jiff::Timestamp;
 
 use crate::sim_fs::sha256_hex;
 
@@ -159,7 +159,7 @@ impl SimRemote {
         id: &str,
         parent: &str,
         name: &str,
-        created_at: DateTime<Utc>,
+        created_at: Timestamp,
     ) -> RemoteItem {
         let item = RemoteItem {
             id: FileId(id.into()),
@@ -217,7 +217,7 @@ impl SimRemote {
         name: &str,
         rev_id: &str,
         bytes: Vec<u8>,
-        created_at: DateTime<Utc>,
+        created_at: Timestamp,
     ) -> RemoteItem {
         let sha = sha256_hex(&bytes);
         let size = bytes.len() as u64;
@@ -266,7 +266,7 @@ impl SimRemote {
         name: &str,
         rev_id: &str,
         bytes: Vec<u8>,
-        created_at: DateTime<Utc>,
+        created_at: Timestamp,
     ) -> RemoteItem {
         let (size, _, md5) = gdrox_core::hash_bytes(&bytes);
         let rev = RevisionId(rev_id.into());
@@ -314,7 +314,7 @@ impl SimRemote {
         name: &str,
         rev_id: &str,
         bytes: Vec<u8>,
-        created_at: DateTime<Utc>,
+        created_at: Timestamp,
     ) -> RemoteItem {
         self.put_md5_only_file(id, parent, name, rev_id, bytes, created_at);
         let mut g = self.inner.lock().unwrap();
@@ -330,7 +330,7 @@ impl SimRemote {
         name: &str,
         mime_type: &str,
         resource_key: Option<&str>,
-        created_time: DateTime<Utc>,
+        created_time: Timestamp,
     ) -> RemoteItem {
         let item = RemoteItem {
             id: FileId(id.into()),
@@ -374,7 +374,7 @@ impl SimRemote {
     }
 
     /// Registers a simulated Google Shared Drive returned by `list_shared_drives`.
-    pub fn put_shared_drive(&self, id: &str, name: &str, created_time: DateTime<Utc>) {
+    pub fn put_shared_drive(&self, id: &str, name: &str, created_time: Timestamp) {
         self.inner.lock().unwrap().shared_drives.insert(
             FileId(id.into()),
             SharedDriveInfo {
@@ -589,7 +589,7 @@ impl RemoteProvider for SimRemote {
                 reserved_id.0
             )));
         }
-        let now = Utc::now();
+        let now = Timestamp::now();
         let item = RemoteItem {
             id: reserved_id.clone(),
             parent_id: Some(parent_id.clone()),
@@ -700,7 +700,7 @@ impl RemoteProvider for SimRemote {
         }
 
         let (size, sha256, md5) = hash_bytes(&bytes);
-        let now = Utc::now();
+        let now = Timestamp::now();
         let mut g = self.inner.lock().unwrap();
         Self::take_injected_error(&mut g)?;
         g.write_calls += 1;

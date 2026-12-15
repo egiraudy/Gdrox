@@ -19,7 +19,7 @@
 //! Every resolution checks preconditions before modifying disk or Drive and moves any
 //! non-kept local version into the 30-day holding area (never unlinking directly).
 
-use chrono::{DateTime, Duration, Utc};
+use jiff::{SignedDuration, Timestamp};
 use thiserror::Error;
 
 use crate::db::{ConflictRow, DbError, HeldItemRow, OpJournalRow, StateDb, SyncedNodeRow};
@@ -192,7 +192,7 @@ pub async fn resolve_conflict<R: RemoteProvider>(
     resolution: ConflictResolution,
     sync_mode: ProfileSyncMode,
     preconditions: SafetyPreconditions,
-    now: DateTime<Utc>,
+    now: Timestamp,
     db: &StateDb,
     fs: &dyn LocalFs,
     remote: &R,
@@ -255,7 +255,7 @@ fn gate_remote_trash(
     copy: Option<(&FileId, &RelPath, u64)>,
     sync_mode: ProfileSyncMode,
     preconditions: SafetyPreconditions,
-    now: DateTime<Utc>,
+    now: Timestamp,
     db: &StateDb,
 ) -> Result<(), ConflictError> {
     let Some((file_id, rel_path, size)) = copy else {
@@ -293,7 +293,7 @@ async fn trash_remote_copy<R: RemoteProvider>(
     file_id: &FileId,
     rel_path: &RelPath,
     sync_mode: ProfileSyncMode,
-    now: DateTime<Utc>,
+    now: Timestamp,
     db: &StateDb,
     remote: &R,
 ) -> Result<(), ConflictError> {
@@ -351,7 +351,7 @@ async fn resolve_conflict_inner<R: RemoteProvider>(
     resolution: ConflictResolution,
     sync_mode: ProfileSyncMode,
     preconditions: SafetyPreconditions,
-    now: DateTime<Utc>,
+    now: Timestamp,
     db: &StateDb,
     fs: &dyn LocalFs,
     remote: &R,
@@ -406,7 +406,7 @@ async fn resolve_conflict_inner<R: RemoteProvider>(
                     reason: "conflict_resolved_delete_again".into(),
                     size_bytes: entry.fingerprint.size,
                     held_at: now,
-                    expires_at: now + Duration::days(HOLDING_RETENTION_DAYS),
+                    expires_at: now + SignedDuration::from_hours(HOLDING_RETENTION_DAYS * 24),
                     content_stamp: None,
                 })?;
                 if let Some(fid) = copy_fid {
@@ -467,7 +467,7 @@ async fn resolve_conflict_inner<R: RemoteProvider>(
                     reason: "conflict_resolved_keep_remote".into(),
                     size_bytes: entry.fingerprint.size,
                     held_at: now,
-                    expires_at: now + Duration::days(HOLDING_RETENTION_DAYS),
+                    expires_at: now + SignedDuration::from_hours(HOLDING_RETENTION_DAYS * 24),
                     content_stamp: None,
                 })?;
                 if let Some(fid) = copy_fid {
@@ -638,7 +638,7 @@ async fn resolve_conflict_inner<R: RemoteProvider>(
                         reason: "conflict_resolved_keep_local_displaced".into(),
                         size_bytes: orig_entry.fingerprint.size,
                         held_at: now,
-                        expires_at: now + Duration::days(HOLDING_RETENTION_DAYS),
+                        expires_at: now + SignedDuration::from_hours(HOLDING_RETENTION_DAYS * 24),
                         content_stamp: None,
                     })?;
                     new
@@ -664,7 +664,7 @@ async fn resolve_conflict_inner<R: RemoteProvider>(
                 reason: "conflict_resolved_keep_local_source".into(),
                 size_bytes: copy_entry.fingerprint.size,
                 held_at: now,
-                expires_at: now + Duration::days(HOLDING_RETENTION_DAYS),
+                expires_at: now + SignedDuration::from_hours(HOLDING_RETENTION_DAYS * 24),
                 content_stamp: None,
             })?;
 
@@ -934,7 +934,7 @@ mod tests {
                 "edit_edit",
                 None,
                 None,
-                Utc::now(),
+                Timestamp::now(),
             )
             .unwrap();
         let conflict = db.get_conflict(conflict_id).unwrap().unwrap();

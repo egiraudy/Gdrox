@@ -17,15 +17,15 @@
 //! `synced_node` row must not keep pointing at the moved file, or the next plan renames the
 //! original Drive file to the conflicted-copy name.
 
-use chrono::{DateTime, Utc};
 use gdrox_core::{
     AccountId, ExecError, ExecutionSummary, FeedId, FileId, PlanContext, ProfileSyncMode, RelPath,
     StateDb, SyncController, SyncPlan, TreeState, VolumeRules, execute_plan, plan,
 };
 use gdrox_sim::{SimFs, SimRemote};
+use jiff::{SignedDuration, Timestamp};
 
-fn t0() -> DateTime<Utc> {
-    DateTime::from_timestamp(1_800_000_000, 0).unwrap()
+fn t0() -> Timestamp {
+    Timestamp::from_second(1_800_000_000).unwrap()
 }
 
 fn rel(segs: &[&str]) -> RelPath {
@@ -81,7 +81,7 @@ impl World {
     }
 
     async fn cycle_with_summary(&mut self) -> Result<(SyncPlan, ExecutionSummary), ExecError> {
-        self.ctx.now += chrono::Duration::seconds(60);
+        self.ctx.now += SignedDuration::from_secs(60);
         let p = self.plan();
         let summary = self.execute(&p).await?;
         Ok((p, summary))
@@ -161,7 +161,7 @@ async fn drive_change_before_upload_keeps_the_original_drive_name() {
     w.converge().await;
 
     w.fs.edit_file_in_place(&rel(&["a.txt"]), b"local edit".to_vec());
-    w.ctx.now += chrono::Duration::seconds(60);
+    w.ctx.now += SignedDuration::from_secs(60);
     let p = w.plan();
     // Drive changes the file after the plan, before the upload reads its metadata.
     w.remote

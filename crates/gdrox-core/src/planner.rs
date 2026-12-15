@@ -21,7 +21,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use crate::db::{LocalNodeRow, SelectionMode, SyncedNodeRow};
@@ -42,7 +42,7 @@ pub const LOCAL_DISAPPEARANCE_HOLD_SECS: i64 = 30;
 
 #[derive(Debug, Clone)]
 pub struct PlanContext {
-    pub now: DateTime<Utc>,
+    pub now: Timestamp,
     pub device_name: String,
     pub account_email: String,
     pub volume_rules: VolumeRules,
@@ -129,7 +129,7 @@ pub enum PlannedOp {
         expected_sha256: Option<String>,
         expected_md5: Option<String>,
         size: u64,
-        modified_time: Option<DateTime<Utc>>,
+        modified_time: Option<Timestamp>,
     },
     DownloadReplace {
         file_id: FileId,
@@ -145,7 +145,7 @@ pub enum PlannedOp {
         base_sha256: Option<String>,
         base_md5: Option<String>,
         size: u64,
-        modified_time: Option<DateTime<Utc>>,
+        modified_time: Option<Timestamp>,
     },
     /// Non-empty local directory had a different file at the same path as remote:
     /// preserve local bytes under a conflicted-copy name, then download remote to original path.
@@ -162,7 +162,7 @@ pub enum PlannedOp {
         expected_sha256: Option<String>,
         expected_md5: Option<String>,
         size: u64,
-        modified_time: Option<DateTime<Utc>>,
+        modified_time: Option<Timestamp>,
     },
     RenameLocal {
         file_id: FileId,
@@ -258,7 +258,7 @@ pub enum PlannedOp {
         expected_sha256: Option<String>,
         expected_md5: Option<String>,
         remote_size: u64,
-        remote_modified_time: Option<DateTime<Utc>>,
+        remote_modified_time: Option<Timestamp>,
         local_file_id: LocalFileId,
         local_size: u64,
     },
@@ -355,7 +355,7 @@ pub fn plan(ctx: &PlanContext, state: &TreeState) -> SyncPlan {
             *gone_by_content.entry((sha, s.size)).or_default() += 1;
         }
     }
-    let disappeared_by_id: HashMap<&LocalFileId, DateTime<Utc>> = state
+    let disappeared_by_id: HashMap<&LocalFileId, Timestamp> = state
         .local
         .iter()
         .filter_map(|l| l.disappeared_at.map(|ts| (&l.local_file_id, ts)))
@@ -635,7 +635,7 @@ pub fn plan(ctx: &PlanContext, state: &TreeState) -> SyncPlan {
                 && disappeared_by_id
                     .get(&synced.local_file_id)
                     .is_some_and(|since| {
-                        (ctx.now - *since).num_seconds() < LOCAL_DISAPPEARANCE_HOLD_SECS
+                        ctx.now.duration_since(*since).as_secs() < LOCAL_DISAPPEARANCE_HOLD_SECS
                     });
 
             if node.is_dir {
@@ -1686,7 +1686,7 @@ fn content_differs_from_synced(remote: &RemoteItem, synced: &SyncedNodeRow) -> b
 pub fn conflicted_copy_path(
     original: &RelPath,
     device_name: &str,
-    now: DateTime<Utc>,
+    now: Timestamp,
     max_name_bytes: usize,
 ) -> RelPath {
     numbered_conflicted_copy_path(original, device_name, now, max_name_bytes, 1)
@@ -1697,7 +1697,7 @@ pub fn conflicted_copy_path(
 pub fn numbered_conflicted_copy_path(
     original: &RelPath,
     device_name: &str,
-    now: DateTime<Utc>,
+    now: Timestamp,
     max_name_bytes: usize,
     n: u32,
 ) -> RelPath {
@@ -1705,7 +1705,7 @@ pub fn numbered_conflicted_copy_path(
     let Some((last, prefix)) = segs.split_last() else {
         return original.clone();
     };
-    let date = now.format("%Y-%m-%d");
+    let date = jiff::tz::TimeZone::UTC.to_datetime(now).date();
     let suffix = if n <= 1 {
         format!(" (conflicted copy, {device_name}, {date})")
     } else {
@@ -2097,7 +2097,7 @@ mod tests {
 
     fn ctx(mode: ProfileSyncMode) -> PlanContext {
         PlanContext {
-            now: DateTime::from_timestamp(1_796_169_600, 0).unwrap(),
+            now: Timestamp::from_second(1_796_169_600).unwrap(),
             device_name: "MacBook".into(),
             account_email: "user@example.com".into(),
             volume_rules: VolumeRules::macos_apfs_default(),
@@ -2118,8 +2118,8 @@ mod tests {
             head_revision_id: Some(RevisionId("r1".into())),
             version: Some(1),
             trashed: false,
-            created_time: Some(DateTime::from_timestamp(100, 0).unwrap()),
-            modified_time: Some(DateTime::from_timestamp(100, 0).unwrap()),
+            created_time: Some(Timestamp::from_second(100).unwrap()),
+            modified_time: Some(Timestamp::from_second(100).unwrap()),
             can_trash: true,
             can_edit: true,
             owned_by_me: true,
@@ -2844,10 +2844,10 @@ mod tests {
         // 3. Exact 30s disappearance hold boundary: 29s holds, 30s trashes.
         let mut g29 = local_file(2, &["g29.txt"], "s1", 10);
         g29.disappeared_at =
-            Some(base_ctx.now - chrono::Duration::seconds(LOCAL_DISAPPEARANCE_HOLD_SECS - 1));
+            Some(base_ctx.now - jiff::SignedDuration::from_secs(LOCAL_DISAPPEARANCE_HOLD_SECS - 1));
         let mut g30 = local_file(3, &["g30.txt"], "s2", 10);
         g30.disappeared_at =
-            Some(base_ctx.now - chrono::Duration::seconds(LOCAL_DISAPPEARANCE_HOLD_SECS));
+            Some(base_ctx.now - jiff::SignedDuration::from_secs(LOCAL_DISAPPEARANCE_HOLD_SECS));
         let hold_state = TreeState {
             remote: vec![
                 remote_file("f29", "root", "g29.txt", "s1", 10),

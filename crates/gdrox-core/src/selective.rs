@@ -21,7 +21,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use chrono::{DateTime, Utc};
+use jiff::{SignedDuration, Timestamp};
 use thiserror::Error;
 
 use crate::db::{DbError, HeldItemRow, LocalNodeRow, SelectionMode, StateDb};
@@ -545,7 +545,7 @@ pub fn uncheck_folder(
     account_id: &AccountId,
     folder_id: &FileId,
     folder_rel_path: &RelPath,
-    now: DateTime<Utc>,
+    now: Timestamp,
     db: &StateDb,
     fs: &dyn LocalFs,
     crash_at: Option<SelectiveCrashPoint>,
@@ -712,7 +712,7 @@ pub fn detach_folder(
     account_id: &AccountId,
     folder_id: &FileId,
     folder_rel_path: &RelPath,
-    now: DateTime<Utc>,
+    now: Timestamp,
     db: &StateDb,
     fs: &dyn LocalFs,
 ) -> Result<DetachOutcome, SelectiveError> {
@@ -1005,7 +1005,7 @@ pub fn apply_folder_selection_batch(
     account_id: &AccountId,
     root_folder_id: &FileId,
     changes: &[FolderSelectionChange],
-    now: DateTime<Utc>,
+    now: Timestamp,
     db: &StateDb,
     fs: &dyn LocalFs,
 ) -> Result<ApplySelectionBatchOutcome, SelectiveError> {
@@ -1410,7 +1410,7 @@ pub fn apply_folder_selection_batch(
                 reason: reason.clone(),
                 size_bytes: entry.fingerprint.size,
                 held_at: now,
-                expires_at: now + chrono::Duration::days(HOLDING_RETENTION_DAYS),
+                expires_at: now + SignedDuration::from_hours(HOLDING_RETENTION_DAYS * 24),
                 content_stamp: None,
             })?;
             db.record_activity(
@@ -1523,7 +1523,7 @@ fn keep_held_after_change(
     folder_id: &FileId,
     changed: &[RelPath],
     size_bytes: u64,
-    now: DateTime<Utc>,
+    now: Timestamp,
     db: &StateDb,
 ) -> Result<(), SelectiveError> {
     let preview: Vec<String> = changed.iter().take(5).map(|p| p.to_string()).collect();
@@ -1540,7 +1540,7 @@ fn keep_held_after_change(
         reason: reason.clone(),
         size_bytes,
         held_at: now,
-        expires_at: now + chrono::Duration::days(HOLDING_RETENTION_DAYS),
+        expires_at: now + SignedDuration::from_hours(HOLDING_RETENTION_DAYS * 24),
         content_stamp: None,
     })?;
     db.record_activity(

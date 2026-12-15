@@ -15,7 +15,6 @@
 
 use std::collections::HashMap;
 
-use chrono::{DateTime, Duration, Utc};
 use gdrox_core::{
     AccountId, FeedId, FileId, LocalFs, PlanContext, ProfileId, ProfileSyncMode, RelPath,
     SafetyGate, SelectionMode, SelectiveCrashPoint, SelectiveError, StateDb, SyncController,
@@ -24,8 +23,9 @@ use gdrox_core::{
     uncheck_folder,
 };
 use gdrox_sim::{SimFs, SimRemote};
+use jiff::{SignedDuration, Timestamp};
 
-fn base_ctx(now: DateTime<Utc>, mode: ProfileSyncMode) -> PlanContext {
+fn base_ctx(now: Timestamp, mode: ProfileSyncMode) -> PlanContext {
     PlanContext {
         now,
         device_name: "MacBook".into(),
@@ -36,8 +36,8 @@ fn base_ctx(now: DateTime<Utc>, mode: ProfileSyncMode) -> PlanContext {
     }
 }
 
-fn ts(sec: i64) -> DateTime<Utc> {
-    DateTime::from_timestamp(sec, 0).unwrap()
+fn ts(sec: i64) -> Timestamp {
+    Timestamp::from_second(sec).unwrap()
 }
 
 #[tokio::test]
@@ -424,8 +424,8 @@ async fn scenario_holding_expiration_purge_is_suspended_while_paused_or_safety_h
         held_path: held.path.display().to_string(),
         reason: "remote_deleted".into(),
         size_bytes: 5,
-        held_at: now - Duration::days(35),
-        expires_at: now - Duration::days(5),
+        held_at: now - SignedDuration::from_hours(35 * 24),
+        expires_at: now - SignedDuration::from_hours(5 * 24),
         content_stamp: None,
     })
     .unwrap();
@@ -1533,8 +1533,8 @@ async fn holding_expiry_purge_goes_past_a_stuck_item() {
             held_path: held.path.display().to_string(),
             reason: "remote_deleted".into(),
             size_bytes: 1,
-            held_at: now - Duration::days(40 - i as i64),
-            expires_at: now - Duration::days(10 - i as i64),
+            held_at: now - SignedDuration::from_hours((40 - i as i64) * 24),
+            expires_at: now - SignedDuration::from_hours((10 - i as i64) * 24),
             content_stamp: None,
         })
         .unwrap();

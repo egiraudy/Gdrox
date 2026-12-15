@@ -18,7 +18,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use sha2::{Digest, Sha256};
 use unicode_normalization::UnicodeNormalization;
 
@@ -210,7 +210,7 @@ pub struct SiblingCandidate {
     pub file_id: FileId,
     pub drive_name: String,
     pub stub_kind: Option<StubKind>,
-    pub created_time: Option<DateTime<Utc>>,
+    pub created_time: Option<Timestamp>,
     /// Existing local name from `synced_node`, kept stable if the Drive name has not changed.
     pub existing_local_name: Option<String>,
     pub existing_drive_name: Option<String>,
@@ -371,8 +371,8 @@ pub fn classify_ignore(name: &str) -> IgnoreKind {
 mod tests {
     use super::*;
 
-    fn ts(secs: i64) -> DateTime<Utc> {
-        DateTime::from_timestamp(secs, 0).unwrap()
+    fn ts(secs: i64) -> Timestamp {
+        Timestamp::from_second(secs).unwrap()
     }
 
     #[test]

@@ -1,17 +1,17 @@
 //! #187: the ransomware guard also catches files encrypted in place and files replaced by
 //! renamed encrypted copies, not only extension renames.
 
-use chrono::{DateTime, Utc};
 use gdrox_core::{
     AccountId, FeedId, FileId, PlanContext, ProfileSyncMode, RelPath, StateDb, SyncController,
     TreeState, VolumeRules, execute_plan, plan,
 };
 use gdrox_sim::{SimFs, SimRemote};
+use jiff::{SignedDuration, Timestamp};
 
 const N: usize = 20; // the guard's default burst
 
-fn t0() -> DateTime<Utc> {
-    DateTime::from_timestamp(1_796_400_000, 0).unwrap()
+fn t0() -> Timestamp {
+    Timestamp::from_second(1_796_400_000).unwrap()
 }
 
 fn rel(p: &str) -> RelPath {
@@ -184,7 +184,7 @@ async fn files_replaced_by_renamed_copies_wait_in_the_safety_gate() {
 
     // A minute later the deletions are due on Drive too: while the guard holds, the originals
     // aren't trashed, so the copies keep matching them and stay held.
-    w.ctx.now = t0() + chrono::Duration::seconds(60);
+    w.ctx.now = t0() + SignedDuration::from_secs(60);
     w.cycle().await;
     assert_eq!(w.ransomware_holds(), 1);
     assert_eq!(w.remote.write_calls(), writes, "no trash, no upload");

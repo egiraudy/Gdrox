@@ -16,7 +16,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use chrono::{DateTime, Utc};
 use gdrox_core::{
     AccountId, ConflictResolution, CrashPoint, ExecError, ExecOptions, FeedId, FileId, PlanContext,
     PlannedOp, ProfileSyncMode, RelPath, RemoteProvider, SafetyGate, SelectionMode, StateDb,
@@ -24,9 +23,10 @@ use gdrox_core::{
     recover_on_launch, resolve_conflict,
 };
 use gdrox_sim::{SimFs, SimRemote};
+use jiff::Timestamp;
 
-fn base_time() -> DateTime<Utc> {
-    DateTime::from_timestamp(1_796_200_000, 0).unwrap()
+fn base_time() -> Timestamp {
+    Timestamp::from_second(1_796_200_000).unwrap()
 }
 
 fn make_ctx(mode: ProfileSyncMode) -> PlanContext {
@@ -993,6 +993,10 @@ async fn hold_local_folder_records_the_size_of_its_contents() {
     let held = db.list_held_items(&acct).unwrap();
     assert_eq!(held.len(), 1, "{held:?}");
     assert_eq!(held[0].size_bytes, 1000);
+    assert_eq!(
+        held[0].expires_at,
+        held[0].held_at + jiff::SignedDuration::from_hours(30 * 24)
+    );
 }
 
 /// #81: merging a large local folder into a same-named excluded Drive folder waits in the Safety

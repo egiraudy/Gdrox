@@ -18,7 +18,6 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
-use chrono::{DateTime, Duration, Utc};
 pub use gdrox_core::format_bytes;
 use gdrox_core::{
     AccountId, ConflictResolution, ExportType, FeedId, FileId, LocalFs, OpId, PlanContext,
@@ -34,6 +33,7 @@ use gdrox_drive::{DriveClient, DriveProvider, QuotaConfig, QuotaGovernor};
 use gdrox_platform_macos::{
     MacOsHost, MacOsLocalFs, ProfileStore, ScanMode, scan_local_cached_into_db,
 };
+use jiff::{SignedDuration, Timestamp};
 use tracing::debug;
 
 pub fn open_profile_db(profiles: &ProfileStore, profile_id: &ProfileId) -> Result<StateDb> {
@@ -153,7 +153,7 @@ pub async fn handle_conflicts_resolve(
         res,
         cfg.sync_mode,
         gdrox_core::SafetyPreconditions::default(),
-        Utc::now(),
+        Timestamp::now(),
         &db,
         &fs,
         provider,
@@ -180,7 +180,7 @@ pub async fn refresh_remote_index(
         .await
         .context("fetching changes startPageToken")?;
 
-    let listing_gen = Utc::now().timestamp();
+    let listing_gen = Timestamp::now().as_second();
     let mut page_tok = None;
     let mut total_items = 0usize;
 
@@ -222,7 +222,7 @@ pub async fn poll_remote_changes(
         &FeedId::MyDrive,
         None,
         None,
-        Utc::now(),
+        Timestamp::now(),
         db,
         provider,
     )
@@ -233,12 +233,22 @@ pub async fn poll_remote_changes(
             continue;
         }
         let feed = FeedId::SharedDrive(sd.drive_id.0.clone());
-        match poll_feed_changes(account_id, &feed, None, None, Utc::now(), db, provider).await {
+        match poll_feed_changes(
+            account_id,
+            &feed,
+            None,
+            None,
+            Timestamp::now(),
+            db,
+            provider,
+        )
+        .await
+        {
             Ok(sd_applied) => {
                 let _ = db.touch_shared_drive_poll(
                     account_id,
                     &sd.drive_id,
-                    Utc::now(),
+                    Timestamp::now(),
                     sd_applied > 0,
                 );
                 applied += sd_applied;
@@ -304,7 +314,7 @@ pub async fn configure_profile(
     cfg.paused = true;
     cfg.sync_root = Some(root_path.to_path_buf());
     cfg.sync_mode = ProfileSyncMode::DryRunPendingReview;
-    cfg.updated_at = Utc::now();
+    cfg.updated_at = Timestamp::now();
 
     if !index_drive {
         profiles.save(cfg)?;
@@ -374,7 +384,7 @@ fn record_config_saved(
     )?;
     db.record_activity(
         account_id,
-        Utc::now(),
+        Timestamp::now(),
         "config_saved",
         None,
         None,
@@ -392,7 +402,14 @@ fn scan_local_with_cache(
     root_info: &RootInfo,
 ) -> Result<Vec<gdrox_core::db::LocalNodeRow>> {
     let started = Instant::now();
-    let out = scan_local_cached_into_db(account_id, db, fs, root_info, Utc::now(), ScanMode::Full)?;
+    let out = scan_local_cached_into_db(
+        account_id,
+        db,
+        fs,
+        root_info,
+        chrono::Utc::now(),
+        ScanMode::Full,
+    )?;
     debug!(
         entries = out.rows.len(),
         hashed = out.hashed,
@@ -441,7 +458,7 @@ fn compute_plan_with_local(
     };
 
     let ctx = PlanContext {
-        now: Utc::now(),
+        now: Timestamp::now(),
         device_name: gdrox_platform_macos::device_name(),
         account_email: email,
         volume_rules: cfg.volume_rules(root_info.volume_rules.clone()),
@@ -510,14 +527,14 @@ pub async fn run_read_only_sync_once(
     db.quick_check()?;
     // Cleared until the pass ends, so a crash mid-sync is recovered on the next start.
     db.set_clean_shutdown(false)?;
-    db.prune_expired_activity(Utc::now())?;
+    db.prune_expired_activity(Timestamp::now())?;
 
     let root_folder_id = match cfg.root_folder_id.clone() {
         Some(id) => id,
         None => provider.resolve_my_drive_root_id().await?,
     };
     let ctx = PlanContext {
-        now: Utc::now(),
+        now: Timestamp::now(),
         device_name: gdrox_platform_macos::device_name(),
         account_email: email,
         volume_rules: cfg.volume_rules(root_info.volume_rules.clone()),
@@ -565,7 +582,7 @@ pub async fn run_read_only_sync_once(
     match return_edited_held_items(
         &account_id,
         cfg.paused,
-        Utc::now(),
+        Timestamp::now(),
         ctx.volume_rules.max_name_bytes,
         &db,
         &fs,
@@ -578,7 +595,7 @@ pub async fn run_read_only_sync_once(
         Err(e) => eprintln!("Warning: an item edited in Holding could not be brought back: {e}"),
     }
     let expired_purged =
-        match purge_expired_held_items(&account_id, cfg.paused, Utc::now(), &db, &fs) {
+        match purge_expired_held_items(&account_id, cfg.paused, Timestamp::now(), &db, &fs) {
             Ok(n) => n,
             Err(e) => {
                 eprintln!("Warning: some expired Holding items could not be removed: {e}");
@@ -732,7 +749,7 @@ pub async fn handle_select_action(
         None => provider.resolve_my_drive_root_id().await?,
     };
     let (folder_id, name) = gdrox_core::find_selectable_folder(&remote, folder_target)?;
-    let now = Utc::now();
+    let now = Timestamp::now();
 
     // Exclude, inherit and applied include share the app's Save path (#147).
     let mode = match action {
@@ -847,7 +864,7 @@ pub fn handle_holding_restore(
         .context("profile has no sync_root configured")?;
     let db = open_profile_db(profiles, &cfg.profile_id)?;
     let fs = MacOsLocalFs::with_internal_dirs(root.clone())?;
-    let restored_rel = restore_held_item(acct, held_id, Utc::now(), 255, &db, &fs)?;
+    let restored_rel = restore_held_item(acct, held_id, Timestamp::now(), 255, &db, &fs)?;
     println!("Restored held item #{held_id} to {}", restored_rel);
     Ok(())
 }
@@ -867,7 +884,7 @@ pub fn handle_holding_delete(
         .context("profile has no sync_root configured")?;
     let db = open_profile_db(profiles, &cfg.profile_id)?;
     let fs = MacOsLocalFs::with_internal_dirs(root.clone())?;
-    let deleted = delete_held_item(acct, held_id, Utc::now(), &db, &fs)?;
+    let deleted = delete_held_item(acct, held_id, Timestamp::now(), &db, &fs)?;
     println!(
         "Permanently deleted held item #{held_id} ({}).",
         deleted.original_rel_path
@@ -886,7 +903,7 @@ pub fn handle_holding_empty(profiles: &ProfileStore, cfg: &ProfileConfig) -> Res
         .context("profile has no sync_root configured")?;
     let db = open_profile_db(profiles, &cfg.profile_id)?;
     let fs = MacOsLocalFs::with_internal_dirs(root.clone())?;
-    let items = empty_holding(acct, Utc::now(), &db, &fs)?;
+    let items = empty_holding(acct, Timestamp::now(), &db, &fs)?;
     println!("Emptied holding: permanently deleted {items} item(s).");
     Ok(())
 }
@@ -935,13 +952,13 @@ pub fn handle_safety_decision(
         .context("profile missing account_id")?;
     let db = open_profile_db(profiles, &cfg.profile_id)?;
     if approve {
-        SafetyGate::approve_hold(&db, acct, hold_id, Utc::now())?;
+        SafetyGate::approve_hold(&db, acct, hold_id, Timestamp::now())?;
         println!(
             "Approved safety hold #{hold_id} for its exact manifest. Run `gdrox sync --profile {}` to proceed.",
             cfg.profile_id
         );
     } else {
-        SafetyGate::restore_hold(&db, acct, hold_id, Utc::now())?;
+        SafetyGate::restore_hold(&db, acct, hold_id, Timestamp::now())?;
         println!("Rejected safety hold #{hold_id}; files will be kept.");
     }
     Ok(())
@@ -982,7 +999,7 @@ pub async fn handle_export_offline_copy(
         staging_dir.clone(),
         staging_dir.clone(),
     )?;
-    let staged = fs.open_staging(OpId(Utc::now().timestamp_millis() as u64))?;
+    let staged = fs.open_staging(OpId(Timestamp::now().as_millisecond() as u64))?;
     let bytes = provider
         .export(&FileId(file_id.into()), kind, &fs, &staged)
         .await
@@ -1062,7 +1079,7 @@ pub fn print_activity_log(
     limit: usize,
     timezone: Option<&str>,
 ) -> Result<()> {
-    let since = Utc::now() - Duration::days(days.clamp(1, 45));
+    let since = Timestamp::now() - SignedDuration::from_hours(days.clamp(1, 45) * 24);
     let entries =
         db.query_activity(account_id, Some(since), action_filter, path_contains, limit)?;
     if entries.is_empty() {
@@ -1092,6 +1109,6 @@ pub fn print_activity_log(
     Ok(())
 }
 
-pub fn format_ts(ts: DateTime<Utc>, timezone: Option<&str>) -> String {
+pub fn format_ts(ts: Timestamp, timezone: Option<&str>) -> String {
     resolve_timezone(timezone).format_timestamp(ts)
 }

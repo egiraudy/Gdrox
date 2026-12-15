@@ -19,16 +19,16 @@
 
 use std::path::PathBuf;
 
-use chrono::{DateTime, Duration, Utc};
 use gdrox_core::{
     AccountId, ExecError, FeedId, FileId, PlanContext, ProfileSyncMode, RelPath, StateDb,
     SyncController, SyncPlan, TreeState, VolumeRules, execute_plan, plan, purge_expired_held_items,
     return_edited_held_items,
 };
 use gdrox_sim::{SimFs, SimRemote};
+use jiff::{SignedDuration, Timestamp};
 
-fn t0() -> DateTime<Utc> {
-    DateTime::from_timestamp(1_800_000_000, 0).unwrap()
+fn t0() -> Timestamp {
+    Timestamp::from_second(1_800_000_000).unwrap()
 }
 
 fn rel(segs: &[&str]) -> RelPath {
@@ -88,7 +88,7 @@ impl World {
     }
 
     async fn cycle(&mut self) -> Result<SyncPlan, ExecError> {
-        self.ctx.now += Duration::seconds(60);
+        self.ctx.now += SignedDuration::from_secs(60);
         let p = self.plan();
         execute_plan(
             &self.ctx,
@@ -131,7 +131,7 @@ impl World {
     }
 
     fn purge_after_expiry(&self) -> u64 {
-        let later = self.ctx.now + Duration::days(31);
+        let later = self.ctx.now + SignedDuration::from_hours(31 * 24);
         purge_expired_held_items(&self.acct, false, later, &self.db, &self.fs).unwrap()
     }
 

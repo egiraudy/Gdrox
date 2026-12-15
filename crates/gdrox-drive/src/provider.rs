@@ -22,12 +22,12 @@
 
 use std::sync::Arc;
 
-use chrono::{DateTime, Utc};
 use gdrox_core::{
     ChangeEntry, ChangePage, ExportType, FOLDER_MIME_TYPE, FeedId, FileId, ItemPage, LocalFs,
     MetadataChange, PageToken, RemoteError, RemoteItem, RemoteProvider, Revision, RevisionId,
     SessionJournal, SharedDriveInfo, Staged, UploadRequest, UploadSession,
 };
+use jiff::Timestamp;
 use serde::Deserialize;
 
 use crate::client::{DriveClient, FILE_FIELDS, RawFile, ResumableChunkOutcome};
@@ -86,13 +86,11 @@ fn raw_file_to_remote_item(f: RawFile) -> RemoteItem {
         created_time: f
             .created_time
             .as_deref()
-            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-            .map(|d| d.with_timezone(&Utc)),
+            .and_then(|s| s.parse::<Timestamp>().ok()),
         modified_time: f
             .modified_time
             .as_deref()
-            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-            .map(|d| d.with_timezone(&Utc)),
+            .and_then(|s| s.parse::<Timestamp>().ok()),
         can_trash: f
             .capabilities
             .as_ref()
@@ -286,8 +284,7 @@ impl RemoteProvider for DriveProvider {
                     created_time: d
                         .created_time
                         .as_deref()
-                        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-                        .map(|dt| dt.with_timezone(&Utc)),
+                        .and_then(|s| s.parse::<Timestamp>().ok()),
                     hidden: d.hidden.unwrap_or(false),
                 });
             }
@@ -415,8 +412,7 @@ impl RemoteProvider for DriveProvider {
                 modified_time: r
                     .modified_time
                     .as_deref()
-                    .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-                    .map(|d| d.with_timezone(&Utc)),
+                    .and_then(|s| s.parse::<Timestamp>().ok()),
                 size: r.size.and_then(|s| s.parse::<u64>().ok()),
                 md5: r.md5_checksum,
                 keep_forever: r.keep_forever.unwrap_or(false),
@@ -937,7 +933,7 @@ mod tests {
         let tokens = crate::OAuthTokens {
             access_token: "test-access".into(),
             refresh_token: "test-refresh".into(),
-            expires_at: Utc::now() + chrono::Duration::hours(1),
+            expires_at: chrono::Utc::now() + chrono::Duration::hours(1),
             client_id: "test-client".into(),
             client_secret: None,
             scope: None,

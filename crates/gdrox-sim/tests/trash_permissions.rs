@@ -16,7 +16,6 @@
 //! #246: who may trash a Drive item. In My Drive only its owner; in a Shared Drive, canTrash.
 //! A local delete that may not go to Drive restores the file instead of retrying forever.
 
-use chrono::{DateTime, Utc};
 use gdrox_core::db::SelectionMode;
 use gdrox_core::{
     AccountId, ExecError, ExecutionSummary, FileId, PlanContext, PlannedOp, ProfileSyncMode,
@@ -24,9 +23,10 @@ use gdrox_core::{
     sync_shared_drives_discovery,
 };
 use gdrox_sim::{SimFs, SimRemote};
+use jiff::{SignedDuration, Timestamp};
 
-fn t0() -> DateTime<Utc> {
-    DateTime::from_timestamp(1_800_000_000, 0).unwrap()
+fn t0() -> Timestamp {
+    Timestamp::from_second(1_800_000_000).unwrap()
 }
 
 fn rel(segs: &[&str]) -> RelPath {
@@ -87,7 +87,7 @@ impl World {
     }
 
     async fn cycle_with_summary(&mut self) -> Result<(SyncPlan, ExecutionSummary), ExecError> {
-        self.ctx.now += chrono::Duration::seconds(60);
+        self.ctx.now += SignedDuration::from_secs(60);
         let p = self.plan();
         let summary = self.execute(&p).await?;
         Ok((p, summary))
@@ -139,7 +139,7 @@ async fn my_drive_file_owned_by_someone_else_is_restored_not_trashed() {
     w.fs.user_delete(&rel(&["a.txt"]));
 
     for _ in 0..3 {
-        w.ctx.now += chrono::Duration::seconds(120);
+        w.ctx.now += SignedDuration::from_secs(120);
         let p = w.cycle().await.unwrap();
         assert_eq!(
             World::trash_ops(&p),
@@ -161,7 +161,7 @@ async fn a_refused_trash_restores_the_file_once() {
     w.fs.user_delete(&rel(&["a.txt"]));
 
     // Gdrox indexed the file as ours; ownership moves on Drive before the trash runs.
-    w.ctx.now += chrono::Duration::seconds(120);
+    w.ctx.now += SignedDuration::from_secs(120);
     let p = w.plan();
     assert_eq!(World::trash_ops(&p), 1);
     w.remote.set_ownership("f", false, false);
@@ -169,7 +169,7 @@ async fn a_refused_trash_restores_the_file_once() {
     assert_eq!(w.denials(), 1);
 
     for _ in 0..3 {
-        w.ctx.now += chrono::Duration::seconds(120);
+        w.ctx.now += SignedDuration::from_secs(120);
         w.cycle().await.unwrap();
     }
     assert_eq!(w.fs.read_file(&rel(&["a.txt"])).as_deref(), Some(&b"x"[..]));
@@ -200,7 +200,7 @@ async fn shared_drive_file_with_can_trash_goes_to_drive_trash() {
     w.fs.user_delete(&path);
     let mut trash_ops = 0;
     for _ in 0..3 {
-        w.ctx.now += chrono::Duration::seconds(120);
+        w.ctx.now += SignedDuration::from_secs(120);
         trash_ops += World::trash_ops(&w.cycle().await.unwrap());
     }
     assert_eq!(trash_ops, 1);

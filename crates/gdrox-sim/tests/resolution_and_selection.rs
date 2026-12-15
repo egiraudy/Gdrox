@@ -16,7 +16,6 @@
 //! #236: conflict resolution, restoring from Holding, and selective sync checks that the first
 //! mutation run found untested.
 
-use chrono::{DateTime, Duration, Utc};
 use gdrox_core::db::SelectionMode;
 use gdrox_core::{
     AccountId, ApplySelectionBatchOutcome, ConflictError, ConflictResolution, FeedId, FileId,
@@ -26,9 +25,10 @@ use gdrox_core::{
     restore_held_item, root_files_rule_id, selection_download_bytes,
 };
 use gdrox_sim::{SimFs, SimRemote};
+use jiff::{SignedDuration, Timestamp};
 
-fn t0() -> DateTime<Utc> {
-    DateTime::from_timestamp(1_800_000_000, 0).unwrap()
+fn t0() -> Timestamp {
+    Timestamp::from_second(1_800_000_000).unwrap()
 }
 
 fn rel(segs: &[&str]) -> RelPath {
@@ -114,7 +114,11 @@ impl World {
         let held = self.db.list_held_items(&self.acct).unwrap();
         assert!(!held.is_empty());
         for h in held {
-            assert_eq!(h.expires_at, h.held_at + Duration::days(30), "{h:?}");
+            assert_eq!(
+                h.expires_at,
+                h.held_at + SignedDuration::from_hours(30 * 24),
+                "{h:?}"
+            );
         }
     }
 
@@ -230,7 +234,7 @@ async fn restore_over_an_existing_file_picks_a_dated_name() {
             reason: "test".into(),
             size_bytes: 5,
             held_at: t0(),
-            expires_at: t0() + Duration::days(30),
+            expires_at: t0() + SignedDuration::from_hours(30 * 24),
             content_stamp: None,
         })
         .unwrap();

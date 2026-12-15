@@ -15,19 +15,19 @@
 
 use std::collections::HashMap;
 
-use chrono::{DateTime, Duration, Utc};
 use gdrox_core::{
     AccountId, EntryKind, FeedId, FileId, LocalFs, OpId, PlanContext, PlannedOp, ProfileSyncMode,
     RelPath, SafetyGate, SelectionMode, StateDb, SyncController, TreeState, VolumeRules,
     delete_held_item, execute_plan, plan,
 };
 use gdrox_sim::{SimFs, SimRemote};
+use jiff::{SignedDuration, Timestamp};
 
-fn base_time() -> DateTime<Utc> {
-    DateTime::from_timestamp(1_796_300_000, 0).unwrap()
+fn base_time() -> Timestamp {
+    Timestamp::from_second(1_796_300_000).unwrap()
 }
 
-fn make_ctx(now: DateTime<Utc>, mode: ProfileSyncMode) -> PlanContext {
+fn make_ctx(now: Timestamp, mode: ProfileSyncMode) -> PlanContext {
     PlanContext {
         now,
         device_name: "MacBook".into(),
@@ -107,7 +107,10 @@ async fn scenario_local_folder_and_file_delete_holds_30s_then_safety_gates_and_t
     assert!(!fs.all_paths().contains(&RelPath::new(vec!["test2".into()])));
 
     // At t0 + 15s (< 30s grace window): ZERO ops (neither re-downloaded nor trashed yet!).
-    let ctx15 = make_ctx(t0 + Duration::seconds(15), ProfileSyncMode::ReadWrite);
+    let ctx15 = make_ctx(
+        t0 + SignedDuration::from_secs(15),
+        ProfileSyncMode::ReadWrite,
+    );
     let mut state15 = build_state(&db, &acct, &fs);
     state15.local.extend(missing_rows.clone());
     let p15 = plan(&ctx15, &state15);
@@ -118,7 +121,10 @@ async fn scenario_local_folder_and_file_delete_holds_30s_then_safety_gates_and_t
     );
 
     // At t0 + 35s (>= 30s): emits TrashRemote bottom-up, paused by Safety Gate (top-level folder).
-    let ctx35 = make_ctx(t0 + Duration::seconds(35), ProfileSyncMode::ReadWrite);
+    let ctx35 = make_ctx(
+        t0 + SignedDuration::from_secs(35),
+        ProfileSyncMode::ReadWrite,
+    );
     let mut state35 = build_state(&db, &acct, &fs);
     state35.local.extend(missing_rows.clone());
     let p35 = plan(&ctx35, &state35);
@@ -683,7 +689,7 @@ async fn scenario_delete_held_item_purges_via_safety_gate_and_logs_audit() {
             reason: "remote_deleted_or_excluded".into(),
             size_bytes: 10,
             held_at: now,
-            expires_at: now + Duration::days(30),
+            expires_at: now + SignedDuration::from_hours(30 * 24),
             content_stamp: None,
         })
         .unwrap();
@@ -728,7 +734,7 @@ async fn scenario_empty_holding_deletes_every_held_item_and_logs_each() {
             reason: "test".into(),
             size_bytes: 5,
             held_at: now,
-            expires_at: now + Duration::days(30),
+            expires_at: now + SignedDuration::from_hours(30 * 24),
             content_stamp: None,
         })
         .unwrap();

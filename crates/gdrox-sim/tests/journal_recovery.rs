@@ -17,7 +17,6 @@
 //! for every state Drive can be in afterwards. Each test writes the journal row the executor
 //! leaves before calling Drive, then runs `recover_on_launch`.
 
-use chrono::{DateTime, Utc};
 use gdrox_core::db::{OpJournalRow, SyncedNodeRow};
 use gdrox_core::{
     AccountId, ExecError, FeedId, FileId, LocalFileId, PlanContext, ProfileSyncMode, RelPath,
@@ -25,10 +24,11 @@ use gdrox_core::{
 };
 use gdrox_sim::sim_remote::RemoteErrorKind;
 use gdrox_sim::{SimFs, SimRemote};
+use jiff::Timestamp;
 use serde_json::json;
 
-fn t0() -> DateTime<Utc> {
-    DateTime::from_timestamp(1_796_400_000, 0).unwrap()
+fn t0() -> Timestamp {
+    Timestamp::from_second(1_796_400_000).unwrap()
 }
 
 fn ctx() -> PlanContext {

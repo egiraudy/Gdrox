@@ -13,7 +13,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use chrono::{DateTime, Utc};
 use gdrox_core::{
     AccountId, ChangeEntry, ConflictError, ConflictResolution, EchoTracker, ExecOptions, FeedId,
     FileId, LocalFs, OpId, PageToken, PlanContext, PlannedOp, ProfileSyncMode, RelPath, RemoteItem,
@@ -22,9 +21,10 @@ use gdrox_core::{
     resolve_conflict,
 };
 use gdrox_sim::{SimFs, SimRemote};
+use jiff::{SignedDuration, Timestamp};
 
-fn base_time() -> DateTime<Utc> {
-    DateTime::from_timestamp(1_796_400_000, 0).unwrap()
+fn base_time() -> Timestamp {
+    Timestamp::from_second(1_796_400_000).unwrap()
 }
 
 fn make_ctx(mode: ProfileSyncMode) -> PlanContext {
@@ -771,6 +771,10 @@ async fn scenario_download_keeps_old_version_when_the_move_into_holding_fails_af
     assert_eq!(fs.read_file(&notes), Some(b"v2-remote".to_vec()));
     let held = db.list_held_items(&acct).unwrap();
     assert_eq!(held.len(), 1, "the old version is held: {held:?}");
+    assert_eq!(
+        held[0].expires_at,
+        held[0].held_at + SignedDuration::from_hours(30 * 24)
+    );
     let (size, _, _) = fs
         .hash_held(&gdrox_core::Held {
             op: OpId(0),
@@ -1834,7 +1838,7 @@ async fn my_drive_file_needs_its_owner_to_be_trashed() {
     let _ = fs.hold(&path, OpId(900)).unwrap();
 
     let later = PlanContext {
-        now: base_time() + chrono::Duration::seconds(35),
+        now: base_time() + SignedDuration::from_secs(35),
         ..make_ctx(ProfileSyncMode::ReadWrite)
     };
     let mut state = build_state(&db, &acct, &fs);
@@ -1907,7 +1911,7 @@ async fn scenario_local_delete_of_non_owned_file_restores_it_without_trashing() 
     let _ = fs.hold(&path, OpId(900)).unwrap();
 
     let later = PlanContext {
-        now: base_time() + chrono::Duration::seconds(35),
+        now: base_time() + SignedDuration::from_secs(35),
         ..make_ctx(ProfileSyncMode::ReadWrite)
     };
     let mut state = build_state(&db, &acct, &fs);
@@ -2255,7 +2259,7 @@ async fn scenario_staging_recovery_with_missing_staging_file_redownloads() {
     assert!(db.list_pending_journal_ops(&acct).unwrap().is_empty());
     assert_eq!(
         fs.last_prepared_mtime(),
-        Some(base_time().timestamp_nanos_opt().map(i128::from)),
+        Some(Some(base_time().as_nanosecond())),
         "recovery sets the Drive modified time like a normal download"
     );
 }
@@ -2700,7 +2704,7 @@ async fn scenario_approved_hold_survives_a_slice_that_yields_before_its_deletes(
         db.get_safety_hold(hold_id).unwrap().unwrap().status,
         "approved"
     );
-    let since = t - chrono::Duration::hours(1);
+    let since = t - SignedDuration::from_hours(1);
     assert_eq!(
         db.sum_delete_ledger(&acct, "local_to_remote", since)
             .unwrap()

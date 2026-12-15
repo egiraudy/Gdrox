@@ -16,7 +16,7 @@
 use std::fmt;
 use std::path::PathBuf;
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 /// Short, filesystem- and socket-safe identifier for an isolated Gdrox profile.
@@ -91,7 +91,7 @@ impl FeedId {
 pub struct SharedDriveInfo {
     pub id: FileId,
     pub name: String,
-    pub created_time: Option<DateTime<Utc>>,
+    pub created_time: Option<Timestamp>,
     pub hidden: bool,
 }
 
@@ -295,8 +295,8 @@ pub struct RemoteItem {
     pub head_revision_id: Option<RevisionId>,
     pub version: Option<i64>,
     pub trashed: bool,
-    pub created_time: Option<DateTime<Utc>>,
-    pub modified_time: Option<DateTime<Utc>>,
+    pub created_time: Option<Timestamp>,
+    pub modified_time: Option<Timestamp>,
     pub can_trash: bool,
     pub can_edit: bool,
     pub owned_by_me: bool,
@@ -328,7 +328,7 @@ pub struct ItemPage {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Revision {
     pub id: RevisionId,
-    pub modified_time: Option<DateTime<Utc>>,
+    pub modified_time: Option<Timestamp>,
     pub size: Option<u64>,
     pub md5: Option<String>,
     pub keep_forever: bool,
@@ -396,7 +396,7 @@ pub enum ExportType {
 /// Summary of a dry-run sync plan shown to the user before approving writes.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SyncPlanReport {
-    pub generated_at: Option<DateTime<Utc>>,
+    pub generated_at: Option<Timestamp>,
     pub adopt_count: u64,
     pub download_count: u64,
     pub download_bytes: u64,
@@ -464,7 +464,7 @@ pub struct QueueSnapshot {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActivityLogEntry {
     pub id: i64,
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: Timestamp,
     pub action: String,
     pub file_id: Option<FileId>,
     pub rel_path: Option<RelPath>,

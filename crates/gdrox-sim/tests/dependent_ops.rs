@@ -15,16 +15,16 @@
 
 //! #151: Drive-side changes whose ops depend on each other complete in one sync cycle.
 
-use chrono::{DateTime, Utc};
 use gdrox_core::{
     AccountId, FeedId, FileId, PlanContext, ProfileSyncMode, RelPath, StateDb, SyncController,
     TreeState, VolumeRules, execute_plan, plan,
 };
 use gdrox_core::{ExecOptions, execute_plan_with_options};
 use gdrox_sim::{SimFs, SimRemote};
+use jiff::Timestamp;
 
-fn t0() -> DateTime<Utc> {
-    DateTime::from_timestamp(1_796_400_000, 0).unwrap()
+fn t0() -> Timestamp {
+    Timestamp::from_second(1_796_400_000).unwrap()
 }
 
 struct World {

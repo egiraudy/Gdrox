@@ -15,7 +15,7 @@
 
 use std::path::PathBuf;
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use crate::types::{AccountId, FileId, ProfileId};
@@ -71,8 +71,8 @@ pub struct ProfileConfig {
     /// without making a blocking HTTPS call before binding its IPC socket.
     #[serde(default)]
     pub root_folder_id: Option<FileId>,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
 }
 
 impl ProfileConfig {
@@ -86,7 +86,7 @@ impl ProfileConfig {
     }
 
     pub fn new(profile_id: ProfileId) -> Self {
-        let now = Utc::now();
+        let now = Timestamp::now();
         Self {
             profile_id,
             account_id: None,
