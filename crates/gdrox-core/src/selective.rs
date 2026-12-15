@@ -339,6 +339,31 @@ fn moved_to_other_parent(agreed: &RelPath, found: &RelPath) -> bool {
     parent(agreed) != parent(found)
 }
 
+/// True when `path` is `dir` or lies under it.
+fn is_within(path: &RelPath, dir: &RelPath) -> bool {
+    path.segments().starts_with(dir.segments())
+}
+
+/// Every Drive item under `folder_id`, the folder itself included.
+fn remote_subtree_ids(remote: &[RemoteItem], folder_id: &FileId) -> HashSet<FileId> {
+    let mut children_by_parent: HashMap<&FileId, Vec<&FileId>> = HashMap::new();
+    for r in remote {
+        if let Some(p) = &r.parent_id {
+            children_by_parent.entry(p).or_default().push(&r.id);
+        }
+    }
+    let mut ids = HashSet::from([folder_id.clone()]);
+    let mut stack = vec![folder_id];
+    while let Some(cur) = stack.pop() {
+        for k in children_by_parent.get(cur).into_iter().flatten() {
+            if ids.insert((*k).clone()) {
+                stack.push(k);
+            }
+        }
+    }
+    ids
+}
+
 /// Returns the first remote ancestor of `start` that belongs to `targets`, if any.
 fn find_ancestor_in<'a>(
     remote_by_id: &'a HashMap<&'a FileId, &'a RemoteItem>,
@@ -556,8 +581,9 @@ pub fn uncheck_folder(
         .map(|s| (s.local_file_id.clone(), s))
         .collect();
 
+    let mut local_lookup = LocalLookup::new(fs);
     let folder_entry = if let Some(s) = synced_rows.iter().find(|s| s.file_id == *folder_id) {
-        match LocalLookup::new(fs).find_synced(Some(folder_rel_path), &s.local_file_id)? {
+        match local_lookup.find_synced(Some(folder_rel_path), &s.local_file_id)? {
             FoundLocal::Present(entry)
                 if moved_to_other_parent(folder_rel_path, &entry.rel_path) =>
             {
@@ -577,6 +603,18 @@ pub fn uncheck_folder(
         fs.stat(folder_rel_path)?
     };
     let Some(folder_entry) = folder_entry else {
+        if let Some(moved) = find_moved_out(
+            &db.list_remote_nodes(account_id)?,
+            folder_id,
+            folder_rel_path,
+            &[],
+            &synced_rows,
+            &mut local_lookup,
+        )? {
+            return Ok(UncheckOutcome::BlockedDirty {
+                dirty_paths: vec![moved],
+            });
+        }
         db.set_selection_rule(account_id, folder_id, SelectionMode::Exclude, None)?;
         remove_subtree_synced_rows(account_id, folder_id, db, fs)?;
         db.record_activity(
@@ -639,6 +677,18 @@ pub fn uncheck_folder(
             Some(&detail),
         );
         return Ok(UncheckOutcome::BlockedDirty { dirty_paths });
+    }
+    if let Some(moved) = find_moved_out(
+        &db.list_remote_nodes(account_id)?,
+        folder_id,
+        folder_rel_path,
+        &synced_descendant_ids,
+        &synced_rows,
+        &mut local_lookup,
+    )? {
+        return Ok(UncheckOutcome::BlockedDirty {
+            dirty_paths: vec![moved],
+        });
     }
 
     // 2. Commit Exclusion to SQLite FIRST (invariant: crash afterwards can never emit remote delete).
@@ -825,33 +875,41 @@ pub fn recheck_folder_preview(
     Ok(plan(ctx, &state))
 }
 
+/// For a single-folder uncheck: the first synced item under `folder_id` on Drive, other than
+/// the folder and the `in_place` rows already found clean inside it, that is still on disk. The
+/// scan of the folder found every such item inside it (a dirty one blocks before this), so one
+/// found now was moved out before the move synced; dropping its row would upload it again as a
+/// new file, so the caller blocks at the returned path until the move syncs (#339). An
+/// incomplete scan blocks at `folder_path`.
+fn find_moved_out(
+    remote: &[RemoteItem],
+    folder_id: &FileId,
+    folder_path: &RelPath,
+    in_place: &[FileId],
+    synced_rows: &[crate::db::SyncedNodeRow],
+    lookup: &mut LocalLookup<'_>,
+) -> Result<Option<RelPath>, SelectiveError> {
+    let subtree = remote_subtree_ids(remote, folder_id);
+    let in_place: HashSet<&FileId> = in_place.iter().collect();
+    for s in synced_rows.iter().filter(|s| {
+        s.file_id != *folder_id && subtree.contains(&s.file_id) && !in_place.contains(&s.file_id)
+    }) {
+        match lookup.find_synced(None, &s.local_file_id)? {
+            FoundLocal::Present(entry) => return Ok(Some(entry.rel_path)),
+            FoundLocal::Absent => {}
+            FoundLocal::IncompleteScan => return Ok(Some(folder_path.clone())),
+        }
+    }
+    Ok(None)
+}
+
 fn remove_subtree_synced_rows(
     account_id: &AccountId,
     root_folder_id: &FileId,
     db: &StateDb,
     fs: &dyn LocalFs,
 ) -> Result<u64, DbError> {
-    let remote = db.list_remote_nodes(account_id)?;
-    let mut children_by_parent: HashMap<&FileId, Vec<&FileId>> = HashMap::new();
-    for r in &remote {
-        if let Some(p) = &r.parent_id {
-            children_by_parent.entry(p).or_default().push(&r.id);
-        }
-    }
-
-    let mut to_remove = HashSet::new();
-    let mut stack = vec![root_folder_id];
-    to_remove.insert(root_folder_id.clone());
-
-    while let Some(cur) = stack.pop() {
-        if let Some(kids) = children_by_parent.get(cur) {
-            for k in kids {
-                if to_remove.insert((*k).clone()) {
-                    stack.push(k);
-                }
-            }
-        }
-    }
+    let to_remove = remote_subtree_ids(&db.list_remote_nodes(account_id)?, root_folder_id);
 
     // Drop any incomplete staged/planned downloads targeting this excluded/detached subtree
     // so crash recovery never resurrects files into it.
@@ -1143,6 +1201,8 @@ pub fn apply_folder_selection_batch(
     let mut purge_targets: Vec<VerifiedPurgeTarget> = Vec::new();
     let mut folders_to_clean_synced: Vec<(FileId, bool)> = Vec::new();
     let mut root_files_to_clean: HashSet<FileId> = HashSet::new();
+    // Every local path Phase 1 checked for removal (purged, held, or reported as dirty).
+    let mut checked_paths: Vec<RelPath> = Vec::new();
 
     // Phase 1: Collect every candidate target (splitting around kept subtrees) and verify
     // dirtiness across the ENTIRE batch before mutating any DB row or touching disk.
@@ -1230,6 +1290,7 @@ pub fn apply_folder_selection_batch(
                 while let Some(dir) = stack.pop() {
                     let scan = fs.scan(&dir, Depth::One)?;
                     if !scan.complete {
+                        checked_paths.push(dir.clone());
                         blocked.push(BlockedFolder {
                             folder_name: item.name.clone(),
                             dirty_paths: vec![dir],
@@ -1267,6 +1328,7 @@ pub fn apply_folder_selection_batch(
 
         let mut dirty_paths = Vec::new();
         for (target_path, is_dir) in candidate_paths {
+            checked_paths.push(target_path.clone());
             let Some(entry) = fs.stat(&target_path)? else {
                 continue;
             };
@@ -1339,6 +1401,48 @@ pub fn apply_folder_selection_batch(
                 folder_name: item_name.clone(),
                 dirty_paths,
             });
+        }
+    }
+    // Rows the Save drops. An item among them still on disk outside every path checked above was
+    // moved locally to a place the Save keeps (a kept folder or subfolder, the top level, or a
+    // new folder at an unchecked folder's path): once its row is gone it would be uploaded again
+    // as a new file, so block at its new path until the move syncs (#339).
+    let mut to_remove = root_files_to_clean;
+    subtree_rows_to_drop(
+        &remote,
+        &folders_to_clean_synced,
+        &kept_folder_ids,
+        &mut to_remove,
+    );
+    let in_place: HashSet<&FileId> = purge_targets.iter().flat_map(|t| &t.synced_ids).collect();
+    let stays_on_disk = |p: &RelPath| !checked_paths.iter().any(|c| is_within(p, c));
+    let mut leaving: Vec<&FileId> = to_remove
+        .iter()
+        .filter(|id| !in_place.contains(id))
+        .collect();
+    leaving.sort_by(|a, b| a.0.cmp(&b.0));
+    for id in leaving {
+        let Some(s) = synced_by_file.get(id) else {
+            continue;
+        };
+        let agreed = paths.resolve(root_folder_id, id);
+        let at = match local_lookup.find_synced(agreed.as_ref(), &s.local_file_id)? {
+            FoundLocal::Present(entry) if stays_on_disk(&entry.rel_path) => entry.rel_path,
+            FoundLocal::Present(_) | FoundLocal::Absent => continue,
+            FoundLocal::IncompleteScan => agreed.unwrap_or_else(RelPath::root),
+        };
+        let owner = if top_transitioning_set.contains(id) {
+            Some(id)
+        } else {
+            find_ancestor_in(&remote_by_id, id, &top_transitioning_set)
+        };
+        let folder_name = owner.map_or(ROOT_FILES_ROW_NAME, |o| remote_by_id[o].name.as_str());
+        match blocked.iter_mut().find(|b| b.folder_name == folder_name) {
+            Some(b) => b.dirty_paths.push(at),
+            None => blocked.push(BlockedFolder {
+                folder_name: folder_name.to_string(),
+                dirty_paths: vec![at],
+            }),
         }
     }
     if !blocked.is_empty() {
@@ -1474,13 +1578,6 @@ pub fn apply_folder_selection_batch(
     // Clean any remaining synced_node / staged journal rows for excluded subtrees, skipping
     // kept subtrees and bridge folder rows that remain on disk for kept descendants.
     // Collected from the tables loaded above, then dropped in one pass (#189).
-    let mut to_remove = root_files_to_clean;
-    subtree_rows_to_drop(
-        &remote,
-        &folders_to_clean_synced,
-        &kept_folder_ids,
-        &mut to_remove,
-    );
     drop_synced_rows(account_id, &to_remove, db, fs)?;
 
     Ok(ApplySelectionBatchOutcome::Applied {

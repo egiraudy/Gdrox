@@ -20,9 +20,9 @@ use gdrox_core::db::SelectionMode;
 use gdrox_core::{
     AccountId, ApplySelectionBatchOutcome, ConflictError, ConflictResolution, FeedId, FileId,
     FolderSelectionChange, FolderSelectionChangeMode, LocalFs, OpId, PlanContext, ProfileSyncMode,
-    RelPath, SafetyPreconditions, StateDb, SyncController, TreeState, VolumeRules,
-    apply_folder_selection_batch, execute_plan, plan, resolve_conflict, resolve_conflict_paths,
-    restore_held_item, root_files_rule_id, selection_download_bytes,
+    ROOT_FILES_ROW_NAME, RelPath, SafetyPreconditions, StateDb, SyncController, TreeState,
+    VolumeRules, apply_folder_selection_batch, execute_plan, plan, resolve_conflict,
+    resolve_conflict_paths, restore_held_item, root_files_rule_id, selection_download_bytes,
 };
 use gdrox_sim::{SimFs, SimRemote};
 use jiff::{SignedDuration, Timestamp};
@@ -883,10 +883,10 @@ async fn partial_uncheck_of_locally_renamed_folder_preserves_kept_subfolder() {
 }
 
 /// #256: unchecking "Files at the top of My Drive" follows a locally renamed top-level file
-/// (`a.txt` -> `a2.txt`) without duplicating it, while leaving a file moved into a kept folder
-/// (`Keep/b.txt`) untouched.
+/// (`a.txt` -> `a2.txt`) without duplicating it. A file moved into a kept folder before the move
+/// syncs blocks the Save instead (#339, tested below).
 #[tokio::test]
-async fn uncheck_locally_renamed_root_file_purges_it_and_spares_moved_file() {
+async fn uncheck_locally_renamed_root_file_purges_it() {
     let w = World::new();
     w.remote.put_folder("keep", "root", "Keep", t0());
     w.remote
@@ -896,7 +896,6 @@ async fn uncheck_locally_renamed_root_file_purges_it_and_spares_moved_file() {
     w.cycle().await;
 
     w.fs.user_rename(&rel(&["a.txt"]), &rel(&["a2.txt"]));
-    w.fs.user_rename(&rel(&["b.txt"]), &rel(&["Keep", "b.txt"]));
 
     let out = apply_folder_selection_batch(
         &w.acct,
@@ -914,12 +913,13 @@ async fn uncheck_locally_renamed_root_file_purges_it_and_spares_moved_file() {
         out,
         ApplySelectionBatchOutcome::Applied {
             changes_applied: 1,
-            purged_items: 1,
+            purged_items: 2,
             held_items: 0,
         }
     );
     assert!(w.fs.stat(&rel(&["a2.txt"])).unwrap().is_none());
-    assert_eq!(w.fs.read_file(&rel(&["Keep", "b.txt"])).unwrap(), b"b");
+    assert!(w.fs.stat(&rel(&["b.txt"])).unwrap().is_none());
+    assert!(w.fs.stat(&rel(&["Keep"])).unwrap().is_some());
 }
 
 /// #256: `uncheck_folder` and `detach_folder` also locate locally renamed folders by
@@ -1141,4 +1141,304 @@ async fn uncheck_of_folder_moved_into_another_folder_blocks_instead_of_purging()
         assert_eq!(w.db.list_selection_rules(&w.acct).unwrap(), rules_before);
         assert_eq!(w.fs.read_file(&rel(&[into, "D", "y.txt"])).unwrap(), b"y");
     }
+}
+
+/// Drive items that aren't trashed, as `(parent id, name)` pairs.
+fn live_on_drive(w: &World) -> Vec<(String, String)> {
+    let mut items: Vec<_> = w
+        .remote
+        .all_items()
+        .into_iter()
+        .filter(|r| !r.trashed)
+        .map(|r| (r.parent_id.map(|p| p.0).unwrap_or_default(), r.name))
+        .collect();
+    items.sort();
+    items
+}
+
+/// #339: a synced file moved locally out of a folder being unchecked into a folder that stays
+/// synced (`D/y.txt` to `Keep/y.txt`, or top-level `b.txt` to `Keep/b.txt`) must block the Save
+/// at its new path until the move syncs. Dropping its row would upload it again as a new file.
+#[tokio::test]
+async fn uncheck_after_moving_items_out_into_kept_folder_blocks_until_the_move_syncs() {
+    let w = World::new();
+    w.remote.put_folder("keep", "root", "Keep", t0());
+    w.remote
+        .put_file("b", "root", "b.txt", "r1", b"b".to_vec(), t0());
+    w.remote.put_folder("d", "root", "D", t0());
+    w.remote
+        .put_file("y", "d", "y.txt", "r1", b"y".to_vec(), t0());
+    w.cycle().await;
+    w.fs.user_rename(&rel(&["b.txt"]), &rel(&["Keep", "b.txt"]));
+    w.fs.user_rename(&rel(&["D", "y.txt"]), &rel(&["Keep", "y.txt"]));
+
+    let changes = [
+        FolderSelectionChange {
+            folder_id: root_files_rule_id(),
+            mode: FolderSelectionChangeMode::Exclude,
+        },
+        FolderSelectionChange {
+            folder_id: FileId("d".into()),
+            mode: FolderSelectionChangeMode::Exclude,
+        },
+    ];
+    let rules_before = w.db.list_selection_rules(&w.acct).unwrap();
+    let synced_before = w.db.list_synced_nodes(&w.acct).unwrap();
+    let paths_before = w.fs.all_paths();
+    let save = || {
+        apply_folder_selection_batch(
+            &w.acct,
+            &FileId("root".into()),
+            &changes,
+            t0(),
+            &w.db,
+            &w.fs,
+        )
+        .unwrap()
+    };
+
+    let out = save();
+    let ApplySelectionBatchOutcome::BlockedDirty { blocked } = out else {
+        panic!("expected BlockedDirty, got {out:?}");
+    };
+    let blocked_at: Vec<(&str, Vec<RelPath>)> = blocked
+        .iter()
+        .map(|b| (b.folder_name.as_str(), b.dirty_paths.clone()))
+        .collect();
+    assert_eq!(
+        blocked_at,
+        vec![
+            (ROOT_FILES_ROW_NAME, vec![rel(&["Keep", "b.txt"])]),
+            ("D", vec![rel(&["Keep", "y.txt"])]),
+        ]
+    );
+    assert_eq!(w.db.list_selection_rules(&w.acct).unwrap(), rules_before);
+    assert_eq!(w.db.list_synced_nodes(&w.acct).unwrap(), synced_before);
+    assert_eq!(w.fs.all_paths(), paths_before);
+
+    // The single-folder uncheck blocks at the moved file too.
+    let out = gdrox_core::uncheck_folder(
+        &w.acct,
+        &FileId("d".into()),
+        &rel(&["D"]),
+        t0(),
+        &w.db,
+        &w.fs,
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        out,
+        gdrox_core::UncheckOutcome::BlockedDirty {
+            dirty_paths: vec![rel(&["Keep", "y.txt"])]
+        }
+    );
+    assert_eq!(w.db.list_selection_rules(&w.acct).unwrap(), rules_before);
+    assert_eq!(w.db.list_synced_nodes(&w.acct).unwrap(), synced_before);
+
+    // Once a cycle syncs the moves, the same Save goes through with one copy of each file.
+    w.cycle().await;
+    assert!(matches!(save(), ApplySelectionBatchOutcome::Applied { .. }));
+    w.cycle().await;
+    w.cycle().await;
+    assert_eq!(
+        live_on_drive(&w),
+        vec![
+            ("keep".to_string(), "b.txt".to_string()),
+            ("keep".to_string(), "y.txt".to_string()),
+            ("root".to_string(), "D".to_string()),
+            ("root".to_string(), "Keep".to_string()),
+        ]
+    );
+    assert_eq!(w.fs.read_file(&rel(&["Keep", "y.txt"])).unwrap(), b"y");
+    assert_eq!(w.fs.read_file(&rel(&["Keep", "b.txt"])).unwrap(), b"b");
+}
+
+/// #339: the same holds for files moved into a subfolder kept by the same Save (`D/y.txt` and
+/// `D/x.txt` to `D/K/`, while `D` is unchecked and `K` stays checked) or to the top level when
+/// top-level files stay checked (`D/w.txt` to `w.txt`), and for a single-folder uncheck of a
+/// folder whose local copy is already gone.
+#[tokio::test]
+async fn uncheck_blocks_on_items_moved_into_a_kept_subfolder_or_out_of_an_absent_folder() {
+    let w = World::new();
+    w.remote.put_folder("d", "root", "D", t0());
+    w.remote.put_folder("k", "d", "K", t0());
+    w.remote
+        .put_file("y", "d", "y.txt", "r1", b"y".to_vec(), t0());
+    w.remote
+        .put_file("x", "d", "x.txt", "r1", b"x".to_vec(), t0());
+    w.remote
+        .put_file("w", "d", "w.txt", "r1", b"w".to_vec(), t0());
+    w.remote.put_folder("e", "root", "E", t0());
+    w.remote
+        .put_file("z", "e", "z.txt", "r1", b"z".to_vec(), t0());
+    w.cycle().await;
+    w.fs.user_rename(&rel(&["D", "y.txt"]), &rel(&["D", "K", "y.txt"]));
+    w.fs.user_rename(&rel(&["D", "x.txt"]), &rel(&["D", "K", "x.txt"]));
+    w.fs.user_rename(&rel(&["D", "w.txt"]), &rel(&["w.txt"]));
+    let rules_before = w.db.list_selection_rules(&w.acct).unwrap();
+    let synced_before = w.db.list_synced_nodes(&w.acct).unwrap();
+
+    let out = apply_folder_selection_batch(
+        &w.acct,
+        &FileId("root".into()),
+        &[
+            FolderSelectionChange {
+                folder_id: FileId("d".into()),
+                mode: FolderSelectionChangeMode::Exclude,
+            },
+            FolderSelectionChange {
+                folder_id: FileId("k".into()),
+                mode: FolderSelectionChangeMode::Include,
+            },
+        ],
+        t0(),
+        &w.db,
+        &w.fs,
+    )
+    .unwrap();
+    let ApplySelectionBatchOutcome::BlockedDirty { blocked } = out else {
+        panic!("expected BlockedDirty, got {out:?}");
+    };
+    assert_eq!(blocked.len(), 1);
+    assert_eq!(blocked[0].folder_name, "D");
+    assert_eq!(
+        blocked[0].dirty_paths,
+        vec![
+            rel(&["w.txt"]),
+            rel(&["D", "K", "x.txt"]),
+            rel(&["D", "K", "y.txt"]),
+        ]
+    );
+    assert_eq!(w.db.list_selection_rules(&w.acct).unwrap(), rules_before);
+    assert_eq!(w.db.list_synced_nodes(&w.acct).unwrap(), synced_before);
+
+    // `E/z.txt` moved to the top level, then `E` itself removed locally.
+    w.fs.user_rename(&rel(&["E", "z.txt"]), &rel(&["z.txt"]));
+    w.fs.user_delete(&rel(&["E"]));
+    let out = gdrox_core::uncheck_folder(
+        &w.acct,
+        &FileId("e".into()),
+        &rel(&["E"]),
+        t0(),
+        &w.db,
+        &w.fs,
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        out,
+        gdrox_core::UncheckOutcome::BlockedDirty {
+            dirty_paths: vec![rel(&["z.txt"])]
+        }
+    );
+    assert_eq!(w.db.list_selection_rules(&w.acct).unwrap(), rules_before);
+    assert_eq!(w.db.list_synced_nodes(&w.acct).unwrap(), synced_before);
+}
+
+/// #355 review: the moved-out check only blocks on items outside every path this Save checks.
+/// Unchecking `Work/Archive` under a kept `Work` isn't blocked by a synced file renamed to a
+/// backup name (it goes to Holding), and a dirty file there is reported once, under `Archive`.
+#[tokio::test]
+async fn nested_uncheck_under_a_kept_parent_reports_only_real_blockers() {
+    let w = World::new();
+    w.remote.put_folder("work", "root", "Work", t0());
+    w.remote.put_folder("arch", "work", "Archive", t0());
+    w.remote
+        .put_file("a", "arch", "a.txt", "r1", b"a".to_vec(), t0());
+    w.remote
+        .put_file("c", "arch", "clean.txt", "r1", b"c".to_vec(), t0());
+    w.cycle().await;
+
+    w.fs.user_rename(
+        &rel(&["Work", "Archive", "a.txt"]),
+        &rel(&["Work", "Archive", "a.txt~"]),
+    );
+    let out = w.exclude_change("arch", FolderSelectionChangeMode::Exclude);
+    assert!(
+        matches!(
+            out,
+            ApplySelectionBatchOutcome::Applied { held_items: 1, .. }
+        ),
+        "{out:?}"
+    );
+
+    let w = World::new();
+    w.remote.put_folder("work", "root", "Work", t0());
+    w.remote.put_folder("arch", "work", "Archive", t0());
+    w.remote
+        .put_file("d", "arch", "dirty.txt", "r1", b"d".to_vec(), t0());
+    w.remote
+        .put_file("c", "arch", "clean.txt", "r1", b"c".to_vec(), t0());
+    w.cycle().await;
+    w.fs.edit_file_in_place(&rel(&["Work", "Archive", "dirty.txt"]), b"edited".to_vec());
+    let out = w.exclude_change("arch", FolderSelectionChangeMode::Exclude);
+    let ApplySelectionBatchOutcome::BlockedDirty { blocked } = out else {
+        panic!("expected BlockedDirty, got {out:?}");
+    };
+    let blocked: Vec<(&str, Vec<RelPath>)> = blocked
+        .iter()
+        .map(|b| (b.folder_name.as_str(), b.dirty_paths.clone()))
+        .collect();
+    assert_eq!(
+        blocked,
+        vec![("Archive", vec![rel(&["Work", "Archive", "dirty.txt"])])]
+    );
+}
+
+/// #355 review: items moved from `D` to the top level block the Save even when top-level files
+/// are unchecked in the same Save, and so does a synced file kept in a new folder created at an
+/// unchecked folder's path after the synced folder was deleted.
+#[tokio::test]
+async fn uncheck_blocks_on_items_moved_to_the_top_or_into_a_recreated_folder() {
+    let w = World::new();
+    w.remote.put_folder("d", "root", "D", t0());
+    w.remote.put_folder("sub", "d", "Sub", t0());
+    w.remote
+        .put_file("y", "d", "y.txt", "r1", b"y".to_vec(), t0());
+    w.cycle().await;
+    w.fs.user_rename(&rel(&["D", "y.txt"]), &rel(&["y.txt"]));
+    w.fs.user_rename_tree(&rel(&["D", "Sub"]), &rel(&["Sub"]));
+    let rules_before = w.db.list_selection_rules(&w.acct).unwrap();
+    let out = apply_folder_selection_batch(
+        &w.acct,
+        &FileId("root".into()),
+        &[
+            FolderSelectionChange {
+                folder_id: root_files_rule_id(),
+                mode: FolderSelectionChangeMode::Exclude,
+            },
+            FolderSelectionChange {
+                folder_id: FileId("d".into()),
+                mode: FolderSelectionChangeMode::Exclude,
+            },
+        ],
+        t0(),
+        &w.db,
+        &w.fs,
+    )
+    .unwrap();
+    let ApplySelectionBatchOutcome::BlockedDirty { blocked } = out else {
+        panic!("expected BlockedDirty, got {out:?}");
+    };
+    assert_eq!(blocked.len(), 1);
+    assert_eq!(blocked[0].folder_name, "D");
+    assert_eq!(blocked[0].dirty_paths, vec![rel(&["Sub"]), rel(&["y.txt"])]);
+    assert_eq!(w.db.list_selection_rules(&w.acct).unwrap(), rules_before);
+
+    let w = World::new();
+    w.remote.put_folder("d", "root", "D", t0());
+    w.remote
+        .put_file("y", "d", "y.txt", "r1", b"y".to_vec(), t0());
+    w.cycle().await;
+    w.fs.user_rename(&rel(&["D", "y.txt"]), &rel(&["y.txt"]));
+    w.fs.user_delete(&rel(&["D"]));
+    w.fs.seed_dir(rel(&["D"]));
+    w.fs.user_rename(&rel(&["y.txt"]), &rel(&["D", "y.txt"]));
+    let out = w.exclude_change("d", FolderSelectionChangeMode::Exclude);
+    let ApplySelectionBatchOutcome::BlockedDirty { blocked } = out else {
+        panic!("expected BlockedDirty, got {out:?}");
+    };
+    assert_eq!(blocked[0].folder_name, "D");
+    assert_eq!(blocked[0].dirty_paths, vec![rel(&["D", "y.txt"])]);
 }
