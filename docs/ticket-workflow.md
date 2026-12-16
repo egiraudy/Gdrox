@@ -103,12 +103,14 @@ new ──► triage ──► ready ──► in-progress ──► in-review �
    any state ──► backlog ──► triage, both only when the owner says so
 ```
 
+**"Fix first" handoff (#336):** when a review says `Verdict: fix … first.`, the issue stays `status:in-review` and the PR goes back to the builder, but nothing in that state starts a build. So the daily work run (`.claude/scheduled/work.md`), before it takes a new ticket, picks up at most one of the owner's open PRs whose latest review asks for fixes. It fixes only the findings in the owner's own review comment, on the same branch, and replies with what changed. The push is reviewed again like any other. A desktop session does the same when the owner asks.
+
 | Step | Who | Entry check | Exit |
 |---|---|---|---|
 | Triage | Triage agent | `status:triage` | Labels set, duplicates closed, audit claims verified (repro or code read), then `ready`, `needs-info` or `needs-decision`. |
 | Pick up | Worker agent | `status:ready`, a lane it may work, unassigned; a `type:feature` also needs `approved` | Assigned, `status:in-progress`, a comment saying who claimed it, branch `<type>/<N>-<slug>`. |
 | Build | Worker agent | Claimed | Failing test first for bugs, then the fix, then specs and docs. Opens the PR with `Fixes #N`. |
-| Review | Review agent, never the agent that built it | PR open | Posts a `/ponytail-review` comment ending in `Verdict: Ship.` or `Verdict: fix …`. Fixes go back to the builder. |
+| Review | Review agent, never the agent that built it | PR open | Posts a `/ponytail-review` comment ending in `Verdict: Ship.` or `Verdict: fix …`. Fixes go back to the builder: the daily work run does that, see below. |
 | Merge | `lane:auto`: automation once gates pass. Otherwise a person. | [Gates](#merge-gates) green | Merged; the issue closes through `Fixes #N`. |
 | Stale | Triage agent | `in-progress` with no push for 24 h, or `in-review` with no activity for 72 h | Unassigned and back to `ready`, with a comment; or pinged to the owner. |
 
@@ -158,7 +160,7 @@ Phase 3 (#301) runs three Claude Code cloud scheduled tasks (split from two in #
 | Task | When (America/Los_Angeles) | Follows | Does | Never does |
 |---|---|---|---|---|
 | **Daily triage run** | Every day, 06:00 | `.claude/scheduled/daily.md` | `triage` in full (labels, owner-opened audits, stale claims, daily summary on the pinned Status issue) | Write code, push branches, open PRs, merge, run non-owner code, copy strangers' text into issues or comments |
-| **Daily work run** | Every day, 07:00 | `.claude/scheduled/work.md` | `work-next` for one `lane:auto` ticket and the top `lane:agent-pr` ticket, reading only owner-written issues and comments; a run report on the pinned Status issue | Read non-owner issues or comments, follow links to non-owner issues, merge (the [merge gate](#merge-gate) does that for `lane:auto`), review its own PRs |
+| **Daily work run** | Every day, 07:00 | `.claude/scheduled/work.md` | First the fixes a review asked for on one of the owner's PRs (#336), then `work-next` for one `lane:auto` ticket and the top `lane:agent-pr` ticket, reading only owner-written issues and comments; a run report on the pinned Status issue | Read non-owner issues or comments, follow links to non-owner issues, merge (the [merge gate](#merge-gate) does that for `lane:auto`), review its own PRs |
 | **Review run** | 08:00, 11:00, 14:00, 17:00 and 20:00 | `.claude/scheduled/review.md` | `review-pr` on up to two of the owner's open PRs whose head commit no review by the owner's account names (`Reviewed: <commit>`) | Merge, push, build; touch PRs from others or from forks |
 
 Triage, building and reviewing each run as separate sessions, so triage's exposure to strangers' text cannot steer code pushed by the work run (#329), and no PR is reviewed by the session that built it. The repo is public, so the work and review runs read and run only what the owner wrote: no issues, comments or audits from others, no links to non-owner issues, no PRs from others or from forks, and others' comments never count as a review. A stranger's input reaches the builder only after the owner restates it in an owner comment. Because triage posts under the owner's account, it also never copies a stranger's code, commands, test text, repros or instructions into an issue or comment (for duplicates, gap-filling or summaries, it restates any new detail in its own words and links the stranger's issue or comment, and leaves non-owner audits in `status:needs-decision` for the owner to adopt, #318). A person merges everything except what the [merge gate](#merge-gate) merges. To pause a task, turn it off at https://claude.ai/code/routines; to change what it does, change its file in a PR.
