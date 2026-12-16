@@ -10,7 +10,7 @@ Tickets follow [the ticket workflow](docs/ticket-workflow.md): labels (`type:`, 
 
 ## Standing rules
 - **Every issue or change is logged in GitHub:** an issue for the work, a PR that says `Fixes #N`. No direct pushes to `main`.
-- **Claim before you write code,** whatever agent or tool you are, with or without the skills: `gh issue edit N --add-assignee @me --remove-label status:ready --add-label status:in-progress`, comment "Claimed: working on it in branch <branch>.", and branch from a freshly fetched `origin/main`. Skip a ticket someone else has claimed. When the PR opens, swap `status:in-progress` for `status:in-review`. `work-next` has the rest, including which tickets you may take.
+- **Claim before you write code,** whatever agent or tool you are, with or without the skills: `gh issue edit N --add-assignee @me --remove-label status:ready --add-label status:in-progress`, comment "Claimed: working on it in branch <branch>.", and branch from a freshly fetched `origin/main`. Skip a ticket already labeled `status:in-progress`: every agent uses the same GitHub account, so the assignee doesn't say who has it. When the PR opens, swap `status:in-progress` for `status:in-review`. `work-next` has the rest, including which tickets you may take.
 - **Every PR is reviewed** (`review-pr`, or `/ponytail-review` where available) before it is merged, and the review is posted on the PR.
 - **Specs stay current:** a PR that changes what users see updates `specs/Gdrox user stories.md`, and a design change updates `specs/Gdrox architecture.md`. The PR's `Specs:` line says which, or why neither.
 - **Bug fixes start with a test that fails without the fix.** Sync bugs get a simulator test in `crates/gdrox-sim/tests/`.
