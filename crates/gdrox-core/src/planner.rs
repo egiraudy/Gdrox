@@ -431,26 +431,33 @@ pub fn plan(ctx: &PlanContext, state: &TreeState) -> SyncPlan {
         projected.iter().map(|p| (&p.item.id, p)).collect();
 
     // Explicitly `Include`d projected items (folders and files) override any `detached=` tag on
-    // disk and any detached ancestor prefix (e.g., an Included subfolder or file inside a
-    // Detached parent, #221).
+    // disk, and both they and projected `Exclude` bridges override any detached ancestor prefix
+    // (e.g., an Included subfolder/file or Exclude bridge inside a Detached parent, #221).
     let explicitly_included_paths: HashSet<Vec<String>> = projected
         .iter()
         .filter(|p| state.selection_rules.get(&p.item.id) == Some(&SelectionMode::Include))
         .map(|p| normalized_path_key(&p.rel_path, &ctx.volume_rules))
         .collect();
-    let mut included_override_prefixes: Vec<Vec<String>> =
-        explicitly_included_paths.iter().cloned().collect();
+    let mut included_override_prefixes: Vec<Vec<String>> = projected
+        .iter()
+        .filter(|p| {
+            p.is_bridge || state.selection_rules.get(&p.item.id) == Some(&SelectionMode::Include)
+        })
+        .map(|p| normalized_path_key(&p.rel_path, &ctx.volume_rules))
+        .collect();
     let tracked_detached_keys: Vec<Vec<String>> = detached_local_path_by_id
         .values()
         .map(|p| normalized_path_key(p, &ctx.volume_rules))
         .collect();
-    // Pre-populate live local paths of explicitly `Include`d synced items that stayed under their
-    // agreed detached parent (e.g. locally renamed, moved/renamed on Drive, or under an
-    // intermediate `Detached`-inheriting bridge that Drive renamed/moved). Computing these before
-    // Step 2 avoids BFS depth-order races when an inherited child moves to a shallower Drive path
-    // in the same cycle (#221).
+    // Pre-populate live local paths of explicitly `Include`d synced items and projected `Exclude`
+    // bridges that stayed under their agreed detached parent (e.g. locally renamed, moved/renamed
+    // on Drive, or under an intermediate `Detached`-inheriting bridge that Drive renamed/moved).
+    // Computing these before Step 2 avoids BFS depth-order races when an inherited child moves to
+    // a shallower Drive path in the same cycle (#221).
     for node in &projected {
-        if state.selection_rules.get(&node.item.id) != Some(&SelectionMode::Include) {
+        if !node.is_bridge
+            && state.selection_rules.get(&node.item.id) != Some(&SelectionMode::Include)
+        {
             continue;
         }
         let Some(synced) = synced_by_file.get(&node.item.id) else {
@@ -475,7 +482,14 @@ pub fn plan(ctx: &PlanContext, state: &TreeState) -> SyncPlan {
             == Some(loc_parent_key)
             || (!synced_by_file.contains_key(pid)
                 && !detached_local_path_by_id.contains_key(pid)
-                && (projected_by_id.contains_key(pid)
+                && ((projected_by_id.contains_key(pid)
+                    && loc_parent_key.len()
+                        > longest_prefix_match(loc_parent_key, &tracked_detached_keys)
+                    && remote_by_id.get(pid).is_some_and(|r| {
+                        let sanitized =
+                            sanitize_drive_name(&r.name, None, &r.id, &ctx.volume_rules);
+                        loc_parent_key.last() == Some(&name_key(&sanitized, &ctx.volume_rules))
+                    }))
                     || nearest_tracked_detached_ancestor_key(
                         pid,
                         ctx,
@@ -496,9 +510,15 @@ pub fn plan(ctx: &PlanContext, state: &TreeState) -> SyncPlan {
     // Collect normalized path keys of all detached local directories (from persisted
     // `detached_local_file_id`, detached bridge folders above explicitly `Include`d children, and
     // on-disk `detached=` tags, ignoring tags when the folder has an explicit `Include` rule) so
-    // neither they nor items moved into them sync (#221).
+    // neither they nor items moved into them sync (#221). Skip a bridge path still occupied on
+    // disk by a live synced entry so its pending `RenameLocal` can vacate the path first.
     let mut detached_prefixes_set: HashSet<Vec<String>> = detached_bridge_list
         .iter()
+        .filter(|b| {
+            !local_by_key_path
+                .get(&b.path_key)
+                .is_some_and(|l| synced_by_local.contains_key(&l.local_file_id))
+        })
         .map(|b| b.path_key.clone())
         .collect();
     for path in detached_local_path_by_id.values() {
@@ -604,9 +624,9 @@ pub fn plan(ctx: &PlanContext, state: &TreeState) -> SyncPlan {
         let bind_detached_rule = state.selection_rules.get(&bridge.file_id)
             == Some(&SelectionMode::Detached)
             && !has_live_detached_id;
-        let exists_as_dir = local_by_key_path
-            .get(&bridge.path_key)
-            .is_some_and(|l| is_dir_like(l.kind));
+        let exists_as_dir = local_by_key_path.get(&bridge.path_key).is_some_and(|l| {
+            is_dir_like(l.kind) && !synced_by_local.contains_key(&l.local_file_id)
+        });
         if !exists_as_dir || bind_detached_rule {
             dir_creates.push(PlannedOp::EnsureDetachedBridge {
                 file_id: bridge.file_id.clone(),

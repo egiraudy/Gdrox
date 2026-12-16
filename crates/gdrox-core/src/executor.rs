@@ -958,10 +958,13 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                 ..
             } => (parent_file_id.as_ref(), Some(file_id)),
             PlannedOp::DownloadNew { parent_file_id, .. }
+            | PlannedOp::DownloadReplace { parent_file_id, .. }
             | PlannedOp::WriteLocalStub { parent_file_id, .. }
-            | PlannedOp::ResolveInitialConflict { parent_file_id, .. } => {
-                (parent_file_id.as_ref(), None)
-            }
+            | PlannedOp::ResolveInitialConflict { parent_file_id, .. }
+            | PlannedOp::ResolveEditConflict { parent_file_id, .. }
+            | PlannedOp::UploadNew { parent_file_id, .. }
+            | PlannedOp::UploadUpdate { parent_file_id, .. }
+            | PlannedOp::CreateRemoteDir { parent_file_id, .. } => (parent_file_id.as_ref(), None),
             _ => (None, None),
         };
         if parent.is_some_and(|p| deferred_dirs.contains(p)) {
@@ -1396,7 +1399,14 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                     }
                     Err(FsError::AlreadyExists) => {
                         let existing = fs.stat(rel_path)?.ok_or(FsError::NotFound)?;
-                        if !matches!(existing.kind, EntryKind::Directory | EntryKind::Package) {
+                        if !matches!(existing.kind, EntryKind::Directory | EntryKind::Package)
+                            || db
+                                .get_synced_node_by_local_id(
+                                    account_id,
+                                    &existing.fingerprint.local_file_id,
+                                )?
+                                .is_some()
+                        {
                             deferred_dirs.insert(file_id.clone());
                             summary.deferred_ops += 1;
                             continue;
