@@ -2411,7 +2411,7 @@ mod tests {
             token_uri: "https://oauth2.googleapis.com/token".into(),
             subject: None,
             access_token: "tok".into(),
-            expires_at: chrono::Utc::now(),
+            expires_at: Timestamp::now(),
             scope: None,
         };
         let user = |perm: &str, email: &str| gdrox_drive::client::AboutUser {

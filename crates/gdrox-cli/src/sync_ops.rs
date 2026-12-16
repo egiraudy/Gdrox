@@ -407,7 +407,7 @@ fn scan_local_with_cache(
         db,
         fs,
         root_info,
-        chrono::Utc::now(),
+        Timestamp::now(),
         ScanMode::Full,
     )?;
     debug!(

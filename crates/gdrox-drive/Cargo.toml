@@ -9,7 +9,6 @@ publish.workspace = true
 [dependencies]
 base64.workspace = true
 bytes.workspace = true
-chrono.workspace = true
 gdrox-core = { path = "../gdrox-core" }
 jiff.workspace = true
 rand.workspace = true
