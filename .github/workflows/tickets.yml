@@ -27,7 +27,7 @@ jobs:
     steps:
       # The base commit's script, so a PR can't edit check-pr.sh to pass itself (#323). It can still
       # edit this workflow, but the merge gate never merges a change to .github/ without a person.
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ github.event.pull_request.base.sha }}
           sparse-checkout: scripts
