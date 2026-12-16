@@ -2816,7 +2816,7 @@ fn scan_local_cached(
     mode: ScanMode<'_>,
 ) -> Result<Vec<gdrox_core::db::LocalNodeRow>> {
     let started = Instant::now();
-    let out = scan_local_cached_into_db(acct, db, fs, info, chrono::Utc::now(), mode)?;
+    let out = scan_local_cached_into_db(acct, db, fs, info, Timestamp::now(), mode)?;
     debug!(
         entries = out.rows.len(),
         hashed = out.hashed,

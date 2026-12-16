@@ -12,7 +12,6 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow.workspace = true
-chrono.workspace = true
 clap.workspace = true
 gdrox-core = { path = "../gdrox-core" }
 gdrox-drive = { path = "../gdrox-drive" }
