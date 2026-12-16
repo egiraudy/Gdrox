@@ -2843,6 +2843,7 @@ fn compute_plan_cached(
         local,
         synced: db.list_synced_nodes(acct)?,
         selection_rules: db.list_selection_rules(acct)?,
+        detached_local_ids: db.list_detached_local_ids(acct)?,
         shared_drive_items: db.list_shared_drive_item_ids(acct)?,
     };
     let ctx = PlanContext {

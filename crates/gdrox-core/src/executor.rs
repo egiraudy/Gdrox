@@ -246,6 +246,7 @@ pub struct SyncController {
     active_folders: Mutex<HashMap<FileId, usize>>,
     // shortcut: in-memory, so each symlink is journaled again once per agent start; persist if that's too noisy.
     reported_symlinks: Mutex<HashSet<RelPath>>,
+    reported_detached_collisions: Mutex<HashSet<RelPath>>,
 }
 
 impl SyncController {
@@ -274,6 +275,14 @@ impl SyncController {
     /// True the first time a skipped symlink is seen, so it's reported once instead of every cycle.
     fn first_symlink_report(&self, path: &RelPath) -> bool {
         self.reported_symlinks
+            .lock()
+            .map(|mut set| set.insert(path.clone()))
+            .unwrap_or(true)
+    }
+
+    /// True the first time a local folder colliding with a detached Drive folder is seen (#221).
+    fn first_detached_collision_report(&self, path: &RelPath) -> bool {
+        self.reported_detached_collisions
             .lock()
             .map(|mut set| set.insert(path.clone()))
             .unwrap_or(true)
@@ -592,7 +601,11 @@ pub fn compute_pending_by_folder(
                         .or_else(|| resolve_ancestor(rel_path))
                 }
             }
-            PlannedOp::SkipSymlink { .. } | PlannedOp::PruneOrphanSynced { .. } => None,
+            PlannedOp::EnsureDetachedBridge { .. }
+            | PlannedOp::SkipSymlink { .. }
+            | PlannedOp::SkipDetachedCollision { .. }
+            | PlannedOp::DetachSyncedItem { .. }
+            | PlannedOp::PruneOrphanSynced { .. } => None,
             PlannedOp::MergeIntoExcluded { folder_id, .. } => Some(folder_id.clone()),
         };
         if let Some(fid) = &folder_id {
@@ -929,13 +942,29 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
             uncommitted_uploads.swap_remove(i).commit(db)?;
         }
         let (parent, own_dir) = match op {
-            PlannedOp::CreateLocalDir {
+            PlannedOp::EnsureDetachedBridge {
+                file_id,
+                parent_file_id,
+                ..
+            }
+            | PlannedOp::CreateLocalDir {
+                file_id,
+                parent_file_id,
+                ..
+            }
+            | PlannedOp::RenameLocal {
                 file_id,
                 parent_file_id,
                 ..
             } => (parent_file_id.as_ref(), Some(file_id)),
             PlannedOp::DownloadNew { parent_file_id, .. }
-            | PlannedOp::WriteLocalStub { parent_file_id, .. } => (parent_file_id.as_ref(), None),
+            | PlannedOp::DownloadReplace { parent_file_id, .. }
+            | PlannedOp::WriteLocalStub { parent_file_id, .. }
+            | PlannedOp::ResolveInitialConflict { parent_file_id, .. }
+            | PlannedOp::ResolveEditConflict { parent_file_id, .. }
+            | PlannedOp::UploadNew { parent_file_id, .. }
+            | PlannedOp::UploadUpdate { parent_file_id, .. }
+            | PlannedOp::CreateRemoteDir { parent_file_id, .. } => (parent_file_id.as_ref(), None),
             _ => (None, None),
         };
         if parent.is_some_and(|p| deferred_dirs.contains(p)) {
@@ -1274,8 +1303,10 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                 });
                 continue;
             }
-            // Skipping a symlink or marking a merge touches nothing, so neither splits transfer batches.
-            PlannedOp::SkipSymlink { .. } | PlannedOp::MergeIntoExcluded { .. } => {}
+            // Skipping a symlink/detached collision or marking a merge touches nothing, so none split transfer batches.
+            PlannedOp::SkipSymlink { .. }
+            | PlannedOp::SkipDetachedCollision { .. }
+            | PlannedOp::MergeIntoExcluded { .. } => {}
             _ => {
                 flush_adoptions(
                     &mut pending_adoptions,
@@ -1353,6 +1384,55 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
             | PlannedOp::DownloadReplace { .. }
             | PlannedOp::UploadNew { .. }
             | PlannedOp::UploadUpdate { .. } => unreachable!(),
+            PlannedOp::EnsureDetachedBridge {
+                file_id,
+                parent_file_id: _,
+                rel_path,
+                bind_detached_rule,
+            } => {
+                let fp = match fs.create_dir(rel_path) {
+                    Ok(i) => {
+                        if let Some(echo) = opts.echo {
+                            echo.record_local_write(rel_path, &i.fingerprint);
+                        }
+                        i.fingerprint
+                    }
+                    Err(FsError::AlreadyExists) => {
+                        let existing = fs.stat(rel_path)?.ok_or(FsError::NotFound)?;
+                        if !matches!(existing.kind, EntryKind::Directory | EntryKind::Package)
+                            || db
+                                .get_synced_node_by_local_id(
+                                    account_id,
+                                    &existing.fingerprint.local_file_id,
+                                )?
+                                .is_some()
+                        {
+                            deferred_dirs.insert(file_id.clone());
+                            summary.deferred_ops += 1;
+                            continue;
+                        }
+                        existing.fingerprint
+                    }
+                    Err(e) => return Err(e.into()),
+                };
+                if *bind_detached_rule {
+                    db.set_selection_rule(
+                        account_id,
+                        file_id,
+                        SelectionMode::Detached,
+                        Some(&fp.local_file_id),
+                    )?;
+                    let tag = format!("bridge:{}:0", file_id.0);
+                    let _ = fs.set_tag(
+                        rel_path,
+                        &crate::types::ItemTag {
+                            key: "detached".into(),
+                            value: tag.into_bytes(),
+                        },
+                    );
+                }
+                summary.completed_ops += 1;
+            }
             PlannedOp::CreateLocalDir {
                 file_id,
                 parent_file_id,
@@ -2268,6 +2348,25 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                 )?;
             }
             PlannedOp::SkipSymlink { .. } => {}
+            PlannedOp::SkipDetachedCollision {
+                rel_path,
+                folder_id,
+            } if controller.first_detached_collision_report(rel_path) => {
+                db.record_activity(
+                    account_id,
+                    ctx.now,
+                    "skip_detached_collision",
+                    Some(folder_id),
+                    Some(rel_path),
+                    None,
+                    "skipped",
+                    Some(
+                        "left unsynced because a detached Google Drive folder has this name; \
+                         rename the local folder or re-include the Drive folder to sync",
+                    ),
+                )?;
+            }
+            PlannedOp::SkipDetachedCollision { .. } => {}
             PlannedOp::MergeIntoExcluded {
                 rel_path,
                 folder_id,
@@ -2291,6 +2390,29 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                     "ok",
                     Some(&detail),
                 )?;
+            }
+            PlannedOp::DetachSyncedItem {
+                file_id,
+                rel_path,
+                set_detached_rule,
+            } => {
+                // Commit the Detached rule before deleting `synced_node` so a crash in between
+                // never lets the next cycle re-download the moved item at its old path (#221).
+                if *set_detached_rule {
+                    db.set_selection_rule(account_id, file_id, SelectionMode::Detached, None)?;
+                }
+                db.delete_synced_node(account_id, file_id)?;
+                db.record_activity(
+                    account_id,
+                    ctx.now,
+                    "detach_moved_item",
+                    Some(file_id),
+                    Some(rel_path),
+                    None,
+                    "ok",
+                    Some("stopped syncing item moved into detached folder; Drive copy kept"),
+                )?;
+                summary.completed_ops += 1;
             }
             PlannedOp::PruneOrphanSynced { file_id } => {
                 db.delete_synced_node(account_id, file_id)?;

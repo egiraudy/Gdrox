@@ -226,6 +226,7 @@ pub trait LocalFs: Send + Sync {
     }
     fn purge(&self, held: &Held, permit: PurgePermit) -> Result<(), FsError>;
     fn set_tag(&self, path: &RelPath, tag: &ItemTag) -> Result<(), FsError>;
+    fn remove_tag(&self, path: &RelPath, key: &str) -> Result<(), FsError>;
     fn make_durable(&self, items: &[DurableItem]) -> Result<(), FsError>;
 }
 

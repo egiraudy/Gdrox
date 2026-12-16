@@ -49,6 +49,7 @@ fn sync_remote_into_db(db: &StateDb, acct: &AccountId, remote: &SimRemote) {
 
 fn build_state(db: &StateDb, acct: &AccountId, fs: &SimFs) -> TreeState {
     TreeState {
+        detached_local_ids: Default::default(),
         shared_drive_items: Default::default(),
         remote: db.list_remote_nodes(acct).unwrap(),
         local: fs.snapshot_local_rows(acct, 1),
@@ -502,6 +503,7 @@ async fn scenario_rename_cycle_breaks_cleanly_without_clobber() {
     sync_remote_into_db(&db, &acct, &remote);
 
     let state = TreeState {
+        detached_local_ids: Default::default(),
         shared_drive_items: Default::default(),
         remote: db.list_remote_nodes(&acct).unwrap(),
         local: fs.snapshot_local_rows(&acct, 2),

@@ -1166,6 +1166,12 @@ impl LocalFs for MacOsLocalFs {
         set_xattr(&abs, &xattr_name, &tag.value)
     }
 
+    fn remove_tag(&self, path: &RelPath, key: &str) -> Result<(), FsError> {
+        let abs = self.resolve(path)?;
+        let xattr_name = format!("com.gdrox.{key}");
+        remove_xattr(&abs, &xattr_name)
+    }
+
     fn make_durable(&self, items: &[DurableItem]) -> Result<(), FsError> {
         for item in items {
             let path = match item {
@@ -1389,6 +1395,22 @@ fn set_xattr(path: &Path, name: &str, value: &[u8]) -> Result<(), FsError> {
     };
     if rc != 0 {
         return Err(map_io_err(std::io::Error::last_os_error()));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn remove_xattr(path: &Path, name: &str) -> Result<(), FsError> {
+    let c_path = path_to_cstring(path)?;
+    let c_name =
+        CString::new(name).map_err(|_| FsError::Io("xattr name contains interior NUL".into()))?;
+    let rc = unsafe { libc::removexattr(c_path.as_ptr(), c_name.as_ptr(), libc::XATTR_NOFOLLOW) };
+    if rc != 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ENOATTR) {
+            return Ok(());
+        }
+        return Err(map_io_err(err));
     }
     Ok(())
 }
@@ -2444,5 +2466,43 @@ mod held_edit_tests {
         assert_eq!(s.return_edited(), 0);
         assert_eq!(s.db.list_held_items(&s.acct).unwrap().len(), 1);
         assert!(!dir.exists());
+    }
+
+    #[test]
+    fn set_and_remove_detached_tag_is_idempotent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fs = MacOsLocalFs::with_internal_dirs(tmp.path().to_path_buf()).unwrap();
+        let dir = RelPath::new(vec!["Photos".into()]);
+        fs.create_dir(&dir).unwrap();
+
+        fs.set_tag(
+            &dir,
+            &ItemTag {
+                key: "detached".into(),
+                value: b"personal:d1:0102".to_vec(),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            fs.stat(&dir)
+                .unwrap()
+                .unwrap()
+                .item_tag
+                .as_ref()
+                .map(|t| (t.key.as_str(), t.value.as_slice())),
+            Some(("detached", b"personal:d1:0102".as_slice()))
+        );
+
+        fs.remove_tag(&dir, "detached").unwrap();
+        assert!(fs.stat(&dir).unwrap().unwrap().item_tag.is_none());
+
+        // Removing a missing attribute is idempotent (ENOATTR -> Ok).
+        fs.remove_tag(&dir, "detached").unwrap();
+
+        // Removing on a missing path returns NotFound.
+        assert!(matches!(
+            fs.remove_tag(&RelPath::new(vec!["DoesNotExist".into()]), "detached"),
+            Err(FsError::NotFound)
+        ));
     }
 }

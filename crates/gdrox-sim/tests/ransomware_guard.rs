@@ -108,6 +108,7 @@ impl World {
         }
         self.db.upsert_local_nodes_batch(&rows).unwrap();
         let state = TreeState {
+            detached_local_ids: Default::default(),
             shared_drive_items: Default::default(),
             remote: self.db.list_remote_nodes(&self.acct).unwrap(),
             local: self.db.list_local_nodes(&self.acct).unwrap(),

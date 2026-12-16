@@ -319,7 +319,10 @@ impl SimFs {
                     mtime_nanos: e.mtime_nanos,
                     sha256: sha,
                     md5,
-                    item_tag: None,
+                    item_tag: e
+                        .item_tag
+                        .as_ref()
+                        .map(|t| format!("{}={}", t.key, String::from_utf8_lossy(&t.value))),
                     last_scan_gen: scan_gen,
                     disappeared_at: None,
                 }
@@ -878,6 +881,19 @@ impl LocalFs for SimFs {
         let key = norm_key(path, &g.rules);
         if let Some(e) = g.entries.get_mut(&key) {
             e.item_tag = Some(tag.clone());
+        }
+        Ok(())
+    }
+
+    fn remove_tag(&self, path: &RelPath, key: &str) -> Result<(), FsError> {
+        let mut g = self.inner.lock().unwrap();
+        g.ensure_mounted()?;
+        let norm = norm_key(path, &g.rules);
+        let Some(e) = g.entries.get_mut(&norm) else {
+            return Err(FsError::NotFound);
+        };
+        if e.item_tag.as_ref().is_some_and(|t| t.key == key) {
+            e.item_tag = None;
         }
         Ok(())
     }
