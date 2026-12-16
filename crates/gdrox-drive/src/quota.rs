@@ -25,7 +25,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gdrox_core::{FileId, RemoteError};
-use rand::Rng;
+use rand::RngExt;
 use tokio::sync::{Mutex as AsyncMutex, Notify, OwnedMutexGuard};
 
 /// Configurable Drive quota unit costs (defaults match Google Drive Nov 2026 quota table).
