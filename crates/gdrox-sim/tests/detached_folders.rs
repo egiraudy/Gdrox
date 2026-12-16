@@ -781,11 +781,12 @@ async fn included_child_under_absent_detached_parent_creates_bridge_and_syncs() 
     )
     .unwrap();
 
-    // If a regular file sits at Parent, CreateLocalDir defers without overwriting it (deferring
-    // both `Keep` and its child `keep.txt`).
+    // If a regular file sits at Parent, EnsureDetachedBridge defers without overwriting it
+    // (cascading deferral to `Mid`, `Keep`, and `keep.txt`).
     w.fs.seed_file(rel(&["Parent"]), b"user-file".to_vec());
     let (_, s_blocked) = w.cycle().await;
-    assert_eq!(s_blocked.deferred_ops, 2);
+    assert_eq!(s_blocked.completed_ops, 0);
+    assert_eq!(s_blocked.deferred_ops, 4);
     assert_eq!(w.fs.read_file(&rel(&["Parent"])).unwrap(), b"user-file");
 
     // When Parent already exists as a directory while Mid is missing, ensure_parent_dirs keeps
@@ -1161,10 +1162,12 @@ async fn remote_move_of_included_folder_into_absent_detached_parent_creates_brid
     // Drive moves Keep into locally absent detached Parent.
     w.remote.put_folder("keep", "p", "Keep", t0());
 
-    // If a regular file sits at Parent, RenameLocal defers without overwriting it.
+    // If a regular file sits at Parent, EnsureDetachedBridge defers without overwriting it
+    // (cascading deferral to `RenameLocal` for `Keep`).
     w.fs.seed_file(rel(&["Parent"]), b"blocker".to_vec());
     let (_, s_blocked) = w.cycle().await;
-    assert_eq!(s_blocked.deferred_ops, 1);
+    assert_eq!(s_blocked.completed_ops, 0);
+    assert_eq!(s_blocked.deferred_ops, 2);
     assert_eq!(w.fs.read_file(&rel(&["Parent"])).unwrap(), b"blocker");
     assert_eq!(
         w.fs.read_file(&rel(&["Keep", "keep.txt"])).unwrap(),
@@ -1571,5 +1574,288 @@ async fn shallow_remote_move_of_child_under_renamed_included_parent_in_detached_
             .find(|i| i.id.0 == "keep")
             .map(|i| i.name),
         Some("Keep-local".into())
+    );
+}
+
+/// Review #1: When a locally-absent `Detached` folder is created on disk as a bridge for an
+/// explicitly `Include`d child, it must bind `detached_local_file_id` and its `detached=` tag so
+/// a subsequent Drive rename of the detached parent neither uploads a duplicate folder nor splits
+/// the included child across old and new directories.
+#[tokio::test]
+async fn drive_rename_of_absent_detached_bridge_parent_does_not_upload_duplicate_or_split_child() {
+    let w = World::new();
+    w.remote.put_folder("p", "root", "Parent", t0());
+    w.remote.put_folder("keep", "p", "Keep", t0());
+    w.remote
+        .put_file("kf", "keep", "keep.txt", "r1", b"k-v1".to_vec(), t0());
+    w.index();
+
+    // Detach Parent while absent locally; explicitly Include Keep.
+    w.detach("p", &["Parent"]);
+    w.db.set_selection_rule(
+        &w.acct,
+        &FileId("keep".into()),
+        SelectionMode::Include,
+        None,
+    )
+    .unwrap();
+    let (_, s1) = w.cycle().await;
+    assert_eq!(
+        s1.completed_ops, 3,
+        "Cycle 1 must complete EnsureDetachedBridge(Parent), CreateLocalDir(Keep), and DownloadNew(keep.txt)"
+    );
+
+    assert_eq!(
+        w.fs.read_file(&rel(&["Parent", "Keep", "keep.txt"]))
+            .unwrap(),
+        b"k-v1"
+    );
+    assert!(
+        w.db.list_detached_local_ids(&w.acct)
+            .unwrap()
+            .contains_key(&FileId("p".into())),
+        "creating the detached bridge directory must bind detached_local_file_id"
+    );
+    assert!(
+        w.fs.stat(&rel(&["Parent"]))
+            .unwrap()
+            .unwrap()
+            .item_tag
+            .as_ref()
+            .is_some_and(|t| t.key == "detached"),
+        "creating the detached bridge directory must write the detached tag"
+    );
+
+    // Put a stray local file in Parent, rename Parent -> Parent-drive on Drive, and add Keep/new.txt.
+    w.fs.seed_file(rel(&["Parent", "stray.txt"]), b"stay".to_vec());
+    w.remote.put_folder("p", "root", "Parent-drive", t0());
+    w.remote
+        .put_file("nf", "keep", "new.txt", "r1", b"n-v1".to_vec(), t0());
+    w.cycle().await;
+
+    assert!(
+        !w.remote
+            .all_items()
+            .iter()
+            .any(|i| i.name == "Parent" && i.id.0 != "p"),
+        "must not upload a duplicate Parent folder to Drive after Drive renames it"
+    );
+    assert!(
+        !w.remote.all_items().iter().any(|i| i.name == "stray.txt"),
+        "stray local file inside detached bridge Parent must stay unsynced"
+    );
+    assert!(
+        w.fs.stat(&rel(&["Parent-drive"])).unwrap().is_none(),
+        "Keep must remain anchored under local Parent rather than splitting into Parent-drive"
+    );
+    assert_eq!(
+        w.fs.read_file(&rel(&["Parent", "Keep", "keep.txt"]))
+            .unwrap(),
+        b"k-v1"
+    );
+    assert_eq!(
+        w.fs.read_file(&rel(&["Parent", "Keep", "new.txt"]))
+            .unwrap(),
+        b"n-v1"
+    );
+
+    // Re-including Parent via apply_folder_selection_batch clears the bridge's detached tag.
+    let outcome = apply_folder_selection_batch(
+        &w.acct,
+        &w.ctx.root_folder_id,
+        &[FolderSelectionChange {
+            folder_id: FileId("p".into()),
+            mode: FolderSelectionChangeMode::Include,
+        }],
+        t0(),
+        &w.db,
+        &w.fs,
+    )
+    .unwrap();
+    assert!(matches!(
+        outcome,
+        gdrox_core::ApplySelectionBatchOutcome::Applied { .. }
+    ));
+    assert!(
+        w.fs.stat(&rel(&["Parent"]))
+            .unwrap()
+            .unwrap()
+            .item_tag
+            .is_none(),
+        "re-including Parent must clear the detached tag written on the bridge directory"
+    );
+}
+
+/// Review #2: Renaming or moving an intermediate `Detached`-inheriting bridge folder on Drive
+/// (`Parent/Mid` -> `Parent/Mid-renamed`, or moving `Mid` out to `root/Mid`) must keep its
+/// explicitly `Include`d child subtree synced and move it to the new path rather than silently
+/// overwriting its `Include` rule with `Detached`. Moving `Keep` locally into `Parent` directly
+/// or into an unrelated detached folder must still detach it.
+#[tokio::test]
+async fn drive_rename_of_intermediate_detached_bridge_keeps_included_child_synced() {
+    let w = World::new();
+    w.remote.put_folder("p", "root", "Parent", t0());
+    w.remote.put_folder("mid", "p", "Mid", t0());
+    w.remote.put_file(
+        "dn",
+        "mid",
+        "detached-note.txt",
+        "r1",
+        b"stay".to_vec(),
+        t0(),
+    );
+    w.remote.put_folder("keep", "mid", "Keep", t0());
+    w.remote
+        .put_file("kf", "keep", "keep.txt", "r1", b"k-v1".to_vec(), t0());
+    w.remote.put_folder("d2", "root", "OtherDetached", t0());
+    w.cycle().await;
+
+    w.db.set_selection_rule(
+        &w.acct,
+        &FileId("keep".into()),
+        SelectionMode::Include,
+        None,
+    )
+    .unwrap();
+    w.detach("p", &["Parent"]);
+    w.detach("d2", &["OtherDetached"]);
+
+    // 1. Drive renames intermediate detached bridge Mid -> Mid-renamed, adds Keep/new.txt,
+    //    and the user edits Keep/keep.txt locally in the same cycle.
+    w.remote.put_folder("mid", "p", "Mid-renamed", t0());
+    w.remote
+        .put_file("nf", "keep", "new.txt", "r1", b"n-v1".to_vec(), t0());
+    w.fs.edit_file_in_place(
+        &rel(&["Parent", "Mid", "Keep", "keep.txt"]),
+        b"k-v2".to_vec(),
+    );
+    w.cycle().await;
+
+    assert_eq!(
+        w.db.list_selection_rules(&w.acct)
+            .unwrap()
+            .get(&FileId("keep".into())),
+        Some(&SelectionMode::Include),
+        "Keep must remain Included when intermediate detached bridge Mid is renamed on Drive"
+    );
+    assert!(
+        w.fs.stat(&rel(&["Parent", "Mid", "Keep"]))
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        w.fs.read_file(&rel(&["Parent", "Mid-renamed", "Keep", "keep.txt"]))
+            .unwrap(),
+        b"k-v2"
+    );
+    assert_eq!(
+        w.fs.read_file(&rel(&["Parent", "Mid-renamed", "Keep", "new.txt"]))
+            .unwrap(),
+        b"n-v1"
+    );
+    assert_eq!(w.remote.read_head_bytes("kf").unwrap(), b"k-v2");
+    assert_eq!(
+        w.fs.read_file(&rel(&["Parent", "Mid", "detached-note.txt"]))
+            .unwrap(),
+        b"stay",
+        "detached sibling files inside Parent/Mid must remain untouched"
+    );
+
+    // 2. Drive moves Mid out of Parent to root/Mid: Mid becomes Included and Keep moves to Mid-renamed/Keep.
+    w.remote.put_folder("mid", "root", "Mid-renamed", t0());
+    w.cycle().await;
+    assert_eq!(
+        w.db.list_selection_rules(&w.acct)
+            .unwrap()
+            .get(&FileId("keep".into())),
+        Some(&SelectionMode::Include),
+        "Keep must stay Included when Mid is moved out of detached Parent on Drive"
+    );
+    assert_eq!(
+        w.fs.read_file(&rel(&["Mid-renamed", "Keep", "keep.txt"]))
+            .unwrap(),
+        b"k-v2"
+    );
+
+    // 3. Negative guards: moving an explicitly Included folder locally directly into Parent,
+    //    into a deeper explicitly-detached subfolder Parent/SubDet, into an unrelated detached
+    //    folder OtherDetached, or from a normal synced parent Work into OtherDetached all detach it.
+    w.remote.put_folder("mid2", "p", "Mid2", t0());
+    w.remote.put_folder("subdet", "p", "SubDet", t0());
+    w.remote.put_folder("k_up", "mid2", "KeepUp", t0());
+    w.remote.put_folder("k_sub", "mid2", "KeepSub", t0());
+    w.remote.put_folder("k_other", "mid2", "KeepOther", t0());
+    w.remote.put_folder("work", "root", "Work", t0());
+    w.remote.put_folder("k_work", "work", "KeepWork", t0());
+    w.db.set_selection_rule(
+        &w.acct,
+        &FileId("k_up".into()),
+        SelectionMode::Include,
+        None,
+    )
+    .unwrap();
+    w.db.set_selection_rule(
+        &w.acct,
+        &FileId("k_sub".into()),
+        SelectionMode::Include,
+        None,
+    )
+    .unwrap();
+    w.db.set_selection_rule(
+        &w.acct,
+        &FileId("k_other".into()),
+        SelectionMode::Include,
+        None,
+    )
+    .unwrap();
+    w.db.set_selection_rule(
+        &w.acct,
+        &FileId("k_work".into()),
+        SelectionMode::Include,
+        None,
+    )
+    .unwrap();
+    w.cycle().await;
+    w.fs.seed_dir(rel(&["Parent", "SubDet"]));
+    w.detach("subdet", &["Parent", "SubDet"]);
+
+    w.fs.user_rename_tree(
+        &rel(&["Parent", "Mid2", "KeepUp"]),
+        &rel(&["Parent", "KeepUp"]),
+    );
+    w.fs.user_rename_tree(
+        &rel(&["Parent", "Mid2", "KeepSub"]),
+        &rel(&["Parent", "SubDet", "KeepSub"]),
+    );
+    w.fs.user_rename_tree(
+        &rel(&["Parent", "Mid2", "KeepOther"]),
+        &rel(&["OtherDetached", "KeepOther"]),
+    );
+    w.fs.user_rename_tree(
+        &rel(&["Work", "KeepWork"]),
+        &rel(&["OtherDetached", "KeepWork"]),
+    );
+    w.cycle().await;
+
+    let rules = w.db.list_selection_rules(&w.acct).unwrap();
+    assert_eq!(
+        rules.get(&FileId("k_up".into())),
+        Some(&SelectionMode::Detached),
+        "moving KeepUp directly into detached Parent must detach it"
+    );
+    assert_eq!(
+        rules.get(&FileId("k_sub".into())),
+        Some(&SelectionMode::Detached),
+        "moving KeepSub into deeper explicitly-detached Parent/SubDet must detach it"
+    );
+    assert_eq!(
+        rules.get(&FileId("k_other".into())),
+        Some(&SelectionMode::Detached),
+        "moving KeepOther into unrelated OtherDetached must detach it"
+    );
+    assert_eq!(
+        rules.get(&FileId("k_work".into())),
+        Some(&SelectionMode::Detached),
+        "moving explicitly-Included KeepWork from synced Work into OtherDetached must detach it"
     );
 }

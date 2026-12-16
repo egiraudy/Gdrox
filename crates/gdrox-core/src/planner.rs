@@ -94,6 +94,16 @@ pub enum PlannedOp {
         size: u64,
         mtime_nanos: i128,
     },
+    /// Ensures a `Detached` bridge directory exists on disk above an explicitly `Include`d
+    /// descendant (never creates a `synced_node` row). When `bind_detached_rule` is true, persists
+    /// the directory's `local_file_id` on its `Detached` selection rule and writes its `detached`
+    /// tag so Drive renames never split children or upload a duplicate folder (#221).
+    EnsureDetachedBridge {
+        file_id: FileId,
+        parent_file_id: Option<FileId>,
+        rel_path: RelPath,
+        bind_detached_rule: bool,
+    },
     CreateLocalDir {
         file_id: FileId,
         parent_file_id: Option<FileId>,
@@ -105,9 +115,6 @@ pub enum PlannedOp {
         /// An unsynced local item already at `rel_path` moves here first; Drive keeps the
         /// name (#151).
         conflicted_copy_path: Option<RelPath>,
-        /// True when this directory's direct parent is a `Detached` bridge (skipped from
-        /// `projected`), so missing ancestor directories must be created on disk first (#221).
-        ensure_parents: bool,
     },
     WriteLocalStub {
         file_id: FileId,
@@ -180,9 +187,6 @@ pub enum PlannedOp {
         local_name: String,
         name_key: String,
         was_disambiguated: bool,
-        /// True when the destination's direct parent is a `Detached` bridge (skipped from
-        /// `projected`), so missing ancestor directories must be created on disk first (#221).
-        ensure_parents: bool,
     },
     /// Move locally-synced item into the 30-day holding area (never unlinks user data directly).
     HoldLocal {
@@ -412,13 +416,17 @@ pub fn plan(ctx: &PlanContext, state: &TreeState) -> SyncPlan {
     }
 
     // 1. Project effective included remote tree from root_folder_id.
-    let (projected, detached_bridges) = project_remote_tree(
+    let (projected, detached_bridge_list) = project_remote_tree(
         ctx,
         state,
         &synced_by_file,
         &tag_detached_folder_ids,
         &detached_local_path_by_id,
     );
+    let detached_bridges: HashMap<FileId, Vec<String>> = detached_bridge_list
+        .iter()
+        .map(|b| (b.file_id.clone(), b.path_key.clone()))
+        .collect();
     let projected_by_id: HashMap<&FileId, &ProjectedRemote> =
         projected.iter().map(|p| (&p.item.id, p)).collect();
 
@@ -432,10 +440,15 @@ pub fn plan(ctx: &PlanContext, state: &TreeState) -> SyncPlan {
         .collect();
     let mut included_override_prefixes: Vec<Vec<String>> =
         explicitly_included_paths.iter().cloned().collect();
+    let tracked_detached_keys: Vec<Vec<String>> = detached_local_path_by_id
+        .values()
+        .map(|p| normalized_path_key(p, &ctx.volume_rules))
+        .collect();
     // Pre-populate live local paths of explicitly `Include`d synced items that stayed under their
-    // agreed detached parent (e.g. locally renamed, or moved/renamed on Drive). Computing these
-    // before Step 2 avoids BFS depth-order races when an inherited child moves to a shallower
-    // Drive path in the same cycle (#221).
+    // agreed detached parent (e.g. locally renamed, moved/renamed on Drive, or under an
+    // intermediate `Detached`-inheriting bridge that Drive renamed/moved). Computing these before
+    // Step 2 avoids BFS depth-order races when an inherited child moves to a shallower Drive path
+    // in the same cycle (#221).
     for node in &projected {
         if state.selection_rules.get(&node.item.id) != Some(&SelectionMode::Include) {
             continue;
@@ -451,7 +464,7 @@ pub fn plan(ctx: &PlanContext, state: &TreeState) -> SyncPlan {
         };
         let loc_path_key = normalized_path_key(&loc.rel_path, &ctx.volume_rules);
         let loc_parent_key = &loc_path_key[..loc_path_key.len().saturating_sub(1)];
-        if detached_folder_local_key(
+        let matched = detached_folder_local_key(
             pid,
             ctx,
             &remote_by_id,
@@ -460,7 +473,22 @@ pub fn plan(ctx: &PlanContext, state: &TreeState) -> SyncPlan {
         )
         .as_deref()
             == Some(loc_parent_key)
-        {
+            || (!synced_by_file.contains_key(pid)
+                && !detached_local_path_by_id.contains_key(pid)
+                && (projected_by_id.contains_key(pid)
+                    || nearest_tracked_detached_ancestor_key(
+                        pid,
+                        ctx,
+                        &remote_by_id,
+                        &detached_local_path_by_id,
+                    )
+                    .is_some_and(|anc_key| {
+                        loc_parent_key.len() > anc_key.len()
+                            && loc_parent_key.starts_with(&anc_key)
+                            && longest_prefix_match(loc_parent_key, &tracked_detached_keys)
+                                == anc_key.len()
+                    })));
+        if matched {
             included_override_prefixes.push(loc_path_key);
         }
     }
@@ -469,12 +497,10 @@ pub fn plan(ctx: &PlanContext, state: &TreeState) -> SyncPlan {
     // `detached_local_file_id`, detached bridge folders above explicitly `Include`d children, and
     // on-disk `detached=` tags, ignoring tags when the folder has an explicit `Include` rule) so
     // neither they nor items moved into them sync (#221).
-    let detached_bridge_set: HashSet<Vec<String>> = detached_bridges.values().cloned().collect();
-    let has_detached_bridge_parent = |pk: &[String]| {
-        pk.split_last()
-            .is_some_and(|(_, parent)| detached_bridge_set.contains(parent))
-    };
-    let mut detached_prefixes_set: HashSet<Vec<String>> = detached_bridge_set.clone();
+    let mut detached_prefixes_set: HashSet<Vec<String>> = detached_bridge_list
+        .iter()
+        .map(|b| b.path_key.clone())
+        .collect();
     for path in detached_local_path_by_id.values() {
         detached_prefixes_set.insert(normalized_path_key(path, &ctx.volume_rules));
     }
@@ -570,6 +596,26 @@ pub fn plan(ctx: &PlanContext, state: &TreeState) -> SyncPlan {
     }
 
     let mut dir_creates = Vec::new();
+    for bridge in &detached_bridge_list {
+        let has_live_detached_id = state
+            .detached_local_ids
+            .get(&bridge.file_id)
+            .is_some_and(|lid| local_by_id.contains_key(lid));
+        let bind_detached_rule = state.selection_rules.get(&bridge.file_id)
+            == Some(&SelectionMode::Detached)
+            && !has_live_detached_id;
+        let exists_as_dir = local_by_key_path
+            .get(&bridge.path_key)
+            .is_some_and(|l| is_dir_like(l.kind));
+        if !exists_as_dir || bind_detached_rule {
+            dir_creates.push(PlannedOp::EnsureDetachedBridge {
+                file_id: bridge.file_id.clone(),
+                parent_file_id: bridge.parent_file_id.clone(),
+                rel_path: bridge.rel_path.clone(),
+                bind_detached_rule,
+            });
+        }
+    }
     let mut remote_dir_creates = Vec::new();
     let mut adoptions = Vec::new();
     let mut renames = Vec::new();
@@ -665,14 +711,22 @@ pub fn plan(ctx: &PlanContext, state: &TreeState) -> SyncPlan {
                 // A cycle-breaking temp name left by a crash is our own half-done rename, not
                 // the user's: finish it toward Drive's path instead of pushing it to Drive (#170).
                 let in_cycle_temp = loc.disk_name.starts_with(CYCLE_TEMP_PREFIX);
-                if remote_moved || in_cycle_temp {
+                let loc_parent_rel = loc.rel_path.parent().unwrap_or_else(RelPath::root);
+                let loc_parent_key = normalized_path_key(&loc_parent_rel, &ctx.volume_rules);
+                let exp_parent_key = &path_key[..path_key.len().saturating_sub(1)];
+                // An unprojected detached bridge parent (e.g. an intermediate `Detached`-inheriting
+                // folder renamed or moved on Drive) has no `synced_node` of its own, so its synced
+                // explicitly-Included child must move locally to the new projected path (#221).
+                let unprojected_parent_moved = loc_parent_key != exp_parent_key
+                    && is_under_prefix(&loc_parent_key, &detached_prefixes)
+                    && node
+                        .parent_file_id
+                        .as_ref()
+                        .is_some_and(|pid| !synced_by_file.contains_key(pid));
+                if remote_moved || unprojected_parent_moved || in_cycle_temp {
                     // Remote wins move-vs-move (or remote-only move). The same path is not the
                     // same place when another folder sits there now: folders swapping names
                     // while their children swap folders must still move the children (#285).
-                    let loc_parent_key = normalized_path_key(
-                        &loc.rel_path.parent().unwrap_or_else(RelPath::root),
-                        &ctx.volume_rules,
-                    );
                     let other_parent = dir_id_by_path_key
                         .get(&loc_parent_key)
                         .is_some_and(|id| Some(id) != node.parent_file_id.as_ref());
@@ -689,7 +743,6 @@ pub fn plan(ctx: &PlanContext, state: &TreeState) -> SyncPlan {
                             local_name: node.assigned.local_name.clone(),
                             name_key: node.assigned.name_key.clone(),
                             was_disambiguated: node.assigned.was_disambiguated,
-                            ensure_parents: has_detached_bridge_parent(&path_key),
                         });
                     } else if !in_cycle_temp && !synced.is_stub {
                         // Already where Drive has it: both sides renamed alike, or a crash came
@@ -726,8 +779,6 @@ pub fn plan(ctx: &PlanContext, state: &TreeState) -> SyncPlan {
                         });
                     }
                 } else {
-                    let loc_parent_rel = loc.rel_path.parent().unwrap_or_else(RelPath::root);
-                    let loc_parent_key = normalized_path_key(&loc_parent_rel, &ctx.volume_rules);
                     let loc_parent_file_id = dir_id_by_path_key
                         .get(&loc_parent_key)
                         .cloned()
@@ -827,7 +878,6 @@ pub fn plan(ctx: &PlanContext, state: &TreeState) -> SyncPlan {
                     None => {
                         // ReadOnly, non-owner/non-trashable, or folder contains excluded/detached
                         // descendants (user never saw them): keep Drive folder alive and restore locally.
-                        let ensure_parents = has_detached_bridge_parent(&path_key);
                         dir_creates.push(PlannedOp::CreateLocalDir {
                             file_id: node.item.id.clone(),
                             parent_file_id: node.parent_file_id.clone(),
@@ -837,7 +887,6 @@ pub fn plan(ctx: &PlanContext, state: &TreeState) -> SyncPlan {
                             name_key: node.assigned.name_key.clone(),
                             was_disambiguated: node.assigned.was_disambiguated,
                             conflicted_copy_path: None,
-                            ensure_parents,
                         });
                         report.download_count += 1;
                     }
@@ -1212,7 +1261,6 @@ pub fn plan(ctx: &PlanContext, state: &TreeState) -> SyncPlan {
             report.conflict_count += 1;
         }
         if node.is_dir {
-            let ensure_parents = has_detached_bridge_parent(&path_key);
             dir_creates.push(PlannedOp::CreateLocalDir {
                 file_id: node.item.id.clone(),
                 parent_file_id: node.parent_file_id.clone(),
@@ -1222,7 +1270,6 @@ pub fn plan(ctx: &PlanContext, state: &TreeState) -> SyncPlan {
                 name_key: node.assigned.name_key.clone(),
                 was_disambiguated: node.assigned.was_disambiguated,
                 conflicted_copy_path: conflicted_copy,
-                ensure_parents,
             });
             report.download_count += 1;
         } else if let Some(stub_kind) = node.stub_kind {
@@ -1735,13 +1782,20 @@ pub fn plan(ctx: &PlanContext, state: &TreeState) -> SyncPlan {
     }
 }
 
+struct DetachedBridge {
+    file_id: FileId,
+    parent_file_id: Option<FileId>,
+    rel_path: RelPath,
+    path_key: Vec<String>,
+}
+
 fn project_remote_tree(
     ctx: &PlanContext,
     state: &TreeState,
     synced_by_file: &HashMap<&FileId, &SyncedNodeRow>,
     tag_detached_folder_ids: &HashSet<FileId>,
     detached_local_path_by_id: &HashMap<FileId, RelPath>,
-) -> (Vec<ProjectedRemote>, HashMap<FileId, Vec<String>>) {
+) -> (Vec<ProjectedRemote>, Vec<DetachedBridge>) {
     let mut children_by_parent: HashMap<&FileId, Vec<&RemoteItem>> = HashMap::new();
     let mut parent_by_id: HashMap<&FileId, &FileId> = HashMap::new();
     for item in &state.remote {
@@ -1779,7 +1833,7 @@ fn project_remote_tree(
         .unwrap_or(SelectionMode::Include);
 
     let mut projected = Vec::new();
-    let mut detached_bridges: HashMap<FileId, Vec<String>> = HashMap::new();
+    let mut detached_bridges: Vec<DetachedBridge> = Vec::new();
     let mut visited_folders: HashSet<FileId> = HashSet::new();
     let mut queue: std::collections::VecDeque<(FileId, RelPath, SelectionMode)> =
         std::collections::VecDeque::new();
@@ -1850,10 +1904,13 @@ fn project_remote_tree(
                     .cloned()
                     .unwrap_or(rel_path);
                 if visited_folders.insert(child.id.clone()) {
-                    detached_bridges.insert(
-                        child.id.clone(),
-                        normalized_path_key(&bridge_rel_path, &ctx.volume_rules),
-                    );
+                    let path_key = normalized_path_key(&bridge_rel_path, &ctx.volume_rules);
+                    detached_bridges.push(DetachedBridge {
+                        file_id: child.id.clone(),
+                        parent_file_id: Some(folder_id.clone()),
+                        rel_path: bridge_rel_path.clone(),
+                        path_key,
+                    });
                     queue.push_back((child.id.clone(), bridge_rel_path, effective_mode));
                 }
             } else {
@@ -2081,6 +2138,24 @@ fn detached_folder_local_key(
     None
 }
 
+/// Walks Drive ancestors of an untracked intermediate detached folder to find the normalized
+/// local path key of its nearest tracked detached ancestor (`detached_local_file_id` or tag, #221).
+fn nearest_tracked_detached_ancestor_key(
+    folder_id: &FileId,
+    ctx: &PlanContext,
+    remote_by_id: &HashMap<&FileId, &RemoteItem>,
+    detached_local_path_by_id: &HashMap<FileId, RelPath>,
+) -> Option<Vec<String>> {
+    let mut cur = remote_by_id.get(folder_id)?.parent_id.as_ref()?;
+    for _ in 0..256 {
+        if let Some(p) = detached_local_path_by_id.get(cur) {
+            return Some(normalized_path_key(p, &ctx.volume_rules));
+        }
+        cur = remote_by_id.get(cur)?.parent_id.as_ref()?;
+    }
+    None
+}
+
 fn is_dir_like(kind: EntryKind) -> bool {
     matches!(kind, EntryKind::Directory | EntryKind::Package)
 }
@@ -2129,7 +2204,6 @@ fn via_temp_name(op: PlannedOp, idx: usize, rules: &VolumeRules) -> (PlannedOp, 
         local_name,
         name_key: nk,
         was_disambiguated,
-        ensure_parents,
     } = op
     else {
         unreachable!("via_temp_name takes a local rename");
@@ -2152,7 +2226,6 @@ fn via_temp_name(op: PlannedOp, idx: usize, rules: &VolumeRules) -> (PlannedOp, 
             local_name: tmp_name,
             name_key: tmp_nk,
             was_disambiguated,
-            ensure_parents,
         },
         PlannedOp::RenameLocal {
             file_id,
@@ -2163,7 +2236,6 @@ fn via_temp_name(op: PlannedOp, idx: usize, rules: &VolumeRules) -> (PlannedOp, 
             local_name,
             name_key: nk,
             was_disambiguated,
-            ensure_parents,
         },
     )
 }
@@ -2265,7 +2337,8 @@ fn op_depth(op: &PlannedOp) -> usize {
 /// The path an op works on (a rename's destination).
 fn op_rel_path(op: &PlannedOp) -> Option<&RelPath> {
     match op {
-        PlannedOp::CreateLocalDir { rel_path, .. }
+        PlannedOp::EnsureDetachedBridge { rel_path, .. }
+        | PlannedOp::CreateLocalDir { rel_path, .. }
         | PlannedOp::CreateRemoteDir { rel_path, .. }
         | PlannedOp::HoldLocal { rel_path, .. }
         | PlannedOp::TrashRemote { rel_path, .. }
@@ -2325,6 +2398,9 @@ impl PlannedOp {
             PlannedOp::AdoptDir { rel_path, .. } => format!("[ADOPT DIR]  {rel_path}"),
             PlannedOp::AdoptFile { rel_path, size, .. } => {
                 format!("[ADOPT]      {rel_path} ({})", format_bytes(*size))
+            }
+            PlannedOp::EnsureDetachedBridge { rel_path, .. } => {
+                format!("[BRIDGE DIR] {rel_path}")
             }
             PlannedOp::CreateLocalDir { rel_path, .. } => format!("[MKDIR]      {rel_path}"),
             PlannedOp::WriteLocalStub { rel_path, .. } => format!("[STUB]       {rel_path}"),
@@ -2495,7 +2571,6 @@ mod tests {
             local_name: String::new(),
             name_key: String::new(),
             was_disambiguated: false,
-            ensure_parents: false,
         };
         let paths = |ops: Vec<PlannedOp>| -> Vec<(String, String)> {
             ops.into_iter()
@@ -2960,7 +3035,6 @@ mod tests {
             local_name: String::new(),
             name_key: String::new(),
             was_disambiguated: false,
-            ensure_parents: false,
         };
         let rules = VolumeRules::macos_apfs_default();
         let ops = vec![

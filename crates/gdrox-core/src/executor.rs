@@ -601,7 +601,8 @@ pub fn compute_pending_by_folder(
                         .or_else(|| resolve_ancestor(rel_path))
                 }
             }
-            PlannedOp::SkipSymlink { .. }
+            PlannedOp::EnsureDetachedBridge { .. }
+            | PlannedOp::SkipSymlink { .. }
             | PlannedOp::SkipDetachedCollision { .. }
             | PlannedOp::DetachSyncedItem { .. }
             | PlannedOp::PruneOrphanSynced { .. } => None,
@@ -941,13 +942,26 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
             uncommitted_uploads.swap_remove(i).commit(db)?;
         }
         let (parent, own_dir) = match op {
-            PlannedOp::CreateLocalDir {
+            PlannedOp::EnsureDetachedBridge {
+                file_id,
+                parent_file_id,
+                ..
+            }
+            | PlannedOp::CreateLocalDir {
+                file_id,
+                parent_file_id,
+                ..
+            }
+            | PlannedOp::RenameLocal {
                 file_id,
                 parent_file_id,
                 ..
             } => (parent_file_id.as_ref(), Some(file_id)),
             PlannedOp::DownloadNew { parent_file_id, .. }
-            | PlannedOp::WriteLocalStub { parent_file_id, .. } => (parent_file_id.as_ref(), None),
+            | PlannedOp::WriteLocalStub { parent_file_id, .. }
+            | PlannedOp::ResolveInitialConflict { parent_file_id, .. } => {
+                (parent_file_id.as_ref(), None)
+            }
             _ => (None, None),
         };
         if parent.is_some_and(|p| deferred_dirs.contains(p)) {
@@ -1367,6 +1381,48 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
             | PlannedOp::DownloadReplace { .. }
             | PlannedOp::UploadNew { .. }
             | PlannedOp::UploadUpdate { .. } => unreachable!(),
+            PlannedOp::EnsureDetachedBridge {
+                file_id,
+                parent_file_id: _,
+                rel_path,
+                bind_detached_rule,
+            } => {
+                let fp = match fs.create_dir(rel_path) {
+                    Ok(i) => {
+                        if let Some(echo) = opts.echo {
+                            echo.record_local_write(rel_path, &i.fingerprint);
+                        }
+                        i.fingerprint
+                    }
+                    Err(FsError::AlreadyExists) => {
+                        let existing = fs.stat(rel_path)?.ok_or(FsError::NotFound)?;
+                        if !matches!(existing.kind, EntryKind::Directory | EntryKind::Package) {
+                            deferred_dirs.insert(file_id.clone());
+                            summary.deferred_ops += 1;
+                            continue;
+                        }
+                        existing.fingerprint
+                    }
+                    Err(e) => return Err(e.into()),
+                };
+                if *bind_detached_rule {
+                    db.set_selection_rule(
+                        account_id,
+                        file_id,
+                        SelectionMode::Detached,
+                        Some(&fp.local_file_id),
+                    )?;
+                    let tag = format!("bridge:{}:0", file_id.0);
+                    let _ = fs.set_tag(
+                        rel_path,
+                        &crate::types::ItemTag {
+                            key: "detached".into(),
+                            value: tag.into_bytes(),
+                        },
+                    );
+                }
+                summary.completed_ops += 1;
+            }
             PlannedOp::CreateLocalDir {
                 file_id,
                 parent_file_id,
@@ -1376,13 +1432,7 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                 name_key,
                 was_disambiguated,
                 conflicted_copy_path,
-                ensure_parents,
             } => {
-                if *ensure_parents && !ensure_parent_dirs(fs, rel_path)? {
-                    deferred_dirs.insert(file_id.clone());
-                    summary.deferred_ops += 1;
-                    continue;
-                }
                 move_aside_for_new_remote(
                     ctx,
                     account_id,
@@ -1687,14 +1737,8 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                 local_name,
                 name_key,
                 was_disambiguated,
-                ensure_parents,
             } => {
                 if let Some(entry) = fs.stat(from)? {
-                    if *ensure_parents && !ensure_parent_dirs(fs, to)? {
-                        deferred_dirs.insert(file_id.clone());
-                        summary.deferred_ops += 1;
-                        continue;
-                    }
                     match fs.rename(from, to, &entry.fingerprint) {
                         Ok(()) => {}
                         // Still occupied (its hold is waiting in the Safety Gate, or a new local
@@ -3072,27 +3116,6 @@ async fn flush_uploads_concurrent<R: RemoteProvider>(
 /// Moves an unsynced local item out of the way of a new Drive folder or Google file of the same
 /// name, as `ResolveInitialConflict` does for two files: nothing local is lost, Drive keeps the
 /// name, and the moved copy uploads as a new item next cycle (#151).
-/// Creates any missing ancestor directories for `rel_path` (such as a locally absent `Detached`
-/// bridge folder above an explicitly `Include`d child, #221). Returns `Ok(false)` without touching
-/// disk if an ancestor path is occupied by a non-directory entry so the caller can defer cleanly.
-fn ensure_parent_dirs(fs: &dyn LocalFs, rel_path: &RelPath) -> Result<bool, FsError> {
-    let segs = rel_path.segments();
-    for depth in 1..segs.len() {
-        let anc = RelPath::new(segs[..depth].to_vec());
-        match fs.create_dir(&anc) {
-            Ok(_) => {}
-            Err(FsError::AlreadyExists) => {
-                let existing = fs.stat(&anc)?.ok_or(FsError::NotFound)?;
-                if !matches!(existing.kind, EntryKind::Directory | EntryKind::Package) {
-                    return Ok(false);
-                }
-            }
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(true)
-}
-
 #[allow(clippy::too_many_arguments)]
 fn move_aside_for_new_remote(
     ctx: &PlanContext,
@@ -5774,7 +5797,6 @@ mod tests {
                 name_key: "b".into(),
                 was_disambiguated: false,
                 conflicted_copy_path: None,
-                ensure_parents: false,
             },
         ];
 
