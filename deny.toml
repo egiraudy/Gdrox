@@ -6,10 +6,7 @@ all-features = true
 [advisories]
 # Vulnerabilities and unmaintained crates are errors; yanked versions too.
 yanked = "deny"
-ignore = [
-    # chrono is unmaintained, nothing is broken; the move to jiff is tracked in #232.
-    { id = "RUSTSEC-2026-0543", reason = "chrono migration planned in #232" },
-]
+ignore = []
 
 [licenses]
 # Permissive licenses, compatible with Gdrox's Apache-2.0.

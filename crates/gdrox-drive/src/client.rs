@@ -16,8 +16,8 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
-use chrono::{DateTime, Utc};
 use gdrox_core::{Host, ProfileId, RemoteError};
+use jiff::Timestamp;
 use reqwest::header::{AUTHORIZATION, RANGE, RETRY_AFTER};
 use serde::Deserialize;
 use serde_json::json;
@@ -848,7 +848,7 @@ async fn parse_drive_error(resp: reqwest::Response) -> RemoteError {
         .headers()
         .get(RETRY_AFTER)
         .and_then(|v| v.to_str().ok())
-        .and_then(|s| parse_retry_after(s, Utc::now()));
+        .and_then(|s| parse_retry_after(s, Timestamp::now()));
 
     let raw = resp.text().await.unwrap_or_default();
     let (reason, message) = serde_json::from_str::<GoogleApiErrorEnvelope>(&raw)
@@ -874,13 +874,13 @@ async fn parse_drive_error(resp: reqwest::Response) -> RemoteError {
 }
 
 /// `Retry-After` as seconds: either a number of seconds or an HTTP date (#176).
-fn parse_retry_after(value: &str, now: DateTime<Utc>) -> Option<u64> {
+fn parse_retry_after(value: &str, now: Timestamp) -> Option<u64> {
     let value = value.trim();
     if let Ok(secs) = value.parse::<u64>() {
         return Some(secs);
     }
-    let at = DateTime::parse_from_rfc2822(value).ok()?;
-    Some((at.with_timezone(&Utc) - now).num_seconds().max(0) as u64)
+    let at = jiff::fmt::rfc2822::parse(value).ok()?.timestamp();
+    Some(at.duration_since(now).as_secs().max(0) as u64)
 }
 
 /// Maps a Drive error answer to what the retry and sync logic act on.
@@ -1007,9 +1007,7 @@ pub(crate) mod tests {
 
     #[test]
     fn retry_after_reads_seconds_and_http_dates() {
-        let now = DateTime::parse_from_rfc3339("2026-12-09T10:00:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
+        let now: Timestamp = "2026-12-09T10:00:00Z".parse().unwrap();
         assert_eq!(parse_retry_after("120", now), Some(120));
         assert_eq!(
             parse_retry_after("Wed, 09 Dec 2026 10:01:30 GMT", now),
@@ -1093,7 +1091,7 @@ pub(crate) mod tests {
         let tokens = OAuthTokens {
             access_token: "ya29.test-access-token".into(),
             refresh_token: "1//test-refresh-token".into(),
-            expires_at: chrono::Utc::now() + chrono::Duration::hours(1),
+            expires_at: Timestamp::now() + jiff::SignedDuration::from_hours(1),
             client_id: "test-client-id".into(),
             client_secret: None,
             scope: None,
@@ -1326,7 +1324,7 @@ pub(crate) mod tests {
         let tokens = OAuthTokens {
             access_token: "already-refreshed-tok".into(),
             refresh_token: "1//test-refresh-token".into(),
-            expires_at: chrono::Utc::now() + chrono::Duration::hours(1),
+            expires_at: Timestamp::now() + jiff::SignedDuration::from_hours(1),
             client_id: "test-client-id".into(),
             client_secret: None,
             scope: None,
