@@ -241,12 +241,12 @@ final class GdroxViewModel: ObservableObject {
     func refreshAboutAgent() {
         let pid = selectedProfileID
         aboutAgent = .checking
-        Task.detached { [weak self, pid] in
-            let state = AgentVersionState.from(Result { try GdroxIPCClient(profileID: pid).status() })
-            await MainActor.run {
-                guard let self, self.selectedProfileID == pid else { return }
-                self.aboutAgent = state
-            }
+        Task { [weak self] in
+            let state = await Task.detached {
+                AgentVersionState.from(Result { try GdroxIPCClient(profileID: pid).status() })
+            }.value
+            guard let self, self.selectedProfileID == pid else { return }
+            self.aboutAgent = state
         }
     }
 
@@ -263,29 +263,29 @@ final class GdroxViewModel: ObservableObject {
         isStartingAgent = true
         lastError = nil
         bannerMessage = l10n.format("vm.banner.restarting_agent", pid)
-        Task.detached { [weak self, pid] in
-            let client = GdroxIPCClient(profileID: pid)
-            try? client.shutdown()
+        Task { [weak self] in
+            await Task.detached {
+                try? GdroxIPCClient(profileID: pid).shutdown()
+            }.value
             // Stopping can wait on a running scan, so give it a minute; starting while the old
             // agent still runs would only report "already running" and leave none once it exits.
             var stopped = false
             for _ in 0..<240 {
-                let managedRunning = await MainActor.run { self?.managedAgents[pid]?.isRunning ?? false }
-                if !client.ping() && !managedRunning { stopped = true; break }
+                let managedRunning = self?.managedAgents[pid]?.isRunning ?? false
+                let stillListening = await Task.detached { GdroxIPCClient(profileID: pid).ping() }.value
+                if !stillListening && !managedRunning { stopped = true; break }
                 try? await Task.sleep(nanoseconds: 250_000_000)
             }
             guard stopped else {
-                await MainActor.run {
-                    guard let self else { return }
-                    self.isStartingAgent = false
-                    self.bannerMessage = nil
-                    self.lastError = self.l10n.format("vm.error.agent_stop_timeout", pid)
-                }
+                guard let self else { return }
+                self.isStartingAgent = false
+                self.bannerMessage = nil
+                self.lastError = self.l10n.format("vm.error.agent_stop_timeout", pid)
                 return
             }
-            await MainActor.run { self?.startAgentIfNotRunning(profileID: pid, showFeedback: true) }
+            self?.startAgentIfNotRunning(profileID: pid, showFeedback: true)
             await Self.waitForAgent(profileID: pid)
-            await MainActor.run { self?.refreshAboutAgent() }
+            self?.refreshAboutAgent()
         }
     }
 
@@ -298,53 +298,49 @@ final class GdroxViewModel: ObservableObject {
             return
         }
 
-        Task.detached { [weak self, pid, showFeedback] in
-            let alreadyListening = GdroxIPCClient(profileID: pid).ping()
-            await MainActor.run {
-                guard let self else { return }
-                if alreadyListening {
+        Task { [weak self] in
+            let alreadyListening = await Task.detached {
+                GdroxIPCClient(profileID: pid).ping()
+            }.value
+            guard let self else { return }
+            if alreadyListening {
+                self.isStartingAgent = false
+                if showFeedback {
+                    self.bannerMessage = self.l10n.format("vm.banner.connected_agent", pid)
+                }
+                self.refreshAll()
+                return
+            }
+            do {
+                guard let proc = try Self.spawnProfileAgent(profileID: pid) else {
                     self.isStartingAgent = false
                     if showFeedback {
-                        self.bannerMessage = self.l10n.format("vm.banner.connected_agent", pid)
+                        self.lastError = self.l10n.string("vm.error.missing_agent_binary")
                     }
-                    self.refreshAll()
                     return
                 }
-                do {
-                    guard let proc = try Self.spawnProfileAgent(profileID: pid) else {
-                        self.isStartingAgent = false
-                        if showFeedback {
-                            self.lastError = self.l10n.string("vm.error.missing_agent_binary")
-                        }
-                        return
-                    }
-                    self.managedAgents[pid] = proc
-                    if showFeedback {
-                        self.bannerMessage = self.l10n.format("vm.banner.started_agent", pid)
-                    }
-                    // Poll rapidly until the newly spawned agent binds its Unix socket (up to ~12s).
-                    Task { [weak self] in
-                        for _ in 0..<25 {
-                            try? await Task.sleep(nanoseconds: 500_000_000)
-                            let ready = await Task.detached { GdroxIPCClient(profileID: pid).ping() }.value
-                            if ready {
-                                await MainActor.run {
-                                    self?.isStartingAgent = false
-                                    self?.refreshAll()
-                                }
-                                return
-                            }
-                        }
-                        await MainActor.run {
+                self.managedAgents[pid] = proc
+                if showFeedback {
+                    self.bannerMessage = self.l10n.format("vm.banner.started_agent", pid)
+                }
+                // Poll rapidly until the newly spawned agent binds its Unix socket (up to ~12s).
+                Task { [weak self] in
+                    for _ in 0..<25 {
+                        try? await Task.sleep(nanoseconds: 500_000_000)
+                        let ready = await Task.detached { GdroxIPCClient(profileID: pid).ping() }.value
+                        if ready {
                             self?.isStartingAgent = false
                             self?.refreshAll()
+                            return
                         }
                     }
-                } catch {
-                    self.isStartingAgent = false
-                    if showFeedback {
-                        self.lastError = self.l10n.format("vm.error.start_agent_failed", error.localizedDescription)
-                    }
+                    self?.isStartingAgent = false
+                    self?.refreshAll()
+                }
+            } catch {
+                self.isStartingAgent = false
+                if showFeedback {
+                    self.lastError = self.l10n.format("vm.error.start_agent_failed", error.localizedDescription)
                 }
             }
         }
@@ -461,15 +457,15 @@ final class GdroxViewModel: ObservableObject {
     func refreshStatusOnly() {
         refreshProfiles()
         let pid = selectedProfileID
-        Task.detached { [weak self, pid] in
-            let st = try? GdroxIPCClient(profileID: pid).status()
-            await MainActor.run {
-                guard let self, self.selectedProfileID == pid else { return }
-                if let st {
-                    self.isStartingAgent = false
-                    self.status = st
-                    self.lastError = nil
-                }
+        Task { [weak self] in
+            let st = await Task.detached {
+                try? GdroxIPCClient(profileID: pid).status()
+            }.value
+            guard let self, self.selectedProfileID == pid else { return }
+            if let st {
+                self.isStartingAgent = false
+                self.status = st
+                self.lastError = nil
             }
         }
     }
@@ -720,25 +716,22 @@ final class GdroxViewModel: ObservableObject {
         let pid = selectedProfileID
         isSavingFolderSelections = true
         folderSaveError = nil
-        Task.detached { [weak self, pid, changes] in
-            let client = GdroxIPCClient(profileID: pid)
-            do {
-                let res = try client.applyFolderSelections(changes)
-                await MainActor.run {
-                    guard let self, self.selectedProfileID == pid else { return }
-                    self.isSavingFolderSelections = false
-                    self.stagedFolderSelections = nil
-                    self.bannerMessage = self.l10n.agentMessage(res.message, fallback: res.text)
-                    self.refreshAll()
-                }
-            } catch {
-                await MainActor.run {
-                    guard let self, self.selectedProfileID == pid else { return }
-                    self.isSavingFolderSelections = false
-                    // The agent's refusal already reads as a sentence; drop the "Agent error:" prefix.
-                    self.folderSaveError = self.l10n.agentErrorBody(error)
-                    self.refreshAll()
-                }
+        Task { [weak self] in
+            let result = await Task.detached {
+                Result { try GdroxIPCClient(profileID: pid).applyFolderSelections(changes) }
+            }.value
+            guard let self, self.selectedProfileID == pid else { return }
+            switch result {
+            case .success(let res):
+                self.isSavingFolderSelections = false
+                self.stagedFolderSelections = nil
+                self.bannerMessage = self.l10n.agentMessage(res.message, fallback: res.text)
+                self.refreshAll()
+            case .failure(let error):
+                self.isSavingFolderSelections = false
+                // The agent's refusal already reads as a sentence; drop the "Agent error:" prefix.
+                self.folderSaveError = self.l10n.agentErrorBody(error)
+                self.refreshAll()
             }
         }
     }
