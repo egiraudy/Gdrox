@@ -29,7 +29,7 @@ jobs:
         run: cargo clippy -p gdrox-core -p gdrox-drive -p gdrox-ipc -p gdrox-sim --all-targets -- -D warnings
 
   check-macos:
-    runs-on: macos-latest
+    runs-on: macos-15
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
@@ -48,4 +48,10 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
-      - uses: EmbarkStudios/cargo-deny-action@v2
+      - name: Install the pinned Rust (rust-toolchain.toml)
+        run: rustup toolchain install
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny
+      - name: Check dependencies (cargo-deny)
+        run: cargo deny check
