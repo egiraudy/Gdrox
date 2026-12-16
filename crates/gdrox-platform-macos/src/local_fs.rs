@@ -1173,11 +1173,17 @@ impl LocalFs for MacOsLocalFs {
     }
 
     fn make_durable(&self, items: &[DurableItem]) -> Result<(), FsError> {
+        let mut seen = std::collections::HashSet::with_capacity(items.len());
         for item in items {
             let path = match item {
                 DurableItem::Staged(p) => p.clone(),
                 DurableItem::Dir(rel) => self.resolve(rel)?,
+                DurableItem::StagingDir => self.staging_dir.clone(),
+                DurableItem::HoldingDir => self.holding_dir.clone(),
             };
+            if !seen.insert(path.clone()) {
+                continue;
+            }
             let file = File::open(&path).map_err(map_io_err)?;
             full_fsync(&file)?;
         }
@@ -2504,5 +2510,35 @@ mod held_edit_tests {
             fs.remove_tag(&RelPath::new(vec!["DoesNotExist".into()]), "detached"),
             Err(FsError::NotFound)
         ));
+    }
+
+    #[test]
+    fn make_durable_syncs_root_subdirs_staging_and_holding() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fs = MacOsLocalFs::with_internal_dirs(tmp.path().to_path_buf()).unwrap();
+        let sub = RelPath::new(vec!["Docs".into()]);
+        fs.create_dir(&sub).unwrap();
+
+        let staged = fs.open_staging(OpId(1)).unwrap();
+        fs.write_staged(&staged, 0, b"payload").unwrap();
+        fs.make_durable(&[DurableItem::Staged(staged.path.clone())])
+            .unwrap();
+        let file_rel = sub.join("note.txt");
+        fs.create(&staged, &file_rel).unwrap();
+
+        // Duplicate items in one call are deduplicated; root, subdir, staging and holding all sync.
+        fs.make_durable(&[
+            DurableItem::Dir(RelPath::root()),
+            DurableItem::Dir(sub.clone()),
+            DurableItem::Dir(sub),
+            DurableItem::StagingDir,
+            DurableItem::HoldingDir,
+        ])
+        .unwrap();
+
+        assert_eq!(
+            std::fs::read(tmp.path().join("Docs/note.txt")).unwrap(),
+            b"payload"
+        );
     }
 }

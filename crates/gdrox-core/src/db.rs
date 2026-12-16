@@ -148,6 +148,26 @@ pub struct AdoptionBatchItem {
     pub bytes: Option<u64>,
 }
 
+/// One locally created folder committed together in a single SQLite transaction after its parent
+/// folder has been made durable.
+#[derive(Debug, Clone)]
+pub struct CreatedDirBatchItem {
+    pub synced: SyncedNodeRow,
+    pub rel_path: RelPath,
+}
+
+/// One finished download (`synced_node` upsert, `op_journal` removal, and `activity_log` row)
+/// committed together in a single SQLite transaction after its affected folders are durable.
+#[derive(Debug, Clone)]
+pub struct DownloadCommitBatchItem {
+    pub synced: SyncedNodeRow,
+    pub op_id: i64,
+    pub action: &'static str,
+    pub rel_path: RelPath,
+    pub size: u64,
+    pub detail: Option<&'static str>,
+}
+
 /// Returns `true` when `next` differs from the previously persisted `LocalNodeRow` in any
 /// semantically meaningful field (ignoring `last_scan_gen`), so incremental scans only write
 /// changed/new rows to SQLite instead of rewriting the entire table on every single edit.
@@ -592,6 +612,87 @@ impl StateDb {
             exec_upsert_synced_node(&mut stmt, row)?;
         }
         tx.execute("DELETE FROM op_journal WHERE op_id = ?1", params![op_id])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Atomically commits a batch of finished downloads (`synced_node` upsert, `op_journal`
+    /// removal, and `activity_log` record) inside ONE SQLite transaction.
+    pub fn commit_downloads_batch(
+        &self,
+        account_id: &AccountId,
+        timestamp: Timestamp,
+        items: &[DownloadCommitBatchItem],
+    ) -> Result<(), DbError> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        let ts_unix = timestamp.as_second();
+        let ts_iso = format_rfc3339_utc(timestamp);
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction()?;
+        {
+            let mut synced_stmt = tx.prepare_cached(UPSERT_SYNCED_NODE_SQL)?;
+            let mut del_stmt = tx.prepare_cached("DELETE FROM op_journal WHERE op_id = ?1")?;
+            let mut act_stmt = tx.prepare_cached(
+                "INSERT INTO activity_log (account_id, timestamp_unix, timestamp_iso, action, file_id, rel_path_json, bytes, outcome, detail)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'ok', ?8)",
+            )?;
+            for item in items {
+                exec_upsert_synced_node(&mut synced_stmt, &item.synced)?;
+                del_stmt.execute(params![item.op_id])?;
+                let rel_json = serde_json::to_string(item.rel_path.segments())
+                    .map_err(|e| DbError::InvalidData(e.to_string()))?;
+                act_stmt.execute(params![
+                    account_id.0,
+                    ts_unix,
+                    ts_iso,
+                    item.action,
+                    item.synced.file_id.0,
+                    rel_json,
+                    item.size as i64,
+                    item.detail,
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Atomically commits a batch of locally created directories (`synced_node` upsert and
+    /// `create_dir` activity rows) inside ONE SQLite transaction.
+    pub fn commit_created_dirs_batch(
+        &self,
+        account_id: &AccountId,
+        timestamp: Timestamp,
+        items: &[CreatedDirBatchItem],
+    ) -> Result<(), DbError> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        let ts_unix = timestamp.as_second();
+        let ts_iso = format_rfc3339_utc(timestamp);
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction()?;
+        {
+            let mut synced_stmt = tx.prepare_cached(UPSERT_SYNCED_NODE_SQL)?;
+            let mut act_stmt = tx.prepare_cached(
+                "INSERT INTO activity_log (account_id, timestamp_unix, timestamp_iso, action, file_id, rel_path_json, bytes, outcome, detail)
+                 VALUES (?1, ?2, ?3, 'create_dir', ?4, ?5, NULL, 'ok', NULL)",
+            )?;
+            for item in items {
+                exec_upsert_synced_node(&mut synced_stmt, &item.synced)?;
+                let rel_json = serde_json::to_string(item.rel_path.segments())
+                    .map_err(|e| DbError::InvalidData(e.to_string()))?;
+                act_stmt.execute(params![
+                    account_id.0,
+                    ts_unix,
+                    ts_iso,
+                    item.synced.file_id.0,
+                    rel_json,
+                ])?;
+            }
+        }
         tx.commit()?;
         Ok(())
     }

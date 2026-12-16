@@ -1595,6 +1595,7 @@ async fn dispatch_request(
             // like a rename in Finder and renames on Drive through the planner's rename path,
             // which a crash can't leave half done (#197).
             fs.rename(&old_rel, &new_rel, &cur_entry.fingerprint)?;
+            fs.make_durable(&[gdrox_core::DurableItem::Dir(parent_rel)])?;
             if let Ok(mut baseline) = state.scan_baseline.lock() {
                 *baseline = None; // a full scan next cycle, so the rename can't be missed
             }

@@ -21,7 +21,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -33,14 +33,17 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::db::{
-    AdoptionBatchItem, DbError, HeldItemRow, OpJournalRow, SelectionMode, StateDb, SyncedNodeRow,
+    AdoptionBatchItem, CreatedDirBatchItem, DbError, DownloadCommitBatchItem, HeldItemRow,
+    OpJournalRow, SelectionMode, StateDb, SyncedNodeRow,
 };
 use crate::naming::name_key;
 use crate::planner::{PlanContext, PlannedOp, SyncPlan, numbered_conflicted_copy_path};
 use crate::profile::ProfileSyncMode;
 use crate::safety::{DeleteDirection, SafetyGate, SafetyPreconditions};
 use crate::stubs::StubPayload;
-use crate::traits::{FsError, Host, LocalFs, RemoteError, RemoteProvider, SessionJournal};
+use crate::traits::{
+    FsError, Host, LocalFs, RemoteError, RemoteProvider, SessionJournal, parent_dir_item,
+};
 use crate::types::{
     AccountId, ActiveWorkerInfo, Depth, DurableItem, EntryKind, FeedId, FileId, Fingerprint,
     LocalFileId, MetadataChange, OpId, ProfileId, QueueSnapshot, RelPath, RemoteItem, Replaced,
@@ -833,8 +836,11 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
     };
 
     const ADOPT_BATCH_LIMIT: usize = 2_000;
+    const DIR_CREATE_BATCH_LIMIT: usize = 64;
     let mut pending_adoptions: Vec<AdoptionBatchItem> = Vec::new();
     let mut pending_adoption_folders: Vec<Option<FileId>> = Vec::new();
+    let mut pending_dir_creates: Vec<CreatedDirBatchItem> = Vec::new();
+    let mut pending_dir_create_folders: Vec<Option<FileId>> = Vec::new();
     let mut pending_downloads: Vec<PendingDownload> = Vec::new();
     let mut pending_dl_ids: HashSet<FileId> = HashSet::new();
     let mut pending_dl_paths: HashSet<RelPath> = HashSet::new();
@@ -861,6 +867,39 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
             } else {
                 controller.decrement_pending_folder(fid.as_ref());
             }
+        }
+        Ok(())
+    };
+
+    let flush_dir_creates = |pending: &mut Vec<CreatedDirBatchItem>,
+                             folders: &mut Vec<Option<FileId>>,
+                             queue: &mut QueueSnapshot,
+                             summary: &mut ExecutionSummary|
+     -> Result<(), ExecError> {
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let mut parents: Vec<RelPath> = pending
+            .iter()
+            .map(|item| item.rel_path.parent().unwrap_or_else(RelPath::root))
+            .collect();
+        parents.sort_by(|a, b| {
+            a.segments()
+                .len()
+                .cmp(&b.segments().len())
+                .then_with(|| a.cmp(b))
+        });
+        parents.dedup();
+        let durable: Vec<DurableItem> = parents.into_iter().map(DurableItem::Dir).collect();
+        fs.make_durable(&durable)?;
+        db.commit_created_dirs_batch(account_id, ctx.now, pending)?;
+        let count = pending.len() as u64;
+        queue.queued_downloads = queue.queued_downloads.saturating_sub(count);
+        controller.set_snapshot(queue.clone());
+        summary.completed_ops += count;
+        pending.clear();
+        for fid in folders.drain(..) {
+            controller.decrement_pending_folder(fid.as_ref());
         }
         Ok(())
     };
@@ -985,6 +1024,12 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                 name_key,
                 was_disambiguated,
             } => {
+                flush_dir_creates(
+                    &mut pending_dir_creates,
+                    &mut pending_dir_create_folders,
+                    &mut queue,
+                    &mut summary,
+                )?;
                 flush_downloads!();
                 flush_uploads!();
                 if controller.should_stop() {
@@ -1044,6 +1089,12 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                 size,
                 mtime_nanos,
             } => {
+                flush_dir_creates(
+                    &mut pending_dir_creates,
+                    &mut pending_dir_create_folders,
+                    &mut queue,
+                    &mut summary,
+                )?;
                 flush_downloads!();
                 flush_uploads!();
                 if controller.should_stop() {
@@ -1088,6 +1139,180 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                 }
                 continue;
             }
+            PlannedOp::CreateLocalDir {
+                file_id,
+                parent_file_id,
+                rel_path,
+                drive_name,
+                local_name,
+                name_key,
+                was_disambiguated,
+                conflicted_copy_path,
+            } => {
+                flush_adoptions(
+                    &mut pending_adoptions,
+                    &mut pending_adoption_folders,
+                    &mut summary,
+                )?;
+                flush_downloads!();
+                flush_uploads!();
+                if controller.should_stop() {
+                    flush_dir_creates(
+                        &mut pending_dir_creates,
+                        &mut pending_dir_create_folders,
+                        &mut queue,
+                        &mut summary,
+                    )?;
+                    summary.stopped_because_paused = true;
+                    queue.active_transfers = 0;
+                    queue.active_workers.clear();
+                    controller.set_snapshot(queue);
+                    return Ok(summary);
+                }
+                if !package_open
+                    && should_yield_slice(summary.completed_ops + pending_dir_creates.len() as u64)
+                {
+                    flush_dir_creates(
+                        &mut pending_dir_creates,
+                        &mut pending_dir_create_folders,
+                        &mut queue,
+                        &mut summary,
+                    )?;
+                    summary.yielded_for_refresh = true;
+                    queue.active_transfers = 0;
+                    queue.active_workers.clear();
+                    controller.set_snapshot(queue);
+                    return Ok(summary);
+                }
+                controller.set_active_folder(op_folder_id.clone());
+                if conflicted_copy_path.is_some() {
+                    flush_dir_creates(
+                        &mut pending_dir_creates,
+                        &mut pending_dir_create_folders,
+                        &mut queue,
+                        &mut summary,
+                    )?;
+                    move_aside_for_new_remote(
+                        ctx,
+                        account_id,
+                        file_id,
+                        rel_path,
+                        true,
+                        db,
+                        fs,
+                        &mut summary,
+                    )?;
+                }
+                match fs.create_dir(rel_path) {
+                    Ok(installed) => {
+                        if let Some(echo) = opts.echo {
+                            echo.record_local_write(rel_path, &installed.fingerprint);
+                        }
+                        pending_dir_creates.push(CreatedDirBatchItem {
+                            synced: SyncedNodeRow {
+                                account_id: account_id.clone(),
+                                file_id: file_id.clone(),
+                                local_file_id: installed.fingerprint.local_file_id,
+                                agreed_parent_file_id: parent_file_id.clone(),
+                                agreed_drive_name: drive_name.clone(),
+                                agreed_local_name: local_name.clone(),
+                                name_key: name_key.clone(),
+                                is_stub: false,
+                                was_disambiguated: *was_disambiguated,
+                                content_sha256: None,
+                                content_md5: None,
+                                revision_id: None,
+                                size: 0,
+                                mtime_nanos: installed.fingerprint.mtime_nanos,
+                            },
+                            rel_path: rel_path.clone(),
+                        });
+                        pending_dir_create_folders.push(op_folder_id.clone());
+                        if pending_dir_creates.len() >= DIR_CREATE_BATCH_LIMIT {
+                            flush_dir_creates(
+                                &mut pending_dir_creates,
+                                &mut pending_dir_create_folders,
+                                &mut queue,
+                                &mut summary,
+                            )?;
+                        }
+                    }
+                    Err(FsError::AlreadyExists) => {
+                        flush_dir_creates(
+                            &mut pending_dir_creates,
+                            &mut pending_dir_create_folders,
+                            &mut queue,
+                            &mut summary,
+                        )?;
+                        let existing = fs.stat(rel_path)?.ok_or(FsError::NotFound)?;
+                        // A file that appeared after the scan is never taken for the folder; the
+                        // next plan moves it to a conflicted copy (#151).
+                        if !matches!(existing.kind, EntryKind::Directory | EntryKind::Package) {
+                            deferred_dirs.insert(file_id.clone());
+                            summary.deferred_ops += 1;
+                            controller.decrement_pending_folder(op_folder_id.as_ref());
+                            continue;
+                        }
+                        // A folder another synced item still owns is not ours: Drive renamed it
+                        // and reused its name. Its rename, later in this plan, frees the path (#244).
+                        if db
+                            .get_synced_node_by_local_id(
+                                account_id,
+                                &existing.fingerprint.local_file_id,
+                            )?
+                            .is_some_and(|s| &s.file_id != file_id)
+                        {
+                            deferred_dirs.insert(file_id.clone());
+                            summary.deferred_ops += 1;
+                            controller.decrement_pending_folder(op_folder_id.as_ref());
+                            continue;
+                        }
+                        if let Some(echo) = opts.echo {
+                            echo.record_local_write(rel_path, &existing.fingerprint);
+                        }
+                        db.upsert_synced_node(&SyncedNodeRow {
+                            account_id: account_id.clone(),
+                            file_id: file_id.clone(),
+                            local_file_id: existing.fingerprint.local_file_id,
+                            agreed_parent_file_id: parent_file_id.clone(),
+                            agreed_drive_name: drive_name.clone(),
+                            agreed_local_name: local_name.clone(),
+                            name_key: name_key.clone(),
+                            is_stub: false,
+                            was_disambiguated: *was_disambiguated,
+                            content_sha256: None,
+                            content_md5: None,
+                            revision_id: None,
+                            size: 0,
+                            mtime_nanos: existing.fingerprint.mtime_nanos,
+                        })?;
+                        db.record_activity(
+                            account_id,
+                            ctx.now,
+                            "create_dir",
+                            Some(file_id),
+                            Some(rel_path),
+                            None,
+                            "ok",
+                            None,
+                        )?;
+                        queue.queued_downloads = queue.queued_downloads.saturating_sub(1);
+                        controller.set_snapshot(queue.clone());
+                        summary.completed_ops += 1;
+                        controller.decrement_pending_folder(op_folder_id.as_ref());
+                    }
+                    Err(e) => {
+                        let _ = flush_dir_creates(
+                            &mut pending_dir_creates,
+                            &mut pending_dir_create_folders,
+                            &mut queue,
+                            &mut summary,
+                        );
+                        return Err(e.into());
+                    }
+                }
+                continue;
+            }
             PlannedOp::DownloadNew {
                 file_id,
                 parent_file_id,
@@ -1105,6 +1330,12 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                 flush_adoptions(
                     &mut pending_adoptions,
                     &mut pending_adoption_folders,
+                    &mut summary,
+                )?;
+                flush_dir_creates(
+                    &mut pending_dir_creates,
+                    &mut pending_dir_create_folders,
+                    &mut queue,
                     &mut summary,
                 )?;
                 flush_uploads!();
@@ -1167,6 +1398,12 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                     &mut pending_adoption_folders,
                     &mut summary,
                 )?;
+                flush_dir_creates(
+                    &mut pending_dir_creates,
+                    &mut pending_dir_create_folders,
+                    &mut queue,
+                    &mut summary,
+                )?;
                 flush_uploads!();
                 let pd = PendingDownload {
                     pre: DownloadPreconditions {
@@ -1222,6 +1459,12 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                     &mut pending_adoption_folders,
                     &mut summary,
                 )?;
+                flush_dir_creates(
+                    &mut pending_dir_creates,
+                    &mut pending_dir_create_folders,
+                    &mut queue,
+                    &mut summary,
+                )?;
                 flush_downloads!();
                 if ctx.sync_mode != ProfileSyncMode::ReadWrite {
                     summary.deferred_ops += 1;
@@ -1274,6 +1517,12 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                     &mut pending_adoption_folders,
                     &mut summary,
                 )?;
+                flush_dir_creates(
+                    &mut pending_dir_creates,
+                    &mut pending_dir_create_folders,
+                    &mut queue,
+                    &mut summary,
+                )?;
                 flush_downloads!();
                 if ctx.sync_mode != ProfileSyncMode::ReadWrite {
                     summary.deferred_ops += 1;
@@ -1311,6 +1560,12 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                 flush_adoptions(
                     &mut pending_adoptions,
                     &mut pending_adoption_folders,
+                    &mut summary,
+                )?;
+                flush_dir_creates(
+                    &mut pending_dir_creates,
+                    &mut pending_dir_create_folders,
+                    &mut queue,
                     &mut summary,
                 )?;
                 flush_downloads!();
@@ -1380,6 +1635,7 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
         match op {
             PlannedOp::AdoptDir { .. }
             | PlannedOp::AdoptFile { .. }
+            | PlannedOp::CreateLocalDir { .. }
             | PlannedOp::DownloadNew { .. }
             | PlannedOp::DownloadReplace { .. }
             | PlannedOp::UploadNew { .. }
@@ -1395,6 +1651,7 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                         if let Some(echo) = opts.echo {
                             echo.record_local_write(rel_path, &i.fingerprint);
                         }
+                        fs.make_durable(&[parent_dir_item(rel_path)])?;
                         i.fingerprint
                     }
                     Err(FsError::AlreadyExists) => {
@@ -1431,89 +1688,6 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                         },
                     );
                 }
-                summary.completed_ops += 1;
-            }
-            PlannedOp::CreateLocalDir {
-                file_id,
-                parent_file_id,
-                rel_path,
-                drive_name,
-                local_name,
-                name_key,
-                was_disambiguated,
-                conflicted_copy_path,
-            } => {
-                move_aside_for_new_remote(
-                    ctx,
-                    account_id,
-                    file_id,
-                    rel_path,
-                    conflicted_copy_path.is_some(),
-                    db,
-                    fs,
-                    &mut summary,
-                )?;
-                let installed = match fs.create_dir(rel_path) {
-                    Ok(i) => i,
-                    Err(FsError::AlreadyExists) => {
-                        let existing = fs.stat(rel_path)?.ok_or(FsError::NotFound)?;
-                        // A file that appeared after the scan is never taken for the folder; the
-                        // next plan moves it to a conflicted copy (#151).
-                        if !matches!(existing.kind, EntryKind::Directory | EntryKind::Package) {
-                            deferred_dirs.insert(file_id.clone());
-                            summary.deferred_ops += 1;
-                            continue;
-                        }
-                        // A folder another synced item still owns is not ours: Drive renamed it
-                        // and reused its name. Its rename, later in this plan, frees the path (#244).
-                        if db
-                            .get_synced_node_by_local_id(
-                                account_id,
-                                &existing.fingerprint.local_file_id,
-                            )?
-                            .is_some_and(|s| &s.file_id != file_id)
-                        {
-                            deferred_dirs.insert(file_id.clone());
-                            summary.deferred_ops += 1;
-                            continue;
-                        }
-                        crate::types::Installed {
-                            fingerprint: existing.fingerprint,
-                        }
-                    }
-                    Err(e) => return Err(e.into()),
-                };
-                if let Some(echo) = opts.echo {
-                    echo.record_local_write(rel_path, &installed.fingerprint);
-                }
-                db.upsert_synced_node(&SyncedNodeRow {
-                    account_id: account_id.clone(),
-                    file_id: file_id.clone(),
-                    local_file_id: installed.fingerprint.local_file_id,
-                    agreed_parent_file_id: parent_file_id.clone(),
-                    agreed_drive_name: drive_name.clone(),
-                    agreed_local_name: local_name.clone(),
-                    name_key: name_key.clone(),
-                    is_stub: false,
-                    was_disambiguated: *was_disambiguated,
-                    content_sha256: None,
-                    content_md5: None,
-                    revision_id: None,
-                    size: 0,
-                    mtime_nanos: installed.fingerprint.mtime_nanos,
-                })?;
-                db.record_activity(
-                    account_id,
-                    ctx.now,
-                    "create_dir",
-                    Some(file_id),
-                    Some(rel_path),
-                    None,
-                    "ok",
-                    None,
-                )?;
-                queue.queued_downloads = queue.queued_downloads.saturating_sub(1);
-                controller.set_snapshot(queue.clone());
                 summary.completed_ops += 1;
             }
             PlannedOp::WriteLocalStub {
@@ -1559,6 +1733,7 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                 let staged = fs.open_staging(op_id)?;
                 fs.write_staged(&staged, 0, &bytes)?;
                 fs.make_durable(&[DurableItem::Staged(staged.path.clone())])?;
+                let mut stub_durable = vec![parent_dir_item(rel_path), DurableItem::StagingDir];
                 let fp = if replacing_existing {
                     let cur = fs.stat(rel_path)?.ok_or(FsError::NotFound)?;
                     // Replace only this item's own shortcut: the file it owns, or an unowned one
@@ -1583,7 +1758,12 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                         continue;
                     }
                     match fs.replace(&staged, rel_path, &cur.fingerprint)? {
-                        Replaced::Done { new, .. } => new,
+                        Replaced::Done { new, displaced } => {
+                            if displaced.path != staged.path {
+                                stub_durable.push(DurableItem::HoldingDir);
+                            }
+                            new
+                        }
                         Replaced::Stale | Replaced::Busy | Replaced::Partial { .. } => {
                             // The shortcut is rewritten on the next cycle: don't leave the
                             // staged copy behind (#188).
@@ -1614,6 +1794,7 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                         value: file_id.0.as_bytes().to_vec(),
                     },
                 );
+                fs.make_durable(&stub_durable)?;
                 if let Some(echo) = opts.echo {
                     echo.record_local_write(rel_path, &fp);
                 }
@@ -1681,6 +1862,7 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                         ctx.volume_rules.max_name_bytes,
                     )?;
                     fs.rename(rel_path, &copy, &existing.fingerprint)?;
+                    fs.make_durable(&[parent_dir_item(rel_path)])?;
                     db.record_conflict(
                         account_id,
                         file_id,
@@ -1722,12 +1904,12 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                     },
                 );
                 controller.set_snapshot(queue.clone());
-                let outcome = match run_journaled_download(
+                let completed = match run_journaled_download(
                     ctx, account_id, pre, db, fs, remote, opts,
                 )
                 .await
                 {
-                    Ok(o) => o,
+                    Ok(c) => c,
                     Err(ExecError::Remote(RemoteError::Interrupted)) => stop_paused!(),
                     Err(e) => fail_op!(e),
                 };
@@ -1736,7 +1918,7 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                 queue.queued_downloads = queue.queued_downloads.saturating_sub(1);
                 queue.queued_download_bytes = queue.queued_download_bytes.saturating_sub(*size);
                 controller.set_snapshot(queue.clone());
-                summary.completed_ops += outcome.completed_ops;
+                summary.completed_ops += completed;
             }
             PlannedOp::RenameLocal {
                 file_id,
@@ -1761,6 +1943,13 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                     }
                     if let Some(echo) = opts.echo {
                         echo.record_local_write(to, &entry.fingerprint);
+                    }
+                    let from_parent = parent_dir_item(from);
+                    let to_parent = parent_dir_item(to);
+                    if from_parent == to_parent {
+                        fs.make_durable(&[from_parent])?;
+                    } else {
+                        fs.make_durable(&[from_parent, to_parent])?;
                     }
                     let prev = db.get_synced_node(account_id, file_id)?;
                     let row = SyncedNodeRow {
@@ -1854,6 +2043,7 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                             CrashPoint::AfterHoldBeforeDbCommit,
                         ));
                     }
+                    fs.make_durable(&[parent_dir_item(rel_path), DurableItem::HoldingDir])?;
                     db.record_held_item(&HeldItemRow {
                         id: 0,
                         account_id: account_id.clone(),
@@ -2139,6 +2329,7 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                 db.delete_synced_node(account_id, file_id)?;
                 if let Some(existing) = fs.stat(rel_path)? {
                     fs.rename(rel_path, conflict_path, &existing.fingerprint)?;
+                    fs.make_durable(&[parent_dir_item(rel_path)])?;
                     conflicted_local_id = Some(existing.fingerprint.local_file_id);
                 }
 
@@ -2173,12 +2364,12 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                     displaced_path: None,
                     conflict_side: true,
                 };
-                let outcome = match run_journaled_download(
+                let completed = match run_journaled_download(
                     ctx, account_id, pre, db, fs, remote, opts,
                 )
                 .await
                 {
-                    Ok(o) => o,
+                    Ok(c) => c,
                     Err(ExecError::Remote(RemoteError::Interrupted)) => stop_paused!(),
                     Err(e) => fail_op!(e),
                 };
@@ -2254,7 +2445,7 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                     Some("both local and remote edited; local preserved as conflicted copy"),
                 )?;
                 controller.set_snapshot(queue.clone());
-                summary.completed_ops += outcome.completed_ops;
+                summary.completed_ops += completed;
                 summary.conflicts_recorded += 1;
             }
             PlannedOp::ResolveEditVsDelete {
@@ -2425,6 +2616,12 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
     flush_adoptions(
         &mut pending_adoptions,
         &mut pending_adoption_folders,
+        &mut summary,
+    )?;
+    flush_dir_creates(
+        &mut pending_dir_creates,
+        &mut pending_dir_create_folders,
+        &mut queue,
         &mut summary,
     )?;
     // Every op that could free a held adoption's name has run: try those once more (#296). A
@@ -2794,6 +2991,8 @@ where
     iter.len()
 }
 
+const DOWNLOAD_COMMIT_BATCH_LIMIT: usize = 64;
+
 #[allow(clippy::too_many_arguments)]
 async fn flush_downloads_concurrent<R: RemoteProvider>(
     pending: &mut Vec<PendingDownload>,
@@ -2814,7 +3013,14 @@ async fn flush_downloads_concurrent<R: RemoteProvider>(
         return Ok(BatchControl::Continue);
     }
     let items = std::mem::take(pending);
-    let state = Mutex::new((queue, summary, false, false, None::<ExecError>));
+    let state = Mutex::new((
+        queue,
+        summary,
+        false,
+        false,
+        None::<ExecError>,
+        Vec::<InstalledDownload>::new(),
+    ));
 
     let remaining = run_bounded_concurrent(
         items,
@@ -2828,7 +3034,7 @@ async fn flush_downloads_concurrent<R: RemoteProvider>(
                 st.2 = true;
                 return true;
             }
-            let completed = st.1.completed_ops;
+            let completed = st.1.completed_ops + st.5.len() as u64;
             if completed > 0
                 && !packages.lock().unwrap_or_else(|e| e.into_inner()).is_open()
                 && (opts.yield_signal.is_some_and(|s| s.load(Ordering::SeqCst))
@@ -2865,7 +3071,8 @@ async fn flush_downloads_concurrent<R: RemoteProvider>(
             let folder_id = task.folder_id;
             async move {
                 let res =
-                    run_journaled_download(ctx, account_id, task.pre, db, fs, remote, opts).await;
+                    stage_and_install_download(ctx, account_id, task.pre, db, fs, remote, opts)
+                        .await;
                 (res, size, folder_id)
             }
         },
@@ -2874,12 +3081,25 @@ async fn flush_downloads_concurrent<R: RemoteProvider>(
             st.0.active_transfers = st.0.active_transfers.saturating_sub(1);
             clear_active_worker(&mut st.0.active_workers, WorkerDirection::Download, slot_id);
             match res {
-                Ok(outcome) => {
+                Ok(DownloadStageOutcome::Installed(installed)) => {
                     st.0.queued_downloads = st.0.queued_downloads.saturating_sub(1);
                     st.0.queued_download_bytes = st.0.queued_download_bytes.saturating_sub(size);
-                    st.1.completed_ops += outcome.completed_ops;
-                    st.1.deferred_ops += outcome.deferred_ops;
-                    st.1.conflicts_recorded += outcome.conflicts_recorded;
+                    st.5.push(*installed);
+                    controller.finish_folder_op(folder_id.as_ref(), true);
+                    if st.5.len() >= DOWNLOAD_COMMIT_BATCH_LIMIT {
+                        let batch = std::mem::take(&mut st.5);
+                        if let Err(e) =
+                            commit_installed_downloads(ctx, account_id, db, fs, batch, st.1)
+                            && st.4.is_none()
+                        {
+                            st.4 = Some(e);
+                        }
+                    }
+                }
+                Ok(DownloadStageOutcome::Deferred) => {
+                    st.0.queued_downloads = st.0.queued_downloads.saturating_sub(1);
+                    st.0.queued_download_bytes = st.0.queued_download_bytes.saturating_sub(size);
+                    st.1.deferred_ops += 1;
                     controller.finish_folder_op(folder_id.as_ref(), true);
                 }
                 Err(ExecError::Remote(RemoteError::Interrupted)) => {
@@ -2898,11 +3118,22 @@ async fn flush_downloads_concurrent<R: RemoteProvider>(
     )
     .await;
 
-    let (queue, summary, paused, yielded, fatal_err) =
+    let (queue, summary, paused, yielded, mut fatal_err, pending_commits) =
         state.into_inner().unwrap_or_else(|e| e.into_inner());
     queue.active_transfers = 0;
     queue.active_workers.clear();
     controller.set_snapshot(queue.clone());
+
+    // Flush already-installed downloads together so each affected folder is synced once per batch
+    // before SQLite records the commits. Skip on an injected crash to model abrupt process death.
+    if !pending_commits.is_empty()
+        && !matches!(fatal_err, Some(ExecError::InjectedCrash(_)))
+        && let Err(e) =
+            commit_installed_downloads(ctx, account_id, db, fs, pending_commits, summary)
+        && fatal_err.is_none()
+    {
+        fatal_err = Some(e);
+    }
 
     if let Some(err) = fatal_err {
         return Err(err);
@@ -3149,6 +3380,7 @@ fn move_aside_for_new_remote(
             ctx.volume_rules.max_name_bytes,
         )?;
         fs.rename(rel_path, &copy, &existing.fingerprint)?;
+        fs.make_durable(&[parent_dir_item(rel_path)])?;
         db.record_conflict(
             account_id,
             file_id,
@@ -3851,6 +4083,7 @@ async fn run_journaled_upload_update<R: RemoteProvider>(
         db.delete_synced_node(account_id, file_id)?;
         if let Some(cur) = fs.stat(rel_path)? {
             fs.rename(rel_path, &conflict_path, &cur.fingerprint)?;
+            fs.make_durable(&[parent_dir_item(rel_path)])?;
         }
         let parent_id = parent_file_id
             .cloned()
@@ -4028,7 +4261,73 @@ async fn run_journaled_upload_update<R: RemoteProvider>(
     })
 }
 
+enum DisplacedCommit {
+    None,
+    Held {
+        held_path: PathBuf,
+        size: u64,
+        reason: &'static str,
+        in_staging: bool,
+    },
+    Conflict {
+        conflict_path: RelPath,
+        conflict_local_id: Option<LocalFileId>,
+        size: u64,
+        conflict_kind: &'static str,
+        activity_detail: String,
+        from_staging: bool,
+    },
+}
+
+impl DisplacedCommit {
+    fn needs_holding_dir(&self) -> bool {
+        matches!(
+            self,
+            Self::Held {
+                in_staging: false,
+                ..
+            } | Self::Conflict {
+                from_staging: false,
+                ..
+            }
+        )
+    }
+}
+
+struct InstalledDownload {
+    pre: DownloadPreconditions,
+    installed_fp: Fingerprint,
+    size: u64,
+    sha256: String,
+    md5: String,
+    op_id_num: i64,
+    displaced: DisplacedCommit,
+}
+
+enum DownloadStageOutcome {
+    Installed(Box<InstalledDownload>),
+    Deferred,
+}
+
 async fn run_journaled_download<R: RemoteProvider>(
+    ctx: &PlanContext,
+    account_id: &AccountId,
+    pre: DownloadPreconditions,
+    db: &StateDb,
+    fs: &dyn LocalFs,
+    remote: &R,
+    opts: &ExecOptions<'_>,
+) -> Result<u64, ExecError> {
+    let mut summary = ExecutionSummary::default();
+    if let DownloadStageOutcome::Installed(installed) =
+        stage_and_install_download(ctx, account_id, pre, db, fs, remote, opts).await?
+    {
+        commit_installed_downloads(ctx, account_id, db, fs, vec![*installed], &mut summary)?;
+    }
+    Ok(summary.completed_ops)
+}
+
+async fn stage_and_install_download<R: RemoteProvider>(
     ctx: &PlanContext,
     account_id: &AccountId,
     mut pre: DownloadPreconditions,
@@ -4036,15 +4335,12 @@ async fn run_journaled_download<R: RemoteProvider>(
     fs: &dyn LocalFs,
     remote: &R,
     opts: &ExecOptions<'_>,
-) -> Result<ExecutionSummary, ExecError> {
+) -> Result<DownloadStageOutcome, ExecError> {
     // A new file's path still occupied (e.g. by an item whose rename or hold waits): wait without
     // transferring, so a blocked download isn't fetched again every cycle (#274). The install
     // step below still defers if something takes the path during the transfer.
     if !pre.is_replace && fs.stat(&pre.rel_path)?.is_some() {
-        return Ok(ExecutionSummary {
-            deferred_ops: 1,
-            ..ExecutionSummary::default()
-        });
+        return Ok(DownloadStageOutcome::Deferred);
     }
     let crash_at = opts.crash_at;
     let op_id_num = db.next_op_id()?;
@@ -4114,7 +4410,7 @@ async fn run_journaled_download<R: RemoteProvider>(
     }
 
     // 4. Install atomically (create without clobber OR swap keeping displaced version)
-    let mut summary = ExecutionSummary::default();
+    let mut displaced_commit = DisplacedCommit::None;
     let installed_fp = if pre.is_replace {
         if let Some(current) = fs.stat(&pre.rel_path)? {
             match fs.replace(&staged, &pre.rel_path, &current.fingerprint)? {
@@ -4132,26 +4428,22 @@ async fn run_journaled_download<R: RemoteProvider>(
                     }
 
                     // 5. Inspect displaced version for concurrent-app-save race!
-                    if handle_displaced_after_swap(
+                    displaced_commit = prepare_displaced_after_swap(
                         ctx,
-                        account_id,
                         &pre,
                         &displaced,
+                        displaced.path == staged.path,
                         "swap_race_conflict",
                         "replaced_version",
                         "app saved during download swap",
-                        db,
                         fs,
-                    )? {
-                        summary.conflicts_recorded += 1;
-                    }
+                    )?;
                     new
                 }
                 Replaced::Stale | Replaced::Busy => {
                     fs.discard_staged(&staged)?;
                     db.remove_journal_op(op_id_num)?;
-                    summary.deferred_ops += 1;
-                    return Ok(summary);
+                    return Ok(DownloadStageOutcome::Deferred);
                 }
                 Replaced::Partial { leftovers } => {
                     record_partial_replace(
@@ -4162,12 +4454,14 @@ async fn run_journaled_download<R: RemoteProvider>(
                         &mut journal_row,
                         db,
                     )?;
-                    summary.deferred_ops += 1;
-                    return Ok(summary);
+                    return Ok(DownloadStageOutcome::Deferred);
                 }
             }
         } else {
-            fs.create(&staged, &pre.rel_path)?.fingerprint
+            let installed = fs.create(&staged, &pre.rel_path)?;
+            journal_row.state = "swapped".into();
+            db.insert_journal_op(&journal_row)?;
+            installed.fingerprint
         }
     } else {
         let installed = match fs.create(&staged, &pre.rel_path) {
@@ -4177,8 +4471,7 @@ async fn run_journaled_download<R: RemoteProvider>(
             Err(FsError::AlreadyExists) => {
                 fs.discard_staged(&staged)?;
                 db.remove_journal_op(op_id_num)?;
-                summary.deferred_ops += 1;
-                return Ok(summary);
+                return Ok(DownloadStageOutcome::Deferred);
             }
             Err(e) => return Err(e.into()),
         };
@@ -4196,20 +4489,82 @@ async fn run_journaled_download<R: RemoteProvider>(
         echo.record_local_write(&pre.rel_path, &installed_fp);
     }
 
-    // 6. Commit synced_node + activity_log + clear op_journal
-    commit_download_synced(
-        ctx,
-        account_id,
-        &pre,
-        installed_fp,
-        actual_size,
-        actual_sha256,
-        actual_md5,
-        op_id_num,
-        db,
-    )?;
-    summary.completed_ops += 1;
-    Ok(summary)
+    Ok(DownloadStageOutcome::Installed(Box::new(
+        InstalledDownload {
+            pre,
+            installed_fp,
+            size: actual_size,
+            sha256: actual_sha256,
+            md5: actual_md5,
+            op_id_num,
+            displaced: displaced_commit,
+        },
+    )))
+}
+
+/// Makes every folder changed by a batch of installed downloads durable in one call, then commits
+/// their displaced items, `synced_node` rows, `op_journal` removals, and activity records.
+fn commit_installed_downloads(
+    ctx: &PlanContext,
+    account_id: &AccountId,
+    db: &StateDb,
+    fs: &dyn LocalFs,
+    items: Vec<InstalledDownload>,
+    summary: &mut ExecutionSummary,
+) -> Result<(), ExecError> {
+    if items.is_empty() {
+        return Ok(());
+    }
+    let mut parent_dirs: Vec<RelPath> = items
+        .iter()
+        .map(|item| item.pre.rel_path.parent().unwrap_or_else(RelPath::root))
+        .collect();
+    parent_dirs.sort_by(|a, b| {
+        a.segments()
+            .len()
+            .cmp(&b.segments().len())
+            .then_with(|| a.cmp(b))
+    });
+    parent_dirs.dedup();
+
+    let needs_holding = items.iter().any(|item| item.displaced.needs_holding_dir());
+    let mut durable: Vec<DurableItem> = Vec::with_capacity(parent_dirs.len() + 2);
+    durable.extend(parent_dirs.into_iter().map(DurableItem::Dir));
+    durable.push(DurableItem::StagingDir);
+    if needs_holding {
+        durable.push(DurableItem::HoldingDir);
+    }
+    fs.make_durable(&durable)?;
+
+    let mut batch_rows = Vec::with_capacity(items.len());
+    let mut edit_beat_delete_conflicts = Vec::new();
+    for item in items {
+        if commit_displaced_after_swap(ctx, account_id, &item.pre, &item.displaced, db)? {
+            summary.conflicts_recorded += 1;
+        }
+        let (row, conflict) = prepare_download_commit_row(
+            ctx,
+            account_id,
+            &item.pre,
+            item.installed_fp,
+            item.size,
+            item.sha256,
+            item.md5,
+            item.op_id_num,
+            db,
+        )?;
+        batch_rows.push(row);
+        if let Some(c) = conflict {
+            edit_beat_delete_conflicts.push(c);
+        }
+    }
+    let count = batch_rows.len() as u64;
+    db.commit_downloads_batch(account_id, ctx.now, &batch_rows)?;
+    for c in edit_beat_delete_conflicts {
+        record_edit_beat_delete_conflict(ctx, account_id, &c, db)?;
+    }
+    summary.completed_ops += count;
+    Ok(())
 }
 
 /// After an update upload: if an unknown revision landed between `base_revision_id` and the
@@ -4246,7 +4601,11 @@ pub(crate) async fn recover_missed_revisions<R: RemoteProvider>(
                     .is_ok()
                 {
                     let _ = fs.make_durable(&[DurableItem::Staged(staged.path.clone())]);
-                    if let Ok(inst) = fs.create(&staged, &race_path) {
+                    if let Ok(inst) = fs.create(&staged, &race_path)
+                        && fs
+                            .make_durable(&[parent_dir_item(&race_path), DurableItem::StagingDir])
+                            .is_ok()
+                    {
                         let _ = db.record_conflict_full(
                             account_id,
                             file_id,
@@ -4363,22 +4722,23 @@ fn recover_install(
             }
         }
     })();
-    let installed = match attempt {
+    let (installed, displaced_commit) = match attempt {
         Ok(Some((fp, displaced))) => {
-            if let Some(displaced) = displaced {
-                handle_displaced_after_swap(
+            let dc = if let Some(displaced) = displaced {
+                prepare_displaced_after_swap(
                     ctx,
-                    account_id,
                     &pre,
                     &displaced,
+                    displaced.path == staged.path,
                     "swap_race_conflict_recovered",
                     "replaced_version_recovered",
                     detail,
-                    db,
                     fs,
-                )?;
-            }
-            fp
+                )?
+            } else {
+                DisplacedCommit::None
+            };
+            (fp, dc)
         }
         Ok(None) => return Ok(()),
         Err(ExecError::Fs(e)) => {
@@ -4398,6 +4758,12 @@ fn recover_install(
         }
         Err(e) => return Err(e),
     };
+    let mut durable = vec![parent_dir_item(&pre.rel_path), DurableItem::StagingDir];
+    if displaced_commit.needs_holding_dir() {
+        durable.push(DurableItem::HoldingDir);
+    }
+    fs.make_durable(&durable)?;
+    commit_displaced_after_swap(ctx, account_id, &pre, &displaced_commit, db)?;
     let (size, sha256, md5) = verified;
     commit_download_synced(
         ctx, account_id, &pre, installed, size, sha256, md5, row.op_id, db,
@@ -4440,22 +4806,22 @@ fn is_retryable_remote_err(err: &RemoteError) -> bool {
     )
 }
 
-/// Inspects a displaced file moved to Holding during an atomic swap: if its hash differs from
-/// `pre.base_sha256` / `pre.base_md5` (an app saved locally during the swap), restores it as a
-/// conflicted copy and returns `Ok(true)`; otherwise records it in the 30-day Holding area and
-/// returns `Ok(false)`.
+/// Inspects a displaced file after an atomic swap without touching SQLite: if its hash differs
+/// from `pre.base_sha256` / `pre.base_md5` (an app saved locally during the swap), restores it as
+/// a conflicted copy and returns [`DisplacedCommit::Conflict`]; otherwise returns
+/// [`DisplacedCommit::Held`]. Call [`commit_displaced_after_swap`] after making affected folders
+/// durable.
 #[allow(clippy::too_many_arguments)]
-fn handle_displaced_after_swap(
+fn prepare_displaced_after_swap(
     ctx: &PlanContext,
-    account_id: &AccountId,
     pre: &DownloadPreconditions,
     displaced: &crate::types::Held,
-    conflict_kind: &str,
-    held_reason: &str,
+    in_staging: bool,
+    conflict_kind: &'static str,
+    held_reason: &'static str,
     activity_detail: &str,
-    db: &StateDb,
     fs: &dyn LocalFs,
-) -> Result<bool, ExecError> {
+) -> Result<DisplacedCommit, ExecError> {
     let (disp_size, disp_sha256, disp_md5) = fs.hash_held(displaced)?;
     let expected_matches = matches_expected_base(
         &disp_sha256,
@@ -4473,42 +4839,84 @@ fn handle_displaced_after_swap(
         )?;
         fs.restore(displaced, &conflict_path)?;
         let conflict_entry = fs.stat(&conflict_path)?;
-        db.record_conflict(
-            account_id,
-            &pre.file_id,
-            conflict_entry
-                .as_ref()
-                .map(|e| &e.fingerprint.local_file_id),
+        Ok(DisplacedCommit::Conflict {
+            conflict_path,
+            conflict_local_id: conflict_entry.map(|e| e.fingerprint.local_file_id),
+            size: disp_size,
             conflict_kind,
-            None,
-            Some(&pre.revision_id),
-            ctx.now,
-        )?;
-        db.record_activity(
-            account_id,
-            ctx.now,
-            "conflict_preserved",
-            Some(&pre.file_id),
-            Some(&conflict_path),
-            Some(disp_size),
-            "conflict",
-            Some(activity_detail),
-        )?;
-        Ok(true)
+            activity_detail: activity_detail.to_string(),
+            from_staging: in_staging,
+        })
     } else {
-        db.record_held_item(&HeldItemRow {
-            id: 0,
-            account_id: account_id.clone(),
-            file_id: Some(pre.file_id.clone()),
-            original_rel_path: pre.rel_path.clone(),
-            held_path: displaced.path.display().to_string(),
-            reason: held_reason.into(),
-            size_bytes: disp_size,
-            held_at: ctx.now,
-            expires_at: ctx.now + SignedDuration::from_hours(HOLDING_RETENTION_DAYS * 24),
-            content_stamp: None,
-        })?;
-        Ok(false)
+        Ok(DisplacedCommit::Held {
+            held_path: displaced.path.clone(),
+            size: disp_size,
+            reason: held_reason,
+            in_staging,
+        })
+    }
+}
+
+/// Records the outcome of [`prepare_displaced_after_swap`] in SQLite after the affected folders
+/// have been made durable. Returns `Ok(true)` if a conflict was recorded.
+fn commit_displaced_after_swap(
+    ctx: &PlanContext,
+    account_id: &AccountId,
+    pre: &DownloadPreconditions,
+    displaced: &DisplacedCommit,
+    db: &StateDb,
+) -> Result<bool, ExecError> {
+    match displaced {
+        DisplacedCommit::None => Ok(false),
+        DisplacedCommit::Conflict {
+            conflict_path,
+            conflict_local_id,
+            size,
+            conflict_kind,
+            activity_detail,
+            ..
+        } => {
+            db.record_conflict(
+                account_id,
+                &pre.file_id,
+                conflict_local_id.as_ref(),
+                conflict_kind,
+                None,
+                Some(&pre.revision_id),
+                ctx.now,
+            )?;
+            db.record_activity(
+                account_id,
+                ctx.now,
+                "conflict_preserved",
+                Some(&pre.file_id),
+                Some(conflict_path),
+                Some(*size),
+                "conflict",
+                Some(activity_detail),
+            )?;
+            Ok(true)
+        }
+        DisplacedCommit::Held {
+            held_path,
+            size,
+            reason,
+            ..
+        } => {
+            db.record_held_item(&HeldItemRow {
+                id: 0,
+                account_id: account_id.clone(),
+                file_id: Some(pre.file_id.clone()),
+                original_rel_path: pre.rel_path.clone(),
+                held_path: held_path.display().to_string(),
+                reason: (*reason).into(),
+                size_bytes: *size,
+                held_at: ctx.now,
+                expires_at: ctx.now + SignedDuration::from_hours(HOLDING_RETENTION_DAYS * 24),
+                content_stamp: None,
+            })?;
+            Ok(false)
+        }
     }
 }
 
@@ -4558,17 +4966,18 @@ fn recover_interrupted_swap(
         path: staged.path.clone(),
         original_path: pre.rel_path.clone(),
     };
-    handle_displaced_after_swap(
+    let displaced_commit = prepare_displaced_after_swap(
         ctx,
-        account_id,
         pre,
         &displaced,
+        true,
         "swap_race_conflict_recovered",
         "replaced_version_recovered",
         "old version preserved after an interrupted download swap",
-        db,
         fs,
     )?;
+    fs.make_durable(&[parent_dir_item(&pre.rel_path), DurableItem::StagingDir])?;
+    commit_displaced_after_swap(ctx, account_id, pre, &displaced_commit, db)?;
     commit_download_synced(
         ctx,
         account_id,
@@ -4603,8 +5012,16 @@ fn restore_note(
     }))
 }
 
+struct EditBeatDeleteConflict {
+    file_id: FileId,
+    restored_local_id: LocalFileId,
+    revision_id: RevisionId,
+    rel_path: RelPath,
+    size: u64,
+}
+
 #[allow(clippy::too_many_arguments)]
-fn commit_download_synced(
+fn prepare_download_commit_row(
     ctx: &PlanContext,
     account_id: &AccountId,
     pre: &DownloadPreconditions,
@@ -4614,7 +5031,7 @@ fn commit_download_synced(
     md5: String,
     op_id_num: i64,
     db: &StateDb,
-) -> Result<(), ExecError> {
+) -> Result<(DownloadCommitBatchItem, Option<EditBeatDeleteConflict>), ExecError> {
     let restored = if pre.is_replace || pre.conflict_side {
         None
     } else {
@@ -4637,8 +5054,8 @@ fn commit_download_synced(
                     || differs(&md5, &base.content_md5)
             });
     let restored_local_id = fp.local_file_id.clone();
-    db.commit_synced_and_finish_op(
-        &SyncedNodeRow {
+    let item = DownloadCommitBatchItem {
+        synced: SyncedNodeRow {
             account_id: account_id.clone(),
             file_id: pre.file_id.clone(),
             local_file_id: fp.local_file_id,
@@ -4654,45 +5071,74 @@ fn commit_download_synced(
             size,
             mtime_nanos: fp.mtime_nanos,
         },
-        op_id_num,
-    )?;
-    db.record_activity(
-        account_id,
-        ctx.now,
-        match (pre.is_replace, restored) {
+        op_id: op_id_num,
+        action: match (pre.is_replace, restored) {
             (true, _) => "download_replace",
             (false, Some(_)) => "restore_deleted",
             (false, None) => "download_new",
         },
-        Some(&pre.file_id),
-        Some(&pre.rel_path),
-        Some(size),
-        "ok",
-        restored,
+        rel_path: pre.rel_path.clone(),
+        size,
+        detail: restored,
+    };
+    let conflict = edit_beat_delete.then(|| EditBeatDeleteConflict {
+        file_id: pre.file_id.clone(),
+        restored_local_id,
+        revision_id: pre.revision_id.clone(),
+        rel_path: pre.rel_path.clone(),
+        size,
+    });
+    Ok((item, conflict))
+}
+
+fn record_edit_beat_delete_conflict(
+    ctx: &PlanContext,
+    account_id: &AccountId,
+    conflict: &EditBeatDeleteConflict,
+    db: &StateDb,
+) -> Result<(), ExecError> {
+    // The restored file is the "copy": Delete again holds it and trashes it on Drive.
+    db.record_conflict_full(
+        account_id,
+        &conflict.file_id,
+        Some(&conflict.file_id),
+        Some(&conflict.restored_local_id),
+        "edit_vs_delete",
+        None,
+        None,
+        Some(&conflict.revision_id),
+        ctx.now,
     )?;
-    if edit_beat_delete {
-        // The restored file is the "copy": Delete again holds it and trashes it on Drive.
-        db.record_conflict_full(
-            account_id,
-            &pre.file_id,
-            Some(&pre.file_id),
-            Some(&restored_local_id),
-            "edit_vs_delete",
-            None,
-            None,
-            Some(&pre.revision_id),
-            ctx.now,
-        )?;
-        db.record_activity(
-            account_id,
-            ctx.now,
-            "conflict_edit_vs_delete",
-            Some(&pre.file_id),
-            Some(&pre.rel_path),
-            Some(size),
-            "conflict",
-            Some("deleted on this Mac but edited on Drive: the edit was kept"),
-        )?;
+    db.record_activity(
+        account_id,
+        ctx.now,
+        "conflict_edit_vs_delete",
+        Some(&conflict.file_id),
+        Some(&conflict.rel_path),
+        Some(conflict.size),
+        "conflict",
+        Some("deleted on this Mac but edited on Drive: the edit was kept"),
+    )?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn commit_download_synced(
+    ctx: &PlanContext,
+    account_id: &AccountId,
+    pre: &DownloadPreconditions,
+    fp: crate::types::Fingerprint,
+    size: u64,
+    sha256: String,
+    md5: String,
+    op_id_num: i64,
+    db: &StateDb,
+) -> Result<(), ExecError> {
+    let (item, conflict) =
+        prepare_download_commit_row(ctx, account_id, pre, fp, size, sha256, md5, op_id_num, db)?;
+    db.commit_downloads_batch(account_id, ctx.now, &[item])?;
+    if let Some(c) = conflict {
+        record_edit_beat_delete_conflict(ctx, account_id, &c, db)?;
     }
     Ok(())
 }
@@ -4731,6 +5177,7 @@ pub async fn recover_on_launch<R: RemoteProvider>(
                 serde_json::from_str::<HoldLocalPreconditions>(&row.preconditions_json),
                 fs.held_at(OpId(row.op_id as u64)),
             ) {
+                fs.make_durable(&[parent_dir_item(&pre.rel_path), DurableItem::HoldingDir])?;
                 let held_path = path.display().to_string();
                 let recorded = db
                     .list_held_items(account_id)?
@@ -5307,23 +5754,42 @@ pub async fn recover_on_launch<R: RemoteProvider>(
             "swapped" => {
                 // Destination already replaced on disk before crash; inspect destination + displaced file.
                 if let Some(entry) = fs.stat(&pre.rel_path)? {
+                    let mut dirs_synced = false;
                     if let Some(disp_path) = &pre.displaced_path {
                         let held = crate::types::Held {
                             op: OpId(row.op_id as u64),
                             path: disp_path.clone(),
                             original_path: pre.rel_path.clone(),
                         };
-                        let _ = handle_displaced_after_swap(
+                        let in_staging = row
+                            .staging_path
+                            .as_deref()
+                            .is_some_and(|sp| Path::new(sp) == disp_path);
+                        if let Ok(displaced_commit) = prepare_displaced_after_swap(
                             ctx,
-                            account_id,
                             &pre,
                             &held,
+                            in_staging,
                             "swap_race_conflict_recovered",
                             "replaced_version_recovered",
                             "local edit preserved during swapped recovery",
-                            db,
                             fs,
-                        );
+                        ) {
+                            let mut durable =
+                                vec![parent_dir_item(&pre.rel_path), DurableItem::StagingDir];
+                            if displaced_commit.needs_holding_dir() {
+                                durable.push(DurableItem::HoldingDir);
+                            }
+                            fs.make_durable(&durable)?;
+                            dirs_synced = true;
+                            let _ = commit_displaced_after_swap(
+                                ctx,
+                                account_id,
+                                &pre,
+                                &displaced_commit,
+                                db,
+                            );
+                        }
                     }
                     // Hash the installed file on disk so MD5-only Drive files get their real SHA-256
                     // (never an empty string that causes endless re-sync loops), and commit it
@@ -5363,6 +5829,12 @@ pub async fn recover_on_launch<R: RemoteProvider>(
                         recovered += 1;
                         continue;
                     };
+                    if !dirs_synced {
+                        fs.make_durable(&[
+                            parent_dir_item(&pre.rel_path),
+                            DurableItem::StagingDir,
+                        ])?;
+                    }
                     commit_download_synced(
                         ctx,
                         account_id,
@@ -5396,6 +5868,7 @@ pub async fn recover_on_launch<R: RemoteProvider>(
                                 })
                                 .unwrap_or(false);
                             if matches_target {
+                                fs.make_durable(&[parent_dir_item(&pre.rel_path)])?;
                                 commit_download_synced(
                                     ctx,
                                     account_id,
