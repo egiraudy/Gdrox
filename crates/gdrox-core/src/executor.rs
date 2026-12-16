@@ -1574,6 +1574,17 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
         }
 
         if controller.should_stop() {
+            flush_adoptions(
+                &mut pending_adoptions,
+                &mut pending_adoption_folders,
+                &mut summary,
+            )?;
+            flush_dir_creates(
+                &mut pending_dir_creates,
+                &mut pending_dir_create_folders,
+                &mut queue,
+                &mut summary,
+            )?;
             summary.stopped_because_paused = true;
             queue.active_transfers = 0;
             queue.active_workers.clear();
@@ -1586,7 +1597,21 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
             op,
             PlannedOp::HoldLocal { .. } | PlannedOp::TrashRemote { .. }
         );
-        if !is_delete && !package_open && should_yield_slice(summary.completed_ops) {
+        if !is_delete
+            && !package_open
+            && should_yield_slice(summary.completed_ops + pending_dir_creates.len() as u64)
+        {
+            flush_adoptions(
+                &mut pending_adoptions,
+                &mut pending_adoption_folders,
+                &mut summary,
+            )?;
+            flush_dir_creates(
+                &mut pending_dir_creates,
+                &mut pending_dir_create_folders,
+                &mut queue,
+                &mut summary,
+            )?;
             summary.yielded_for_refresh = true;
             queue.active_transfers = 0;
             queue.active_workers.clear();

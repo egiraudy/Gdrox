@@ -267,6 +267,20 @@ async fn power_cut_after_replace_with_failed_hold_preserves_staged_displaced() {
             .0,
         3
     );
+
+    // Restoring the displaced file out of staging must make both destination and StagingDir durable.
+    let restored_path = restore_held_item(
+        &w.acct,
+        held[0].id,
+        w.ctx.now,
+        w.ctx.volume_rules.max_name_bytes,
+        &w.db,
+        &w.fs,
+    )
+    .unwrap();
+    w.fs.power_cut();
+    assert_eq!(w.fs.read_file(&restored_path), Some(b"old".to_vec()));
+    assert_eq!(w.fs.staged_count(), 0);
 }
 
 #[tokio::test]
@@ -954,4 +968,37 @@ async fn create_dir_batch_yields_and_counts_already_existing_adoption() {
             .unwrap()
             .is_some()
     );
+
+    // 3. Yielding on a SkipSymlink right after a CreateLocalDir flushes the pending dir batch.
+    let w3 = World::new();
+    w3.remote.put_folder("d1", "root", "Solo", t0());
+    let mut p3 = w3.plan();
+    p3.ops.push(gdrox_core::PlannedOp::SkipSymlink {
+        rel_path: rel(&["link"]),
+    });
+    let summary3 = execute_plan_with_options(
+        &w3.ctx,
+        &w3.acct,
+        &p3,
+        &w3.db,
+        &w3.fs,
+        &w3.remote,
+        &w3.ctrl,
+        &ExecOptions {
+            yield_after: Some(std::time::Duration::ZERO),
+            ..ExecOptions::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert!(summary3.yielded_for_refresh);
+    assert_eq!(summary3.completed_ops, 1);
+    assert!(
+        w3.db
+            .get_synced_node(&w3.acct, &FileId("d1".into()))
+            .unwrap()
+            .is_some()
+    );
+    w3.fs.power_cut();
+    assert!(w3.fs.stat(&rel(&["Solo"])).unwrap().is_some());
 }

@@ -65,6 +65,7 @@ pub fn restore_held_item(
     fs.restore(&held, &dest)?;
     let mut dirs = ancestor_dir_items(&dest);
     dirs.push(DurableItem::HoldingDir);
+    dirs.push(DurableItem::StagingDir);
     fs.make_durable(&dirs)?;
     db.delete_held_item(held_id)?;
 
