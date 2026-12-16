@@ -30,9 +30,9 @@ use crate::naming::{IgnoreKind, classify_ignore};
 use crate::planner::{PlanContext, SyncPlan, TreeState, plan};
 use crate::safety::SafetyGate;
 use crate::stubs::is_drive_folder;
-use crate::traits::{FsError, LocalFs};
+use crate::traits::{FsError, LocalFs, parent_dir_item};
 use crate::types::{
-    AccountId, Depth, EntryKind, FileId, ItemTag, OpId, ProfileId, RelPath, RemoteItem,
+    AccountId, Depth, DurableItem, EntryKind, FileId, ItemTag, OpId, ProfileId, RelPath, RemoteItem,
 };
 
 #[derive(Debug, Error)]
@@ -712,6 +712,7 @@ pub fn uncheck_folder(
             SelectiveCrashPoint::AfterFolderHeldBeforePurge,
         ));
     }
+    fs.make_durable(&[parent_dir_item(folder_rel_path), DurableItem::HoldingDir])?;
 
     // 4. Remove subtree from `synced_node`, re-verify the held copy, then purge it via a
     //    SafetyGate `PurgePermit`.
@@ -727,6 +728,7 @@ pub fn uncheck_folder(
     }
 
     fs.purge(&held, permit)?;
+    fs.make_durable(&[DurableItem::HoldingDir])?;
 
     let purged_items = scan.entries.len() as u64 + 1;
     db.append_audit_log(
@@ -1556,6 +1558,7 @@ pub fn apply_folder_selection_batch(
                 continue;
             };
             let held = fs.hold(temp, OpId(db.next_op_id()? as u64))?;
+            fs.make_durable(&[parent_dir_item(temp), DurableItem::HoldingDir])?;
             let reason = format!(
                 "temp/backup file or symlink from unchecked folder '{}'",
                 target.owner_name
@@ -1600,6 +1603,7 @@ pub fn apply_folder_selection_batch(
         .ok_or_else(|| SelectiveError::NotExcluded(target.owner_folder_id.clone()))?;
         let op_id = OpId(db.next_op_id()? as u64);
         let held = fs.hold(&target.path, op_id)?;
+        fs.make_durable(&[parent_dir_item(&target.path), DurableItem::HoldingDir])?;
         db.delete_synced_nodes_batch(account_id, &target.synced_ids)?;
         let (changed, size) = changed_since_check(fs, &held, &synced_by_local)?;
         if !changed.is_empty() {
@@ -1616,6 +1620,7 @@ pub fn apply_folder_selection_batch(
             continue;
         }
         fs.purge(&held, permit)?;
+        fs.make_durable(&[DurableItem::HoldingDir])?;
         purged_total += item_count;
         db.append_audit_log(
             account_id,

@@ -28,7 +28,9 @@ use crate::naming::name_key;
 use crate::planner::PlannedOp;
 use crate::profile::ProfileSyncMode;
 use crate::safety::{SafetyGate, SafetyPreconditions};
-use crate::traits::{FsError, LocalFs, RemoteError, RemoteProvider, SessionJournal};
+use crate::traits::{
+    FsError, LocalFs, RemoteError, RemoteProvider, SessionJournal, parent_dir_item,
+};
 use crate::types::{
     AccountId, DurableItem, Entry, FileId, LocalFileId, OpId, RelPath, Replaced, UploadRequest,
     UploadSession, UploadTarget, VolumeRules,
@@ -397,6 +399,7 @@ async fn resolve_conflict_inner<R: RemoteProvider>(
                 )?;
                 let op_id = OpId(db.next_op_id()? as u64);
                 let held = fs.hold(p, op_id)?;
+                fs.make_durable(&[parent_dir_item(p), DurableItem::HoldingDir])?;
                 db.record_held_item(&HeldItemRow {
                     id: 0,
                     account_id: account_id.clone(),
@@ -458,6 +461,7 @@ async fn resolve_conflict_inner<R: RemoteProvider>(
                 )?;
                 let op_id = OpId(db.next_op_id()? as u64);
                 let held = fs.hold(copy_path, op_id)?;
+                fs.make_durable(&[parent_dir_item(copy_path), DurableItem::HoldingDir])?;
                 db.record_held_item(&HeldItemRow {
                     id: 0,
                     account_id: account_id.clone(),
@@ -629,6 +633,11 @@ async fn resolve_conflict_inner<R: RemoteProvider>(
             // Atomically swap onto original path, keeping displaced remote copy in holding.
             let installed_fp = match fs.replace(&staged, orig_path, &orig_entry.fingerprint)? {
                 Replaced::Done { new, displaced } => {
+                    let mut dirs = vec![parent_dir_item(orig_path), DurableItem::StagingDir];
+                    if displaced.path != staged.path {
+                        dirs.push(DurableItem::HoldingDir);
+                    }
+                    fs.make_durable(&dirs)?;
                     db.record_held_item(&HeldItemRow {
                         id: 0,
                         account_id: account_id.clone(),
@@ -655,6 +664,7 @@ async fn resolve_conflict_inner<R: RemoteProvider>(
             // Move the now-duplicate conflicted copy file into the 30-day holding area.
             let hold_op = OpId(db.next_op_id()? as u64);
             let held_copy = fs.hold(copy_path, hold_op)?;
+            fs.make_durable(&[parent_dir_item(copy_path), DurableItem::HoldingDir])?;
             db.record_held_item(&HeldItemRow {
                 id: 0,
                 account_id: account_id.clone(),
