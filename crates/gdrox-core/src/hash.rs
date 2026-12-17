@@ -100,6 +100,24 @@ mod tests {
     }
 
     #[test]
+    fn sha256_matches_fips180_test_vectors() {
+        let vectors = [
+            (
+                "",
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            ),
+            (
+                "abc",
+                "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+            ),
+        ];
+        for (input, expected_sha) in vectors {
+            let (_len, sha, _md5) = hash_bytes(input.as_bytes());
+            assert_eq!(sha, expected_sha, "SHA-256 mismatch for {input:?}");
+        }
+    }
+
+    #[test]
     fn dual_hasher_streaming_matches_single_shot() {
         let payload: Vec<u8> = (0..10_000u32).map(|i| (i % 251) as u8).collect();
         let single = hash_bytes(&payload);
