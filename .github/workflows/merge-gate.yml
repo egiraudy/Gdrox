@@ -47,7 +47,7 @@ jobs:
           REQUIRED_CHECKS: check-portable check-macos dependencies pr-gates
           # What may merge with no person: user docs, specs and tests. Never code, CI, scripts, the
           # agents' rules, the commands people run (development, build, OAuth setup) or legal pages.
-          ALLOWED_PATHS: ^(docs/user-guide\.md|docs/origin\.md|docs/images/[^/]+|specs/[^/]+\.md|crates/[^/]+/tests/.+|macos/Tests/.+)$
+          ALLOWED_PATHS: ^(CHANGELOG\.md|docs/user-guide\.md|docs/origin\.md|docs/images/[^/]+|specs/[^/]+\.md|crates/[^/]+/tests/.+|macos/Tests/.+)$
         run: |
           set -euo pipefail
           # Drops HTML comments and fenced code blocks (``` or ~~~, closed or not), so quoted examples

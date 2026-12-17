@@ -33,7 +33,12 @@ if ! printf '%s' "$body" | perl -0ne 'exit(/^[*_]*Specs:[*_]*[ \t]*(?:[*_]*[^\s*
   fail "Body must have a 'Specs:' line naming the spec sections changed, or 'n/a' and why."
 fi
 
+# Same shape as the Specs line: text on the line itself, or a list right under it.
+if ! printf '%s' "$body" | perl -0ne 'exit(/^[*_]*Changelog:[*_]*[ \t]*(?:[*_]*[^\s*_]|\r?\n\s*[-*+] +\S)/m ? 0 : 1)'; then
+  fail "Body must have a 'Changelog:' line naming the CHANGELOG.md section you added a line to."
+fi
+
 if [ "$problems" -eq 0 ]; then
-  echo "Title, issue link and Specs line are all present."
+  echo "Title, issue link, Specs line and Changelog line are all present."
 fi
 [ "$problems" -eq 0 ]

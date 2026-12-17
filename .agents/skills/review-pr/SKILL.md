@@ -1,6 +1,6 @@
 ---
 name: review-pr
-description: Review a Gdrox pull request under the ticket workflow. Reads the diff and the code it touches, checks the merge gates (CI, Fixes link, Specs line, a test that fails without the fix, mutation results for sync-engine code), finds bugs, risks and needless code, and posts one review comment ending in "Verdict: Ship." or "Verdict: fix … first.". Use it whenever asked to review a PR, a branch or "my change" in this repo, when a PR is opened or updated, or before anything is merged, even if the user only says "look at #N". It never reviews a PR its own session built and never merges.
+description: Review a Gdrox pull request under the ticket workflow. Reads the diff and the code it touches, checks the merge gates (CI, Fixes link, Specs line, Changelog entry, a test that fails without the fix, mutation results for sync-engine code), finds bugs, risks and needless code, and posts one review comment ending in "Verdict: Ship." or "Verdict: fix … first.". Use it whenever asked to review a PR, a branch or "my change" in this repo, when a PR is opened or updated, or before anything is merged, even if the user only says "look at #N". It never reviews a PR its own session built and never merges.
 ---
 
 # Review a pull request
@@ -50,6 +50,7 @@ Each failed gate is a **Must fix** finding:
    - **Runner cancellation:** on an owner's same-repo PR only, a job cancelled for runner capacity isn't a code failure; re-run it (`gh run rerun <id> --failed`), then wait for it to finish or stop without posting a verdict while it runs (never re-run workflows on a stranger's or fork's PR).
 2. **`Fixes #N`** (or `Part of #N`) is in the body, and the change does what that issue's **Done when** asks.
 3. **A `Specs:` line** names the spec sections changed, or says `n/a` with a reason that holds. A change to behavior a user can see with `Specs: n/a` fails.
+3b. **A `Changelog:` line**, and the diff adds a line to `CHANGELOG.md` under *Unreleased* in the section it names, one plain-language line ending in the PR number. A PR with no `CHANGELOG.md` change fails, unless it is the release PR (`chore: release vX.Y.Z`), which turns *Unreleased* into the version entry.
 4. **Bug fixes add a test that fails without the fix.** Only run this checkout and test check on an owner's same-repo PR (per step 1). In a diff-only review, never check out or run the PR's code and never trust the PR text to pass this gate: when the PR is a bug fix, mark the gate `❌` (not run), list it under **Must fix** and `Not checked:`, and do not end in `Verdict: Ship.`. Check it, don't trust the PR text:
    ```bash
    # owner's same-repo PRs only: put the modified non-test source files back to main's version;
@@ -101,7 +102,7 @@ Post one PR comment (`gh pr comment N --body-file <file>`), in plain words a new
 **Should fix**          ← risky code without a test, real slowness, duplication, code that shouldn't exist
 **Nice to have**        ← small speed-ups, shorter forms
 
-Gates: Mergeable ✅/❌ · CI ✅/❌ · Fixes ✅/❌ · Specs ✅/❌ · failing test first ✅/❌/n.a. · mutants ✅/❌/n.a. · approved ✅/❌/n.a.
+Gates: Mergeable ✅/❌ · CI ✅/❌ · Fixes ✅/❌ · Specs ✅/❌ · Changelog ✅/❌ · failing test first ✅/❌/n.a. · mutants ✅/❌/n.a. · approved ✅/❌/n.a.
 Reviewed: <the full ID of the PR's head commit you reviewed (headRefOid)>
 Verdict: Ship.          (or: Verdict: fix 1 and 3 first.)
 Not checked: <one line, if something mattered and you couldn't check it>
