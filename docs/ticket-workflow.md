@@ -77,7 +77,7 @@ The copy goes one way: **change the label, not the native status**. An open stat
 ### `lane:` (how much an AI may do on its own)
 | Label | The agent may | A person must | Used for |
 |---|---|---|---|
-| `lane:auto` | Claim, build, review, and merge once every gate passes. | Nothing, except watch the daily summary. | `type:docs` and `type:test` tickets whose changes stay inside the [merge gate's](#merge-gate) allowed paths (`docs/user-guide.md`, `docs/origin.md`, `docs/images/`, `specs/`, `crates/*/tests/`, `macos/Tests/`). |
+| `lane:auto` | Claim, build, review, and merge once every gate passes. | Nothing, except watch the daily summary. | `type:docs` and `type:test` tickets whose changes stay inside the [merge gate's](#merge-gate) allowed paths (`CHANGELOG.md`, `docs/user-guide.md`, `docs/origin.md`, `docs/images/`, `specs/`, `crates/*/tests/`, `macos/Tests/`). |
 | `lane:agent-pr` | Claim, build, review, open the PR. | Approve the merge. | Anything touching a data-safety area's source, any other production code (`agent`, `cli`, `mac-app`, `release`, or unit tests inside `crates/*/src/`), `area:tooling` (CI, scripts, agent rules, dependencies), docs outside the merge gate's allowed paths (workflow, setup, legal), `type:chore`, `type:feature`, and every `sev:P0`/`P1`. |
 | `lane:human` | Prepare: gather facts, draft steps, propose options. | Do the work or decide. | `type:manual-check`, `type:release` signing steps, `status:needs-decision`, anything needing credentials or real accounts. |
 
@@ -134,6 +134,7 @@ All of these must pass before a merge, by a person or by automation:
 2. A review comment from someone other than the builder ends in `Verdict: Ship.`
 3. The PR body has `Fixes #N` (or `Part of #N` for a step of a bigger ticket).
 4. The PR body has a `Specs:` line, either naming the spec sections changed or saying `n/a` with a reason.
+4b. The PR adds a line to `CHANGELOG.md` under *Unreleased*, and its body has a `Changelog:` line naming the section. `scripts/check-pr.sh` checks the line; the review checks the diff. The release PR is the exception: it turns *Unreleased* into the version entry.
 5. Bug fixes add a test that fails without the fix.
 6. Data-safety areas in `gdrox-core` (`planner`, `executor`, `safety`, `selective`, `conflicts`, `db`): `cargo mutants -p gdrox-core --in-diff` on the changed functions leaves no new missed mutant, or the PR lists the ones it accepts and why. (`fs` and `drive-api` live outside `gdrox-core`, so the mutation gate does not apply to them.)
 7. Features: every linked `type:feature` issue carries `approved`. New behavior a user can see counts as a feature even when its issue was filed under another type; triage corrects the type.
@@ -184,7 +185,7 @@ Phase 4 (#326). `.github/workflows/merge-gate.yml` runs when the owner's account
   - `review-gate` is success;
   - `check-portable`, `check-macos`, `dependencies` and `pr-gates` are green on the head;
   - every issue GitHub will close on merge (`closingIssuesReferences`, so every keyword form and sidebar link counts) is in this repository, open, opened by the owner's account, and `lane:auto`, with `approved` if it's a `type:feature`; a PR that closes none doesn't merge, and neither does one whose commit messages close an issue (`Fixes #N` in a commit, which GitHub also acts on) or one with over 250 commits or a files list GitHub cut short;
-  - every file it changes is `docs/user-guide.md`, `docs/origin.md`, a file in `docs/images/`, a spec in `specs/`, or a file under `crates/*/tests/` or `macos/Tests/`. Code, CI, scripts, the agents' own rules, the commands people run (`development.md`, `build-from-source.md`, `oauth-setup.md`) and the legal pages never merge without a person, whatever their lane says.
+  - every file it changes is `CHANGELOG.md`, `docs/user-guide.md`, `docs/origin.md`, a file in `docs/images/`, a spec in `specs/`, or a file under `crates/*/tests/` or `macos/Tests/`. Code, CI, scripts, the agents' own rules, the commands people run (`development.md`, `build-from-source.md`, `oauth-setup.md`) and the legal pages never merge without a person, whatever their lane says.
 
   It merges the reviewed commit only (a newer push makes the merge fail), with a merge commit message it writes itself (`Merge pull request #N`), so the PR's title and body can't close an issue that way, then starts CI and the Tickets sweep on `main`, since a merge by the workflow's token starts no workflow by itself.
 - **Owner settings:**

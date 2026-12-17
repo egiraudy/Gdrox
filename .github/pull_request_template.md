@@ -7,4 +7,6 @@ Fixes #
 
 **Specs:** <!-- spec sections changed, or "n/a" and why -->
 
+**Changelog:** <!-- the CHANGELOG.md section you added a line to -->
+
 <!-- Workflow and merge gates: docs/ticket-workflow.md -->

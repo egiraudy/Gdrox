@@ -27,7 +27,8 @@
 #       Safe to run again if it stops halfway.
 #
 # --dry-run prints what would happen and changes nothing (no files, branches, issues or tags).
-# Changelog: PR titles `feat: …` go under New, `fix: …` under Fixed, `perf: …` under Faster, and
+# Changelog: the "## Unreleased" section of CHANGELOG.md becomes the entry when it has content;
+# otherwise PR titles `feat: …` go under New, `fix: …` under Fixed, `perf: …` under Faster, and
 # PRs labeled `breaking` under Breaking, on top. Other types are left out.
 
 set -euo pipefail
@@ -113,7 +114,12 @@ start() {
   git rev-parse -q --verify "refs/heads/$branch" >/dev/null &&
     die "branch $branch already exists here, from a run that stopped halfway? Push it and open its PR by hand, or delete it and close its release issue, then retry"
   git ls-remote --exit-code --heads origin "$branch" >/dev/null && die "branch $branch already exists on origin"
-  body="$(changelog_body)"
+  # The hand-kept "## Unreleased" section (every PR adds its line, AGENTS.md) is the entry; the
+  # PR-title listing is the fallback when nobody kept it.
+  body=""
+  [[ -f CHANGELOG.md ]] && body="$(awk '/^## Unreleased/ { on = 1; next } on && /^## / { exit } on { print }' \
+    CHANGELOG.md | sed '/./,$!d')"
+  [[ -n "$body" ]] || body="$(changelog_body)"
 
   echo "Branch: $branch"
   echo "Version: $old -> $new (Cargo.toml, Cargo.lock, macos/Packaging/Info.plist, macos/Packaging/FinderSync-Info.plist)"
@@ -131,9 +137,13 @@ start() {
     macos/Packaging/Info.plist macos/Packaging/FinderSync-Info.plist
   [[ "$(cargo_version)" == "$new" ]] || die "could not bump the version in Cargo.toml"
   { echo "# Changelog"; echo
-    printf '## v%s (%s)\n\n%s\n' "$new" "$(date -u +%F)" "$body"
-    # Every entry this script writes sits under the same two-line "# Changelog" header.
-    if [[ -f CHANGELOG.md ]]; then echo; tail -n +3 CHANGELOG.md; fi
+    # Every entry this script writes sits under the same two-line "# Changelog" header. The
+    # Unreleased section stays on top, emptied: its content is now the new entry below it.
+    printf '## Unreleased\n\n## v%s (%s)\n\n%s\n' "$new" "$(date -u +%F)" "$body"
+    if [[ -f CHANGELOG.md ]]; then
+      echo
+      tail -n +3 CHANGELOG.md | awk '/^## Unreleased/ { skip = 1; next } skip && /^## / { skip = 0 } !skip { print }'
+    fi
   } >CHANGELOG.md.new
   mv CHANGELOG.md.new CHANGELOG.md
   git add Cargo.toml Cargo.lock macos/Packaging/Info.plist macos/Packaging/FinderSync-Info.plist CHANGELOG.md
@@ -149,7 +159,9 @@ After this merges: \`scripts/release.sh finish v$new\` tags the merge commit and
 
 **Tests:** n/a (version bump and changelog only)
 
-**Specs:** n/a (no behavior change)"
+**Specs:** n/a (no behavior change)
+
+**Changelog:** the entry for v$new, built from the Unreleased section"
 }
 
 finish() {
@@ -173,7 +185,7 @@ finish() {
   fi
   notes="$(git show "$commit:CHANGELOG.md" | awk -v h="## $tag " '
     index($0, h) == 1 { on = 1; next }
-    on && /^## v/ { exit }
+    on && /^## / { exit }
     on { print }' | sed '/./,$!d')"
   [[ -n "$notes" ]] || die "CHANGELOG.md at $commit has no entry for $tag"
   echo "Tag: $tag on $(git log -1 --format='%h %s' "$commit")"

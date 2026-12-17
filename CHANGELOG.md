@@ -1,0 +1,101 @@
+# Changelog
+
+## Unreleased
+
+### Safety Gate, Holding and data protection
+- Deletions run before transfers, keep plan order, and an approved deletion finishes before a time slice yields, so an approved hold is not re-opened (#103, #105).
+- Repeated deletions fold into the pending Safety Gate hold (#59). An approved hold or upload guard is used up only once its deletes or uploads actually run (#161, #181). Restore ends the hold for every hold type (#137).
+- The ransomware guard catches in-place encryption, renamed copies, mixed bursts, and rewrites that arrive together with renames or new files (#199, #243, #402).
+- Temp, backup and symlink items are held instead of blocking a folder uncheck (#44, #48). A held folder records its content size (#54). The Holding area can be emptied and shows its real on-disk size (#52).
+- A stuck Holding item no longer stops the expiry purge or fails the cycle (#178). An item edited in Holding after a Drive delete comes back (#308). Recovery keeps the old version when moving it to Holding fails after a swap (#312).
+- The purge permit is taken before files are held on uncheck, and the held folder is re-checked before purging (#132, #135).
+- A revoked Shared Drive is explained in its Safety Gate hold (#214).
+- Leftover `.gdrox-cycle-*` names are finished, never pushed or uploaded (#179).
+- Sync pauses on a full disk, whichever layer hits it, and on a revoked sign-in from any sync step (#45, #134).
+
+### Sync engine: planner, renames and conflicts
+- Local and remote discovery are decoupled from transfers, with bounded concurrent workers (#25).
+- A planned Drive rename never overwrites a newer Drive move; Drive names are kept on moves, and the post-move location is recorded on edits (#183, #140).
+- Rename handling: chains into a freed name, folders swapping names, adopted items that trade names, an adoption waiting for the op that frees its name, and renaming a folder then recreating its old name all converge (#282, #293, #295, #297, #198). A file moved out of a trashed folder into a freed name lands (#292). Downloads and local moves wait for a name another synced item holds (#307).
+- A new Drive item never takes over a renamed item's local entry, and a conflicted copy never takes over the original's row (#271, #277).
+- A file moved under a new inode stays the same Drive file; move detection ignores ignored names such as `report.pdf~` (#204, #305).
+- Dependent planner ops are ordered, and both sides of new/new clashes are kept (#165).
+- Conflicts: same-day conflicts get their own conflicted-copy name (#177); resolution checks Drive, the Safety Gate and unsynced copies first (#154); edits inside a folder trashed on Drive raise an edit-vs-delete conflict (#162); a local delete vs a Drive edit records a conflict with Delete again (#184).
+- The Journal explains when a deleted file is downloaded again (#157).
+- Only the owner may trash a My Drive item, in the planner and the Drive client (#213, #281).
+- Special files (named pipes and similar) are skipped; macOS packages are case-insensitive and a time slice never ends inside one (#158, #205).
+- A blocked new download is not fetched again every cycle (#275).
+
+### Crash recovery and durability
+- Crash-recovered downloads are verified and installed like a normal download, with a race check on resume and no duplicate on a 409 resume (#139, #143).
+- Crashes during renames, holds and shortcut writes converge (#200). The old file is kept after a crash mid-swap (#88).
+- Affected folders are made durable before database commits (#378).
+- The database is rebuilt only when it is corrupt (#130).
+- Sync-root moves are reported and persisted; periodic jobs stay on schedule (#133).
+- Upload session URIs are journaled in the state DB, not the keychain (#83).
+
+### Selective sync and folder rules
+- A folder-selection Save commits all its rules at once and stays visible if refused (#201, #43). The CLI `select` and `SelectFolder` use the same checked batch path (#159).
+- Selections whose downloads won't fit on disk are refused (#56).
+- Excluded folders: a new local folder merges into a same-named excluded Drive folder, large merges are held, and same-name files are reported (#80, #85). Uploads into a bridged excluded folder still go through the merge guard (#185). Files at the top of My Drive can be excluded (#113).
+- Unchecking: a Drive folder is trashed only after a successful pre-trash pull (#131); locally renamed folders are found by `local_file_id` (#327); an uncheck is blocked when an item was moved into a kept folder (#355); the cleanup walk ends on a parent loop (#243); detached tags are cleared on re-include and moved-in items are no longer tracked (#371).
+
+### Drive client, quota and uploads
+- Drive error classification covers quota, `Retry-After` dates and 4xx (#182). Every Drive write requests the full file field list (#141). Every page of `revisions.list` is read (#142).
+- Upload chunks go through the quota governor and stop on fatal errors; reserved quota lanes wait out the full gap and cannot livelock; concurrency grows one step per round (#164, #163, #202).
+- An edit upload keeps the file's Drive MIME type (#136).
+- Drive edge cases: change events, move locks, cap-sized chunks, strict versions (#216).
+- Service accounts: exact token URIs, key sign-in checks the account first (#167). Upload sessions' IDs are redacted in logs (#21).
+- Early audit batches fixed selective sync batch atomicity, HTTP 401 refresh, Shared Drive feeds, flaky-network recovery and quota pacing (#21, #22, #24).
+
+### Performance
+- Upload workers stay busy on large backlogs (~9x faster) and quota state is shown (#36). Workers raised to 8 download / 6 upload (#28).
+- Rescans between full scans cover only watcher-reported paths (#39). New local files are hashed in parallel, and hashing is skipped when no Drive file could match (#62, #63).
+- Folder path lookups are built once per selection Save (#50). Indexes for per-cycle queries and for the deferral check (#206, #300). SQLite batching and lighter IPC polling (#24). Hot UI/CLI paths are cached (#26).
+
+### macOS app
+- **Setup and accounts:** fresh installs are guided to set up instead of showing a connect error; unfinished setup is guided to a sync folder, and setup finishes with the agent running (#87, #90). A revoked profile can sign back in from the app, and sign-in no longer undoes changes made while it waited (#88, #89). Paused setup, dry-run outside setup, remove account, change folder and select all (#96). A sync folder that overlaps another profile's is refused (#155).
+- **Dry run:** the report can always be reviewed and approved, with a busy state per account; it says "Waiting for dry-run review" instead of an endless refresh; the detailed report is shown (#98, #101, #211).
+- **Notifications and status:** anything waiting on the user raises a notification (#40). Sync status sits under the app name and confirmations use the header status row, so the header and tabs stop jumping (#67, #70). The menu bar panel closes when it opens the Dashboard (#69). The Dock icon shows only while the Dashboard is open (#86). Live Sync Workers panel on the Dashboard (#28).
+- **Settings and Journal:** Settings scrolls and rejects bad speed limits; search keeps Save (#217). Journal search covers the whole period, not the newest 500 rows (#180).
+- **New:** an About tab with the app and agent versions (#280), a build number raised by every merge to main, and a restart banner for an older agent (#279). The full hold list is shown (#211).
+- **Localization:** English, French and Spanish with a language selector (#338).
+- **Stability:** repeated keychain prompts at launch stop (#58); IPC waits longer for sync-locked requests and explains timeouts (#51); lifecycle and IPC client hardening (#208); the stub opener trusts the agent and handles symlinked roots (#210); the file layer follows the volume and its own safety rules (#207); bundle versions and helper entitlements fixed (#217).
+
+### Agent, CLI and IPC
+- The CLI works offline only when no agent is listening (#203), and has parity with the app (#212). The Supervisor no longer races the app's agent, and switching service account works while syncing (#166). Holding operations resume sync (#215).
+- Startup step timings are logged in the agent's `started` line (#65).
+- Rust IPC hardening and a safe duplicate rename (#215). Portability prep: slash mapping separated from Windows names, `portable_strict_names`, TZif footer (#218).
+
+### Security, updates and release
+- The update check targets the `egiraudy/Gdrox` repository and the manifest requires an Ed25519 signature (#75, #76). The updater checks redirects, checksums and versions (#209).
+- Audit batch 1 fixed the Safety Gate, NSFileCoordinator use, symlink snapshots, `upload_id` redaction, the updater and the StateDb mutex (#21); batch 3 added release signing (#24).
+- A threat and security model joins the architecture spec (#322).
+- `scripts/release.sh` creates release PRs and tags (#348).
+- OAuth branding: logo, privacy policy, terms of service and home page (#107). Trademark policy and NOTICE (#111).
+
+### Removed
+- The Phase 0 spike, a hand-written MD5, dead code, the unused `files.copy` path and unbuilt spec items (#29, #66, #26).
+- The `fix-gdrox-issues` skill, keeping its safety invariants (#369).
+
+### Documentation
+- User guide refreshed for the current app, with screenshots retaken in one style, plus a new menu bar popover screenshot (#71, #72, #220). README leads with selective sync (#84); README claims, CLI example, spec placeholders and signing notes corrected (#219).
+- Step-by-step guide to build and run Gdrox locally (#116). Crash recovery spec drops the copy search by operation ID (#304).
+
+### Tests
+- Simulator and unit coverage for: local delete of a file the user doesn't own, the `incompleteSearch` guard (#60, #64); Safety Gate windows, approval scope and trash/folder-create recovery (#230); launch recovery of uploads, downloads and holds (#231); swapped-download size checks (#234); Safety Gate, selective sync and conflict gaps (#242, #313); planner and executor mutation gaps (#347, #356); StateDb counters, Shared Drive flags and selection rule removal (#403). Audit batch 4 expanded runtime coverage (#26).
+- `cargo-deny` and `cargo-mutants` are set up (#229).
+
+### Dependencies
+- `rusqlite` and `serde` updated (#233), then `rusqlite` 0.44 (#389); `reqwest` 0.13 keeping the bundled TLS roots (#390); `sha2` and `md-5` 0.11 (#387); `base64` 0.23 and `rand` 0.10 (#386).
+- `gdrox-core` and then the rest of the workspace move from `chrono` to `jiff` (#353, #380).
+- `Cargo.lock` refreshed (#109, #376). `actions/checkout` upgraded to v7 (#375).
+
+### Project tooling and ticket workflow
+- CI is back on with a faster workflow and `cargo-deny`, installs the `cargo-deny` binary and pins `macos-15` (#263, #382).
+- Ticket workflow: labels, issue forms and PR template (#267); triage, `work-next` and `review-pr` skills (#270); PR gate checks and status labels (#287); sweeps re-check labels, fail on a failed list, and strip status labels from closed issues (#291, #289); blocked issues unblock when blockers close (#352); `status:backlog` copied to GitHub's native status (#373).
+- Scheduled runs: instructions, REST access to GitHub, and a split of the daily run into triage and owner-only work (#302, #303, #354). Feature tickets are built only after the owner approves them (#315). `lane:auto` PRs auto-merge behind a review gate (#328); the ruleset and auto-merge are on (#337).
+- Triage and review hardening: strangers' text kept out of owner issues, review-pr guards against stranger and fork PRs, pending checks and non-main PRs are skipped, PRs with merge conflicts are flagged and fixed, PRs whose review says "fix first" are revisited, unmerged or draft PR issues are returned and fenced `Fixes` ignored, the Status tracker is found by number (#379, #395, #396, #392, #383, #398, #393). PR reviews start in their own session from `work-next` (#400).
+- Every PR adds a line to this changelog: the rule, a `Changelog:` line in the PR template checked by `scripts/check-pr.sh`, a review gate, and `scripts/release.sh` turning *Unreleased* into the version entry (#411).
+- The work run's quota check is documented, and the conflict sweep job runs with its own `pull-requests: write` permission (#405, #409).
+- Every agent is told to claim a ticket before writing code (#385). Workflow lanes, area lists and bundle rollup aligned, Phase 0 table archived, and phase 3 documented (#397, #306). Skills moved to `.agents/skills` with Claude Code links (#394).
