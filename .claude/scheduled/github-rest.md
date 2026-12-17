@@ -52,9 +52,9 @@ gh api --paginate repos/egiraudy/Gdrox/pulls/N/files --jq '.[].filename'
 gh api --paginate repos/egiraudy/Gdrox/pulls/N/commits --jq '.[] | .sha[0:7] + " " + (.commit.message | split("\n")[0])'
 ```
 
-A PR's checks (instead of `gh pr checks N` or `statusCheckRollup`), for its `headRefOid`. A workflow that ran twice leaves a cancelled or skipped copy of a check, so this keeps only the latest run of each name, as `gh pr checks` does:
+A PR's checks (instead of `gh pr checks N` or `statusCheckRollup`), for its `headRefOid`. Reading `check-runs` leaves out commit statuses like `review-gate` (which stays `pending` until a review is posted), and `max_by(.id)` keeps only the latest run of each name even when a newly queued re-run has `started_at: null`:
 ```bash
-gh api 'repos/egiraudy/Gdrox/commits/<headRefOid>/check-runs?per_page=100' --jq '.check_runs | group_by(.name) | map(max_by(.started_at)) | .[] | [.name, .status, .conclusion] | @tsv'
+gh api 'repos/egiraudy/Gdrox/commits/<headRefOid>/check-runs?per_page=100' --jq '.check_runs | group_by(.name) | map(max_by(.id)) | .[] | [.name, .status, .conclusion] | @tsv'
 ```
 
 A PR's diff (instead of `gh pr diff N`):
