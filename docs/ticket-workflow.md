@@ -46,7 +46,7 @@ Each label belongs to one group. A ticket carries **exactly one** label from `ty
 ### `area:` (where the change lands; picks the lane and the reviewers)
 `area:planner`, `area:executor`, `area:safety` (Safety Gate, Holding), `area:selective`, `area:conflicts`, `area:drive-api` (client, quota, OAuth), `area:agent` (daemon, IPC), `area:cli`, `area:mac-app` (SwiftUI, Supervisor, Finder), `area:fs` (macOS file layer, watcher), `area:db`, `area:docs`, `area:release` (build, signing, updater), `area:tooling` (CI, mutants, deny).
 
-**Data-safety areas:** `planner`, `executor`, `safety`, `selective`, `conflicts`, `db`, and `drive-api` when a write path changes.
+**Data-safety areas:** `planner`, `executor`, `safety`, `selective`, `conflicts`, `db`, `fs`, `drive-api`. This is the single list used for `lane:agent-pr`, the one-open-PR-per-area rule, and bug repros. The mutation gate (`cargo mutants -p gdrox-core --in-diff …`) applies only to the `gdrox-core` areas among them (`planner`, `executor`, `safety`, `selective`, `conflicts`, `db`), not `fs` (`gdrox-platform-macos`) or `drive-api` (`gdrox-drive`).
 
 ### `status:` (where the ticket is in its life)
 | Label | Meaning | Who moves it here |
@@ -77,9 +77,11 @@ The copy goes one way: **change the label, not the native status**. An open stat
 ### `lane:` (how much an AI may do on its own)
 | Label | The agent may | A person must | Used for |
 |---|---|---|---|
-| `lane:auto` | Claim, build, review, and merge once every gate passes. | Nothing, except watch the daily summary. | `type:docs`, `type:test`, `type:chore` outside data-safety areas; UI-only `area:mac-app` fixes (features are always `lane:agent-pr`). **Only after CI is on.** |
-| `lane:agent-pr` | Claim, build, review, open the PR. | Approve the merge. | Any data-safety area, `drive-api`, auth, IPC protocol, updater, security. Every `sev:P0`/`P1`. |
+| `lane:auto` | Claim, build, review, and merge once every gate passes. | Nothing, except watch the daily summary. | `type:docs` and `type:test` tickets whose changes stay inside the [merge gate's](#merge-gate) allowed paths (`docs/user-guide.md`, `docs/origin.md`, `docs/images/`, `specs/`, `crates/*/tests/`, `macos/Tests/`). |
+| `lane:agent-pr` | Claim, build, review, open the PR. | Approve the merge. | Anything touching a data-safety area's source, any other production code (`agent`, `cli`, `mac-app`, `release`, or unit tests inside `crates/*/src/`), `area:tooling` (CI, scripts, agent rules, dependencies), docs outside the merge gate's allowed paths (workflow, setup, legal), `type:chore`, `type:feature`, and every `sev:P0`/`P1`. |
 | `lane:human` | Prepare: gather facts, draft steps, propose options. | Do the work or decide. | `type:manual-check`, `type:release` signing steps, `status:needs-decision`, anything needing credentials or real accounts. |
+
+**Precedence:** pick the strictest lane that applies (`lane:human` > `lane:agent-pr` > `lane:auto`), with one exception for tests: a `type:test` ticket that changes only test files under `crates/*/tests/` or `macos/Tests/` may be `lane:auto` even when its `area:` is a data-safety area. Unit tests inside `crates/*/src/` are not test files for this rule — they live in source files, so they are `lane:agent-pr` (and the [merge gate](#merge-gate) only accepts `crates/*/tests/` and `macos/Tests/`). Anything touching a data-safety area's source is always `lane:agent-pr`.
 
 The triage agent sets the lane by the rule above. A person may raise a ticket to a stricter lane at any time; only a person may lower it.
 
@@ -131,9 +133,9 @@ All of these must pass before a merge, by a person or by automation:
 3. The PR body has `Fixes #N` (or `Part of #N` for a step of a bigger ticket).
 4. The PR body has a `Specs:` line, either naming the spec sections changed or saying `n/a` with a reason.
 5. Bug fixes add a test that fails without the fix.
-6. Data-safety areas: `cargo mutants --in-diff` on the changed functions leaves no new missed mutant, or the PR lists the ones it accepts and why.
-7. Features: the linked `type:feature` issue carries `approved`. New behavior a user can see counts as a feature even when its issue was filed under another type; triage corrects the type.
-8. Merge rights: a person for `lane:agent-pr`, automation for `lane:auto`.
+6. Data-safety areas in `gdrox-core` (`planner`, `executor`, `safety`, `selective`, `conflicts`, `db`): `cargo mutants -p gdrox-core --in-diff` on the changed functions leaves no new missed mutant, or the PR lists the ones it accepts and why. (`fs` and `drive-api` live outside `gdrox-core`, so the mutation gate does not apply to them.)
+7. Features: every linked `type:feature` issue carries `approved`. New behavior a user can see counts as a feature even when its issue was filed under another type; triage corrects the type.
+8. Merge rights: a person for `lane:agent-pr`, automation for `lane:auto`. Whenever a PR closes several issues, the strictest `lane:` among them applies (`lane:human` > `lane:agent-pr` > `lane:auto`).
 9. The PR does not conflict with `main`. GitHub starts no workflow on a conflicting PR, so it shows no checks, and a CI result or `Verdict: Ship.` from before `main` moved does not cover what would merge. The builder merges `origin/main` into the branch (never a rebase or force-push; `Cargo.lock` is regenerated with `cargo update -w`, not merged by hand), reruns the local gates and asks for a fresh review. The daily `Tickets` sweep comments once per head commit on every open PR that conflicts (#391).
 
 ### Audits and other big reports
@@ -196,59 +198,15 @@ Phase 4 (#326). `.github/workflows/merge-gate.yml` runs when the owner's account
 
 | Phase | What ships | Done when | Needs |
 |---|---|---|---|
-| **0. Taxonomy** ✅ #266 | `scripts/labels.sh` (creates or updates every label, safe to rerun); issue forms in `.github/ISSUE_TEMPLATE/` (bug, feature, test/chore, manual check, audit); `.github/pull_request_template.md` with the `Fixes`, `Specs` and test lines; this doc; the 32 open issues labeled as in the [table below](#validation-the-32-open-issues); #226 closed with its link list | Every open issue has `type`, `status`, `lane` and `area` | Nothing |
+| **0. Taxonomy** ✅ #266 | `scripts/labels.sh` (creates or updates every label, safe to rerun); issue forms in `.github/ISSUE_TEMPLATE/` (bug, feature, test/chore, manual check, audit); `.github/pull_request_template.md` with the `Fixes`, `Specs` and test lines; this doc; the 32 open issues labeled as in [the phase 0 snapshot](archive/ticket-workflow-phase0.md); #226 closed with its link list | Every open issue has `type`, `status`, `lane` and `area` | Nothing |
 | **1. Skills, run by hand** (in trial, #268) | `.claude/skills/triage`, `work-next`, `review-pr`; a pinned "Status" issue (#269) for the daily summary | A week of running "triage", then "work next", then "review" from the desktop without a person editing labels | CI is on (#262) |
 | **2. Cheap, AI-free automation** ✅ #286 | A GitHub Action that: sets `status:in-review` when a linked PR opens; fails a PR without `Fixes`/`Part of` or a `Specs:` line; checks the title format; re-adds `status:triage` to unlabeled issues | The checks show on every PR | CI on |
 | **3. Scheduled agents** ✅ #301 | A daily cloud task: triage, then work-next for `lane:auto` and the top `lane:agent-pr` ticket; a review task several times a day (see [Scheduled runs](#scheduled-runs)) | Tickets move without anyone asking | Decision 2 ✅ (a); GitHub connected to the owner's Claude account |
 | **4. Auto-merge for `lane:auto`** ✅ #326 | Branch protection on `main` requiring the CI and gate checks; auto-merge allowed only on PRs whose issue is `lane:auto` | A docs or test ticket goes from ready to merged with no person | Decision 3 |
 | **5. Releases** | The `release` skill, milestones, generated notes, and a release PR template | v0.2.0 cut through it | #77 |
 
-## Validation: the open issues (as labeled in phase 0)
-Every open ticket fits the scheme without a new label. `size:L` tickets are `status:needs-info` until they're split into sub-issues:
-
-| # | type | sev | area | lane | status | note |
-|---|---|---|---|---|---|---|
-| 244 | bug | P0 | planner | agent-pr | ready | repro in ticket |
-| 245 | bug | P0 | executor | agent-pr | ready | repro in ticket |
-| 246 | bug | P1 | planner, executor | agent-pr | ready | Downgraded from P0: it may not happen on real Drive. |
-| 247 | bug | P1 | planner | agent-pr | ready | |
-| 248 | bug | P1 | planner | agent-pr | ready | |
-| 256 | bug | P1 | selective | agent-pr | ready | |
-| 249 | bug | P2 | selective | agent-pr | ready | |
-| 250 | bug | P2 | executor | agent-pr | ready | |
-| 251 | bug | P2 | executor | agent-pr | ready | |
-| 252 | bug | P2 | safety | agent-pr | ready | |
-| 254 | bug | P2 | drive-api | agent-pr | ready | |
-| 255 | bug | P2 | drive-api | agent-pr | ready | |
-| 257 | bug | P2 | executor, conflicts | agent-pr | ready | |
-| 258 | bug | P2 | executor, conflicts | agent-pr | ready | |
-| 259 | bug | P2 | drive-api, cli | agent-pr | ready | |
-| 260 | bug | P2 | cli, mac-app | agent-pr | ready | |
-| 221 | bug | P1 | selective | agent-pr | needs-info | Not rechecked since #226; triage should repro it first. |
-| 253 | bug | P3 | conflicts | agent-pr | ready | |
-| 261 | chore | P3 | docs, db, mac-app, drive-api | agent-pr | ready | Mixed areas: split the docs and help-text part off as `lane:auto`. |
-| 222 | docs | | docs | auto | ready | |
-| 236 | test | | safety, selective, conflicts | auto | ready | Tests only. |
-| 237 | test | | planner | auto | ready | |
-| 238 | test | | executor | auto | ready | |
-| 239 | test | | db | auto | ready | |
-| 224 | test | | tooling | agent-pr | needs-info | size:L; split into three tickets (invariant simulator, kill -9 tests, wire tests). |
-| 232 | chore | | db, tooling | agent-pr | needs-info | size:L, touches every timestamp: split first. |
-| 235 | feature | | mac-app, agent | agent-pr | ready | Adds an IPC field, so a person merges it. |
-| 223 | feature | | mac-app | human | needs-decision | Sandbox and signing choices. |
-| 225 | manual-check | | drive-api | human | ready | Needs a real Drive account. |
-| 77 | release | | release | human | needs-decision | Versioning and signing choices; prerequisite for phase 5. |
-| 78 | feature | | release | human | needs-decision | Installing updates is security work; after #77. |
-| 264 | feature | | mac-app, agent | agent-pr | needs-info | Localization; size:L, split first. |
-| 265 | feature | | planner, executor, db, drive-api, agent, cli, mac-app | agent-pr | needs-info | Other providers; size:L, split first (design note is the first child). |
-| 226 | audit | | | human | closed | Every finding filed (#244–#261). |
-
-Resulting work queue: 2 P0, 4 P1 (+1 needing info), 10 P2, 2 P3. Five tickets could run fully alone once CI is on. Four wait on the owner.
-
-**Against the closed tickets:** all 112 closed issues fit the same `type`/`area` groups. The only new kinds compared with the old `bug`/`enhancement` labels are `type:test` (the #228 mutation work), `type:audit` (#117, #226) and `type:manual-check` (#225). With today's merged PRs, the lanes would have split as 48% `agent-pr` (data-safety), 28% other production code (also `agent-pr`, because of Drive API, IPC and agent) and 24% `auto`.
-
 ## Decisions needed
 1. ~~**Turn CI back on.**~~ Done in #262: CI runs on every PR and every push to `main`.
 2. ~~**Where agents run.**~~ Decided 2026-12-13: **(a)**, desktop sessions you start, plus Claude Code cloud scheduled tasks on your plan, with no secrets in GitHub (#301). The other option, (b), was GitHub Actions with an API key stored as a repo secret, billed per use.
 3. ~~**Auto-merge for `lane:auto`.**~~ Decided 2026-12-14: yes, through the [merge gate](#merge-gate) (#326), for docs, specs and tests only. On since 2026-12-14: the ruleset is set and `AUTO_MERGE` is `on`.
-4. **Bundles:** allow one PR to close several small tickets (6 PRs did so far), or keep one ticket per PR.
+4. **Bundles:** allow one PR to close several small tickets (6 PRs did so far), or keep one ticket per PR. Regardless of how this is decided, whenever a PR closes several tickets it takes the strictest `lane:` among them (`lane:human` > `lane:agent-pr` > `lane:auto`), and every `type:feature` among them must carry `approved` (the [merge gate](#merge-gate) already checks both before auto-merging).
