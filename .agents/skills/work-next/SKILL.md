@@ -46,6 +46,7 @@ The branch prefix comes from the type: `fix/` for bugs, `feat/` for features, `t
 1. **Bugs: the failing test first.** Put the repro in the right place: a simulator test in `crates/gdrox-sim/tests/` for sync behavior, or a unit test next to the code. Run it and see it fail for the reason the issue describes. If it passes on `main`, the bug isn't what the issue says: comment with what you found and set `status:needs-info`.
 2. **The fix:** the smallest change that fully fixes the root cause, in the shared code rather than in one caller. No options, abstractions or extra features the ticket didn't ask for. Keep the error handling and checks that prevent data loss.
 3. **Specs and docs:** if behavior a user can see changed, update `specs/Gdrox user stories.md`. If the design changed, update `specs/Gdrox architecture.md`. If a command or setting changed, update `docs/`. Keeping specs current is a standing rule here, not a nice-to-have.
+3b. **Changelog:** add one plain-language line ending in the PR number to `CHANGELOG.md` under *Unreleased*, in the area section that fits (add a `###` section if none does). The PR number isn't known until the PR opens, so add the line, open the PR, then push a follow-up commit with the number if needed.
 4. **Local gates:** all must pass before you open the PR.
    ```bash
    cargo fmt --all -- --check
@@ -65,6 +66,7 @@ Push the branch, then open the PR from `.github/pull_request_template.md`:
 - the body starts with `Fixes #N`;
 - the **Tests** line names the test that fails without the fix;
 - the **Specs** line names the sections changed, or says `n/a` and why;
+- the **Changelog** line names the `CHANGELOG.md` section you added a line to;
 - for data-safety areas in `gdrox-core`, the mutation result.
 - if the issue is labeled `breaking`, add `--label breaking` to the PR too: the release notes read it there.
 
