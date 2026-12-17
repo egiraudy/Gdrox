@@ -105,6 +105,8 @@ new ──► triage ──► ready ──► in-progress ──► in-review �
 
 **"Fix first" handoff (#336):** when a review says `Verdict: fix … first.`, the issue stays `status:in-review` and the PR goes back to the builder, but nothing in that state starts a build. So the daily work run (`.claude/scheduled/work.md`), before it takes a new ticket, picks up at most one of the owner's open PRs whose latest review asks for fixes. It fixes only the findings in the owner's own review comment, on the same branch, and replies with what changed. The push is reviewed again like any other. A desktop session does the same when the owner asks.
 
+**Review handoff (#399):** when a desktop session opens a PR with `work-next`, it starts the review in a fresh session of its own (`review-pr`, brief naming the PR) instead of only saying one is needed. It offers it as a card the owner starts with a click, or starts it at once when the owner asked to automate reviews. The builder never reviews its own PR, and the scheduled review run stays the fallback for PRs nobody reviewed.
+
 | Step | Who | Entry check | Exit |
 |---|---|---|---|
 | Triage | Triage agent | `status:triage` | Labels set, duplicates closed, audit claims verified (repro or code read), then `ready`, `needs-info` or `needs-decision`. |

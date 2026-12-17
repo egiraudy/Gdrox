@@ -72,7 +72,14 @@ Push the branch, then open the PR from `.github/pull_request_template.md`:
 gh issue edit N --remove-label status:in-progress --add-label status:in-review
 ```
 
-Then ask for a review by another agent, using the `review-pr` skill in a fresh session. Never review your own PR. Merging:
+Then get a review by another agent, using the `review-pr` skill in a fresh session. Never review your own PR.
+
+**Start the review in its own session (desktop sessions with `start_session`).** Don't just say "ask for a review". Right after the PR opens, start it:
+- Call `start_session` with `context: "fresh"` and a brief that names the PR (`Run the review-pr skill on PR #P, which fixes #N. You did not build it. Post the review on the PR. Never merge, push or edit labels.`). Use `initiation: "own_initiative"`, so the owner starts it with one click; use `"user_asked"` when the owner asked you to work through the queue or to automate reviews.
+- Don't wait for it. When its turn ends, a note quotes its verdict; if it says `Verdict: fix … first.`, fix the findings under step 6 and start a new review of the new head commit.
+- Cloud scheduled runs skip this: the review run (`.claude/scheduled/review.md`) already reviews every owner PR, in its own session.
+
+Merging:
 - **`lane:agent-pr`:** a person merges. Stop here and tell them the PR is ready.
 - **`lane:auto`:** the merge gate merges it once CI is green and a review from someone else ends in `Verdict: Ship.`, if it changes only docs, specs or tests and the owner has `AUTO_MERGE` on (`docs/ticket-workflow.md`, Merge gate). Otherwise a person merges. Never merge it yourself.
 
