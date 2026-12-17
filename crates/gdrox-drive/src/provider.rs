@@ -933,7 +933,7 @@ mod tests {
         let tokens = crate::OAuthTokens {
             access_token: "test-access".into(),
             refresh_token: "test-refresh".into(),
-            expires_at: chrono::Utc::now() + chrono::Duration::hours(1),
+            expires_at: Timestamp::now() + jiff::SignedDuration::from_hours(1),
             client_id: "test-client".into(),
             client_secret: None,
             scope: None,

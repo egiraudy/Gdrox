@@ -85,14 +85,6 @@ pub struct LocalScanOutput {
     pub cached: usize,
 }
 
-fn chrono_to_jiff(dt: chrono::DateTime<chrono::Utc>) -> jiff::Timestamp {
-    jiff::Timestamp::new(
-        dt.timestamp(),
-        dt.timestamp_subsec_nanos().min(999_999_999) as i32,
-    )
-    .expect("valid UTC timestamp")
-}
-
 /// Scans the local sync root reusing cached hashes from `synced_node` and `local_node`, persists
 /// only new/changed rows in a single batched SQLite transaction, and stamps `disappeared_at` on
 /// any synced node missing from disk so the planner's 30 s deletion hold window is enforced
@@ -102,10 +94,9 @@ pub fn scan_local_cached_into_db(
     db: &gdrox_core::StateDb,
     fs: &MacOsLocalFs,
     info: &RootInfo,
-    now: chrono::DateTime<chrono::Utc>,
+    now: jiff::Timestamp,
     mode: ScanMode<'_>,
 ) -> Result<LocalScanOutput, gdrox_core::ExecError> {
-    let now_ts = chrono_to_jiff(now);
     let synced_nodes = db.list_synced_nodes(acct)?;
     let prev_local_rows = db.list_local_nodes(acct)?;
 
@@ -143,7 +134,7 @@ pub fn scan_local_cached_into_db(
             acct,
             &info.volume_id,
             &info.volume_rules,
-            now.timestamp(),
+            now.as_second(),
             &cache,
             Some(&remote_sizes),
         )?,
@@ -151,7 +142,7 @@ pub fn scan_local_cached_into_db(
             acct,
             &info.volume_id,
             &info.volume_rules,
-            now.timestamp(),
+            now.as_second(),
             &cache,
             Some(&remote_sizes),
             baseline,
@@ -185,7 +176,7 @@ pub fn scan_local_cached_into_db(
                     acct,
                     &info.volume_id,
                     &info.volume_rules,
-                    now.timestamp(),
+                    now.as_second(),
                     &cache,
                     Some(&remote_sizes),
                 )?
@@ -222,7 +213,7 @@ pub fn scan_local_cached_into_db(
         }
         let missing_row = if let Some(mut prev) = prev_local_by_id.remove(&s.local_file_id) {
             if prev.disappeared_at.is_none() {
-                prev.disappeared_at = Some(now_ts);
+                prev.disappeared_at = Some(now);
                 to_upsert.push(prev.clone());
             }
             prev
@@ -241,8 +232,8 @@ pub fn scan_local_cached_into_db(
                 sha256: s.content_sha256.clone(),
                 md5: s.content_md5.clone(),
                 item_tag: None,
-                last_scan_gen: now.timestamp(),
-                disappeared_at: Some(now_ts),
+                last_scan_gen: now.as_second(),
+                disappeared_at: Some(now),
             };
             to_upsert.push(synthetic.clone());
             synthetic
@@ -1173,11 +1164,17 @@ impl LocalFs for MacOsLocalFs {
     }
 
     fn make_durable(&self, items: &[DurableItem]) -> Result<(), FsError> {
+        let mut seen = std::collections::HashSet::with_capacity(items.len());
         for item in items {
             let path = match item {
                 DurableItem::Staged(p) => p.clone(),
                 DurableItem::Dir(rel) => self.resolve(rel)?,
+                DurableItem::StagingDir => self.staging_dir.clone(),
+                DurableItem::HoldingDir => self.holding_dir.clone(),
             };
+            if !seen.insert(path.clone()) {
+                continue;
+            }
             let file = File::open(&path).map_err(map_io_err)?;
             full_fsync(&file)?;
         }
@@ -1778,9 +1775,15 @@ mod tests {
         std::fs::write(tmp.path().join("same.txt"), b"12345").unwrap(); // a Drive file has size 5
         std::fs::write(tmp.path().join("unique.txt"), b"123456").unwrap();
 
-        let out =
-            scan_local_cached_into_db(&acct, &db, &fs, &info, chrono::Utc::now(), ScanMode::Full)
-                .unwrap();
+        let out = scan_local_cached_into_db(
+            &acct,
+            &db,
+            &fs,
+            &info,
+            jiff::Timestamp::now(),
+            ScanMode::Full,
+        )
+        .unwrap();
         let row = |n: &str| out.rows.iter().find(|r| r.disk_name == n).unwrap();
         assert!(row("same.txt").sha256.is_some() && row("same.txt").md5.is_some());
         assert!(row("unique.txt").sha256.is_none() && row("unique.txt").md5.is_none());
@@ -2139,7 +2142,7 @@ mod tests {
         std::fs::write(root.join("edit.txt"), b"v1").unwrap();
         std::fs::write(root.join("gone.txt"), b"bye").unwrap();
         std::fs::write(root.join("old_dir/sub/b.txt"), b"b").unwrap();
-        let t0 = chrono::Utc::now();
+        let t0 = jiff::Timestamp::now();
         let base = scan_local_cached_into_db(&acct, &db, &fs, &info, t0, ScanMode::Full).unwrap();
 
         // Edit, delete, folder rename, and a new nested folder: the paths FSEvents would report.
@@ -2157,7 +2160,7 @@ mod tests {
             rp("fresh/x/c.txt"), // nested under another dirty path: covered once
         ];
 
-        let t1 = t0 + chrono::Duration::seconds(1);
+        let t1 = t0 + jiff::SignedDuration::from_secs(1);
         let inc = scan_local_cached_into_db(
             &acct,
             &db,
@@ -2205,7 +2208,7 @@ mod tests {
         let info = fs.probe(root).unwrap();
         let db = gdrox_core::StateDb::open_in_memory().unwrap();
         let acct = gdrox_core::AccountId("acct-guard".into());
-        let t0 = chrono::Utc::now();
+        let t0 = jiff::Timestamp::now();
         let base = scan_local_cached_into_db(&acct, &db, &fs, &info, t0, ScanMode::Full).unwrap();
 
         // A file we "downloaded" whose FSEvents never reached the dirty set.
@@ -2235,7 +2238,7 @@ mod tests {
             &db,
             &fs,
             &info,
-            t0 + chrono::Duration::seconds(1),
+            t0 + jiff::SignedDuration::from_secs(1),
             ScanMode::Dirty {
                 baseline: &base.rows,
                 paths: &[],
@@ -2267,7 +2270,7 @@ mod tests {
             .unwrap()
             .unwrap();
 
-        let t0 = chrono::Utc::now();
+        let t0 = jiff::Timestamp::now();
         let out0 = scan_local_cached_into_db(&acct, &db, &fs, &info, t0, ScanMode::Full).unwrap();
         assert_eq!(out0.hashed, 1);
         assert_eq!(out0.cached, 0);
@@ -2300,28 +2303,28 @@ mod tests {
         let backup = tempfile::tempdir().unwrap();
         let moved_out = backup.path().join("notes.txt");
         std::fs::rename(&file_path, &moved_out).unwrap();
-        let t1 = t0 + chrono::Duration::seconds(5);
+        let t1 = t0 + jiff::SignedDuration::from_secs(5);
         let out2 = scan_local_cached_into_db(&acct, &db, &fs, &info, t1, ScanMode::Full).unwrap();
         let missing = out2
             .rows
             .iter()
             .find(|r| r.local_file_id == entry.fingerprint.local_file_id)
             .expect("disappeared synced row must be returned for planner");
-        assert_eq!(missing.disappeared_at, Some(chrono_to_jiff(t1)));
+        assert_eq!(missing.disappeared_at, Some(t1));
 
         // A subsequent scan at t2 MUST preserve t1 so the 30s hold window advances instead of resetting.
-        let t2 = t1 + chrono::Duration::seconds(15);
+        let t2 = t1 + jiff::SignedDuration::from_secs(15);
         let out3 = scan_local_cached_into_db(&acct, &db, &fs, &info, t2, ScanMode::Full).unwrap();
         let still_missing = out3
             .rows
             .iter()
             .find(|r| r.local_file_id == entry.fingerprint.local_file_id)
             .expect("still-disappeared row must remain tracked");
-        assert_eq!(still_missing.disappeared_at, Some(chrono_to_jiff(t1)));
+        assert_eq!(still_missing.disappeared_at, Some(t1));
 
         // Moving the same file back clears disappeared_at back to None in SQLite.
         std::fs::rename(&moved_out, &file_path).unwrap();
-        let t3 = t2 + chrono::Duration::seconds(5);
+        let t3 = t2 + jiff::SignedDuration::from_secs(5);
         let out4 = scan_local_cached_into_db(&acct, &db, &fs, &info, t3, ScanMode::Full).unwrap();
         let restored = out4
             .rows
@@ -2504,5 +2507,35 @@ mod held_edit_tests {
             fs.remove_tag(&RelPath::new(vec!["DoesNotExist".into()]), "detached"),
             Err(FsError::NotFound)
         ));
+    }
+
+    #[test]
+    fn make_durable_syncs_root_subdirs_staging_and_holding() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fs = MacOsLocalFs::with_internal_dirs(tmp.path().to_path_buf()).unwrap();
+        let sub = RelPath::new(vec!["Docs".into()]);
+        fs.create_dir(&sub).unwrap();
+
+        let staged = fs.open_staging(OpId(1)).unwrap();
+        fs.write_staged(&staged, 0, b"payload").unwrap();
+        fs.make_durable(&[DurableItem::Staged(staged.path.clone())])
+            .unwrap();
+        let file_rel = sub.join("note.txt");
+        fs.create(&staged, &file_rel).unwrap();
+
+        // Duplicate items in one call are deduplicated; root, subdir, staging and holding all sync.
+        fs.make_durable(&[
+            DurableItem::Dir(RelPath::root()),
+            DurableItem::Dir(sub.clone()),
+            DurableItem::Dir(sub),
+            DurableItem::StagingDir,
+            DurableItem::HoldingDir,
+        ])
+        .unwrap();
+
+        assert_eq!(
+            std::fs::read(tmp.path().join("Docs/note.txt")).unwrap(),
+            b"payload"
+        );
     }
 }

@@ -107,6 +107,21 @@ pub trait SessionJournal: Send + Sync {
     fn save_session(&self, session: &UploadSession) -> Result<(), RemoteError>;
 }
 
+/// The parent folder of `path` inside the sync root (`RelPath::root()` for top-level items).
+pub(crate) fn parent_dir_item(path: &RelPath) -> DurableItem {
+    DurableItem::Dir(path.parent().unwrap_or_else(RelPath::root))
+}
+
+/// Every ancestor folder of `path` inside the sync root, from root down to `path.parent()`.
+/// Used after `restore`, which may create missing intermediate directories.
+pub(crate) fn ancestor_dir_items(path: &RelPath) -> Vec<DurableItem> {
+    let segs = path.segments();
+    let parent_len = segs.len().saturating_sub(1);
+    (0..=parent_len)
+        .map(|len| DurableItem::Dir(RelPath::new(segs[..len].to_vec())))
+        .collect()
+}
+
 /// Storage-provider test seam wrapping the Google Drive API v3 client + quota governor.
 ///
 /// Intentionally exposes NO permanent delete (`files.delete` or `emptyTrash`).
