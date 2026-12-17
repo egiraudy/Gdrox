@@ -4,7 +4,7 @@ Gdrox is a two-way Google Drive sync engine for macOS: a Rust core (`crates/gdro
 
 ## How work flows
 Tickets follow [the ticket workflow](docs/ticket-workflow.md): labels (`type:`, `sev:`, `area:`, `status:`, `lane:`) say what a ticket is, where it stands, and how much an agent may do alone. Three skills in `.claude/skills/` run it:
-- **`triage`:** labels, readiness, audits, stale claims, and the daily summary on the pinned "Status: ticket queue" issue.
+- **`triage`:** labels, readiness, audits, stale claims, and the daily summary on the pinned status tracker (#269).
 - **`work-next`:** picks the next ready ticket, builds it, and opens the PR.
 - **`review-pr`:** reviews a PR against the merge gates. Never review a PR your own session built.
 

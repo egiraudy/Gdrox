@@ -1,6 +1,6 @@
 ---
 name: triage
-description: Triage Gdrox GitHub issues under the ticket workflow. Labels new issues (type, area, severity, lane, size, source), checks whether each is ready, closes duplicates, verifies audit reports and files their findings, returns stale claims, and posts the daily summary on the pinned Status issue. Use it when asked to "triage", to look at new or unlabeled issues, to process an audit report, for the daily ticket run, or when someone asks what is ready to work on, even if they don't say "triage". It changes labels and comments only, never code.
+description: Triage Gdrox GitHub issues under the ticket workflow. Labels new issues (type, area, severity, lane, size, source), checks whether each is ready, closes duplicates, verifies audit reports and files their findings, returns stale claims, and posts the daily summary on the pinned status tracker (#269). Use it when asked to "triage", to look at new or unlabeled issues, to process an audit report, for the daily ticket run, or when someone asks what is ready to work on, even if they don't say "triage". It changes labels and comments only, never code.
 ---
 
 # Triage
@@ -19,7 +19,7 @@ Use the `gh` CLI for everything (`gh issue list/view/edit/comment/close`, `gh pr
 gh issue list --state open --limit 200 --json number,title,author,labels,assignees,updatedAt,body
 ```
 
-Leave the pinned **"Status: ticket queue"** issue out of every step except the summary: it is a permanent tracker with no `status:` label. Leave `status:backlog` issues alone too: the owner parked them, and only the owner brings them back.
+Leave the pinned status tracker (**#269**) out of every step except the summary: it is a permanent tracker with no `status:` label. Match it by number (#269), never by title, so a stranger's issue with the same title still gets triaged. Leave `status:backlog` issues alone too: the owner parked them, and only the owner brings them back.
 
 Work on, in this order:
 1. issues with `status:triage`, or with no `status:` label at all;
@@ -118,7 +118,7 @@ Filing many issues at once is fine; the owner has asked for this. Changing code 
 
 ## 6. Daily summary
 
-Post one comment on the pinned issue titled **"Status: ticket queue"** (find it with `gh issue list --label type:chore --search "Status: ticket queue in:title"`). Keep it short; the owner reads it on a phone:
+Post one comment on the pinned status tracker, **#269**. Before posting, verify its author is the repository owner (`gh issue view 269 --json author --jq .author.login` matches `gh repo view --json owner --jq .owner.login`). Keep it short; the owner reads it on a phone:
 
 ```
 ## Ticket queue, <YYYY-MM-DD>
