@@ -86,6 +86,7 @@ jobs:
       cancel-in-progress: false
     permissions:
       issues: write
+      pull-requests: read
     steps:
       - name: Give status:triage to open issues with no status label
         env:
@@ -120,6 +121,29 @@ jobs:
             while IFS=$'\t' read -r n old; do
               gh issue edit "$n" --remove-label "$old" >/dev/null
               echo "#$n: removed $old"
+            done
+      - name: Flag open PRs that conflict with main
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          # GitHub starts no pull_request workflow on a PR that conflicts with main, so it shows no
+          # checks at all, and an earlier CI result or review no longer covers what would merge (#391).
+          # `mergeable` is computed on demand: an UNKNOWN PR is picked up by the next sweep.
+          # One comment per head commit, found by its marker, so a PR is not nagged every day.
+          gh pr list --state open --limit 200 --json number,mergeable,headRefOid --jq '.[]
+              | select(.mergeable == "CONFLICTING") | [.number, .headRefOid] | @tsv' |
+            while IFS=$'\t' read -r n sha; do
+              marker="<!-- conflict-sweep:$sha -->"
+              comments="$(gh api --paginate "repos/$GH_REPO/issues/$n/comments?per_page=100" --jq '.[].body')"
+              if grep -qF "$marker" <<< "$comments"; then echo "#$n: already flagged at $sha"; continue; fi
+              body="$marker
+          This PR conflicts with \`main\`, so GitHub runs no checks on it, and an earlier CI result or review verdict no longer covers what would merge.
+
+          Merge \`origin/main\` into the branch (no force-push). If \`Cargo.lock\` conflicts, take main's and run \`cargo update -w\` rather than merging it by hand. Then rerun the local gates and ask for a fresh review."
+              gh api -X POST "repos/$GH_REPO/issues/$n/comments" -f body="$body" --silent
+              echo "#$n: flagged (conflicts with main at $sha)"
             done
       - name: Return status:blocked issues to status:triage when all blockers close
         env:

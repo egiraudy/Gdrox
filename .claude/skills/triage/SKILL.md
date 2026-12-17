@@ -113,6 +113,7 @@ Filing many issues at once is fine; the owner has asked for this. Changing code 
 
 - **`status:in-progress`, no push to its branch and no comment for 24 h:** unassign, set `status:ready`, and comment that the claim lapsed. Check first with `gh pr list --search "<N>"` and the branch's last commit.
 - **`status:in-review` with no PR activity for 72 h:** comment on the PR asking the owner for a decision, and list it in the summary under "Waiting on the owner".
+- **An open PR that conflicts with `main`** (`gh pr list --state open --json number,mergeable --jq '.[]|select(.mergeable=="CONFLICTING")'`): `tickets.yml` already comments on it once per head commit. If it is still conflicting 24 h after that comment, list it in the summary under "Waiting on the owner". Triage doesn't merge `main` itself: it changes labels and comments only.
 - **`status:blocked` whose blocker is closed:** check every open `status:blocked` issue (both body and comments for `Blocked by #N`, ignoring quoted or fenced examples), even when its `updatedAt` hasn't changed. `tickets.yml` already returns issues to `status:triage` once all owner-authored `Blocked by #N` references are closed; if any still slipped through, move it back to `status:triage` and run it through steps 2–3 again.
 
 ## 6. Daily summary
