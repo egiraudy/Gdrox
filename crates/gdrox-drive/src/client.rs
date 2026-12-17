@@ -1057,7 +1057,7 @@ pub(crate) mod tests {
     /// `application/octet-stream`. A create without a type still falls back to it.
     #[test]
     fn update_upload_sends_the_known_type_or_none() {
-        let http = reqwest::Client::new();
+        let http = crate::http_client_builder().build().unwrap();
         let content_type = |update: Option<&str>, mime: Option<&str>| {
             resumable_upload_request(&http, "t", None, update, 10, mime)
                 .build()
@@ -1084,7 +1084,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn transport_errors_never_leak_resumable_upload_id() {
-        let http = reqwest::Client::builder()
+        let http = crate::http_client_builder()
             .timeout(std::time::Duration::from_millis(250))
             .build()
             .unwrap();
@@ -1210,7 +1210,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn http_401_refreshes_once_and_retries_authenticated_requests() {
-        let http = reqwest::Client::new();
+        let http = crate::http_client_builder().build().unwrap();
 
         // 1. Expired token receives 401 -> refreshes once -> retry succeeds with new token.
         let req1 = http
