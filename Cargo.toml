@@ -20,13 +20,13 @@ publish = false
 
 [workspace.dependencies]
 anyhow = "1"
-base64 = "0.22"
+base64 = { version = "0.23", default-features = false, features = ["std"] }
 bytes = "1"
 clap = { version = "4", features = ["derive"] }
 jiff = { version = "1", features = ["serde"] }
 libc = "0.2"
 md5 = { package = "md-5", version = "0.11" }
-rand = "0.9"
+rand = "0.10"
 reqwest = { version = "0.13", default-features = false, features = ["form", "json", "query", "rustls-no-provider", "stream"] }
 ring = "0.17"
 rusqlite = { version = "0.44", features = ["bundled"] }
