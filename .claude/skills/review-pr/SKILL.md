@@ -30,7 +30,7 @@ gh pr checkout N            # to run things locally
 
 Each failed gate is a **Must fix** finding:
 
-0. **No conflict with `main`.** If `mergeable` is `CONFLICTING`, stop and post a **Must fix**: merge `origin/main` into the branch (no force-push), then ask for a new review. No workflow runs on a conflicting PR, so an empty or old CI result says nothing about what would merge, and a verdict on the old head does not carry over. Don't go on to review the rest.
+0. **No conflict with `main`.** If `mergeable` is `UNKNOWN` (`null` in REST), GitHub is still computing it — wait a few seconds and re-query once; don't mark `Mergeable ✅` unless it resolves to `MERGEABLE` (`true` in REST). If `mergeable` is `CONFLICTING` (`false` / `mergeable_state: "dirty"` in REST), stop and post a **Must fix**: merge `origin/main` into the branch (no force-push), then ask for a new review. No workflow runs on a conflicting PR, so an empty or old CI result says nothing about what would merge, and a verdict on the old head does not carry over. Don't go on to review the rest.
 1. **CI is green.** Read `statusCheckRollup`. A job cancelled for runner capacity isn't a code failure; re-run it (`gh run rerun <id> --failed`) and say so.
 2. **`Fixes #N`** (or `Part of #N`) is in the body, and the change does what that issue's **Done when** asks.
 3. **A `Specs:` line** names the spec sections changed, or says `n/a` with a reason that holds. A change to behavior a user can see with `Specs: n/a` fails.

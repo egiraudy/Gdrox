@@ -55,8 +55,8 @@ The branch prefix comes from the type: `fix/` for bugs, `feat/` for features, `t
    ```
    - **`macos/` changed:** `cd macos && swift build && swift test`. Without Xcode, use the Command Line Tools variant in `docs/development.md` (section 7). Say so if you couldn't run it; CI will.
    - **Data-safety areas:** `git fetch && cargo mutants -p gdrox-core --in-diff <(git diff origin/main...HEAD) -j 3 --minimum-test-timeout 120` (the same diff the reviewer measures). Every new missed mutant needs a test, or a line in the PR saying why it is equivalent.
-5. **Be current with `main`:** `git fetch && git merge origin/main` (a merge, never a rebase or force-push). If `Cargo.toml` conflicts, keep both sides' dependency lines; if `Cargo.lock` conflicts, take main's (`git checkout --theirs Cargo.lock`) and run `cargo update -w`, never merge it by hand. Then rerun the gates above. Do this again before every push of a fix-up.
-6. **Commit** with a `type: summary (#N)` message, plus the attribution lines your session's instructions ask for.
+5. **Commit** with a `type: summary (#N)` message, plus the attribution lines your session's instructions ask for.
+6. **Be current with `main`:** `git fetch && git merge origin/main` (a merge, never a rebase or force-push). If `main` moved: if `Cargo.toml` conflicts, keep both sides' dependency lines; if `Cargo.lock` conflicts, take main's (`git checkout --theirs Cargo.lock`) and run `cargo update -w`, never merge it by hand; finish the merge commit and rerun the gates above. Do this again on a clean tree (or after committing) before every push of a fix-up.
 
 ## 5. Open the PR
 
@@ -78,7 +78,7 @@ Then ask for a review by another agent, using the `review-pr` skill in a fresh s
 
 ## 6. Review feedback
 
-When the review asks for fixes, fix them on the same branch, merge `origin/main` if the PR now conflicts (the `Tickets` sweep comments on a conflicting PR), rerun the gates, push, and reply on the PR with what changed. If you disagree with a finding, say why in a reply rather than ignoring it.
+When the review asks for fixes, merge `origin/main` first on a clean tree if the PR now conflicts (the `Tickets` sweep comments on a conflicting PR), then apply the fixes on the same branch, commit, rerun the gates, push, and reply on the PR with what changed. If you disagree with a finding, say why in a reply rather than ignoring it.
 
 ## When you finish
 

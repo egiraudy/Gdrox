@@ -130,21 +130,28 @@ jobs:
           set -euo pipefail
           # GitHub starts no pull_request workflow on a PR that conflicts with main, so it shows no
           # checks at all, and an earlier CI result or review no longer covers what would merge (#391).
-          # `mergeable` is computed on demand: an UNKNOWN PR is picked up by the next sweep.
-          # One comment per head commit, found by its marker, so a PR is not nagged every day.
-          gh pr list --state open --limit 200 --json number,mergeable,headRefOid --jq '.[]
-              | select(.mergeable == "CONFLICTING") | [.number, .headRefOid] | @tsv' |
-            while IFS=$'\t' read -r n sha; do
-              marker="<!-- conflict-sweep:$sha -->"
-              comments="$(gh api --paginate "repos/$GH_REPO/issues/$n/comments?per_page=100" --jq '.[].body')"
-              if grep -qF "$marker" <<< "$comments"; then echo "#$n: already flagged at $sha"; continue; fi
-              body="$marker
+          # `mergeable` is computed lazily when queried: if any PR returns UNKNOWN, sleep once and
+          # re-query so the first sweep flags it instead of waiting another day.
+          # One comment per head commit, matched only on our own bot's comments.
+          prs="$(gh pr list --base main --state open --limit 200 --json number,mergeable,headRefOid)"
+          if printf '%s' "$prs" | jq -e 'any(.[]; .mergeable == "UNKNOWN")' >/dev/null; then
+            sleep 10
+            prs="$(gh pr list --base main --state open --limit 200 --json number,mergeable,headRefOid)"
+          fi
+          conflicting="$(printf '%s' "$prs" | jq -r '.[] | select(.mergeable == "CONFLICTING") | [.number, .headRefOid] | @tsv')"
+          while IFS=$'\t' read -r n sha; do
+            [ -n "$n" ] || continue
+            marker="<!-- conflict-sweep:$sha -->"
+            comments="$(gh api --paginate "repos/$GH_REPO/issues/$n/comments?per_page=100" \
+              --jq '.[] | select(.user.login == "github-actions[bot]") | .body')"
+            if grep -qF "$marker" <<< "$comments"; then echo "#$n: already flagged at $sha"; continue; fi
+            body="$marker
           This PR conflicts with \`main\`, so GitHub runs no checks on it, and an earlier CI result or review verdict no longer covers what would merge.
 
           Merge \`origin/main\` into the branch (no force-push). If \`Cargo.lock\` conflicts, take main's and run \`cargo update -w\` rather than merging it by hand. Then rerun the local gates and ask for a fresh review."
-              gh api -X POST "repos/$GH_REPO/issues/$n/comments" -f body="$body" --silent
-              echo "#$n: flagged (conflicts with main at $sha)"
-            done
+            gh api -X POST "repos/$GH_REPO/issues/$n/comments" -f body="$body" --silent
+            echo "#$n: flagged (conflicts with main at $sha)"
+          done <<< "$conflicting"
       - name: Return status:blocked issues to status:triage when all blockers close
         env:
           GH_TOKEN: ${{ github.token }}
