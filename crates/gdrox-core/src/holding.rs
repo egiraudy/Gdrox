@@ -23,8 +23,8 @@ use thiserror::Error;
 use crate::db::{DbError, HeldItemRow, StateDb};
 use crate::naming::{IgnoreKind, classify_ignore, truncate_with_suffix};
 use crate::safety::SafetyGate;
-use crate::traits::{FsError, LocalFs};
-use crate::types::{AccountId, Entry, EntryKind, Held, OpId, RelPath};
+use crate::traits::{FsError, LocalFs, ancestor_dir_items};
+use crate::types::{AccountId, DurableItem, Entry, EntryKind, Held, OpId, RelPath};
 
 /// Detail of the conflict activity when an item edited in Holding comes back (#276).
 const RETURNED_DETAIL: &str =
@@ -63,6 +63,10 @@ pub fn restore_held_item(
 
     let dest = choose_non_clobbering_dest(&row.original_rel_path, now, max_name_bytes, fs)?;
     fs.restore(&held, &dest)?;
+    let mut dirs = ancestor_dir_items(&dest);
+    dirs.push(DurableItem::HoldingDir);
+    dirs.push(DurableItem::StagingDir);
+    fs.make_durable(&dirs)?;
     db.delete_held_item(held_id)?;
 
     db.append_audit_log(
@@ -113,6 +117,7 @@ pub fn delete_held_item(
         Ok(()) | Err(FsError::NotFound) => {}
         Err(e) => return Err(HoldingError::Fs(e)),
     }
+    fs.make_durable(&[DurableItem::HoldingDir])?;
     db.delete_held_item(held_id)?;
 
     db.append_audit_log(
@@ -171,7 +176,7 @@ pub fn purge_expired_held_items(
     }
 
     let expired = db.list_expired_held_items(account_id, now)?;
-    let mut purged = 0u64;
+    let mut purged_rows = Vec::new();
     let mut first_error = None;
     for row in expired {
         // An item edited since its hold (or that can't be read to tell) is never purged (#276).
@@ -202,16 +207,24 @@ pub fn purge_expired_held_items(
                 continue;
             }
         }
-        db.delete_held_item(row.id)?;
-        db.append_audit_log(
-            account_id,
-            now,
-            "holding_expired_purge",
-            row.file_id.as_ref(),
-            Some(&row.original_rel_path),
-            &format!("expired after 30d retention (held_id={})", row.id),
-        )?;
-        purged += 1;
+        purged_rows.push(row);
+    }
+
+    let mut purged = 0u64;
+    if !purged_rows.is_empty() {
+        fs.make_durable(&[DurableItem::HoldingDir])?;
+        for row in purged_rows {
+            db.delete_held_item(row.id)?;
+            db.append_audit_log(
+                account_id,
+                now,
+                "holding_expired_purge",
+                row.file_id.as_ref(),
+                Some(&row.original_rel_path),
+                &format!("expired after 30d retention (held_id={})", row.id),
+            )?;
+            purged += 1;
+        }
     }
 
     match first_error {
@@ -312,6 +325,9 @@ fn return_edited(
 ) -> Result<(), HoldingError> {
     let dest = choose_non_clobbering_dest(&row.original_rel_path, now, max_name_bytes, fs)?;
     fs.restore(held, &dest)?;
+    let mut dirs = ancestor_dir_items(&dest);
+    dirs.push(DurableItem::HoldingDir);
+    fs.make_durable(&dirs)?;
     db.delete_held_item(row.id)?;
     let local_id = fs.stat(&dest)?.map(|e| e.fingerprint.local_file_id);
     if let Some(file_id) = &row.file_id {

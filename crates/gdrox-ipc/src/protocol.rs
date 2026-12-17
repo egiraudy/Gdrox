@@ -628,4 +628,76 @@ mod tests {
             other => panic!("unexpected payload: {other:?}"),
         }
     }
+
+    #[test]
+    fn ipc_report_timestamp_round_trips_as_rfc3339_wire_format() {
+        let whole: jiff::Timestamp = "2026-05-01T10:00:00Z".parse().unwrap();
+        let report = SyncPlanReport {
+            generated_at: Some(whole),
+            adopt_count: 1,
+            download_count: 2,
+            download_bytes: 3,
+            upload_count: 4,
+            upload_bytes: 5,
+            conflict_count: 0,
+            disambiguation_count: 0,
+            skipped_count: 0,
+            action_count: 0,
+            actions: Vec::new(),
+        };
+        let env = ResponseEnvelope::ok(Response::Report(report.clone()));
+        let json = serde_json::to_string(&env).unwrap();
+        assert!(
+            json.contains(r#""generated_at":"2026-05-01T10:00:00Z""#),
+            "unexpected wire JSON: {json}"
+        );
+        let decoded: ResponseEnvelope = serde_json::from_str(&json).unwrap();
+        match decoded.payload {
+            Some(Response::Report(round_tripped)) => assert_eq!(round_tripped, report),
+            other => panic!("unexpected payload: {other:?}"),
+        }
+
+        // Subsecond precision serializes in RFC 3339 UTC (`Z`) and round-trips losslessly.
+        let subsec = jiff::Timestamp::new(1_777_629_600, 123_456_789).unwrap();
+        let subsec_env = ResponseEnvelope::ok(Response::Report(SyncPlanReport {
+            generated_at: Some(subsec),
+            ..SyncPlanReport::default()
+        }));
+        let subsec_json = serde_json::to_string(&subsec_env).unwrap();
+        assert!(
+            subsec_json.contains(r#""generated_at":"2026-05-01T10:00:00.123456789Z""#),
+            "unexpected subsecond wire JSON: {subsec_json}"
+        );
+        let decoded_subsec: ResponseEnvelope = serde_json::from_str(&subsec_json).unwrap();
+        match decoded_subsec.payload {
+            Some(Response::Report(r)) => assert_eq!(r.generated_at, Some(subsec)),
+            other => panic!("unexpected payload: {other:?}"),
+        }
+
+        // Legacy RFC 3339 forms (trailing-zero fractional seconds and explicit `+00:00` offset)
+        // decode to the exact instant.
+        for (raw, expected) in [
+            (
+                "2026-05-01T10:00:00Z",
+                jiff::Timestamp::new(1_777_629_600, 0).unwrap(),
+            ),
+            (
+                "2026-05-01T10:00:00.100Z",
+                jiff::Timestamp::new(1_777_629_600, 100_000_000).unwrap(),
+            ),
+            (
+                "2026-05-01T10:00:00.123456+00:00",
+                jiff::Timestamp::new(1_777_629_600, 123_456_000).unwrap(),
+            ),
+        ] {
+            let wire = format!(
+                r#"{{"version":1,"ok":true,"payload":{{"kind":"report","generated_at":"{raw}","adopt_count":0,"download_count":0,"download_bytes":0,"upload_count":0,"upload_bytes":0,"conflict_count":0,"disambiguation_count":0,"skipped_count":0}}}}"#
+            );
+            let parsed: ResponseEnvelope = serde_json::from_str(&wire).unwrap();
+            match parsed.payload {
+                Some(Response::Report(r)) => assert_eq!(r.generated_at, Some(expected), "{raw}"),
+                other => panic!("unexpected payload for {raw}: {other:?}"),
+            }
+        }
+    }
 }

@@ -262,10 +262,12 @@ pub struct Held {
     pub original_path: RelPath,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum DurableItem {
     Staged(PathBuf),
     Dir(RelPath),
+    StagingDir,
+    HoldingDir,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

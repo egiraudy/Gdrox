@@ -13,7 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -31,6 +31,10 @@ struct SimEntry {
     bytes: Vec<u8>,
     mtime_nanos: i128,
     item_tag: Option<ItemTag>,
+    /// True once the file's data blocks have been made durable (via `DurableItem::Staged` or
+    /// fixture setup). Installing an un-synced staged file leaves its content empty after a power
+    /// cut even if the parent folder is synced.
+    data_durable: bool,
 }
 
 #[derive(Debug)]
@@ -48,6 +52,23 @@ struct Inner {
     held: HashMap<PathBuf, (RelPath, Vec<u8>)>,
     /// Entries moved by each `hold()`, the held item first, so `scan_held` can list them.
     held_entries: HashMap<PathBuf, Vec<SimEntry>>,
+    /// Durable on-disk state surviving a sudden power cut: updated only by test fixtures
+    /// (`seed_*`, `user_*`, `edit_*`) and `LocalFs::make_durable`.
+    durable_entries: HashMap<Vec<String>, SimEntry>,
+    durable_staged: HashMap<PathBuf, Vec<u8>>,
+    durable_held: HashMap<PathBuf, (RelPath, Vec<u8>)>,
+    durable_held_entries: HashMap<PathBuf, Vec<SimEntry>>,
+    /// Staged files whose bytes were flushed via `DurableItem::Staged`.
+    durable_staged_files: HashSet<PathBuf>,
+    /// Newly created directories whose own parent folder has not yet been made durable.
+    unflushed_created_dirs: HashSet<Vec<String>>,
+    /// Previously-durable subtrees of directories removed from their old parent by
+    /// `make_durable(old_parent)` before `make_durable(new_parent)` runs on a move.
+    durable_moved_subtrees: HashMap<LocalFileId, Vec<(Vec<String>, SimEntry)>>,
+    /// Counts how many `make_durable` calls synced each normalized sync-root directory.
+    dir_sync_counts: HashMap<Vec<String>, usize>,
+    holding_sync_count: usize,
+    staging_sync_count: usize,
     /// Optional fault: right before the next `hold()`, overwrite this file's bytes, as if the
     /// user saved it between a safety scan and the move to Holding.
     edit_before_hold: Option<(RelPath, Vec<u8>)>,
@@ -88,6 +109,16 @@ impl SimFs {
                 staged: HashMap::new(),
                 held: HashMap::new(),
                 held_entries: HashMap::new(),
+                durable_entries: HashMap::new(),
+                durable_staged: HashMap::new(),
+                durable_held: HashMap::new(),
+                durable_held_entries: HashMap::new(),
+                durable_staged_files: HashSet::new(),
+                unflushed_created_dirs: HashSet::new(),
+                durable_moved_subtrees: HashMap::new(),
+                dir_sync_counts: HashMap::new(),
+                holding_sync_count: 0,
+                staging_sync_count: 0,
                 edit_before_hold: None,
                 race_overwrite_on_replace: None,
                 partial_next_replace: false,
@@ -132,6 +163,50 @@ impl SimFs {
         self.inner.lock().unwrap().edit_before_hold = Some((path, bytes));
     }
 
+    /// Simulates a sudden power cut: every folder entry change (in the sync root, Holding or
+    /// staging) not yet made durable via [`LocalFs::make_durable`] is lost, reverting the
+    /// filesystem to its last durable state.
+    pub fn power_cut(&self) {
+        let mut g = self.inner.lock().unwrap();
+        let mut entries = g.durable_entries.clone();
+        let dropped_dirs = g.unflushed_created_dirs.clone();
+        if !dropped_dirs.is_empty() {
+            entries.retain(|k, _| !dropped_dirs.iter().any(|d| k.starts_with(d)));
+        }
+        g.entries = entries;
+        g.staged = g.durable_staged.clone();
+        g.held = g.durable_held.clone();
+        g.held_entries = g.durable_held_entries.clone();
+        g.durable_staged_files.clear();
+        g.unflushed_created_dirs.clear();
+        g.durable_moved_subtrees.clear();
+    }
+
+    /// How many `make_durable` calls synced `dir` (counts unique calls per batch).
+    pub fn dir_sync_count(&self, dir: &RelPath) -> usize {
+        let g = self.inner.lock().unwrap();
+        let key = norm_key(dir, &g.rules);
+        g.dir_sync_counts.get(&key).copied().unwrap_or(0)
+    }
+
+    /// How many `make_durable` calls synced the holding directory.
+    pub fn holding_sync_count(&self) -> usize {
+        self.inner.lock().unwrap().holding_sync_count
+    }
+
+    /// How many `make_durable` calls synced the staging directory.
+    pub fn staging_sync_count(&self) -> usize {
+        self.inner.lock().unwrap().staging_sync_count
+    }
+
+    /// Resets the `make_durable` directory sync counters.
+    pub fn reset_sync_counts(&self) {
+        let mut g = self.inner.lock().unwrap();
+        g.dir_sync_counts.clear();
+        g.holding_sync_count = 0;
+        g.staging_sync_count = 0;
+    }
+
     /// An app that followed a held file into Holding saves new bytes there (#276).
     pub fn edit_held_file(&self, held_path: &std::path::Path, bytes: Vec<u8>) {
         let mut g = self.inner.lock().unwrap();
@@ -139,7 +214,16 @@ impl SimFs {
         let entry = &mut g.held_entries.get_mut(held_path).expect("held item")[0];
         entry.bytes = bytes.clone();
         entry.mtime_nanos = mtime;
-        g.held.get_mut(held_path).expect("held item").1 = bytes;
+        g.held.get_mut(held_path).expect("held item").1 = bytes.clone();
+        if let Some(d_entries) = g.durable_held_entries.get_mut(held_path)
+            && let Some(first) = d_entries.first_mut()
+        {
+            first.bytes = bytes.clone();
+            first.mtime_nanos = mtime;
+        }
+        if let Some(d_held) = g.durable_held.get_mut(held_path) {
+            d_held.1 = bytes;
+        }
     }
 
     pub fn inject_purge_failure(&self, held_path: PathBuf) {
@@ -166,17 +250,17 @@ impl SimFs {
         let mtime = g.alloc_mtime();
         let key = norm_key(&rel_path, &g.rules);
         let size = bytes.len() as u64;
-        g.entries.insert(
-            key,
-            SimEntry {
-                rel_path,
-                kind: EntryKind::File,
-                local_file_id: inode.clone(),
-                bytes,
-                mtime_nanos: mtime,
-                item_tag: None,
-            },
-        );
+        let entry = SimEntry {
+            rel_path,
+            kind: EntryKind::File,
+            local_file_id: inode.clone(),
+            bytes,
+            mtime_nanos: mtime,
+            item_tag: None,
+            data_durable: true,
+        };
+        g.entries.insert(key.clone(), entry.clone());
+        g.durable_entries.insert(key, entry);
         Fingerprint {
             local_file_id: inode,
             size,
@@ -197,17 +281,18 @@ impl SimFs {
         let inode = g.alloc_inode();
         let mtime = g.alloc_mtime();
         let key = norm_key(&rel_path, &g.rules);
-        g.entries.insert(
-            key,
-            SimEntry {
-                rel_path,
-                kind,
-                local_file_id: inode.clone(),
-                bytes: Vec::new(),
-                mtime_nanos: mtime,
-                item_tag: None,
-            },
-        );
+        let entry = SimEntry {
+            rel_path,
+            kind,
+            local_file_id: inode.clone(),
+            bytes: Vec::new(),
+            mtime_nanos: mtime,
+            item_tag: None,
+            data_durable: true,
+        };
+        g.entries.insert(key.clone(), entry.clone());
+        g.durable_entries.insert(key.clone(), entry);
+        g.unflushed_created_dirs.remove(&key);
         Fingerprint {
             local_file_id: inode,
             size: 0,
@@ -229,9 +314,12 @@ impl SimFs {
         let entry = g.entries.get_mut(&key).expect("file must exist to edit");
         entry.bytes = bytes;
         entry.mtime_nanos = mtime;
+        entry.data_durable = true;
+        let updated = entry.clone();
+        g.durable_entries.insert(key, updated.clone());
         Fingerprint {
-            local_file_id: entry.local_file_id.clone(),
-            size: entry.bytes.len() as u64,
+            local_file_id: updated.local_file_id,
+            size: updated.bytes.len() as u64,
             mtime_nanos: mtime,
         }
     }
@@ -243,7 +331,9 @@ impl SimFs {
         let new_key = norm_key(to, &g.rules);
         let mut entry = g.entries.remove(&old_key).expect("source must exist");
         entry.rel_path = to.clone();
-        g.entries.insert(new_key, entry);
+        g.entries.insert(new_key.clone(), entry.clone());
+        g.durable_entries.remove(&old_key);
+        g.durable_entries.insert(new_key, entry);
     }
 
     /// Renames a folder and everything under it, as Finder does (`user_rename` moves one entry).
@@ -263,7 +353,9 @@ impl SimFs {
             segs.extend_from_slice(&entry.rel_path.segments()[from.segments().len()..]);
             entry.rel_path = RelPath::new(segs);
             let new_key = norm_key(&entry.rel_path, &g.rules);
-            g.entries.insert(new_key, entry);
+            g.entries.insert(new_key.clone(), entry.clone());
+            g.durable_entries.remove(&key);
+            g.durable_entries.insert(new_key, entry);
         }
     }
 
@@ -271,6 +363,7 @@ impl SimFs {
         let mut g = self.inner.lock().unwrap();
         let key = norm_key(path, &g.rules);
         g.entries.remove(&key);
+        g.durable_entries.remove(&key);
     }
 
     pub fn all_paths(&self) -> Vec<RelPath> {
@@ -451,6 +544,7 @@ impl LocalFs for SimFs {
             buf.resize(off + data.len(), 0);
         }
         buf[off..off + data.len()].copy_from_slice(data);
+        g.durable_staged_files.remove(&staged.path);
         Ok(())
     }
 
@@ -497,6 +591,7 @@ impl LocalFs for SimFs {
     fn discard_staged(&self, staged: &Staged) -> Result<(), FsError> {
         let mut g = self.inner.lock().unwrap();
         g.staged.remove(&staged.path);
+        g.durable_staged_files.remove(&staged.path);
         Ok(())
     }
 
@@ -563,6 +658,7 @@ impl LocalFs for SimFs {
             return Err(FsError::AlreadyExists);
         }
         let bytes = g.staged.remove(&staged.path).ok_or(FsError::NotFound)?;
+        let data_durable = g.durable_staged_files.remove(&staged.path);
         let size = bytes.len() as u64;
         let inode = g.alloc_inode();
         let mtime = g.alloc_mtime();
@@ -575,6 +671,7 @@ impl LocalFs for SimFs {
                 bytes,
                 mtime_nanos: mtime,
                 item_tag: None,
+                data_durable,
             },
         );
         Ok(Installed {
@@ -595,6 +692,7 @@ impl LocalFs for SimFs {
         }
         let inode = g.alloc_inode();
         let mtime = g.alloc_mtime();
+        g.unflushed_created_dirs.insert(key.clone());
         g.entries.insert(
             key,
             SimEntry {
@@ -604,6 +702,7 @@ impl LocalFs for SimFs {
                 bytes: Vec::new(),
                 mtime_nanos: mtime,
                 item_tag: None,
+                data_durable: true,
             },
         );
         Ok(Installed {
@@ -658,6 +757,7 @@ impl LocalFs for SimFs {
         };
 
         let new_bytes = g.staged.remove(&staged.path).ok_or(FsError::NotFound)?;
+        let data_durable = g.durable_staged_files.remove(&staged.path);
         let new_size = new_bytes.len() as u64;
         let new_inode = g.alloc_inode();
         let new_mtime = g.alloc_mtime();
@@ -675,6 +775,7 @@ impl LocalFs for SimFs {
                     bytes: new_bytes,
                     mtime_nanos: new_mtime,
                     item_tag: existing.item_tag,
+                    data_durable,
                 },
             );
             return Err(FsError::Io("simulated crash between swap and hold".into()));
@@ -703,6 +804,7 @@ impl LocalFs for SimFs {
                 bytes: new_bytes,
                 mtime_nanos: new_mtime,
                 item_tag: existing.item_tag,
+                data_durable,
             },
         );
 
@@ -835,6 +937,7 @@ impl LocalFs for SimFs {
                 bytes,
                 mtime_nanos: mtime,
                 item_tag: None,
+                data_durable: true,
             },
         );
         Ok(())
@@ -879,8 +982,17 @@ impl LocalFs for SimFs {
         let mut g = self.inner.lock().unwrap();
         g.ensure_mounted()?;
         let key = norm_key(path, &g.rules);
-        if let Some(e) = g.entries.get_mut(&key) {
+        let live_id = if let Some(e) = g.entries.get_mut(&key) {
             e.item_tag = Some(tag.clone());
+            Some(e.local_file_id.clone())
+        } else {
+            None
+        };
+        if let Some(id) = live_id
+            && let Some(de) = g.durable_entries.get_mut(&key)
+            && de.local_file_id == id
+        {
+            de.item_tag = Some(tag.clone());
         }
         Ok(())
     }
@@ -892,14 +1004,155 @@ impl LocalFs for SimFs {
         let Some(e) = g.entries.get_mut(&norm) else {
             return Err(FsError::NotFound);
         };
+        let live_id = e.local_file_id.clone();
         if e.item_tag.as_ref().is_some_and(|t| t.key == key) {
             e.item_tag = None;
+        }
+        if let Some(de) = g.durable_entries.get_mut(&norm)
+            && de.local_file_id == live_id
+            && de.item_tag.as_ref().is_some_and(|t| t.key == key)
+        {
+            de.item_tag = None;
         }
         Ok(())
     }
 
-    fn make_durable(&self, _items: &[DurableItem]) -> Result<(), FsError> {
-        self.inner.lock().unwrap().ensure_mounted()
+    fn make_durable(&self, items: &[DurableItem]) -> Result<(), FsError> {
+        let mut g = self.inner.lock().unwrap();
+        g.ensure_mounted()?;
+        let mut seen = HashSet::with_capacity(items.len());
+        for item in items {
+            if !seen.insert(item.clone()) {
+                continue;
+            }
+            match item {
+                DurableItem::Staged(path) => {
+                    if g.staged.contains_key(path) {
+                        g.durable_staged_files.insert(path.clone());
+                    }
+                }
+                DurableItem::StagingDir => {
+                    g.staging_sync_count += 1;
+                    g.durable_staged = g.staged.clone();
+                }
+                DurableItem::HoldingDir => {
+                    g.holding_sync_count += 1;
+                    g.durable_held = g.held.clone();
+                    g.durable_held_entries = g.held_entries.clone();
+                }
+                DurableItem::Dir(rel) => {
+                    let dir_key = norm_key(rel, &g.rules);
+                    *g.dir_sync_counts.entry(dir_key.clone()).or_insert(0) += 1;
+                    let rules = g.rules.clone();
+
+                    // 1. Remove durable direct children of `dir_key` that were deleted, moved out,
+                    //    or replaced by a different inode. If a durable directory moved away, stash
+                    //    its already-durable descendants by inode so syncing its new parent keeps them.
+                    let old_direct: Vec<(Vec<String>, LocalFileId, EntryKind)> = g
+                        .durable_entries
+                        .iter()
+                        .filter(|(k, _)| k.len() == dir_key.len() + 1 && k.starts_with(&dir_key))
+                        .map(|(k, e)| (k.clone(), e.local_file_id.clone(), e.kind))
+                        .collect();
+                    for (old_key, old_id, old_kind) in old_direct {
+                        let same_inode_present = g
+                            .entries
+                            .get(&old_key)
+                            .is_some_and(|e| e.local_file_id == old_id);
+                        if same_inode_present {
+                            continue;
+                        }
+                        let is_dir = matches!(old_kind, EntryKind::Directory | EntryKind::Package);
+                        let desc_keys: Vec<Vec<String>> = if is_dir {
+                            g.durable_entries
+                                .keys()
+                                .filter(|k| k.len() > old_key.len() && k.starts_with(&old_key))
+                                .cloned()
+                                .collect()
+                        } else {
+                            Vec::new()
+                        };
+                        if is_dir && !desc_keys.is_empty() {
+                            let mut subtree = Vec::with_capacity(desc_keys.len());
+                            for dk in &desc_keys {
+                                if let Some(de) = g.durable_entries.remove(dk) {
+                                    let suffix = de.rel_path.segments()[old_key.len()..].to_vec();
+                                    subtree.push((suffix, de));
+                                }
+                            }
+                            g.durable_moved_subtrees.insert(old_id, subtree);
+                        }
+                        g.durable_entries.remove(&old_key);
+                    }
+
+                    // 2. Persist live direct children of `dir_key`.
+                    let live_direct: Vec<(Vec<String>, SimEntry)> = g
+                        .entries
+                        .iter()
+                        .filter(|(k, _)| k.len() == dir_key.len() + 1 && k.starts_with(&dir_key))
+                        .map(|(k, e)| (k.clone(), e.clone()))
+                        .collect();
+                    for (child_key, mut live_entry) in live_direct {
+                        g.unflushed_created_dirs.remove(&child_key);
+                        if !live_entry.data_durable && live_entry.kind == EntryKind::File {
+                            // Un-flushed file content does not survive a power cut even when its
+                            // parent directory entry is synced.
+                            live_entry.bytes.clear();
+                        }
+                        let is_dir =
+                            matches!(live_entry.kind, EntryKind::Directory | EntryKind::Package);
+                        let already_here = g
+                            .durable_entries
+                            .get(&child_key)
+                            .is_some_and(|e| e.local_file_id == live_entry.local_file_id);
+                        g.durable_entries
+                            .insert(child_key.clone(), live_entry.clone());
+                        if is_dir && !already_here {
+                            // Restore any previously-durable subtree belonging to this moved dir
+                            // inode (either stashed when its old parent synced first, or still
+                            // present at its old path in `durable_entries`).
+                            let moved_subtree = g
+                                .durable_moved_subtrees
+                                .remove(&live_entry.local_file_id)
+                                .or_else(|| {
+                                    let other_key = g
+                                        .durable_entries
+                                        .iter()
+                                        .find(|(k, e)| {
+                                            *k != &child_key
+                                                && e.local_file_id == live_entry.local_file_id
+                                        })
+                                        .map(|(k, _)| k.clone())?;
+                                    let subtree: Vec<(Vec<String>, SimEntry)> = g
+                                        .durable_entries
+                                        .iter()
+                                        .filter(|(k, _)| {
+                                            k.len() > other_key.len() && k.starts_with(&other_key)
+                                        })
+                                        .map(|(_, e)| {
+                                            let suffix =
+                                                e.rel_path.segments()[other_key.len()..].to_vec();
+                                            (suffix, e.clone())
+                                        })
+                                        .collect();
+                                    Some(subtree)
+                                });
+                            if let Some(subtree) = moved_subtree {
+                                for (suffix, mut desc) in subtree {
+                                    let mut new_segs = live_entry.rel_path.segments().to_vec();
+                                    new_segs.extend(suffix);
+                                    let new_rel = RelPath::new(new_segs);
+                                    let new_key = norm_key(&new_rel, &rules);
+                                    desc.rel_path = new_rel;
+                                    g.durable_entries.insert(new_key, desc);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 }
 

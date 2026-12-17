@@ -19,8 +19,8 @@ use std::time::Duration;
 
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
-use chrono::{DateTime, Utc};
 use gdrox_core::{Host, ProfileId};
+use jiff::{SignedDuration, Timestamp};
 use rand::Rng;
 use ring::rand::SystemRandom;
 use ring::signature::{RSA_PKCS1_SHA256, RsaKeyPair};
@@ -96,7 +96,7 @@ pub struct OAuthTokens {
     pub client_secret: Option<String>,
     pub refresh_token: String,
     pub access_token: String,
-    pub expires_at: DateTime<Utc>,
+    pub expires_at: Timestamp,
     pub scope: Option<String>,
 }
 
@@ -118,8 +118,17 @@ impl fmt::Debug for OAuthTokens {
 
 impl OAuthTokens {
     pub fn is_expiring_soon(&self) -> bool {
-        Utc::now() + chrono::Duration::seconds(90) >= self.expires_at
+        Timestamp::now() + SignedDuration::from_secs(90) >= self.expires_at
     }
+}
+
+fn token_expires_at(now: Timestamp, expires_in_secs: i64) -> Timestamp {
+    now.checked_add(SignedDuration::from_secs(expires_in_secs))
+        .unwrap_or(if expires_in_secs >= 0 {
+            Timestamp::MAX
+        } else {
+            Timestamp::MIN
+        })
 }
 
 /// Raw Google Cloud Service Account JSON key file schema.
@@ -149,7 +158,7 @@ pub struct ServiceAccountCredentials {
     pub subject: Option<String>,
     #[serde(default)]
     pub access_token: String,
-    pub expires_at: DateTime<Utc>,
+    pub expires_at: Timestamp,
     pub scope: Option<String>,
 }
 
@@ -222,7 +231,7 @@ impl ServiceAccountCredentials {
             token_uri,
             subject: normalized_subject,
             access_token: String::new(),
-            expires_at: DateTime::<Utc>::UNIX_EPOCH,
+            expires_at: Timestamp::UNIX_EPOCH,
             scope: Some(DRIVE_SCOPE.to_string()),
         })
     }
@@ -240,11 +249,11 @@ impl ServiceAccountCredentials {
 
     pub fn is_expiring_soon(&self) -> bool {
         self.access_token.is_empty()
-            || Utc::now() + chrono::Duration::seconds(90) >= self.expires_at
+            || Timestamp::now() + SignedDuration::from_secs(90) >= self.expires_at
     }
 
     /// Builds a short-lived RS256-signed JWT assertion for Google's OAuth 2.0 token endpoint.
-    pub fn build_jwt_assertion(&self, now: DateTime<Utc>) -> Result<String, OAuthError> {
+    pub fn build_jwt_assertion(&self, now: Timestamp) -> Result<String, OAuthError> {
         let key_pair = parse_rsa_keypair_from_pem(&self.private_key_pem)?;
 
         #[derive(Serialize)]
@@ -271,7 +280,7 @@ impl ServiceAccountCredentials {
             typ: "JWT",
             kid: self.private_key_id.as_deref(),
         };
-        let iat = now.timestamp();
+        let iat = now.as_second();
         let claims = JwtClaims {
             iss: &self.client_email,
             scope: DRIVE_SCOPE,
@@ -697,7 +706,7 @@ async fn exchange_code(
         client_secret: client_cfg.client_secret.clone(),
         refresh_token,
         access_token: body.access_token,
-        expires_at: Utc::now() + chrono::Duration::seconds(body.expires_in),
+        expires_at: token_expires_at(Timestamp::now(), body.expires_in),
         scope: body.scope,
     })
 }
@@ -737,7 +746,7 @@ pub async fn refresh_access_token(
             .refresh_token
             .unwrap_or_else(|| existing.refresh_token.clone()),
         access_token: body.access_token,
-        expires_at: Utc::now() + chrono::Duration::seconds(body.expires_in),
+        expires_at: token_expires_at(Timestamp::now(), body.expires_in),
         scope: body.scope.or_else(|| existing.scope.clone()),
     };
     save_tokens(host, profile, &updated)?;
@@ -764,7 +773,7 @@ async fn mint_service_account_token(
 ) -> Result<ServiceAccountCredentials, OAuthError> {
     // Stored credentials were checked when saved; check again before signing for them (#153).
     validate_google_token_uri(&existing.token_uri)?;
-    let assertion = existing.build_jwt_assertion(Utc::now())?;
+    let assertion = existing.build_jwt_assertion(Timestamp::now())?;
     let form: [(&str, &str); 2] = [
         ("grant_type", JWT_BEARER_GRANT_TYPE),
         ("assertion", assertion.as_str()),
@@ -783,7 +792,7 @@ async fn mint_service_account_token(
 
     let mut updated = existing.clone();
     updated.access_token = body.access_token;
-    updated.expires_at = Utc::now() + chrono::Duration::seconds(body.expires_in);
+    updated.expires_at = token_expires_at(Timestamp::now(), body.expires_in);
     updated.scope = body.scope.or_else(|| existing.scope.clone());
     Ok(updated)
 }
@@ -972,7 +981,7 @@ mod tests {
             client_secret: Some("super-secret-client".into()),
             refresh_token: "1//super-secret-refresh".into(),
             access_token: "ya29.super-secret-access".into(),
-            expires_at: Utc::now(),
+            expires_at: Timestamp::now(),
             scope: Some(DRIVE_SCOPE.into()),
         };
         let rendered = format!("{t:?}");
@@ -1180,7 +1189,7 @@ mod tests {
         assert!(!rendered.contains("super-secret-sa-token"));
         assert!(rendered.contains("[REDACTED]"));
 
-        let now = DateTime::from_timestamp(1_750_000_000, 0).unwrap();
+        let now = Timestamp::from_second(1_750_000_000).unwrap();
         let jwt = creds.build_jwt_assertion(now).unwrap();
         let parts: Vec<&str> = jwt.split('.').collect();
         assert_eq!(parts.len(), 3);
@@ -1281,7 +1290,7 @@ mod tests {
             client_secret: None,
             refresh_token: "rt".into(),
             access_token: "at".into(),
-            expires_at: Utc::now() + chrono::Duration::hours(1),
+            expires_at: Timestamp::now() + SignedDuration::from_hours(1),
             scope: Some(DRIVE_SCOPE.into()),
         };
         save_tokens(&host, &profile, &oauth).unwrap();
@@ -1316,5 +1325,40 @@ mod tests {
 
         delete_credentials(&host, &profile).unwrap();
         assert!(load_credentials(&host, &profile).unwrap().is_none());
+    }
+
+    #[test]
+    fn persisted_credentials_round_trip_rfc3339_timestamps() {
+        let expires = Timestamp::new(1_777_629_600, 123_456_789).unwrap();
+        let oauth = OAuthTokens {
+            client_id: "cid".into(),
+            client_secret: None,
+            refresh_token: "rt".into(),
+            access_token: "at".into(),
+            expires_at: expires,
+            scope: Some(DRIVE_SCOPE.into()),
+        };
+        let encoded = serde_json::to_string(&oauth).unwrap();
+        assert!(
+            encoded.contains(r#""expires_at":"2026-05-01T10:00:00.123456789Z""#),
+            "{encoded}"
+        );
+        let decoded: OAuthTokens = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded.expires_at, expires);
+
+        // Legacy chrono-serialized Keychain JSON (`Z` or `+00:00`, trailing fractional zeros).
+        let legacy_oauth = r#"{
+            "client_id": "cid",
+            "client_secret": null,
+            "refresh_token": "rt",
+            "access_token": "at",
+            "expires_at": "2026-05-01T10:00:00.100+00:00",
+            "scope": null
+        }"#;
+        let parsed_oauth: OAuthTokens = serde_json::from_str(legacy_oauth).unwrap();
+        assert_eq!(
+            parsed_oauth.expires_at,
+            Timestamp::new(1_777_629_600, 100_000_000).unwrap()
+        );
     }
 }
