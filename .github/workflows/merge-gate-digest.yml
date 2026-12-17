@@ -1,0 +1,271 @@
+name: Merge gate digest
+
+# Weekly merge-gate digest (#404): summarizes the past 7 days of merge-gate auto-merges,
+# follow-up `fix:` PRs referencing an earlier auto-merged PR, and `main` CI failures / tripwires,
+# and posts the digest on #269. Untrusted text reaches scripts via API/env, never `${{ }}`.
+
+on:
+  schedule:
+    # Mondays at 14:23 UTC (06:23 PST / 07:23 PDT), after the daily triage sweep.
+    - cron: "23 14 * * 1"
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  digest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    concurrency:
+      group: merge-gate-digest
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      pull-requests: read
+      issues: write
+      actions: read
+    steps:
+      - name: "Summarize past 7 days and post digest on #269"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          R: ${{ github.repository }}
+          OWNER: ${{ github.repository_owner }}
+          CURRENT_AUTO_MERGE: ${{ vars.AUTO_MERGE }}
+          TRACKER_ISSUE: "269"
+        run: |
+          set -euo pipefail
+
+          since_iso="$(date -u -d '7 days ago' +%Y-%m-%dT%H:%M:%SZ)"
+          since_date="${since_iso%%T*}"
+          today_date="$(date -u +%Y-%m-%d)"
+
+          strip_body() {
+            perl -0pe '
+              s/\r\n?/\n/g;
+              s/<!--.*?-->//gs;
+              s/^[ ]{0,3}(`{3,}|~{3,})[^\n]*(?:\n.*?(?:^[ ]{0,3}\1[ \t]*$|\z)|\z)//gms;
+              s/^[ ]{0,3}>[^\n]*$//gm;
+              s/(?<!`)(`+)(?!`)[^\n]*?(?<!`)\1(?!`)//g;
+            '
+          }
+
+          clean_title() {
+            tr '\r\n' '  ' | sed 's/[[:space:]]\+/ /g; s/^ //; s/ $//'
+          }
+
+          is_merge_gate_commit_json() {
+            local cjson="$1"
+            local parents msg
+            parents="$(printf '%s' "$cjson" | jq '.parents | length')"
+            msg="$(printf '%s' "$cjson" | jq -r '.commit.message')"
+            if [ "$parents" -eq 2 ]; then
+              printf '%s' "$msg" | perl -0ne '
+                if (/\AMerge pull request #([0-9]+)\r?\n\r?\nMerged by the merge gate\.[ \t\r\n]*\z/) {
+                  print "$1\n";
+                }
+              '
+            fi
+          }
+
+          # 1. Auto-merged PRs on main in the past 7 days.
+          auto_lines=""
+          auto_count=0
+          commits_tsv="$(gh api --paginate "repos/$R/commits?sha=main&since=$since_iso&per_page=100" \
+            --jq '.[] | select((.parents | length) == 2) | [.sha, .commit.committer.date, .commit.message] | @json')"
+          while IFS= read -r row; do
+            [ -n "$row" ] || continue
+            sha="$(printf '%s' "$row" | jq -r '.[0]')"
+            cdate="$(printf '%s' "$row" | jq -r '.[1]')"
+            cmsg="$(printf '%s' "$row" | jq -r '.[2]')"
+            pr_num="$(printf '%s' "$cmsg" | perl -0ne '
+              if (/\AMerge pull request #([0-9]+)\r?\n\r?\nMerged by the merge gate\.[ \t\r\n]*\z/) {
+                print "$1\n";
+              }
+            ')"
+            [ -n "$pr_num" ] || continue
+            pr_json="$(gh api "repos/$R/pulls/$pr_num")"
+            pr_title="$(printf '%s' "$pr_json" | jq -r '.title' | clean_title)"
+            pr_url="$(printf '%s' "$pr_json" | jq -r '.html_url')"
+            auto_count=$((auto_count + 1))
+            auto_lines="${auto_lines}- [#${pr_num}](${pr_url}) — ${pr_title} (${cdate%%T*}, \`${sha:0:7}\`)"$'\n'
+          done <<< "$commits_tsv"
+
+          # 2. Follow-up `fix:` PRs in the past 7 days referencing an earlier auto-merged PR.
+          followup_lines=""
+          followup_count=0
+          err_file="$(mktemp)"
+          trap 'rm -f "$err_file"' EXIT
+
+          # Narrow search to PRs updated in the window whose title mentions `fix`, then verify exact
+          # `^fix:` prefix, created/merged window, same-repo source, and referenced PR merge commit.
+          fix_prs="$(gh api --paginate -X GET "search/issues" \
+            -f q="repo:$R is:pr base:main updated:>=$since_date fix in:title" \
+            -f per_page=100 \
+            --jq '.items[] | [.number, .title, .html_url, .created_at, (.pull_request.merged_at // "")] | @json')"
+          while IFS= read -r row; do
+            [ -n "$row" ] || continue
+            fpr_num="$(printf '%s' "$row" | jq -r '.[0]')"
+            fpr_title="$(printf '%s' "$row" | jq -r '.[1]' | clean_title)"
+            fpr_url="$(printf '%s' "$row" | jq -r '.[2]')"
+            fpr_created="$(printf '%s' "$row" | jq -r '.[3]')"
+            fpr_merged="$(printf '%s' "$row" | jq -r '.[4]')"
+
+            printf '%s' "$fpr_title" | grep -qE '^fix:' || continue
+            if ! [[ "$fpr_created" > "$since_iso" || "$fpr_created" == "$since_iso" ]] && \
+               ! { [ -n "$fpr_merged" ] && [[ "$fpr_merged" > "$since_iso" || "$fpr_merged" == "$since_iso" ]]; }; then
+              continue
+            fi
+
+            fpr_json="$(gh api "repos/$R/pulls/$fpr_num")"
+            head_repo="$(printf '%s' "$fpr_json" | jq -r '.head.repo.full_name // ""')"
+            fpr_author="$(printf '%s' "$fpr_json" | jq -r '.user.login')"
+            if [ "$head_repo" != "$R" ] || [ "$fpr_author" != "$OWNER" ]; then
+              continue
+            fi
+            fpr_state="$(printf '%s' "$fpr_json" | jq -r 'if .merged then "merged" else .state end')"
+            fpr_body="$(printf '%s' "$fpr_json" | jq -r '.body // ""' | strip_body)"
+            refs="$(printf '%s\n%s' "$fpr_title" "$fpr_body" | perl -ne 'while (/#([0-9]+)/g) { print "$1\n"; }' | sort -nu || true)"
+
+            matched_auto=""
+            for ref in $refs; do
+              [ "$ref" -ne "$fpr_num" ] || continue
+              if ref_json="$(gh api "repos/$R/pulls/$ref" 2>"$err_file")"; then
+                ref_merged="$(printf '%s' "$ref_json" | jq -r '.merged')"
+                ref_merged_at="$(printf '%s' "$ref_json" | jq -r '.merged_at // ""')"
+                ref_merge_sha="$(printf '%s' "$ref_json" | jq -r '.merge_commit_sha // ""')"
+                [ "$ref_merged" = true ] || continue
+                [ -n "$ref_merge_sha" ] || continue
+                if [ -n "$ref_merged_at" ] && ! [[ "$ref_merged_at" < "$fpr_created" ]]; then
+                  continue
+                fi
+                if mc_json="$(gh api "repos/$R/commits/$ref_merge_sha" 2>/dev/null)"; then
+                  if [ -n "$(is_merge_gate_commit_json "$mc_json")" ]; then
+                    ref_url="$(printf '%s' "$ref_json" | jq -r '.html_url')"
+                    matched_auto="${matched_auto:+$matched_auto, }[#${ref}](${ref_url})"
+                  fi
+                fi
+              elif grep -qE 'HTTP 404' "$err_file"; then
+                # Reference is an issue (not a PR); ignore.
+                continue
+              else
+                cat "$err_file" >&2
+                exit 1
+              fi
+            done
+
+            if [ -n "$matched_auto" ]; then
+              followup_count=$((followup_count + 1))
+              followup_lines="${followup_lines}- [#${fpr_num}](${fpr_url}) (${fpr_state}) — ${fpr_title} (references auto-merged ${matched_auto})"$'\n'
+            fi
+          done <<< "$fix_prs"
+
+          # 3. `main` CI failures and tripwire revert PRs in the past 7 days.
+          fail_lines=""
+          fail_count=0
+          ci_runs="$(gh api --paginate "repos/$R/actions/workflows/ci.yml/runs?branch=main&created=%3E%3D$since_date&per_page=100" \
+            --jq '.workflow_runs[] | [.id, .conclusion, .created_at, .head_sha, .html_url] | @json')"
+          while IFS= read -r row; do
+            [ -n "$row" ] || continue
+            run_id="$(printf '%s' "$row" | jq -r '.[0]')"
+            conc="$(printf '%s' "$row" | jq -r '.[1] // ""')"
+            rdate="$(printf '%s' "$row" | jq -r '.[2]')"
+            rsha="$(printf '%s' "$row" | jq -r '.[3]')"
+            rurl="$(printf '%s' "$row" | jq -r '.[4]')"
+            [[ "$rdate" > "$since_iso" || "$rdate" == "$since_iso" ]] || continue
+            case "$conc" in
+              failure|timed_out|startup_failure) ;;
+              *) continue ;;
+            esac
+            origin="non-merge-gate commit"
+            if cjson="$(gh api "repos/$R/commits/$rsha" 2>/dev/null)"; then
+              mg_pr="$(is_merge_gate_commit_json "$cjson" || true)"
+              if [ -n "$mg_pr" ]; then
+                origin="merge-gate PR #${mg_pr}"
+              fi
+            fi
+            fail_count=$((fail_count + 1))
+            fail_lines="${fail_lines}- [CI run ${run_id}](${rurl}) — \`${conc}\` on \`${rsha:0:7}\` (${origin}, ${rdate%%T*})"$'\n'
+          done <<< "$ci_runs"
+
+          revert_lines=""
+          revert_count=0
+          page=1
+          while :; do
+            page_json="$(gh api "repos/$R/pulls?state=all&base=main&sort=created&direction=desc&per_page=100&page=$page")"
+            page_len="$(printf '%s' "$page_json" | jq 'length')"
+            [ "$page_len" -gt 0 ] || break
+
+            page_reverts="$(printf '%s' "$page_json" | jq -r --arg r "$R" --arg owner "$OWNER" \
+              '.[] | select((.head.repo.full_name // "") == $r and (.user.login == "github-actions[bot]" or .user.login == $owner) and (.head.ref | startswith("revert/merge-gate-"))) | [.number, .html_url, .state, .merged_at, .created_at, .title] | @json')"
+            while IFS= read -r row; do
+              [ -n "$row" ] || continue
+              rnum="$(printf '%s' "$row" | jq -r '.[0]')"
+              rurl="$(printf '%s' "$row" | jq -r '.[1]')"
+              rstate="$(printf '%s' "$row" | jq -r '.[2]')"
+              rmerged="$(printf '%s' "$row" | jq -r '.[3] // ""')"
+              rcreated="$(printf '%s' "$row" | jq -r '.[4]')"
+              rtitle="$(printf '%s' "$row" | jq -r '.[5]' | clean_title)"
+              [[ "$rcreated" > "$since_iso" || "$rcreated" == "$since_iso" ]] || continue
+              [ -n "$rmerged" ] && rstate="merged"
+              revert_count=$((revert_count + 1))
+              revert_lines="${revert_lines}- [#${rnum}](${rurl}) (${rstate}) — ${rtitle}"$'\n'
+            done <<< "$page_reverts"
+
+            oldest_created="$(printf '%s' "$page_json" | jq -r '.[-1].created_at // ""')"
+            if [ "$page_len" -lt 100 ] || { [ -n "$oldest_created" ] && [[ "$oldest_created" < "$since_iso" ]]; }; then
+              break
+            fi
+            page=$((page + 1))
+          done
+
+          tripwire_fail_lines=""
+          tripwire_fail_count=0
+          if tw_runs="$(gh api --paginate "repos/$R/actions/workflows/merge-gate-tripwire.yml/runs?created=%3E%3D$since_date&per_page=100" \
+              --jq '.workflow_runs[] | [.id, .conclusion, .created_at, .head_sha, .html_url] | @json' 2>/dev/null)"; then
+            while IFS= read -r row; do
+              [ -n "$row" ] || continue
+              tw_id="$(printf '%s' "$row" | jq -r '.[0]')"
+              tw_conc="$(printf '%s' "$row" | jq -r '.[1] // ""')"
+              tw_date="$(printf '%s' "$row" | jq -r '.[2]')"
+              tw_sha="$(printf '%s' "$row" | jq -r '.[3]')"
+              tw_url="$(printf '%s' "$row" | jq -r '.[4]')"
+              [[ "$tw_date" > "$since_iso" || "$tw_date" == "$since_iso" ]] || continue
+              case "$tw_conc" in
+                failure|timed_out|startup_failure) ;;
+                *) continue ;;
+              esac
+              tripwire_fail_count=$((tripwire_fail_count + 1))
+              tripwire_fail_lines="${tripwire_fail_lines}- [Tripwire run ${tw_id}](${tw_url}) — \`${tw_conc}\` for \`${tw_sha:0:7}\` (${tw_date%%T*})"$'\n'
+            done <<< "$tw_runs"
+          fi
+
+          if [ -z "$auto_lines" ]; then auto_lines="- None"; fi
+          if [ -z "$followup_lines" ]; then followup_lines="- None"; fi
+          if [ -z "$fail_lines" ]; then fail_lines="- None"; fi
+
+          tripwire_section=""
+          if [ "$revert_count" -gt 0 ]; then
+            tripwire_section="${tripwire_section}"$'\n'"**Tripwire revert PRs ($revert_count):**"$'\n'"${revert_lines%$'\n'}"$'\n'
+          fi
+          if [ "$tripwire_fail_count" -gt 0 ]; then
+            tripwire_section="${tripwire_section}"$'\n'"**Tripwire run failures ($tripwire_fail_count):**"$'\n'"${tripwire_fail_lines%$'\n'}"$'\n'
+          fi
+
+          digest_body="$(cat <<EOF
+          ## Merge-gate weekly digest, $today_date
+
+          **Window:** $since_date to $today_date UTC · **\`AUTO_MERGE\`:** \`${CURRENT_AUTO_MERGE:-unset}\`
+
+          **Auto-merged PRs ($auto_count):**
+          ${auto_lines%$'\n'}
+
+          **Follow-up \`fix:\` PRs referencing an earlier auto-merged PR ($followup_count):**
+          ${followup_lines%$'\n'}
+
+          **\`main\` CI failures ($fail_count):**
+          ${fail_lines%$'\n'}${tripwire_section}
+          EOF
+          )"
+
+          gh api -X POST "repos/$R/issues/$TRACKER_ISSUE/comments" -f body="$digest_body" --silent
+          echo "Posted weekly digest on #$TRACKER_ISSUE (auto=$auto_count, followups=$followup_count, failures=$fail_count, reverts=$revert_count, tripwire_failures=$tripwire_fail_count)."
