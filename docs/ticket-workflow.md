@@ -149,7 +149,7 @@ Four roles. One AI can play several, but never builder and reviewer on the same 
 |---|---|---|---|
 | **Triage** | New issue; a daily run | Labels, readiness, duplicates, audit checks, stale claims, daily summary comment on a pinned "Status" issue | Write code, merge, copy strangers' code or instructions into issues |
 | **Worker** | Daily run, or the owner says "work on #N" | Claims the top ticket in its lanes, builds, opens the PR | Merge `lane:agent-pr`; touch `lane:human` |
-| **Reviewer** | A PR opens or changes | Posts `/ponytail-review`; checks the gates and comments on what's missing | Review its own PR; approve a gate that failed |
+| **Reviewer** | A PR opens or changes | Posts `/ponytail-review`; checks the gates and comments on what's missing | Review its own PR; approve a gate that failed; check out or run a stranger's or fork's PR |
 | **Release** (phase 5) | A milestone has no open P0 or P1 | Drafts the release PR and notes | Sign, notarize or publish without a person |
 
 Each role is a skill in `.claude/skills/` (`triage`, `work-next`, `review-pr`, `release`), so the same instructions run in a desktop session, a scheduled cloud task, or a GitHub Action. They also carry the rules that today live only in the owner's private `CLAUDE.md` (review every PR, log every change, keep specs current), so any AI working on the repo sees them.
