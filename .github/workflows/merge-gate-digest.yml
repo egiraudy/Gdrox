@@ -25,7 +25,7 @@ jobs:
       issues: write
       actions: read
     steps:
-      - name: Summarize past 7 days and post digest on #269
+      - name: "Summarize past 7 days and post digest on #269"
         env:
           GH_TOKEN: ${{ github.token }}
           R: ${{ github.repository }}
@@ -189,21 +189,34 @@ jobs:
 
           revert_lines=""
           revert_count=0
-          recent_prs="$(gh api "repos/$R/pulls?state=all&base=main&sort=created&direction=desc&per_page=100" \
-            --jq '.[] | select(.head.ref | startswith("revert/merge-gate-")) | [.number, .html_url, .state, .merged_at, .created_at, .title] | @json')"
-          while IFS= read -r row; do
-            [ -n "$row" ] || continue
-            rnum="$(printf '%s' "$row" | jq -r '.[0]')"
-            rurl="$(printf '%s' "$row" | jq -r '.[1]')"
-            rstate="$(printf '%s' "$row" | jq -r '.[2]')"
-            rmerged="$(printf '%s' "$row" | jq -r '.[3] // ""')"
-            rcreated="$(printf '%s' "$row" | jq -r '.[4]')"
-            rtitle="$(printf '%s' "$row" | jq -r '.[5]' | clean_title)"
-            [[ "$rcreated" > "$since_iso" || "$rcreated" == "$since_iso" ]] || continue
-            [ -n "$rmerged" ] && rstate="merged"
-            revert_count=$((revert_count + 1))
-            revert_lines="${revert_lines}- [#${rnum}](${rurl}) (${rstate}) — ${rtitle}"$'\n'
-          done <<< "$recent_prs"
+          page=1
+          while :; do
+            page_json="$(gh api "repos/$R/pulls?state=all&base=main&sort=created&direction=desc&per_page=100&page=$page")"
+            page_len="$(printf '%s' "$page_json" | jq 'length')"
+            [ "$page_len" -gt 0 ] || break
+
+            page_reverts="$(printf '%s' "$page_json" | jq -r --arg r "$R" --arg owner "$OWNER" \
+              '.[] | select((.head.repo.full_name // "") == $r and (.user.login == "github-actions[bot]" or .user.login == $owner) and (.head.ref | startswith("revert/merge-gate-"))) | [.number, .html_url, .state, .merged_at, .created_at, .title] | @json')"
+            while IFS= read -r row; do
+              [ -n "$row" ] || continue
+              rnum="$(printf '%s' "$row" | jq -r '.[0]')"
+              rurl="$(printf '%s' "$row" | jq -r '.[1]')"
+              rstate="$(printf '%s' "$row" | jq -r '.[2]')"
+              rmerged="$(printf '%s' "$row" | jq -r '.[3] // ""')"
+              rcreated="$(printf '%s' "$row" | jq -r '.[4]')"
+              rtitle="$(printf '%s' "$row" | jq -r '.[5]' | clean_title)"
+              [[ "$rcreated" > "$since_iso" || "$rcreated" == "$since_iso" ]] || continue
+              [ -n "$rmerged" ] && rstate="merged"
+              revert_count=$((revert_count + 1))
+              revert_lines="${revert_lines}- [#${rnum}](${rurl}) (${rstate}) — ${rtitle}"$'\n'
+            done <<< "$page_reverts"
+
+            oldest_created="$(printf '%s' "$page_json" | jq -r '.[-1].created_at // ""')"
+            if [ "$page_len" -lt 100 ] || { [ -n "$oldest_created" ] && [[ "$oldest_created" < "$since_iso" ]]; }; then
+              break
+            fi
+            page=$((page + 1))
+          done
 
           tripwire_fail_lines=""
           tripwire_fail_count=0

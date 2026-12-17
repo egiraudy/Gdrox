@@ -62,7 +62,7 @@ jobs:
           ref: main
           fetch-depth: 0
 
-      - name: Open revert PR, pause auto-merge, and alert #269
+      - name: "Pause auto-merge, open revert PR, and alert #269"
         if: steps.check.outputs.is_merge_gate == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
@@ -77,6 +77,8 @@ jobs:
           TRACKER_ISSUE: "269"
         run: |
           set -euo pipefail
+          err_file="$(mktemp)"
+          trap 'rm -f "$err_file"' EXIT
 
           short_sha="${HEAD_SHA:0:12}"
           base_branch="revert/merge-gate-$short_sha"
@@ -85,9 +87,41 @@ jobs:
           revert_pr_url=""
           hard_error=0
 
-          # 1. Reuse an existing open revert PR for this commit if CI was re-run and failed again.
-          existing_url="$(gh api -X GET "repos/$R/pulls" -f state=open -f base=main \
-            -f head="$OWNER:$base_branch" --jq '.[0].html_url // ""')"
+          # 1. Pause AUTO_MERGE=off first so any git/PR failure below never leaves auto-merge on.
+          #    GITHUB_TOKEN cannot write repository Actions variables (403 Resource not accessible
+          #    by integration), so this uses an owner-provisioned AUTO_MERGE_PAUSE_TOKEN when present
+          #    and alerts loudly otherwise.
+          pause_note=""
+          if [ -n "${PAUSE_TOKEN:-}" ]; then
+            if GH_TOKEN="$PAUSE_TOKEN" gh api -X PATCH "repos/$R/actions/variables/AUTO_MERGE" \
+                -f name=AUTO_MERGE -f value=off >/dev/null 2>"$err_file"; then
+              pause_note="Paused \`AUTO_MERGE=off\` automatically."
+            elif grep -q 'HTTP 404' "$err_file" && \
+                GH_TOKEN="$PAUSE_TOKEN" gh api -X POST "repos/$R/actions/variables" \
+                  -f name=AUTO_MERGE -f value=off >/dev/null 2>"$err_file"; then
+              pause_note="Created repository variable \`AUTO_MERGE=off\`."
+            else
+              hard_error=1
+              echo "::error::Failed to update AUTO_MERGE with AUTO_MERGE_PAUSE_TOKEN:"
+              cat "$err_file" >&2
+              pause_note="**Action required:** failed to set \`AUTO_MERGE=off\` with \`AUTO_MERGE_PAUSE_TOKEN\` (see workflow logs). Flip \`AUTO_MERGE\` to \`off\` manually in **Settings → Secrets and variables → Actions → Variables**."
+            fi
+          else
+            pause_note="**Action required:** \`AUTO_MERGE\` is still \`${CURRENT_AUTO_MERGE:-unset}\` — flip \`AUTO_MERGE\` to \`off\` manually in **Settings → Secrets and variables → Actions → Variables**. (\`GITHUB_TOKEN\` cannot write Actions variables; to automate pausing, add repository secret \`AUTO_MERGE_PAUSE_TOKEN\` using a fine-grained PAT or GitHub App token scoped to this repo with **Variables: Read and write**.)"
+          fi
+
+          # 2. Reuse an existing open revert PR for this commit (including fallback -<run_id> branches)
+          #    if CI was re-run and failed again, otherwise open a new revert PR.
+          existing_url=""
+          if existing_urls="$(gh api --paginate "repos/$R/pulls?state=open&base=main&per_page=100" 2>"$err_file" \
+              | jq -r --arg r "$R" --arg b "$base_branch" \
+                '.[] | select((.head.repo.full_name // "") == $r and (.head.ref == $b or (.head.ref | startswith($b + "-")))) | .html_url')"; then
+            IFS= read -r existing_url <<< "$existing_urls" || true
+          else
+            echo "::warning::Could not query existing open revert PRs:"
+            cat "$err_file" >&2
+          fi
+
           if [ -n "$existing_url" ]; then
             revert_status="existing_open"
             revert_pr_url="$existing_url"
@@ -111,9 +145,13 @@ jobs:
               git commit \
                 -m "chore: revert #$PR_NUM after main CI failure ($short_sha)" \
                 -m "Reverts merge-gate commit $HEAD_SHA (PR #$PR_NUM) after post-merge CI failed on main: $RUN_URL"
-              git push origin "HEAD:refs/heads/$revert_branch"
-
-              pr_body="$(cat <<EOF
+              if ! git push origin "HEAD:refs/heads/$revert_branch" 2>"$err_file"; then
+                revert_status="push_failed"
+                hard_error=1
+                echo "::error::Failed to push revert branch $revert_branch:"
+                cat "$err_file" >&2
+              else
+                pr_body="$(cat <<EOF
           Part of #$TRACKER_ISSUE
 
           **What changes**
@@ -122,38 +160,23 @@ jobs:
           **Tests:** n/a (automated revert of failing \`main\` merge commit)
 
           **Specs:** n/a (automated revert of failing \`main\` merge commit)
+
+          **Changelog:** n/a (automated revert of failing \`main\` merge commit)
           EOF
           )"
-              revert_pr_url="$(gh pr create --repo "$R" --base main --head "$revert_branch" \
-                --title "chore: revert #$PR_NUM after main CI failure" \
-                --body "$pr_body")"
-              revert_status="created"
-              echo "Opened revert PR: $revert_pr_url"
+                if revert_pr_url="$(gh pr create --repo "$R" --base main --head "$revert_branch" \
+                    --title "chore: revert #$PR_NUM after main CI failure" \
+                    --body "$pr_body" 2>"$err_file")"; then
+                  revert_status="created"
+                  echo "Opened revert PR: $revert_pr_url"
+                else
+                  revert_status="pr_create_failed"
+                  hard_error=1
+                  echo "::error::Pushed $revert_branch but gh pr create failed:"
+                  cat "$err_file" >&2
+                fi
+              fi
             fi
-          fi
-
-          # 2. Pause AUTO_MERGE=off. GITHUB_TOKEN cannot write repository Actions variables
-          #    (403 Resource not accessible by integration), so this uses an owner-provisioned
-          #    AUTO_MERGE_PAUSE_TOKEN when present and alerts loudly otherwise.
-          pause_note=""
-          if [ -n "${PAUSE_TOKEN:-}" ]; then
-            err_file="$(mktemp)"
-            if GH_TOKEN="$PAUSE_TOKEN" gh api -X PATCH "repos/$R/actions/variables/AUTO_MERGE" \
-                -f name=AUTO_MERGE -f value=off >/dev/null 2>"$err_file"; then
-              pause_note="Paused \`AUTO_MERGE=off\` automatically."
-            elif grep -q 'HTTP 404' "$err_file" && \
-                GH_TOKEN="$PAUSE_TOKEN" gh api -X POST "repos/$R/actions/variables" \
-                  -f name=AUTO_MERGE -f value=off >/dev/null 2>"$err_file"; then
-              pause_note="Created repository variable \`AUTO_MERGE=off\`."
-            else
-              hard_error=1
-              echo "::error::Failed to update AUTO_MERGE with AUTO_MERGE_PAUSE_TOKEN:"
-              cat "$err_file" >&2
-              pause_note="**Action required:** failed to set \`AUTO_MERGE=off\` with \`AUTO_MERGE_PAUSE_TOKEN\` (see workflow logs). Flip \`AUTO_MERGE\` to \`off\` manually in **Settings → Secrets and variables → Actions → Variables**."
-            fi
-            rm -f "$err_file"
-          else
-            pause_note="**Action required:** \`AUTO_MERGE\` is still \`${CURRENT_AUTO_MERGE:-unset}\` — flip \`AUTO_MERGE\` to \`off\` manually in **Settings → Secrets and variables → Actions → Variables**. (\`GITHUB_TOKEN\` cannot write Actions variables; to automate pausing, add repository secret \`AUTO_MERGE_PAUSE_TOKEN\` using a fine-grained PAT or GitHub App token scoped to this repo with **Variables: Read and write**.)"
           fi
 
           # 3. Alert on #269 once per failed CI run.
@@ -175,6 +198,12 @@ jobs:
                 ;;
               conflict)
                 revert_line="**FAILED** — \`git revert -m 1 $HEAD_SHA\` conflicted on \`main\`; revert manually"
+                ;;
+              push_failed)
+                revert_line="**FAILED** — could not push revert branch \`$revert_branch\` (see workflow logs); revert \`$HEAD_SHA\` manually"
+                ;;
+              pr_create_failed)
+                revert_line="**FAILED** — pushed branch \`$revert_branch\` but \`gh pr create\` failed (see workflow logs; if \`HTTP 403\`, enable **Settings → Actions → General → Workflow permissions → Allow GitHub Actions to create and approve pull requests** or open the PR manually from \`$revert_branch\`)"
                 ;;
               *)
                 revert_line="unknown ($revert_status)"
