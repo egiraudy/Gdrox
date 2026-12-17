@@ -4796,19 +4796,29 @@ fn recover_install(
 }
 
 /// Files about to be re-uploaded whose content looks encrypted, for the ransomware guard (#187).
-/// Read only when there are enough re-uploads to reach the guard's threshold.
+/// Rewrites, extension renames and renamed copies count toward the same burst, so the heads are
+/// read whenever all three together could reach it (#362), not only when rewrites alone do.
 fn scrambled_rewrites(fs: &dyn LocalFs, ops: &[PlannedOp]) -> HashSet<FileId> {
     let burst = SafetyGate::default().thresholds.ransomware_ext_change_burst;
-    let updates: Vec<(&FileId, &RelPath)> = ops
-        .iter()
-        .filter_map(|op| match op {
+    let mut others = 0u64;
+    let mut updates: Vec<(&FileId, &RelPath)> = Vec::new();
+    for op in ops {
+        match op {
             PlannedOp::UploadUpdate {
                 file_id, rel_path, ..
-            } => Some((file_id, rel_path)),
-            _ => None,
-        })
-        .collect();
-    if burst == 0 || (updates.len() as u64) < burst {
+            } => updates.push((file_id, rel_path)),
+            PlannedOp::MoveOrRenameRemote {
+                old_drive_name,
+                new_drive_name,
+                ..
+            } if crate::safety::file_extension_changed(old_drive_name, new_drive_name) => {
+                others += 1
+            }
+            PlannedOp::UploadNew { .. } => others += 1,
+            _ => {}
+        }
+    }
+    if burst == 0 || updates.len() as u64 + others < burst {
         return HashSet::new();
     }
     updates
