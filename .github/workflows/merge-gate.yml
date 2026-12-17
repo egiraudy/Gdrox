@@ -45,9 +45,12 @@ jobs:
           AUTO_MERGE: ${{ vars.AUTO_MERGE }}
           # Must match the job names in ci.yml and tickets.yml, and the ruleset on main.
           REQUIRED_CHECKS: check-portable check-macos dependencies pr-gates
-          # What may merge with no person: user docs, specs and tests. Never code, CI, scripts, the
-          # agents' rules, the commands people run (development, build, OAuth setup) or legal pages.
-          ALLOWED_PATHS: ^(CHANGELOG\.md|docs/user-guide\.md|docs/origin\.md|docs/images/[^/]+|specs/[^/]+\.md|crates/[^/]+/tests/.+|macos/Tests/.+)$
+          # What may merge with no person: user docs, specs, tests, and pure SwiftUI views under
+          # macos/Sources/GdroxApp/Views/. Never other production code (including GdroxApp.swift,
+          # GdroxViewModel.swift, AttentionNotifier.swift, GdroxIPC/, GdroxFinderSync/,
+          # GdroxSupervisor/, updater code, or Rust source), CI, scripts, the agents' rules, the
+          # commands people run (development, build, OAuth setup) or legal pages.
+          ALLOWED_PATHS: ^(CHANGELOG\.md|docs/user-guide\.md|docs/origin\.md|docs/images/[^/]+|specs/[^/]+\.md|crates/[^/]+/tests/.+|macos/Tests/.+|macos/Sources/GdroxApp/Views/[^/]+\.swift)$
         run: |
           set -euo pipefail
           # Drops HTML comments and fenced code blocks (``` or ~~~, closed or not), so quoted examples
