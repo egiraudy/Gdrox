@@ -226,7 +226,7 @@ fn release_opens_a_pr_and_finish_tags_the_merge_commit() {
     }
     let changelog = r.read("CHANGELOG.md");
     assert!(
-        changelog.starts_with("# Changelog\n\n## v0.1.1 ("),
+        changelog.starts_with("# Changelog\n\n## Unreleased\n\n## v0.1.1 ("),
         "{changelog}"
     );
     assert_eq!(
@@ -336,6 +336,52 @@ fn a_pr_merged_while_the_release_pr_is_open_is_in_the_next_entry() {
     let next = r.ok(&["--dry-run", "patch"]);
     assert!(next.contains("- landed meanwhile (#12)"), "{next}");
     assert!(!next.contains("quicker"), "already in v0.1.1: {next}");
+}
+
+#[test]
+fn the_unreleased_section_becomes_the_release_entry() {
+    let r = repo();
+    let w = r.work();
+    std::fs::write(
+        w.join("CHANGELOG.md"),
+        "# Changelog\n\n## Unreleased\n\n### Fixed\n- hand-kept line (#50)\n\n## v0.1.0 (2026-01-01)\n\n- first\n",
+    )
+    .unwrap();
+    git(&w, &["add", "."]);
+    git(&w, &["commit", "-q", "-m", "docs: changelog"]);
+    git(&w, &["push", "-q", "origin", "main"]);
+
+    r.ok(&["patch"]);
+    let changelog = r.read("CHANGELOG.md");
+    assert!(
+        changelog.starts_with("# Changelog\n\n## Unreleased\n\n## v0.1.1 ("),
+        "{changelog}"
+    );
+    assert!(
+        changelog.contains("### Fixed\n- hand-kept line (#50)"),
+        "{changelog}"
+    );
+    assert_eq!(
+        changelog.matches("hand-kept line").count(),
+        1,
+        "{changelog}"
+    );
+    assert!(
+        changelog.contains("## v0.1.0 (2026-01-01)\n\n- first"),
+        "{changelog}"
+    );
+
+    merge_release(&r);
+    r.ok(&["finish", "v0.1.1"]);
+    let log = r.gh_log();
+    let notes = log.split("release create").nth(1).unwrap_or_default();
+    assert!(
+        notes.starts_with(
+            " v0.1.1 --verify-tag --title v0.1.1 --notes ### Fixed\n- hand-kept line (#50)"
+        ),
+        "{log}"
+    );
+    assert!(!notes.contains("Unreleased"), "{log}");
 }
 
 #[test]
