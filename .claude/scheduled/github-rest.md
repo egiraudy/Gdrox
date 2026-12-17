@@ -36,14 +36,14 @@ Search issues or PRs (instead of `gh issue list --search` or `gh pr list --searc
 gh api -X GET search/issues -f q='repo:egiraudy/Gdrox is:issue <words>' --jq '.items[] | {number, title, state}'
 ```
 
-Open PRs (instead of `gh pr list`):
+Open PRs (instead of `gh pr list`). The list endpoint omits `mergeable` and `mergeable_state`; to check whether open PRs conflict with `main`, fetch each PR with the `One PR` call below:
 ```bash
-gh api --paginate 'repos/egiraudy/Gdrox/pulls?state=open&per_page=100' --jq '.[] | {number, title, isDraft: .draft, author: .user.login, isCrossRepository: ((.head.repo.full_name // "") != .base.repo.full_name), headRefOid: .head.sha, headRefName: .head.ref, created_at}'
+gh api --paginate 'repos/egiraudy/Gdrox/pulls?state=open&per_page=100' --jq '.[] | {number, title, isDraft: .draft, author: .user.login, isCrossRepository: ((.head.repo.full_name // "") != .base.repo.full_name), headRefOid: .head.sha, headRefName: .head.ref, base: .base.ref, created_at}'
 ```
 
-One PR (instead of `gh pr view N`). The issue it fixes is the `Fixes #N` or `Part of #N` line in its body:
+One PR (instead of `gh pr view N`). The issue it fixes is the `Fixes #N` or `Part of #N` line in its body. In REST, `mergeable` is `true`, `false`, or `null` (and `mergeable_state` is `"dirty"` on conflict, `"unknown"` while computing) — equivalent to GraphQL's `MERGEABLE` / `CONFLICTING` / `UNKNOWN`; when `null`, wait a few seconds and re-fetch once:
 ```bash
-gh api repos/egiraudy/Gdrox/pulls/N --jq '{title, body, author: .user.login, headRefName: .head.ref, headRefOid: .head.sha, base: .base.ref, draft, state, merged}'
+gh api repos/egiraudy/Gdrox/pulls/N --jq '{title, body, author: .user.login, headRefName: .head.ref, headRefOid: .head.sha, base: .base.ref, draft, state, merged, mergeable, mergeable_state}'
 ```
 
 A PR's files and commits (instead of `gh pr view N --json files,commits`):
