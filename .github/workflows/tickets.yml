@@ -51,7 +51,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     concurrency:
-      group: in-review
+      group: in-review-${{ github.event.pull_request.number }}
       cancel-in-progress: false
     permissions:
       issues: write
@@ -74,7 +74,7 @@ jobs:
               s/<!--.*?-->//gs;
               s/^[ ]{0,3}(`{3,}|~{3,})[^\n]*(?:\n.*?(?:^[ ]{0,3}\1[ \t]*$|\z)|\z)//gms;
               s/^[ ]{0,3}>[^\n]*$//gm;
-              s/`[^`\n]*`//g;
+              s/(?<!`)(`+)(?!`)[^\n]*?(?<!`)\1(?!`)//g;
               while (/(?:^|[^A-Za-z0-9_])(?:fix(?:es|ed)?|close[sd]?|resolve[sd]?) #([0-9]+)/gi) {
                 print "$1\n";
               }
@@ -87,7 +87,7 @@ jobs:
           open_prs=""
           if [ "$PR_ACTION" = closed ] || [ "$PR_ACTION" = converted_to_draft ]; then
             open_prs="$(gh api --paginate "repos/$GH_REPO/pulls?state=open&per_page=100" \
-              --jq '.[] | [.number, .draft, (.body // "")] | @json')"
+              --jq '.[] | select((.head.repo.full_name // "") == "'"$GH_REPO"'") | [.number, .draft, (.body // "")] | @json')"
           fi
 
           for n in $issues; do
@@ -279,7 +279,7 @@ jobs:
               s/<!--.*?-->//gs;
               s/^[ ]{0,3}(`{3,}|~{3,})[^\n]*(?:\n.*?(?:^[ ]{0,3}\1[ \t]*$|\z)|\z)//gms;
               s/^[ ]{0,3}>[^\n]*$//gm;
-              s/`[^`\n]*`//g;
+              s/(?<!`)(`+)(?!`)[^\n]*?(?<!`)\1(?!`)//g;
               while (/(?:^|[^A-Za-z0-9_])blocked[ \t]+by[ \t]+(#[0-9]+(?:[ \t]*(?:,[ \t]*(?:(?:and|&)[ \t]+)?(?:by[ \t]+)?|(?:and|&)[ \t]+(?:by[ \t]+)?|\/[ \t]*)#[0-9]+)*)/gi) {
                 my $span = $1;
                 while ($span =~ /#([0-9]+)/g) { print "$1\n"; }

@@ -23,7 +23,7 @@ fi
 
 # Same strip rules (plus inline code) and keywords as the in-review job in
 # .github/workflows/tickets.yml, plus "part of": change both together.
-link_body="$(printf '%s' "$body" | perl -0pe 's/`[^`\n]*`//g')"
+link_body="$(printf '%s' "$body" | perl -0pe 's/(?<!`)(`+)(?!`)[^\n]*?(?<!`)\1(?!`)//g')"
 if ! printf '%s' "$link_body" | grep -qiE '(^|[^[:alnum:]_])(fix(es|ed)?|close[sd]?|resolve[sd]?|part of) #[0-9]+'; then
   fail "Body must link its issue: 'Fixes #N' (or 'Part of #N' for a step of a bigger ticket)."
 fi
