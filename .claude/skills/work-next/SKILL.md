@@ -20,7 +20,7 @@ gh issue list --state open --label status:ready --limit 200 --json number,title,
 ```
 
 1. Keep issues with no assignee and `lane:auto` or `lane:agent-pr`. Skip `size:L` (it must be split first). Skip `type:feature` without the `approved` label: only the owner decides which features get built, and only the owner adds that label. Never add it yourself.
-2. Skip any issue whose data-safety area (`planner`, `executor`, `safety`, `selective`, `conflicts`, `db`) already has an open PR (`gh pr list --state open`). Those files conflict, and the owner reviews them one at a time.
+2. Skip any issue whose data-safety area (the single list in `docs/ticket-workflow.md`, **Labels → `area:`**) already has an open PR (`gh pr list --state open`). Those files conflict, and the owner reviews them one at a time.
 3. Order the rest by `sev:P0`, `P1`, `P2`, `P3`, then no severity. Among equals, prefer a ticket other tickets wait on (`Blocked by #N` points to it), then the oldest.
 
 Say which ticket you picked and why, in one line.
@@ -54,7 +54,7 @@ The branch prefix comes from the type: `fix/` for bugs, `feat/` for features, `t
    cargo deny check                     # when Cargo.toml or Cargo.lock changed
    ```
    - **`macos/` changed:** `cd macos && swift build && swift test`. Without Xcode, use the Command Line Tools variant in `docs/development.md` (section 7). Say so if you couldn't run it; CI will.
-   - **Data-safety areas:** `git fetch && cargo mutants -p gdrox-core --in-diff <(git diff origin/main...HEAD) -j 3 --minimum-test-timeout 120` (the same diff the reviewer measures). Every new missed mutant needs a test, or a line in the PR saying why it is equivalent.
+   - **Data-safety areas in `gdrox-core`** (see `docs/ticket-workflow.md`; not `fs` or `drive-api`, which live outside `gdrox-core`): `git fetch && cargo mutants -p gdrox-core --in-diff <(git diff origin/main...HEAD) -j 3 --minimum-test-timeout 120` (the same diff the reviewer measures). Every new missed mutant needs a test, or a line in the PR saying why it is equivalent.
 5. **Commit** with a `type: summary (#N)` message, plus the attribution lines your session's instructions ask for.
 6. **Be current with `main`:** `git fetch && git merge origin/main` (a merge, never a rebase or force-push). If `main` moved: if `Cargo.toml` conflicts, keep both sides' dependency lines; if `Cargo.lock` conflicts, take main's (`git checkout --theirs Cargo.lock`) and run `cargo update -w`, never merge it by hand; finish the merge commit and rerun the gates above. Do this again on a clean tree (or after committing) before every push of a fix-up.
 
@@ -65,14 +65,21 @@ Push the branch, then open the PR from `.github/pull_request_template.md`:
 - the body starts with `Fixes #N`;
 - the **Tests** line names the test that fails without the fix;
 - the **Specs** line names the sections changed, or says `n/a` and why;
-- for data-safety areas, the mutation result.
+- for data-safety areas in `gdrox-core`, the mutation result.
 - if the issue is labeled `breaking`, add `--label breaking` to the PR too: the release notes read it there.
 
 ```bash
 gh issue edit N --remove-label status:in-progress --add-label status:in-review
 ```
 
-Then ask for a review by another agent, using the `review-pr` skill in a fresh session. Never review your own PR. Merging:
+Then get a review by another agent, using the `review-pr` skill in a fresh session. Never review your own PR.
+
+**Start the review in its own session (desktop sessions with `start_session`).** Don't just say "ask for a review". Right after the PR opens, start it:
+- Call `start_session` with `context: "fresh"` and a brief that names the PR (`Run the review-pr skill on PR #P, which fixes #N. You did not build it. Post the review on the PR. Never merge, push or edit labels.`). Use `initiation: "own_initiative"`, so the owner starts it with one click; use `"user_asked"` when the owner asked you to work through the queue or to automate reviews.
+- Don't wait for it. When its turn ends, a note quotes its verdict; if it says `Verdict: fix … first.`, fix the findings under step 6 and start a new review of the new head commit.
+- Cloud scheduled runs skip this: the review run (`.claude/scheduled/review.md`) already reviews every owner PR, in its own session.
+
+Merging:
 - **`lane:agent-pr`:** a person merges. Stop here and tell them the PR is ready.
 - **`lane:auto`:** the merge gate merges it once CI is green and a review from someone else ends in `Verdict: Ship.`, if it changes only docs, specs or tests and the owner has `AUTO_MERGE` on (`docs/ticket-workflow.md`, Merge gate). Otherwise a person merges. Never merge it yourself.
 

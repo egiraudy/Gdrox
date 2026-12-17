@@ -61,10 +61,10 @@ When the report gives a severity (an audit's P0–P3), check it against these de
 | `area:release` | build, signing, notarization, updater, `dist/` |
 | `area:tooling` | CI, `scripts/`, cargo-mutants, cargo-deny |
 
-**Lane** decides how much an agent may do alone. Pick the strictest that applies:
-- `lane:human`: `type:manual-check`; anything that needs real accounts, credentials, signing or notarization; anything waiting on an owner decision.
-- `lane:agent-pr`: any data-safety area (`planner`, `executor`, `safety`, `selective`, `conflicts`, `db`); `drive-api`, `agent`, IPC protocol, auth, updater or other security work; every `sev:P0` and `sev:P1`; `type:feature`.
-- `lane:auto`: everything else, which in practice means `type:docs`, `type:test`, `type:chore` outside the areas above, and UI-only `area:mac-app` fixes.
+**Lane** decides how much an agent may do alone. Pick the strictest that applies (`lane:human` > `lane:agent-pr` > `lane:auto`), following `docs/ticket-workflow.md` (**Labels → `lane:`**):
+- `lane:human`: `type:manual-check`; `type:release` signing steps; anything that needs real accounts, credentials, signing or notarization; anything waiting on an owner decision (`status:needs-decision`).
+- `lane:auto`: `type:docs` and `type:test` tickets whose changes stay inside the merge gate's allowed paths (`docs/user-guide.md`, `docs/origin.md`, `docs/images/`, `specs/`, `crates/*/tests/`, `macos/Tests/`). **Precedence for tests:** a `type:test` ticket that changes only files under `crates/*/tests/` or `macos/Tests/` may be `lane:auto` even when its `area:` is a data-safety area. Unit tests inside `crates/*/src/` do not qualify (they touch source files, so they are `lane:agent-pr`).
+- `lane:agent-pr`: everything else — anything touching a data-safety area's source (the single list in `docs/ticket-workflow.md`, **Labels → `area:`**), any other production code (`agent`, `cli`, `mac-app`, `release`), `area:tooling` (CI, scripts, agent rules, dependencies), docs outside the merge gate's allowed paths (workflow, setup, legal), `type:chore`, `type:feature`, and every `sev:P0` and `sev:P1`.
 
 Never lower a lane a person set. Raising it is always fine.
 
