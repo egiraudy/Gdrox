@@ -939,7 +939,7 @@ mod tests {
             scope: None,
         };
         let client = DriveClient::new(
-            reqwest::Client::new(),
+            crate::http_client_builder().build().unwrap(),
             Arc::new(crate::client::tests::DummyHost),
             gdrox_core::ProfileId::new("test").unwrap(),
             tokens,

@@ -1154,7 +1154,8 @@ mod tests {
         .to_string();
         let mut stored = ServiceAccountCredentials::from_json_str(&json, None).unwrap();
         stored.token_uri = "https://storage.googleapis.com/token".into();
-        let err = mint_service_account_token(&reqwest::Client::new(), &stored)
+        let http = crate::http_client_builder().build().unwrap();
+        let err = mint_service_account_token(&http, &stored)
             .await
             .unwrap_err();
         assert!(

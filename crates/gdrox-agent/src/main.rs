@@ -338,7 +338,7 @@ async fn main() -> Result<()> {
         bail!("profile '{profile_id}' has no stored Google Drive credentials");
     };
     let keychain_ms = keychain_started.elapsed().as_millis() as u64;
-    let http = reqwest::Client::builder()
+    let http = gdrox_drive::http_client_builder()
         .user_agent(concat!("gdrox-agent/", env!("CARGO_PKG_VERSION")))
         .build()?;
     let client = Arc::new(DriveClient::new(
