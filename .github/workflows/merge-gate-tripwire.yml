@@ -1,0 +1,196 @@
+name: Merge gate tripwire
+
+# Post-merge CI failure tripwire (#404): when CI fails on main for a commit merged by
+# .github/workflows/merge-gate.yml, opens a revert PR against main, sets AUTO_MERGE=off
+# (when secrets.AUTO_MERGE_PAUSE_TOKEN is provisioned), and posts an alert on #269.
+# Commit and PR text is untrusted: it reaches shell scripts through `env` or the API, never `${{ }}`.
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  tripwire:
+    if: >-
+      github.event.workflow_run.conclusion == 'failure' &&
+      github.event.workflow_run.head_branch == 'main' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      github.event.workflow_run.event != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    concurrency:
+      group: merge-gate-tripwire-${{ github.event.workflow_run.head_sha }}
+      cancel-in-progress: false
+    permissions:
+      contents: write      # push the revert branch
+      pull-requests: write # open the revert PR
+      issues: write        # post the alert on #269
+      actions: read        # read workflow run metadata
+    steps:
+      - name: Check whether failed main CI run is for a merge-gate commit
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          R: ${{ github.repository }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          set -euo pipefail
+          commit_json="$(gh api "repos/$R/commits/$HEAD_SHA")"
+          parent_count="$(printf '%s' "$commit_json" | jq '.parents | length')"
+          msg="$(printf '%s' "$commit_json" | jq -r '.commit.message')"
+          pr_num="$(printf '%s' "$msg" | perl -0ne '
+            if (/\AMerge pull request #([0-9]+)\r?\n\r?\nMerged by the merge gate\.[ \t\r\n]*\z/) {
+              print "$1\n";
+            }
+          ')"
+          if [ "$parent_count" -eq 2 ] && [ -n "$pr_num" ]; then
+            echo "is_merge_gate=true" >> "$GITHUB_OUTPUT"
+            echo "pr_num=$pr_num" >> "$GITHUB_OUTPUT"
+            echo "Matched merge-gate commit $HEAD_SHA (PR #$pr_num)."
+          else
+            echo "is_merge_gate=false" >> "$GITHUB_OUTPUT"
+            echo "Commit $HEAD_SHA is not a merge-gate commit (parents=$parent_count); skipping."
+          fi
+
+      - name: Checkout main for revert PR
+        if: steps.check.outputs.is_merge_gate == 'true'
+        uses: actions/checkout@v7
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Open revert PR, pause auto-merge, and alert #269
+        if: steps.check.outputs.is_merge_gate == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PAUSE_TOKEN: ${{ secrets.AUTO_MERGE_PAUSE_TOKEN }}
+          R: ${{ github.repository }}
+          OWNER: ${{ github.repository_owner }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          PR_NUM: ${{ steps.check.outputs.pr_num }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          RUN_URL: ${{ github.event.workflow_run.html_url }}
+          CURRENT_AUTO_MERGE: ${{ vars.AUTO_MERGE }}
+          TRACKER_ISSUE: "269"
+        run: |
+          set -euo pipefail
+
+          short_sha="${HEAD_SHA:0:12}"
+          base_branch="revert/merge-gate-$short_sha"
+          revert_branch="$base_branch"
+          revert_status=""
+          revert_pr_url=""
+          hard_error=0
+
+          # 1. Reuse an existing open revert PR for this commit if CI was re-run and failed again.
+          existing_url="$(gh api -X GET "repos/$R/pulls" -f state=open -f base=main \
+            -f head="$OWNER:$base_branch" --jq '.[0].html_url // ""')"
+          if [ -n "$existing_url" ]; then
+            revert_status="existing_open"
+            revert_pr_url="$existing_url"
+            echo "Reusing open revert PR: $revert_pr_url"
+          else
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+            if ! git revert -m 1 --no-commit "$HEAD_SHA"; then
+              git revert --abort >/dev/null 2>&1 || true
+              revert_status="conflict"
+              hard_error=1
+              echo "::error::git revert -m 1 $HEAD_SHA hit a conflict on main."
+            elif git diff --cached --quiet; then
+              revert_status="already_reverted"
+              echo "Commit $HEAD_SHA produces an empty revert diff; already reverted on main."
+            else
+              if git ls-remote --exit-code --heads origin "$revert_branch" >/dev/null 2>&1; then
+                revert_branch="${base_branch}-${RUN_ID}"
+              fi
+              git commit \
+                -m "chore: revert #$PR_NUM after main CI failure ($short_sha)" \
+                -m "Reverts merge-gate commit $HEAD_SHA (PR #$PR_NUM) after post-merge CI failed on main: $RUN_URL"
+              git push origin "HEAD:refs/heads/$revert_branch"
+
+              pr_body="$(cat <<EOF
+          Part of #$TRACKER_ISSUE
+
+          **What changes**
+          - Reverts merge-gate commit \`$HEAD_SHA\` (PR #$PR_NUM) after post-merge \`CI\` failed on \`main\`: $RUN_URL
+
+          **Tests:** n/a (automated revert of failing \`main\` merge commit)
+
+          **Specs:** n/a (automated revert of failing \`main\` merge commit)
+          EOF
+          )"
+              revert_pr_url="$(gh pr create --repo "$R" --base main --head "$revert_branch" \
+                --title "chore: revert #$PR_NUM after main CI failure" \
+                --body "$pr_body")"
+              revert_status="created"
+              echo "Opened revert PR: $revert_pr_url"
+            fi
+          fi
+
+          # 2. Pause AUTO_MERGE=off. GITHUB_TOKEN cannot write repository Actions variables
+          #    (403 Resource not accessible by integration), so this uses an owner-provisioned
+          #    AUTO_MERGE_PAUSE_TOKEN when present and alerts loudly otherwise.
+          pause_note=""
+          if [ -n "${PAUSE_TOKEN:-}" ]; then
+            err_file="$(mktemp)"
+            if GH_TOKEN="$PAUSE_TOKEN" gh api -X PATCH "repos/$R/actions/variables/AUTO_MERGE" \
+                -f name=AUTO_MERGE -f value=off >/dev/null 2>"$err_file"; then
+              pause_note="Paused \`AUTO_MERGE=off\` automatically."
+            elif grep -q 'HTTP 404' "$err_file" && \
+                GH_TOKEN="$PAUSE_TOKEN" gh api -X POST "repos/$R/actions/variables" \
+                  -f name=AUTO_MERGE -f value=off >/dev/null 2>"$err_file"; then
+              pause_note="Created repository variable \`AUTO_MERGE=off\`."
+            else
+              hard_error=1
+              echo "::error::Failed to update AUTO_MERGE with AUTO_MERGE_PAUSE_TOKEN:"
+              cat "$err_file" >&2
+              pause_note="**Action required:** failed to set \`AUTO_MERGE=off\` with \`AUTO_MERGE_PAUSE_TOKEN\` (see workflow logs). Flip \`AUTO_MERGE\` to \`off\` manually in **Settings → Secrets and variables → Actions → Variables**."
+            fi
+            rm -f "$err_file"
+          else
+            pause_note="**Action required:** \`AUTO_MERGE\` is still \`${CURRENT_AUTO_MERGE:-unset}\` — flip \`AUTO_MERGE\` to \`off\` manually in **Settings → Secrets and variables → Actions → Variables**. (\`GITHUB_TOKEN\` cannot write Actions variables; to automate pausing, add repository secret \`AUTO_MERGE_PAUSE_TOKEN\` using a fine-grained PAT or GitHub App token scoped to this repo with **Variables: Read and write**.)"
+          fi
+
+          # 3. Alert on #269 once per failed CI run.
+          marker="<!-- tripwire-ci-fail:$RUN_ID -->"
+          existing_comments="$(gh api --paginate "repos/$R/issues/$TRACKER_ISSUE/comments?per_page=100" \
+            --jq '.[] | select(.user.login == "github-actions[bot]") | .body')"
+          if grep -qF "$marker" <<< "$existing_comments"; then
+            echo "Tracker #$TRACKER_ISSUE already alerted for run $RUN_ID."
+          else
+            case "$revert_status" in
+              created)
+                revert_line="$revert_pr_url (note: PRs opened by \`GITHUB_TOKEN\` do not auto-start \`pull_request\` checks until a push or reopen)"
+                ;;
+              existing_open)
+                revert_line="$revert_pr_url (already open)"
+                ;;
+              already_reverted)
+                revert_line="none needed (\`$short_sha\` appears already reverted on \`main\`)"
+                ;;
+              conflict)
+                revert_line="**FAILED** — \`git revert -m 1 $HEAD_SHA\` conflicted on \`main\`; revert manually"
+                ;;
+              *)
+                revert_line="unknown ($revert_status)"
+                ;;
+            esac
+
+            alert_body="$marker
+          ## ⚠️ Merge-gate tripwire: \`CI\` failed on \`main\`
+
+          - **Failed run:** $RUN_URL
+          - **Merge commit:** \`$HEAD_SHA\` (PR #$PR_NUM)
+          - **Revert PR:** $revert_line
+          - **Auto-merge:** $pause_note"
+
+            gh api -X POST "repos/$R/issues/$TRACKER_ISSUE/comments" -f body="$alert_body" --silent
+            echo "Posted tripwire alert on #$TRACKER_ISSUE."
+          fi
+
+          exit "$hard_error"
