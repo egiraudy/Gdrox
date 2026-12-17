@@ -137,10 +137,9 @@ start() {
     macos/Packaging/Info.plist macos/Packaging/FinderSync-Info.plist
   [[ "$(cargo_version)" == "$new" ]] || die "could not bump the version in Cargo.toml"
   { echo "# Changelog"; echo
-    printf '## v%s (%s)\n\n%s\n' "$new" "$(date -u +%F)" "$body"
-    # Every entry this script writes sits under the same two-line "# Changelog" header. Older
-    # entries follow; the Unreleased section is emptied, its content is now the new entry.
-    echo "## Unreleased"
+    # Every entry this script writes sits under the same two-line "# Changelog" header. The
+    # Unreleased section stays on top, emptied: its content is now the new entry below it.
+    printf '## Unreleased\n\n## v%s (%s)\n\n%s\n' "$new" "$(date -u +%F)" "$body"
     if [[ -f CHANGELOG.md ]]; then
       echo
       tail -n +3 CHANGELOG.md | awk '/^## Unreleased/ { skip = 1; next } skip && /^## / { skip = 0 } !skip { print }'
@@ -186,7 +185,7 @@ finish() {
   fi
   notes="$(git show "$commit:CHANGELOG.md" | awk -v h="## $tag " '
     index($0, h) == 1 { on = 1; next }
-    on && /^## v/ { exit }
+    on && /^## / { exit }
     on { print }' | sed '/./,$!d')"
   [[ -n "$notes" ]] || die "CHANGELOG.md at $commit has no entry for $tag"
   echo "Tag: $tag on $(git log -1 --format='%h %s' "$commit")"
