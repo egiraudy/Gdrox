@@ -5,7 +5,7 @@ name: Tickets
 
 on:
   pull_request:
-    types: [opened, edited, synchronize, reopened, ready_for_review]
+    types: [opened, edited, synchronize, reopened, ready_for_review, closed, converted_to_draft]
   issues:
     types: [opened, reopened, closed, labeled]
   schedule:
@@ -16,7 +16,7 @@ permissions: {}
 
 jobs:
   pr-gates:
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'pull_request' && github.event.action != 'closed'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -41,38 +41,149 @@ jobs:
     # shortcut: a PR from a fork gets a read-only token, so its issues keep their status; fine
     # while every PR comes from a branch of this repository.
     if: >-
-      github.event_name == 'pull_request' && !github.event.pull_request.draft &&
-      (contains(fromJSON('["opened", "reopened", "ready_for_review"]'), github.event.action) ||
-       (github.event.action == 'edited' && github.event.changes.body != null))
+      github.event_name == 'pull_request' && (
+        (!github.event.pull_request.draft &&
+          (contains(fromJSON('["opened", "reopened", "ready_for_review"]'), github.event.action) ||
+           (github.event.action == 'edited' && github.event.changes.body != null))) ||
+        github.event.action == 'converted_to_draft' ||
+        (github.event.action == 'closed' && !github.event.pull_request.merged)
+      )
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    concurrency:
+      group: in-review-${{ github.event.pull_request.number }}
+      cancel-in-progress: false
     permissions:
       issues: write
+      pull-requests: read
     steps:
-      - name: Move the issues this PR fixes to status:in-review
+      - name: Update linked issues for PR state
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          PR_ACTION: ${{ github.event.action }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
           PR_BODY: ${{ github.event.pull_request.body }}
         run: |
           set -euo pipefail
-          body="$(printf '%s' "$PR_BODY" | perl -0pe 's/<!--.*?-->//gs')"
-          # Same keywords as the issue-link check in scripts/check-pr.sh, minus "part of":
-          # change both together.
-          for n in $(printf '%s' "$body" \
-              | grep -oiE '(^|[^[:alnum:]])(fix(es|ed)?|close[sd]?|resolve[sd]?) #[0-9]+' \
-              | grep -oE '[0-9]+$' | sort -u); do
-            state="$(gh issue view "$n" --json state --jq .state 2>/dev/null || echo MISSING)"
+          # Same strip rules as extract_blockers (below) and scripts/check-pr.sh, and the same
+          # keywords as scripts/check-pr.sh minus "part of": change both together.
+          extract_fixes() {
+            perl -0ne '
+              s/\r\n?/\n/g;
+              s/<!--.*?-->//gs;
+              s/^[ ]{0,3}(`{3,}|~{3,})[^\n]*(?:\n.*?(?:^[ ]{0,3}\1[ \t]*$|\z)|\z)//gms;
+              s/^[ ]{0,3}>[^\n]*$//gm;
+              s/(?<!`)(`+)(?!`)[^\n]*?(?<!`)\1(?!`)//g;
+              while (/(?:^|[^A-Za-z0-9_])(?:fix(?:es|ed)?|close[sd]?|resolve[sd]?) #([0-9]+)/gi) {
+                print "$1\n";
+              }
+            ' | sort -nu
+          }
+
+          issues="$(printf '%s' "$PR_BODY" | extract_fixes)"
+          [ -n "$issues" ] || exit 0
+
+          open_prs=""
+          if [ "$PR_ACTION" = closed ] || [ "$PR_ACTION" = converted_to_draft ]; then
+            open_prs="$(gh api --paginate "repos/$GH_REPO/pulls?state=open&per_page=100" \
+              --jq '.[] | select((.head.repo.full_name // "") == "'"$GH_REPO"'") | [.number, .draft, (.body // "")] | @json')"
+          fi
+
+          for n in $issues; do
+            info="$(gh issue view "$n" --json state,labels,assignees 2>/dev/null)" || {
+              echo "#$n: MISSING, left alone"
+              continue
+            }
+            state="$(printf '%s' "$info" | jq -r '.state')"
             if [ "$state" != OPEN ]; then echo "#$n: $state, left alone"; continue; fi
-            old="$(gh issue view "$n" --json labels \
-              --jq '[.labels[].name | select(startswith("status:") and . != "status:in-review")] | join(",")')"
-            args=(--add-label status:in-review)
-            [ -n "$old" ] && args+=(--remove-label "$old")
-            gh issue edit "$n" "${args[@]}" >/dev/null
-            echo "#$n: status:in-review${old:+ (was $old)}"
-            # A label set with this token starts no workflow, so native-status won't run for it.
-            gh api -X PATCH "repos/$GH_REPO/issues/$n" -f status='In review' --silent \
-              || echo "::warning::#$n: native status not set; the daily sweep retries"
+            statuses="$(printf '%s' "$info" | jq -r '[.labels[].name | select(startswith("status:"))] | join(",")')"
+            assignees="$(printf '%s' "$info" | jq -r '.assignees[].login')"
+
+            if [ "$PR_ACTION" = closed ] || [ "$PR_ACTION" = converted_to_draft ]; then
+              other_ready=""
+              other_draft=""
+              while IFS= read -r prow; do
+                [ -n "$prow" ] || continue
+                pnum="$(printf '%s' "$prow" | jq -r '.[0]')"
+                [ "$pnum" != "$PR_NUMBER" ] || continue
+                pdraft="$(printf '%s' "$prow" | jq -r '.[1]')"
+                pbody="$(printf '%s' "$prow" | jq -r '.[2]')"
+                if printf '%s' "$pbody" | extract_fixes | grep -qxF "$n"; then
+                  if [ "$pdraft" = true ]; then
+                    other_draft="${other_draft:+$other_draft, }#$pnum"
+                  else
+                    other_ready="${other_ready:+$other_ready, }#$pnum"
+                  fi
+                fi
+              done <<< "$open_prs"
+            fi
+
+            if [ "$PR_ACTION" = converted_to_draft ]; then
+              if [ "$statuses" != status:in-review ]; then
+                echo "#$n: ${statuses:-no status}, left alone"
+                continue
+              fi
+              if [ -n "$other_ready" ]; then
+                echo "#$n: still fixed by open PR $other_ready, left in status:in-review"
+                continue
+              fi
+              gh issue edit "$n" --remove-label status:in-review --add-label status:in-progress >/dev/null
+              gh issue comment "$n" --body "PR #$PR_NUMBER was converted to a draft. Moved to status:in-progress (assignee kept)." >/dev/null
+              echo "#$n: status:in-progress (was status:in-review)"
+              # A label set with this token starts no workflow, so native-status won't run for it.
+              gh api -X PATCH "repos/$GH_REPO/issues/$n" -f status='In progress' --silent \
+                || echo "::warning::#$n: native status not set; the daily sweep retries"
+            elif [ "$PR_ACTION" = closed ]; then
+              if [ "$statuses" != status:in-review ] && [ "$statuses" != status:in-progress ]; then
+                echo "#$n: ${statuses:-no status}, left alone"
+                continue
+              fi
+              if [ -n "$other_ready" ]; then
+                echo "#$n: still fixed by open PR $other_ready, left alone"
+                continue
+              fi
+              if [ -n "$other_draft" ]; then
+                if [ "$statuses" = status:in-review ]; then
+                  gh issue edit "$n" --remove-label status:in-review --add-label status:in-progress >/dev/null
+                  gh issue comment "$n" --body "PR #$PR_NUMBER was closed without merging, but draft PR $other_draft still fixes this issue. Moved to status:in-progress (assignee kept)." >/dev/null
+                  echo "#$n: status:in-progress (was status:in-review; draft PR $other_draft open)"
+                  gh api -X PATCH "repos/$GH_REPO/issues/$n" -f status='In progress' --silent \
+                    || echo "::warning::#$n: native status not set; the daily sweep retries"
+                else
+                  echo "#$n: still fixed by draft PR $other_draft, left in status:in-progress"
+                fi
+                continue
+              fi
+              args=(--remove-label "$statuses" --add-label status:ready)
+              unassigned=0
+              while IFS= read -r a; do
+                [ -n "$a" ] || continue
+                args+=(--remove-assignee "$a")
+                unassigned=1
+              done <<< "$assignees"
+              gh issue edit "$n" "${args[@]}" >/dev/null
+              if [ "$unassigned" -eq 1 ]; then
+                msg="PR #$PR_NUMBER was closed without merging. Returned to status:ready and unassigned."
+                note=", unassigned"
+              else
+                msg="PR #$PR_NUMBER was closed without merging. Returned to status:ready."
+                note=""
+              fi
+              gh issue comment "$n" --body "$msg" >/dev/null
+              echo "#$n: status:ready (was $statuses$note)"
+              gh api -X PATCH "repos/$GH_REPO/issues/$n" -f status='Todo' --silent \
+                || echo "::warning::#$n: native status not set; the daily sweep retries"
+            else
+              old="$(printf '%s' "$info" | jq -r '[.labels[].name | select(startswith("status:") and . != "status:in-review")] | join(",")')"
+              args=(--add-label status:in-review)
+              [ -n "$old" ] && args+=(--remove-label "$old")
+              gh issue edit "$n" "${args[@]}" >/dev/null
+              echo "#$n: status:in-review${old:+ (was $old)}"
+              # A label set with this token starts no workflow, so native-status won't run for it.
+              gh api -X PATCH "repos/$GH_REPO/issues/$n" -f status='In review' --silent \
+                || echo "::warning::#$n: native status not set; the daily sweep retries"
+            fi
           done
 
   triage-sweep:
@@ -94,10 +205,10 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          # The pinned "Status: ticket queue" tracker has no status on purpose. Listed on its own
-          # line so that a failed list fails the job (set -e skips a failure inside `for ... in $(...)`).
-          todo="$(gh issue list --state open --limit 500 --json number,title,labels --jq '.[]
-              | select(.title | startswith("Status: ticket queue") | not)
+          # The pinned "Status: ticket queue" tracker (#269) has no status on purpose. Listed on its
+          # own line so that a failed list fails the job (set -e skips a failure inside `for ... in $(...)`).
+          todo="$(gh issue list --state open --limit 500 --json number,labels --jq '.[]
+              | select(.number != 269)
               | select([.labels[].name | startswith("status:")] | any | not) | .number')"
           # The list may be stale, or caught a label swap (gh removes the old status before adding
           # the new one) or an issue created just before its labels: wait once, then re-read each.
@@ -168,7 +279,7 @@ jobs:
               s/<!--.*?-->//gs;
               s/^[ ]{0,3}(`{3,}|~{3,})[^\n]*(?:\n.*?(?:^[ ]{0,3}\1[ \t]*$|\z)|\z)//gms;
               s/^[ ]{0,3}>[^\n]*$//gm;
-              s/`[^`\n]*`//g;
+              s/(?<!`)(`+)(?!`)[^\n]*?(?<!`)\1(?!`)//g;
               while (/(?:^|[^A-Za-z0-9_])blocked[ \t]+by[ \t]+(#[0-9]+(?:[ \t]*(?:,[ \t]*(?:(?:and|&)[ \t]+)?(?:by[ \t]+)?|(?:and|&)[ \t]+(?:by[ \t]+)?|\/[ \t]*)#[0-9]+)*)/gi) {
                 my $span = $1;
                 while ($span =~ /#([0-9]+)/g) { print "$1\n"; }
@@ -284,7 +395,7 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          # An issue with no status label (the pinned tracker), or caught between two, is left alone.
+          # An issue with no status label (the pinned tracker, #269), or caught between two, is left alone.
           todo="$(gh api --paginate "repos/$GH_REPO/issues?state=open&per_page=100" --jq '
               {"status:ready": "Todo", "status:in-progress": "In progress", "status:in-review": "In review",
                "status:backlog": "Backlog", "status:triage": "Backlog", "status:needs-info": "Backlog",

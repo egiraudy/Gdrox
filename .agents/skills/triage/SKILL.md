@@ -1,6 +1,6 @@
 ---
 name: triage
-description: Triage Gdrox GitHub issues under the ticket workflow. Labels new issues (type, area, severity, lane, size, source), checks whether each is ready, closes duplicates, verifies audit reports and files their findings, returns stale claims, and posts the daily summary on the pinned Status issue. Use it when asked to "triage", to look at new or unlabeled issues, to process an audit report, for the daily ticket run, or when someone asks what is ready to work on, even if they don't say "triage". It changes labels and comments only, never code.
+description: Triage Gdrox GitHub issues under the ticket workflow. Labels new issues (type, area, severity, lane, size, source), checks whether each is ready, closes duplicates, verifies audit reports and files their findings, returns stale claims, and posts the daily summary on the pinned status tracker (#269). Use it when asked to "triage", to look at new or unlabeled issues, to process an audit report, for the daily ticket run, or when someone asks what is ready to work on, even if they don't say "triage". It changes labels and comments only, never code.
 ---
 
 # Triage
@@ -19,7 +19,7 @@ Use the `gh` CLI for everything (`gh issue list/view/edit/comment/close`, `gh pr
 gh issue list --state open --limit 200 --json number,title,author,labels,assignees,updatedAt,body
 ```
 
-Leave the pinned **"Status: ticket queue"** issue out of every step except the summary: it is a permanent tracker with no `status:` label. Leave `status:backlog` issues alone too: the owner parked them, and only the owner brings them back.
+Leave the pinned status tracker (**#269**) out of every step except the summary: it is a permanent tracker with no `status:` label. Match it by number (#269), never by title, so a stranger's issue with the same title still gets triaged. Leave `status:backlog` issues alone too: the owner parked them, and only the owner brings them back.
 
 Work on, in this order:
 1. issues with `status:triage`, or with no `status:` label at all;
@@ -61,10 +61,10 @@ When the report gives a severity (an audit's P0–P3), check it against these de
 | `area:release` | build, signing, notarization, updater, `dist/` |
 | `area:tooling` | CI, `scripts/`, cargo-mutants, cargo-deny |
 
-**Lane** decides how much an agent may do alone. Pick the strictest that applies:
-- `lane:human`: `type:manual-check`; anything that needs real accounts, credentials, signing or notarization; anything waiting on an owner decision.
-- `lane:agent-pr`: any data-safety area (`planner`, `executor`, `safety`, `selective`, `conflicts`, `db`); `drive-api`, `agent`, IPC protocol, auth, updater or other security work; every `sev:P0` and `sev:P1`; `type:feature`.
-- `lane:auto`: everything else, which in practice means `type:docs`, `type:test`, `type:chore` outside the areas above, and UI-only `area:mac-app` fixes.
+**Lane** decides how much an agent may do alone. Pick the strictest that applies (`lane:human` > `lane:agent-pr` > `lane:auto`), following `docs/ticket-workflow.md` (**Labels → `lane:`**):
+- `lane:human`: `type:manual-check`; `type:release` signing steps; anything that needs real accounts, credentials, signing or notarization; anything waiting on an owner decision (`status:needs-decision`).
+- `lane:auto`: `type:docs` and `type:test` tickets whose changes stay inside the merge gate's allowed paths (`docs/user-guide.md`, `docs/origin.md`, `docs/images/`, `specs/`, `crates/*/tests/`, `macos/Tests/`). **Precedence for tests:** a `type:test` ticket that changes only files under `crates/*/tests/` or `macos/Tests/` may be `lane:auto` even when its `area:` is a data-safety area. Unit tests inside `crates/*/src/` do not qualify (they touch source files, so they are `lane:agent-pr`).
+- `lane:agent-pr`: everything else — anything touching a data-safety area's source (the single list in `docs/ticket-workflow.md`, **Labels → `area:`**), any other production code (`agent`, `cli`, `mac-app`, `release`), `area:tooling` (CI, scripts, agent rules, dependencies), docs outside the merge gate's allowed paths (workflow, setup, legal), `type:chore`, `type:feature`, and every `sev:P0` and `sev:P1`.
 
 Never lower a lane a person set. Raising it is always fine.
 
@@ -118,7 +118,7 @@ Filing many issues at once is fine; the owner has asked for this. Changing code 
 
 ## 6. Daily summary
 
-Post one comment on the pinned issue titled **"Status: ticket queue"** (find it with `gh issue list --label type:chore --search "Status: ticket queue in:title"`). Keep it short; the owner reads it on a phone:
+Post one comment on the pinned status tracker, **#269**. Before posting, verify its author is the repository owner (`gh issue view 269 --json author --jq .author.login` matches `gh repo view --json owner --jq .owner.login`). Keep it short; the owner reads it on a phone:
 
 ```
 ## Ticket queue, <YYYY-MM-DD>

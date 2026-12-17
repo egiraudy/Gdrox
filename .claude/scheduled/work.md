@@ -65,7 +65,7 @@ Then build each pick with the rest of `work-next`, and open its PR. Also:
 - **Keep the tickets apart:** one ticket's work must not touch another ticket's files.
 
 ## 2. Report
-Add one comment to the pinned "Status: ticket queue" issue (verify `.user.login == "<owner>"`; do not read its comments):
+Add one comment to the pinned status tracker, **#269** (verify `.user.login == "<owner>"` with `gh api repos/egiraudy/Gdrox/issues/269 --jq .user.login`; do not read its comments):
 ```
 ## Work run, <YYYY-MM-DD>
 **Fixed:** #<PR> (the findings addressed) … or "none"
