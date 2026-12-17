@@ -6,8 +6,13 @@
 set -euo pipefail
 
 title="${PR_TITLE:-}"
-# HTML comments are template hints, not content: drop them (they may span lines).
-body="$(printf '%s' "${PR_BODY:-}" | perl -0pe 's/<!--.*?-->//gs')"
+# Drop HTML comments, fenced code blocks and quoted lines (same strip rules as tickets.yml).
+body="$(printf '%s' "${PR_BODY:-}" | perl -0pe '
+  s/\r\n?/\n/g;
+  s/<!--.*?-->//gs;
+  s/^[ ]{0,3}(`{3,}|~{3,})[^\n]*(?:\n.*?(?:^[ ]{0,3}\1[ \t]*$|\z)|\z)//gms;
+  s/^[ ]{0,3}>[^\n]*$//gm;
+')"
 problems=0
 
 fail() { echo "::error::$1"; problems=$((problems + 1)); }
@@ -16,8 +21,10 @@ if ! printf '%s' "$title" | grep -qE '^(fix|feat|perf|test|docs|chore): [^ ]'; t
   fail "Title must be 'type: summary', with type one of fix, feat, perf, test, docs or chore."
 fi
 
-# The in-review job in .github/workflows/tickets.yml uses the same keywords: change both together.
-if ! printf '%s' "$body" | grep -qiE '(^|[^[:alnum:]])(fix(es|ed)?|close[sd]?|resolve[sd]?|part of) #[0-9]+'; then
+# Same strip rules (plus inline code) and keywords as the in-review job in
+# .github/workflows/tickets.yml, plus "part of": change both together.
+link_body="$(printf '%s' "$body" | perl -0pe 's/(?<!`)(`+)(?!`)[^\n]*?(?<!`)\1(?!`)//g')"
+if ! printf '%s' "$link_body" | grep -qiE '(^|[^[:alnum:]_])(fix(es|ed)?|close[sd]?|resolve[sd]?|part of) #[0-9]+'; then
   fail "Body must link its issue: 'Fixes #N' (or 'Part of #N' for a step of a bigger ticket)."
 fi
 
