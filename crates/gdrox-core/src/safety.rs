@@ -952,7 +952,7 @@ pub fn looks_scrambled(head: &[u8]) -> bool {
     entropy > 7.5
 }
 
-fn file_extension_changed(old_name: &str, new_name: &str) -> bool {
+pub(crate) fn file_extension_changed(old_name: &str, new_name: &str) -> bool {
     let ext = |s: &str| {
         s.rsplit_once('.')
             .map(|(_, e)| e.to_ascii_lowercase())

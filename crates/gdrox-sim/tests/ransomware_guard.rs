@@ -266,3 +266,50 @@ fn scrambled_content_is_told_apart_from_compressed_formats() {
     mp4.extend(noise(3, 4096));
     assert!(!looks_scrambled(&mp4), "video");
 }
+
+/// #362: half the files encrypted in place, half renamed to a new extension. Neither kind
+/// reaches the burst alone, together they do, so the rewrites must be read too.
+#[tokio::test]
+async fn rewrites_and_renames_add_up_to_a_burst() {
+    let w = World::with_synced_files().await;
+    for i in 0..N {
+        if i % 2 == 0 {
+            w.fs.edit_file_in_place(&rel(&format!("doc{i}.txt")), noise(i as u64, 4096));
+        } else {
+            w.fs.user_rename(
+                &rel(&format!("doc{i}.txt")),
+                &rel(&format!("doc{i}.locked")),
+            );
+        }
+    }
+    let writes = w.remote.write_calls();
+    w.cycle().await;
+    assert_eq!(w.ransomware_holds(), 1);
+    assert_eq!(
+        w.remote.write_calls(),
+        writes,
+        "nothing changes on Drive before approval"
+    );
+}
+
+/// #362: half the files encrypted in place, half replaced by renamed encrypted copies.
+#[tokio::test]
+async fn rewrites_and_renamed_copies_add_up_to_a_burst() {
+    let w = World::with_synced_files().await;
+    for i in 0..N {
+        if i % 2 == 0 {
+            w.fs.edit_file_in_place(&rel(&format!("doc{i}.txt")), noise(i as u64, 4096));
+        } else {
+            w.fs.user_delete(&rel(&format!("doc{i}.txt")));
+            w.fs.seed_file(rel(&format!("doc{i}.txt.locked")), noise(i as u64, 4096));
+        }
+    }
+    let writes = w.remote.write_calls();
+    w.cycle().await;
+    assert_eq!(w.ransomware_holds(), 1);
+    assert_eq!(
+        w.remote.write_calls(),
+        writes,
+        "nothing uploads before approval"
+    );
+}
