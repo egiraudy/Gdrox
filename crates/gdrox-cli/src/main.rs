@@ -529,7 +529,7 @@ async fn main() -> Result<()> {
         .init();
     let host = Arc::new(MacOsHost::from_env());
     let profiles = ProfileStore::for_host(host.as_ref())?;
-    let http = reqwest::Client::builder()
+    let http = gdrox_drive::http_client_builder()
         .user_agent(concat!("gdrox/", env!("CARGO_PKG_VERSION")))
         .build()
         .context("building HTTP client")?;
@@ -1964,7 +1964,7 @@ async fn main() -> Result<()> {
                     &manifest_url,
                     gdrox_core::DEFAULT_ALLOWED_UPDATE_HOSTS,
                 )?;
-                let update_http = reqwest::Client::builder()
+                let update_http = gdrox_drive::http_client_builder()
                     .user_agent(concat!("gdrox/", env!("CARGO_PKG_VERSION")))
                     .redirect(reqwest::redirect::Policy::custom(|attempt| {
                         if attempt.previous().len() >= 5 {

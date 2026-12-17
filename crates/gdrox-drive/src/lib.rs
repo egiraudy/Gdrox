@@ -19,6 +19,7 @@ pub mod client;
 pub mod oauth;
 pub mod provider;
 pub mod quota;
+mod tls;
 
 pub use client::{AboutInfo, DriveClient};
 pub use oauth::{
@@ -29,3 +30,4 @@ pub use oauth::{
 };
 pub use provider::DriveProvider;
 pub use quota::{PriorityLane, QuotaConfig, QuotaGovernor};
+pub use tls::http_client_builder;
