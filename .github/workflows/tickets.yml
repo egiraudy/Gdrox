@@ -94,10 +94,10 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          # The pinned "Status: ticket queue" tracker has no status on purpose. Listed on its own
-          # line so that a failed list fails the job (set -e skips a failure inside `for ... in $(...)`).
-          todo="$(gh issue list --state open --limit 500 --json number,title,labels --jq '.[]
-              | select(.title | startswith("Status: ticket queue") | not)
+          # The pinned "Status: ticket queue" tracker (#269) has no status on purpose. Listed on its
+          # own line so that a failed list fails the job (set -e skips a failure inside `for ... in $(...)`).
+          todo="$(gh issue list --state open --limit 500 --json number,labels --jq '.[]
+              | select(.number != 269)
               | select([.labels[].name | startswith("status:")] | any | not) | .number')"
           # The list may be stale, or caught a label swap (gh removes the old status before adding
           # the new one) or an issue created just before its labels: wait once, then re-read each.
@@ -284,7 +284,7 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          # An issue with no status label (the pinned tracker), or caught between two, is left alone.
+          # An issue with no status label (the pinned tracker, #269), or caught between two, is left alone.
           todo="$(gh api --paginate "repos/$GH_REPO/issues?state=open&per_page=100" --jq '
               {"status:ready": "Todo", "status:in-progress": "In progress", "status:in-review": "In review",
                "status:backlog": "Backlog", "status:triage": "Backlog", "status:needs-info": "Backlog",
