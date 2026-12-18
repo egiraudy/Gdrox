@@ -1500,6 +1500,7 @@ private func extractFormatSpecifiers(_ s: String) -> [String] {
             } ?? []
         }
         let rustMsgCodes = extractRustArray("AGENT_MESSAGE_CODES")
+        let rustPersistedCodes = extractRustArray("PERSISTED_MESSAGE_CODES")
         let rustPhaseCodes = extractRustArray("SYNC_PHASE_CODES")
         let rustConflictKinds = extractRustArray("CONFLICT_KINDS")
         let rustHeldReasons = extractRustArray("HELD_ITEM_REASONS")
@@ -1507,8 +1508,10 @@ private func extractFormatSpecifiers(_ s: String) -> [String] {
         let rustActivityActions = extractRustArray("ACTIVITY_ACTIONS")
         let rustActivityOutcomes = extractRustArray("ACTIVITY_OUTCOMES")
         #expect(!rustMsgCodes.isEmpty)
+        #expect(source.contains("pub const PERSISTED_MESSAGE_CODES: &[&str] ="))
         #expect(!rustPhaseCodes.isEmpty)
         #expect(Set(rustMsgCodes) == Set(GdroxL10n.knownAgentMessageCodes))
+        #expect(Set(rustPersistedCodes) == Set(GdroxL10n.knownPersistedMessageCodes))
         #expect(Set(rustPhaseCodes) == Set(GdroxL10n.knownSyncPhaseCodes))
         #expect(Set(rustConflictKinds) == Set(GdroxL10n.knownConflictKinds))
         #expect(Set(rustHeldReasons) == Set(GdroxL10n.knownHeldItemReasons))
@@ -1541,6 +1544,15 @@ private func extractFormatSpecifiers(_ s: String) -> [String] {
             #expect(!(rendered ?? "").isEmpty, "empty rendering for '\(msgCode)' in '\(code)'")
             #expect(!(rendered ?? "").hasPrefix("agent.msg."), "missing catalog entry for '\(msgCode)' in '\(code)'")
             #expect(!(rendered ?? "").hasPrefix("agent.err."), "missing catalog entry for '\(msgCode)' in '\(code)'")
+        }
+        for persistedCode in GdroxL10n.knownPersistedMessageCodes {
+            let rendered = l10n.renderPersistedMessage(code: persistedCode, args: sampleArgs)
+            #expect(rendered != nil, "missing Swift mapping for persisted message code '\(persistedCode)'")
+            #expect(!(rendered ?? "").isEmpty, "empty rendering for persisted '\(persistedCode)' in '\(code)'")
+            #expect(!(rendered ?? "").hasPrefix("persisted."), "missing catalog entry for '\(persistedCode)' in '\(code)'")
+            #expect(!(rendered ?? "").hasPrefix("journal.detail."), "missing catalog entry for '\(persistedCode)' in '\(code)'")
+            #expect(!(rendered ?? "").hasPrefix("safety.reason."), "missing catalog entry for '\(persistedCode)' in '\(code)'")
+            #expect(!(rendered ?? "").hasPrefix("holding.reason."), "missing catalog entry for '\(persistedCode)' in '\(code)'")
         }
         for phaseCode in GdroxL10n.knownSyncPhaseCodes {
             let rendered = l10n.syncPhaseForCode(phaseCode)
@@ -1763,4 +1775,122 @@ private func extractFormatSpecifiers(_ s: String) -> [String] {
     #expect(es.attentionMessage(for: attention[0]).contains("12 eliminaciones en Google Drive"))
     #expect(fr.attentionMessage(for: attention[1]).contains("2 conflits"))
     #expect(es.attentionMessage(for: attention[1]).contains("2 conflictos"))
+}
+
+/// #363: persisted Journal details, Safety Gate hold reasons, and Holding item reasons decode
+/// optional `LocalizedMessageDTO` payloads, render known codes in the active language, and fall
+/// back to the English text when missing or unknown.
+@Test func persistedMessagesDecodeRenderInActiveLanguageAndFallBackToEnglish() throws {
+    let payloadJSON = """
+    {
+      "activity": {
+        "id": 1,
+        "timestamp_pst": "2026-12-15 10:00:00 PST",
+        "action": "holding_restored",
+        "rel_path": "Docs/notes.txt",
+        "bytes": 100,
+        "outcome": "ok",
+        "detail": "Restored held item #7 to Docs/notes.txt",
+        "detail_message": {"code": "holding_restored", "args": {"id": "7", "path": "Docs/notes.txt"}}
+      },
+      "legacy_activity": {
+        "id": 2,
+        "timestamp_pst": "2026-12-15 10:00:00 PST",
+        "action": "download_new",
+        "rel_path": "Docs/old.txt",
+        "bytes": 50,
+        "outcome": "ok",
+        "detail": "English-only v3 detail"
+      },
+      "hold": {
+        "id": 10,
+        "status": "pending",
+        "direction": "local_to_remote",
+        "reason": "English hold reason",
+        "reason_message": {"code": "safety_hold_approved", "args": {"id": "10"}},
+        "item_count": 5,
+        "total_bytes": 500,
+        "created_at_pst": "2026-12-15 10:00:00 PST",
+        "sample_paths": ["a.txt"]
+      },
+      "legacy_hold": {
+        "id": 11,
+        "status": "pending",
+        "direction": "local_to_remote",
+        "reason": "Legacy v3 hold reason",
+        "item_count": 2,
+        "total_bytes": 200,
+        "created_at_pst": "2026-12-15 10:00:00 PST",
+        "sample_paths": []
+      },
+      "held": {
+        "id": 20,
+        "original_path": "Taxes/tmp~",
+        "reason": "English held reason",
+        "reason_message": {"code": "holding_deleted", "args": {"id": "20", "path": "Taxes/tmp~"}},
+        "size_bytes": 42,
+        "held_at_pst": "2026-12-15 10:00:00 PST",
+        "expires_at_pst": "2027-01-14 10:00:00 PST"
+      },
+      "legacy_held_code": {
+        "id": 21,
+        "original_path": "Docs/a.txt",
+        "reason": "replaced_version",
+        "size_bytes": 12,
+        "held_at_pst": "2026-12-15 10:00:00 PST",
+        "expires_at_pst": "2027-01-14 10:00:00 PST"
+      },
+      "legacy_held_text": {
+        "id": 22,
+        "original_path": "Docs/b.txt",
+        "reason": "temp/backup file or symlink from unchecked folder 'Taxes'",
+        "size_bytes": 12,
+        "held_at_pst": "2026-12-15 10:00:00 PST",
+        "expires_at_pst": "2027-01-14 10:00:00 PST"
+      }
+    }
+    """
+    struct Fixture: Decodable {
+        let activity: ActivityItemDTO
+        let legacy_activity: ActivityItemDTO
+        let hold: SafetyHoldDTO
+        let legacy_hold: SafetyHoldDTO
+        let held: HeldItemDTO
+        let legacy_held_code: HeldItemDTO
+        let legacy_held_text: HeldItemDTO
+    }
+
+    let fixture = try JSONDecoder().decode(Fixture.self, from: Data(payloadJSON.utf8))
+    let en = GdroxL10n(languageCode: "en")
+    let fr = GdroxL10n(languageCode: "fr")
+    let es = GdroxL10n(languageCode: "es")
+
+    // Known message code renders in the active language.
+    #expect(en.activityDetail(fixture.activity) == "Restored #7 to Docs/notes.txt")
+    #expect(fr.activityDetail(fixture.activity) == "Élément #7 restauré vers Docs/notes.txt")
+    #expect(es.activityDetail(fixture.activity) == "Elemento #7 restaurado en Docs/notes.txt")
+
+    #expect(en.safetyHoldReason(fixture.hold) == "Approved safety hold #10")
+    #expect(fr.safetyHoldReason(fixture.hold) == "Blocage de sécurité #10 approuvé")
+    #expect(es.safetyHoldReason(fixture.hold) == "Retención de seguridad #10 aprobada")
+
+    #expect(en.heldItemReason(fixture.held).contains("#20"))
+    #expect(fr.heldItemReason(fixture.held).contains("supprimé"))
+    #expect(es.heldItemReason(fixture.held).contains("eliminado"))
+
+    // Missing message falls back to English text (or translates fixed HELD_ITEM_REASONS code).
+    #expect(fixture.legacy_activity.detail_message == nil)
+    #expect(fr.activityDetail(fixture.legacy_activity) == "English-only v3 detail")
+    #expect(fixture.legacy_hold.reason_message == nil)
+    #expect(fr.safetyHoldReason(fixture.legacy_hold) == "Legacy v3 hold reason")
+    #expect(fixture.legacy_held_code.reason_message == nil)
+    #expect(fr.heldItemReason(fixture.legacy_held_code) == fr.heldItemReason("replaced_version"))
+    #expect(fr.heldItemReason(fixture.legacy_held_text) == "temp/backup file or symlink from unchecked folder 'Taxes'")
+
+    // Unknown code falls back to the English text.
+    let unknown = LocalizedMessageDTO(code: "future_persisted_code", args: ["k": "v"])
+    #expect(fr.activityDetail(message: unknown, fallback: "English detail fallback") == "English detail fallback")
+    #expect(es.safetyHoldReason(message: unknown, fallback: "English hold fallback") == "English hold fallback")
+    #expect(fr.heldItemReason(message: unknown, fallback: "replaced_version") == fr.heldItemReason("replaced_version"))
+    #expect(fr.heldItemReason(message: unknown, fallback: "English held fallback") == "English held fallback")
 }

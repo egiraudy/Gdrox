@@ -233,6 +233,7 @@ async fn restore_over_an_existing_file_picks_a_dated_name() {
             original_rel_path: rel(&["a.txt"]),
             held_path: held.path.display().to_string(),
             reason: "test".into(),
+            reason_message: None,
             size_bytes: 5,
             held_at: t0(),
             expires_at: t0() + SignedDuration::from_hours(30 * 24),

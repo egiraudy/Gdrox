@@ -63,6 +63,7 @@
 - **Stability:** repeated keychain prompts at launch stop (#58); IPC waits longer for sync-locked requests and explains timeouts (#51); lifecycle and IPC client hardening (#208); the stub opener trusts the agent and handles symlinked roots (#210); the file layer follows the volume and its own safety rules (#207); bundle versions and helper entitlements fixed (#217).
 
 ### Agent, CLI and IPC
+- Schema v4 and IPC DTOs now store optional translatable `{code, args}` messages alongside persisted Journal details, Safety Gate hold reasons, and Holding item reasons for localized rendering in the macOS app (#420).
 - The CLI works offline only when no agent is listening (#203), and has parity with the app (#212). The Supervisor no longer races the app's agent, and switching service account works while syncing (#166). Holding operations resume sync (#215).
 - Startup step timings are logged in the agent's `started` line (#65).
 - Rust IPC hardening and a safe duplicate rename (#215). Portability prep: slash mapping separated from Windows names, `portable_strict_names`, TZif footer (#218).

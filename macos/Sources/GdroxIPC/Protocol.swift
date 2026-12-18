@@ -270,6 +270,27 @@ public struct ActivityItemDTO: Codable, Sendable, Identifiable, Equatable {
     public let bytes: UInt64?
     public let outcome: String
     public let detail: String?
+    public let detail_message: LocalizedMessageDTO?
+
+    public init(
+        id: Int64,
+        timestamp_pst: String,
+        action: String,
+        rel_path: String?,
+        bytes: UInt64?,
+        outcome: String,
+        detail: String?,
+        detail_message: LocalizedMessageDTO? = nil
+    ) {
+        self.id = id
+        self.timestamp_pst = timestamp_pst
+        self.action = action
+        self.rel_path = rel_path
+        self.bytes = bytes
+        self.outcome = outcome
+        self.detail = detail
+        self.detail_message = detail_message
+    }
 }
 
 /// Effective synchronization state for a folder node, propagated up from descendants.
@@ -614,9 +635,28 @@ public struct HeldItemDTO: Codable, Sendable, Identifiable, Equatable {
     public let id: Int64
     public let original_path: String
     public let reason: String
+    public let reason_message: LocalizedMessageDTO?
     public let size_bytes: UInt64
     public let held_at_pst: String
     public let expires_at_pst: String
+
+    public init(
+        id: Int64,
+        original_path: String,
+        reason: String,
+        size_bytes: UInt64,
+        held_at_pst: String,
+        expires_at_pst: String,
+        reason_message: LocalizedMessageDTO? = nil
+    ) {
+        self.id = id
+        self.original_path = original_path
+        self.reason = reason
+        self.reason_message = reason_message
+        self.size_bytes = size_bytes
+        self.held_at_pst = held_at_pst
+        self.expires_at_pst = expires_at_pst
+    }
 }
 
 public struct SafetyHoldDTO: Codable, Sendable, Identifiable, Equatable {
@@ -624,10 +664,33 @@ public struct SafetyHoldDTO: Codable, Sendable, Identifiable, Equatable {
     public let status: String
     public let direction: String
     public let reason: String
+    public let reason_message: LocalizedMessageDTO?
     public let item_count: UInt64
     public let total_bytes: UInt64
     public let created_at_pst: String
     public let sample_paths: [String]
+
+    public init(
+        id: Int64,
+        status: String,
+        direction: String,
+        reason: String,
+        item_count: UInt64,
+        total_bytes: UInt64,
+        created_at_pst: String,
+        sample_paths: [String],
+        reason_message: LocalizedMessageDTO? = nil
+    ) {
+        self.id = id
+        self.status = status
+        self.direction = direction
+        self.reason = reason
+        self.reason_message = reason_message
+        self.item_count = item_count
+        self.total_bytes = total_bytes
+        self.created_at_pst = created_at_pst
+        self.sample_paths = sample_paths
+    }
 }
 
 public struct ConflictDTO: Codable, Sendable, Identifiable, Equatable {

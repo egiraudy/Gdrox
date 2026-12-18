@@ -158,6 +158,7 @@ fn held(account: &AccountId, i: u64) -> HeldItemRow {
         original_rel_path: RelPath::new(vec![format!("doc{i}.txt")]),
         held_path: format!("/holding/doc{i}.txt"),
         reason: "deleted_on_drive".into(),
+        reason_message: None,
         size_bytes: 10,
         held_at: t0(),
         expires_at: t0() + jiff::SignedDuration::from_hours(24 * 30),

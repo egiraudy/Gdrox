@@ -808,10 +808,37 @@ fn safety_hold_dto(h: gdrox_core::SafetyHoldRow, max_paths: Option<usize>) -> Sa
         status: h.status,
         direction: h.direction,
         reason: h.reason,
+        reason_message: h.reason_message,
         item_count: h.item_count,
         total_bytes: h.total_bytes,
         created_at_pst: format_pst(h.created_at),
         sample_paths,
+    }
+}
+
+fn activity_item_dto(r: gdrox_core::ActivityLogEntry) -> ActivityItemDto {
+    ActivityItemDto {
+        id: r.id,
+        timestamp_pst: format_pst(r.timestamp),
+        action: r.action,
+        rel_path: r.rel_path.map(|p| p.to_string()),
+        bytes: r.bytes,
+        outcome: r.outcome,
+        detail: r.detail,
+        detail_message: r.detail_message,
+    }
+}
+
+fn held_item_dto(h: gdrox_core::HeldItemRow) -> HeldItemDto {
+    HeldItemDto {
+        id: h.id,
+        original_path: h.original_rel_path.to_string(),
+        reason: h.reason,
+        reason_message: h.reason_message,
+        // Folder rows held before #53 recorded only the folder entry (~224 B); measure.
+        size_bytes: disk_size(std::path::Path::new(&h.held_path)).unwrap_or(h.size_bytes),
+        held_at_pst: format_pst(h.held_at),
+        expires_at_pst: format_pst(h.expires_at),
     }
 }
 
@@ -1106,18 +1133,7 @@ async fn dispatch_request(
                     path_contains.as_deref(),
                     limit.min(500),
                 )?;
-                Ok(rows
-                    .into_iter()
-                    .map(|r| ActivityItemDto {
-                        id: r.id,
-                        timestamp_pst: format_pst(r.timestamp),
-                        action: r.action,
-                        rel_path: r.rel_path.map(|p| p.to_string()),
-                        bytes: r.bytes,
-                        outcome: r.outcome,
-                        detail: r.detail,
-                    })
-                    .collect())
+                Ok(rows.into_iter().map(activity_item_dto).collect())
             })
             .await??;
             Ok(Response::ActivityLog { entries })
@@ -1301,16 +1317,7 @@ async fn dispatch_request(
                     .db
                     .list_held_items(acct)?
                     .into_iter()
-                    .map(|h| HeldItemDto {
-                        id: h.id,
-                        original_path: h.original_rel_path.to_string(),
-                        reason: h.reason,
-                        // Folder rows held before #53 recorded only the folder entry (~224 B); measure.
-                        size_bytes: disk_size(std::path::Path::new(&h.held_path))
-                            .unwrap_or(h.size_bytes),
-                        held_at_pst: format_pst(h.held_at),
-                        expires_at_pst: format_pst(h.expires_at),
-                    })
+                    .map(held_item_dto)
                     .collect())
             })
             .await??;
@@ -3282,6 +3289,172 @@ mod tests {
             } else {
                 assert_eq!(env.error.as_deref(), Some("unsupported in unit test"));
             }
+        }
+    }
+
+    #[test]
+    fn persisted_localized_messages_flow_from_db_through_agent_dtos() {
+        let db = StateDb::open_in_memory().unwrap();
+        let acct = AccountId("acct-dto".into());
+        let now = Timestamp::from_second(1_800_000_000).unwrap();
+
+        let act_msg = LocalizedMessage::new("act_detail").with_arg("count", 2);
+        db.record_activity_localized(
+            &acct,
+            now,
+            "download_new",
+            None,
+            Some(&gdrox_core::RelPath::new(vec!["doc.txt".into()])),
+            Some(12),
+            "ok",
+            Some("English detail"),
+            Some(&act_msg),
+        )
+        .unwrap();
+        db.record_activity(
+            &acct,
+            now,
+            "upload_new",
+            None,
+            None,
+            None,
+            "ok",
+            Some("Legacy"),
+        )
+        .unwrap();
+
+        let hold_msg1 = LocalizedMessage::new("hold_reason_1").with_arg("count", 5);
+        let hold_msg2 = LocalizedMessage::new("hold_reason_2").with_arg("count", 8);
+        let hid = db
+            .insert_safety_hold_localized(
+                &acct,
+                "local_to_remote",
+                "Initial reason",
+                5,
+                50,
+                r#"{"sample_paths":["a.txt"]}"#,
+                now,
+                Some(&hold_msg1),
+            )
+            .unwrap();
+        db.update_safety_hold_contents_localized(
+            hid,
+            "Updated reason",
+            8,
+            80,
+            r#"{"sample_paths":["b.txt"]}"#,
+            Some(&hold_msg2),
+        )
+        .unwrap();
+        db.insert_safety_hold(&acct, "remote_to_local", "Legacy hold", 1, 10, "{}", now)
+            .unwrap();
+
+        let held_msg = LocalizedMessage::new("held_reason").with_arg("folder", "Taxes");
+        db.record_held_item(&gdrox_core::HeldItemRow {
+            id: 0,
+            account_id: acct.clone(),
+            file_id: None,
+            original_rel_path: gdrox_core::RelPath::new(vec!["Taxes".into(), "tmp~".into()]),
+            held_path: "/nonexistent/holding/tmp".into(),
+            reason: "Temp file".into(),
+            reason_message: Some(held_msg.clone()),
+            size_bytes: 9,
+            held_at: now,
+            expires_at: now + SignedDuration::from_hours(24),
+            content_stamp: None,
+        })
+        .unwrap();
+        db.record_held_item(&gdrox_core::HeldItemRow {
+            id: 0,
+            account_id: acct.clone(),
+            file_id: None,
+            original_rel_path: gdrox_core::RelPath::new(vec!["old.txt".into()]),
+            held_path: "/nonexistent/holding/old".into(),
+            reason: "replaced_version".into(),
+            reason_message: None,
+            size_bytes: 4,
+            held_at: now,
+            expires_at: now + SignedDuration::from_hours(24),
+            content_stamp: None,
+        })
+        .unwrap();
+
+        let activity_dtos: Vec<ActivityItemDto> = db
+            .query_activity(&acct, None, None, None, 10)
+            .unwrap()
+            .into_iter()
+            .map(activity_item_dto)
+            .collect();
+        let hold_dtos: Vec<SafetyHoldDto> = db
+            .list_safety_holds(&acct, None)
+            .unwrap()
+            .into_iter()
+            .map(|h| safety_hold_dto(h, Some(gdrox_core::SAMPLE_PATHS)))
+            .collect();
+        let held_dtos: Vec<HeldItemDto> = db
+            .list_held_items(&acct)
+            .unwrap()
+            .into_iter()
+            .map(held_item_dto)
+            .collect();
+
+        let act_env: ResponseEnvelope = serde_json::from_str(
+            &serde_json::to_string(&ResponseEnvelope::ok(Response::ActivityLog {
+                entries: activity_dtos,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        match act_env.payload {
+            Some(Response::ActivityLog { entries }) => {
+                assert_eq!(entries.len(), 2);
+                assert!(
+                    entries
+                        .iter()
+                        .any(|e| e.detail_message == Some(act_msg.clone()))
+                );
+                assert!(
+                    entries.iter().any(
+                        |e| e.detail_message.is_none() && e.detail.as_deref() == Some("Legacy")
+                    )
+                );
+            }
+            other => panic!("unexpected payload: {other:?}"),
+        }
+
+        let hold_env: ResponseEnvelope = serde_json::from_str(
+            &serde_json::to_string(&ResponseEnvelope::ok(Response::SafetyHolds {
+                holds: hold_dtos,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        match hold_env.payload {
+            Some(Response::SafetyHolds { holds }) => {
+                assert_eq!(holds.len(), 2);
+                assert_eq!(holds[1].reason, "Updated reason");
+                assert_eq!(holds[1].reason_message, Some(hold_msg2));
+                assert_eq!(holds[0].reason, "Legacy hold");
+                assert_eq!(holds[0].reason_message, None);
+            }
+            other => panic!("unexpected payload: {other:?}"),
+        }
+
+        let held_env: ResponseEnvelope = serde_json::from_str(
+            &serde_json::to_string(&ResponseEnvelope::ok(Response::HoldingList {
+                items: held_dtos,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        match held_env.payload {
+            Some(Response::HoldingList { items }) => {
+                assert_eq!(items.len(), 2);
+                assert_eq!(items[1].reason_message, Some(held_msg));
+                assert_eq!(items[0].reason, "replaced_version");
+                assert_eq!(items[0].reason_message, None);
+            }
+            other => panic!("unexpected payload: {other:?}"),
         }
     }
 }

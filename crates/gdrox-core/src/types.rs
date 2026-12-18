@@ -13,6 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::path::PathBuf;
 
@@ -462,6 +463,32 @@ pub struct QueueSnapshot {
     pub rate_limited_secs: u64,
 }
 
+/// Structured, localizable message accompanying an English fallback string (#264, #363).
+///
+/// The Mac UI renders `code` + `args` in the active language and falls back to the English text
+/// if `code` is unrecognized or absent (older agents or pre-v4 database rows). CLI callers
+/// continue printing the English fallback text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalizedMessage {
+    pub code: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub args: BTreeMap<String, String>,
+}
+
+impl LocalizedMessage {
+    pub fn new(code: impl Into<String>) -> Self {
+        Self {
+            code: code.into(),
+            args: BTreeMap::new(),
+        }
+    }
+
+    pub fn with_arg(mut self, key: impl Into<String>, value: impl ToString) -> Self {
+        self.args.insert(key.into(), value.to_string());
+        self
+    }
+}
+
 /// User-facing journal record of a synchronization action (retained for 45 days).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActivityLogEntry {
@@ -473,6 +500,8 @@ pub struct ActivityLogEntry {
     pub bytes: Option<u64>,
     pub outcome: String,
     pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail_message: Option<LocalizedMessage>,
 }
 
 #[cfg(test)]
@@ -487,5 +516,32 @@ mod tests {
         assert!(ProfileId::new("BadUpper").is_err());
         assert!(ProfileId::new("way-too-long-profile-identifier").is_err());
         assert!(ProfileId::new("../escape").is_err());
+    }
+
+    #[test]
+    fn localized_message_builders_and_json_round_trip() {
+        let bare = LocalizedMessage::new("no_args");
+        assert_eq!(bare.code, "no_args");
+        assert!(bare.args.is_empty());
+        let bare_json = serde_json::to_string(&bare).unwrap();
+        assert_eq!(bare_json, r#"{"code":"no_args"}"#);
+        assert_eq!(
+            serde_json::from_str::<LocalizedMessage>(r#"{"code":"x"}"#).unwrap(),
+            LocalizedMessage::new("x")
+        );
+
+        let with_args = LocalizedMessage::new("with_args")
+            .with_arg("name", "Report.pdf")
+            .with_arg("count", 3u64);
+        assert_eq!(
+            with_args.args.get("name").map(String::as_str),
+            Some("Report.pdf")
+        );
+        assert_eq!(with_args.args.get("count").map(String::as_str), Some("3"));
+        let json = serde_json::to_string(&with_args).unwrap();
+        assert_eq!(
+            serde_json::from_str::<LocalizedMessage>(&json).unwrap(),
+            with_args
+        );
     }
 }

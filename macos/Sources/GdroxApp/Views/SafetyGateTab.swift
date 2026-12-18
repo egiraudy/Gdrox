@@ -62,7 +62,7 @@ struct SafetyGateTab: View {
                             .buttonStyle(.borderedProminent)
                         }
                     }
-                    Text(l10n.format("safety.row.reason", hold.reason, l10n.formatTimestamp(hold.created_at_pst)))
+                    Text(l10n.format("safety.row.reason", l10n.safetyHoldReason(hold), l10n.formatTimestamp(hold.created_at_pst)))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     let isExpanded = expandedHoldIDs.contains(hold.id)

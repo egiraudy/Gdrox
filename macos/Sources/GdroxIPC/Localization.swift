@@ -187,6 +187,10 @@ public struct GdroxL10n: Equatable, Sendable {
         "error_export_too_large",
     ]
 
+    /// Every persisted message `code` stored alongside `activity_log.detail`, `safety_hold.reason`,
+    /// and `held_item.reason` (mirrors `PERSISTED_MESSAGE_CODES` in `gdrox-ipc`, #363).
+    public static let knownPersistedMessageCodes: [String] = []
+
     /// Every `conflict.kind` stored by `gdrox-core` (mirrors `CONFLICT_KINDS` in `gdrox-ipc`).
     public static let knownConflictKinds: [String] = [
         "edit_edit_conflict",
@@ -529,6 +533,57 @@ public struct GdroxL10n: Equatable, Sendable {
     public func agentMessage(_ message: LocalizedMessageDTO?, fallback: String) -> String {
         guard let message else { return fallback }
         return renderAgentMessage(code: message.code, args: message.args) ?? fallback
+    }
+
+    /// Renders a persisted or agent `LocalizedMessageDTO`, falling back to `fallback`.
+    public func localizedMessage(_ message: LocalizedMessageDTO?, fallback: String) -> String {
+        guard let message else { return fallback }
+        return renderPersistedMessage(code: message.code, args: message.args)
+            ?? renderAgentMessage(code: message.code, args: message.args)
+            ?? fallback
+    }
+
+    /// Renders a structured persisted message code stored in SQLite (`activity_log.detail_message_json`,
+    /// `safety_hold.reason_message_json`, or `held_item.reason_message_json`).
+    public func renderPersistedMessage(code: String, args: [String: String] = [:]) -> String? {
+        switch code {
+        default:
+            return nil
+        }
+    }
+
+    public func activityDetail(_ entry: ActivityItemDTO) -> String? {
+        activityDetail(message: entry.detail_message, fallback: entry.detail)
+    }
+
+    public func activityDetail(message: LocalizedMessageDTO?, fallback: String?) -> String? {
+        if let message,
+           let rendered = renderPersistedMessage(code: message.code, args: message.args)
+               ?? renderAgentMessage(code: message.code, args: message.args) {
+            return rendered
+        }
+        return fallback
+    }
+
+    public func safetyHoldReason(_ hold: SafetyHoldDTO) -> String {
+        safetyHoldReason(message: hold.reason_message, fallback: hold.reason)
+    }
+
+    public func safetyHoldReason(message: LocalizedMessageDTO?, fallback: String) -> String {
+        localizedMessage(message, fallback: fallback)
+    }
+
+    public func heldItemReason(_ item: HeldItemDTO) -> String {
+        heldItemReason(message: item.reason_message, fallback: item.reason)
+    }
+
+    public func heldItemReason(message: LocalizedMessageDTO?, fallback: String) -> String {
+        if let message,
+           let rendered = renderPersistedMessage(code: message.code, args: message.args)
+               ?? renderAgentMessage(code: message.code, args: message.args) {
+            return rendered
+        }
+        return heldItemReason(fallback)
     }
 
     public func renderAgentMessage(code: String, args: [String: String] = [:]) -> String? {

@@ -1426,6 +1426,7 @@ mod tests {
             original_rel_path: RelPath::new(vec!["a.txt".into()]),
             held_path: "h".into(),
             reason: "r".into(),
+            reason_message: None,
             size_bytes: 1,
             held_at: now - SignedDuration::from_hours(31 * 24),
             expires_at,
