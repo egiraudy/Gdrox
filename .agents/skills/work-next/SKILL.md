@@ -83,7 +83,7 @@ Then get a review by another agent, using the `review-pr` skill in a fresh sessi
 
 Merging:
 - **`lane:agent-pr`:** a person merges. Stop here and tell them the PR is ready.
-- **`lane:auto`:** the merge gate merges it once CI is green and a review from someone else ends in `Verdict: Ship.`, if it changes only docs, specs or tests and the owner has `AUTO_MERGE` on (`docs/ticket-workflow.md`, Merge gate). Otherwise a person merges. Never merge it yourself.
+- **`lane:auto`:** the merge gate merges it once CI is green and a review from someone else ends in `Verdict: Ship.`, if its changed files stay inside the merge gate's allowed paths and the owner has `AUTO_MERGE` on (`docs/ticket-workflow.md`, Merge gate). Otherwise a person merges. Never merge it yourself.
 
 ## 6. Review feedback
 
