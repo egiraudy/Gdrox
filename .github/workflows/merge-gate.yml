@@ -141,7 +141,7 @@ jobs:
           # the sidebar), not only the `Fixes #N` this script could parse.
           closing="$(gh api graphql -F owner="${R%/*}" -F name="${R#*/}" -F n="$PR" -f query='
             query($owner: String!, $name: String!, $n: Int!) {
-              repository(owner: $owner, name: String!) { pullRequest(number: $n) {
+              repository(owner: $owner, name: $name) { pullRequest(number: $n) {
                 closingIssuesReferences(first: 50) { totalCount nodes { number repository { nameWithOwner } } }
               } } }' --jq '.data.repository.pullRequest.closingIssuesReferences')"
           total="$(printf '%s' "$closing" | jq '.totalCount')"
