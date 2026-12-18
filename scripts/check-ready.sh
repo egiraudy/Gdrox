@@ -4,7 +4,7 @@
 # It only checks what a script can check. It never picks a label: the owner (or the triage skill)
 # already set them, and this never lowers a lane.
 # Reads ISSUE_LABELS (one label per line), ISSUE_BODY, ISSUE_AUTHOR and OWNER, and optionally
-# ISSUE_COMMENTS (the owner's comments on the issue, only), from the environment, never from
+# ISSUE_COMMENTS (the owner's comments on the issue, only, separated by \x1e), from the environment, never from
 # arguments: the body and comments are untrusted text.
 # Prints every reason the issue stays in triage and exits 1 if there is any; exits 0 when it is ready.
 # Usage: ISSUE_LABELS=... ISSUE_BODY=... scripts/check-ready.sh
@@ -23,7 +23,13 @@ strip() {
   '
 }
 body="$(printf '%s' "${ISSUE_BODY:-}" | strip)"
-comments="$(printf '%s' "${ISSUE_COMMENTS:-}" | strip)"
+# ISSUE_COMMENTS holds one comment per \x1e-separated record. Each is stripped on its own, so an
+# unclosed code fence in one comment can't swallow a "Blocked by #N" in the next.
+comments=""
+while IFS= read -r -d $'\x1e' c || [ -n "$c" ]; do
+  comments+="$(printf '%s' "$c" | strip)"$'\n'
+  c=""
+done <<< "${ISSUE_COMMENTS:-}"
 reasons=0
 
 no() { echo "not ready: $1"; reasons=$((reasons + 1)); }

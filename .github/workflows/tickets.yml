@@ -236,7 +236,9 @@ jobs:
           # Only the owner's comments, for a "Blocked by #N" added after the issue was filed. A
           # stranger's text never reaches the script. A label can arrive days after the issue.
           comments="$(gh api --paginate "repos/$GH_REPO/issues/$N/comments?per_page=100")"
-          ISSUE_COMMENTS="$(jq -r --arg owner "$OWNER" '.[] | select((.user.login | ascii_downcase) == ($owner | ascii_downcase)) | .body' <<< "$comments")"
+          # One comment per record, split on \x1e, so the script strips each on its own: an unclosed
+          # code fence in one comment must not hide a "Blocked by #N" in the next.
+          ISSUE_COMMENTS="$(jq -rs --arg owner "$OWNER" '[.[][] | select((.user.login | ascii_downcase) == ($owner | ascii_downcase)) | .body] | join("\u001e")' <<< "$comments")"
           export ISSUE_LABELS ISSUE_BODY ISSUE_AUTHOR ISSUE_COMMENTS
           if ! verdict="$(scripts/check-ready.sh)"; then
             echo "$verdict"; echo "#$N: left for the triage run"; exit 0
@@ -246,13 +248,18 @@ jobs:
           gh issue edit "$N" "${args[@]}" >/dev/null
           gh issue comment "$N" --body "Complete on every mechanical check of the Definition of Ready (labels, Goal/Fix/Done when, size, no blocker): moved to status:ready without waiting for the daily triage run. Duplicates were not searched. (\`scripts/check-ready.sh\`, #431)" >/dev/null
           # The triage sweep may have given status:triage up to now: keep one status.
-          for extra in $(gh issue view "$N" --json labels --jq '.labels[].name | select(startswith("status:") and . != "status:ready")'); do
-            gh issue edit "$N" --remove-label "$extra" >/dev/null
-          done
+          keep_one_status() {
+            for extra in $(gh issue view "$N" --json labels --jq '.labels[].name | select(startswith("status:") and . != "status:ready")'); do
+              gh issue edit "$N" --remove-label "$extra" >/dev/null
+            done
+          }
+          keep_one_status
           echo "#$N: status:ready"
           # A label set with this token starts no workflow, so native-status won't run for it.
           gh api -X PATCH "repos/$GH_REPO/issues/$N" -f status='Todo' --silent \
             || echo "::warning::#$N: native status not set; the daily sweep retries"
+          # A second look, after the comment and the PATCH, for a sweep write that landed meanwhile.
+          keep_one_status
 
   triage-sweep:
     if: github.event_name != 'pull_request' && github.event.action != 'labeled'

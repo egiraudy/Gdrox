@@ -50,6 +50,7 @@ run "Blocked by" 1 "Blocked by #N" "$GOOD_LABELS" "$GOOD_BODY"$'\nBlocked by #12
 run "Blocked by in code is an example" 0 "ready:" "$GOOD_LABELS" "$GOOD_BODY"$'\nUse `Blocked by #12` to block.'
 run "Blocked by in an owner comment" 1 "owner comment names a blocker" "$GOOD_LABELS" "$GOOD_BODY" $'Waiting.\nBlocked by #12'
 run "Blocked by in a comment's code is an example" 0 "ready:" "$GOOD_LABELS" "$GOOD_BODY" $'Use `Blocked by #12`.'
+run "unclosed fence in one comment does not hide a blocker in the next" 1 "owner comment names a blocker" "$GOOD_LABELS" "$GOOD_BODY" $'```\nunclosed\x1eBlocked by #12'
 run "issue by someone else" 1 "not filed by the repository owner" "$GOOD_LABELS" "$GOOD_BODY" "" stranger
 run "no author given" 1 "not filed by the repository owner" "$GOOD_LABELS" "$GOOD_BODY" "" ""
 run "author compared ignoring case" 0 "ready:" "$GOOD_LABELS" "$GOOD_BODY" "" OWNER
