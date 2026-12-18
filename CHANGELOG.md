@@ -85,6 +85,8 @@
 - User guide refreshed for the current app, with screenshots retaken in one style, plus a new menu bar popover screenshot (#71, #72, #220). README leads with selective sync (#84); README claims, CLI example, spec placeholders and signing notes corrected (#219).
 - Step-by-step guide to build and run Gdrox locally (#116). Crash recovery spec drops the copy search by operation ID (#304).
 
+- A security policy (`SECURITY.md`) explains how to report a vulnerability privately, what is in scope and what to expect (#429).
+
 ### Tests
 - Simulator and unit coverage for: local delete of a file the user doesn't own, the `incompleteSearch` guard (#60, #64); Safety Gate windows, approval scope and trash/folder-create recovery (#230); launch recovery of uploads, downloads and holds (#231); swapped-download size checks (#234); Safety Gate, selective sync and conflict gaps (#242, #313); planner and executor mutation gaps (#347, #356); StateDb counters, Shared Drive flags and selection rule removal (#403). Audit batch 4 expanded runtime coverage (#26).
 - Tests for the sync controller's pause, shutdown and preemption flags and the per-folder pending and active counts the app shows (#423).
