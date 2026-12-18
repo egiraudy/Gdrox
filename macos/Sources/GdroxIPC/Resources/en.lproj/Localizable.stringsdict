@@ -354,6 +354,22 @@
             <string>%lld files share a name with a file already there (both would be kept)</string>
         </dict>
     </dict>
+    <key>plural.journal_same_name_files</key>
+    <dict>
+        <key>NSStringLocalizedFormatKey</key>
+        <string>%#@count@</string>
+        <key>count</key>
+        <dict>
+            <key>NSStringFormatSpecTypeKey</key>
+            <string>NSStringPluralRuleType</string>
+            <key>NSStringFormatValueTypeKey</key>
+            <string>lld</string>
+            <key>one</key>
+            <string>1 file shares a name with a file already there (both kept)</string>
+            <key>other</key>
+            <string>%lld files share a name with a file already there (both kept)</string>
+        </dict>
+    </dict>
     <key>plural.safety_shared_drive_local_items</key>
     <dict>
         <key>NSStringLocalizedFormatKey</key>

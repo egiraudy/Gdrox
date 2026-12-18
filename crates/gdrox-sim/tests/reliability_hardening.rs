@@ -2626,6 +2626,12 @@ async fn scenario_read_only_restore_of_a_local_delete_is_explained() {
             .unwrap_or("")
             .contains("Read Only")
     );
+    assert_eq!(
+        restored[0].detail_message,
+        Some(gdrox_core::types::LocalizedMessage::new(
+            "journal_restore_read_only"
+        ))
+    );
     let first = db
         .query_activity(&acct, None, Some("download_new"), None, 10)
         .unwrap();

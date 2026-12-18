@@ -850,6 +850,12 @@ async fn an_adoption_whose_name_stays_taken_is_deferred() {
         deferred[0].detail.as_deref(),
         Some("another synced item still holds this name")
     );
+    assert_eq!(
+        deferred[0].detail_message,
+        Some(gdrox_core::types::LocalizedMessage::new(
+            "journal_name_held"
+        ))
+    );
 }
 
 /// #296 review: a held adoption retried at the end of the plan must not write over the row a

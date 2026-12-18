@@ -1547,6 +1547,13 @@ private func extractFormatSpecifiers(_ s: String) -> [String] {
         "total": "25",
         "percent": "10",
         "reason_code": "safety_reason_10m_count",
+        "from": "old/a.txt",
+        "old": "Report.docx",
+        "new": "Report v2.docx",
+        "reason": "remote_deleted_or_excluded",
+        "leftovers": "a.tmp, b.tmp",
+        "error": "No space left on device",
+        "drive": "Team Drive",
     ]
 
     for code in AppLanguage.supportedCodes {
@@ -2081,4 +2088,58 @@ private func extractFormatSpecifiers(_ s: String) -> [String] {
     let legacyHold = makeHold(nil, "a top-level folder disappeared")
     #expect(fr.safetyHoldReason(legacyHold) == "a top-level folder disappeared")
     #expect(es.safetyHoldReason(legacyHold) == "a top-level folder disappeared")
+}
+
+/// #365: details written by the executor render in the active language, keep names and raw error
+/// text as given, use plural forms for counts, and fall back to the stored English for unknown codes.
+@Test func executorJournalDetailsRenderInAllLanguages() {
+    let en = GdroxL10n(languageCode: "en")
+    let fr = GdroxL10n(languageCode: "fr")
+    let es = GdroxL10n(languageCode: "es")
+    let make: (String, [String: String], String) -> ActivityItemDTO = { code, args, detail in
+        ActivityItemDTO(
+            id: 1,
+            timestamp_pst: "2026-12-18 10:00:00 PST",
+            action: "rename_remote",
+            rel_path: nil,
+            bytes: nil,
+            outcome: "ok",
+            detail: detail,
+            detail_message: LocalizedMessageDTO(code: code, args: args)
+        )
+    }
+
+    // Fixed sentence.
+    let trashed = make("journal_trashed_to_drive", [:], "moved to Google Drive Trash")
+    #expect(en.activityDetail(trashed) == "moved to Google Drive Trash")
+    #expect(fr.activityDetail(trashed) == "placé dans la corbeille de Google Drive")
+    #expect(es.activityDetail(trashed) == "enviado a la papelera de Google Drive")
+
+    // File names pass through untouched.
+    let renamed = make("journal_renamed_remote", ["old": "Été.docx", "new": "Summer.docx"], "x")
+    #expect(fr.activityDetail(renamed) == "Été.docx -> Summer.docx")
+
+    // Raw system error text is passed as a value, not translated.
+    let failed = make("journal_download_recovery_failed", ["error": "No space left on device"], "x")
+    #expect(fr.activityDetail(failed) == "impossible d'installer le téléchargement récupéré : No space left on device")
+
+    // Counts use plural forms.
+    let one = make("journal_index_rebuilt", ["total": "1"], "x")
+    let many = make("journal_index_rebuilt", ["total": "12"], "x")
+    #expect(en.activityDetail(one) == "rebuilt remote index (1 item, zero inferred deletes)")
+    #expect(fr.activityDetail(many) == "index distant reconstruit (12 éléments, aucune suppression déduite)")
+    let mergeNone = make("journal_selective_merge", ["same_name": "0"], "x")
+    let mergeOne = make("journal_selective_merge", ["same_name": "1"], "x")
+    #expect(es.activityDetail(mergeNone) == "subiendo a la carpeta de Drive excluida; el resto de su contenido sigue en la nube")
+    #expect((es.activityDetail(mergeOne) ?? "").hasSuffix("1 archivo comparte nombre con uno que ya existe allí (se conservan ambos)"))
+    let lost = make("journal_shared_drive_access_revoked", ["drive": "Team", "items": "3"], "x")
+    #expect(en.activityDetail(lost) == "account lost access to Shared Drive 'Team' (3 items marked for local quarantine)")
+
+    // A hold_local reason code renders like a Holding reason.
+    let held = make("journal_hold_local", ["reason": "remote_deleted_or_excluded"], "remote_deleted_or_excluded")
+    #expect(fr.activityDetail(held) == fr.heldItemReason("remote_deleted_or_excluded"))
+
+    // An unknown code keeps the stored English detail.
+    let unknown = make("journal_from_the_future", [:], "stored English detail")
+    #expect(fr.activityDetail(unknown) == "stored English detail")
 }

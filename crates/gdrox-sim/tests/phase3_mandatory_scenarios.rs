@@ -1100,6 +1100,13 @@ async fn scenario_large_merge_into_excluded_folder_waits_for_approval() {
             .unwrap_or_default()
             .contains("1 file(s) share a name")
     );
+    assert_eq!(
+        merges[0].detail_message,
+        Some(
+            gdrox_core::types::LocalizedMessage::new("journal_selective_merge")
+                .with_arg("same_name", 1)
+        )
+    );
 
     // Converges: the next passes adopt `Archive` as a bridge and then change nothing.
     let p4 = plan(&ctx, &build_state(&db, &acct, &fs));

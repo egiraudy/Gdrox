@@ -13,6 +13,7 @@
 - Leftover `.gdrox-cycle-*` names are finished, never pushed or uploaded (#179).
 - Sync pauses on a full disk, whichever layer hits it, and on a revoked sign-in from any sync step (#45, #134).
 - Safety Gate hold reasons and their Journal entries now show in the active macOS app language (English, French, and Spanish) with locale-formatted counts and sizes (#430).
+- Journal entries written while syncing (downloads, uploads, renames, deletions, conflicts, crash recovery) now show their detail in the active macOS app language; older entries and the CLI keep the English text (#365).
 
 ### Sync engine: planner, renames and conflicts
 - Local and remote discovery are decoupled from transfers, with bounded concurrent workers (#25).
