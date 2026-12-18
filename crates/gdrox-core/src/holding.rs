@@ -24,7 +24,23 @@ use crate::db::{DbError, HeldItemRow, StateDb};
 use crate::naming::{IgnoreKind, classify_ignore, truncate_with_suffix};
 use crate::safety::SafetyGate;
 use crate::traits::{FsError, LocalFs, ancestor_dir_items};
-use crate::types::{AccountId, DurableItem, Entry, EntryKind, Held, OpId, RelPath};
+use crate::types::{
+    AccountId, DurableItem, Entry, EntryKind, Held, LocalizedMessage, OpId, RelPath,
+};
+
+// Journal detail codes written here (#366). The English `detail` stays what the CLI prints; the
+// macOS app renders the code in the active language. Keep this list, the `gdrox-ipc` registry
+// and the Swift renderer in step (a parity test checks all three).
+pub const JOURNAL_HOLDING_RESTORED: &str = "journal_holding_restored";
+pub const JOURNAL_HOLDING_DELETED: &str = "journal_holding_deleted";
+pub const JOURNAL_HOLDING_RETURNED_EDIT: &str = "journal_holding_returned_edit";
+
+/// Every persisted message code written by `holding.rs` (#366).
+pub const HOLDING_PERSISTED_MESSAGE_CODES: &[&str] = &[
+    JOURNAL_HOLDING_RESTORED,
+    JOURNAL_HOLDING_DELETED,
+    JOURNAL_HOLDING_RETURNED_EDIT,
+];
 
 /// Detail of the conflict activity when an item edited in Holding comes back (#276).
 const RETURNED_DETAIL: &str =
@@ -77,7 +93,7 @@ pub fn restore_held_item(
         Some(&dest),
         &format!("restored held_item #{held_id}"),
     )?;
-    db.record_activity(
+    db.record_activity_localized(
         account_id,
         now,
         "holding_restored",
@@ -86,6 +102,7 @@ pub fn restore_held_item(
         Some(row.size_bytes),
         "ok",
         Some(&format!("from holding #{held_id}")),
+        Some(&LocalizedMessage::new(JOURNAL_HOLDING_RESTORED).with_arg("id", held_id)),
     )?;
 
     Ok(dest)
@@ -128,7 +145,7 @@ pub fn delete_held_item(
         Some(&row.original_rel_path),
         &format!("user deleted held_item #{held_id}"),
     )?;
-    db.record_activity(
+    db.record_activity_localized(
         account_id,
         now,
         "holding_delete",
@@ -137,6 +154,7 @@ pub fn delete_held_item(
         Some(row.size_bytes),
         "ok",
         Some(&format!("deleted holding #{held_id}")),
+        Some(&LocalizedMessage::new(JOURNAL_HOLDING_DELETED).with_arg("id", held_id)),
     )?;
 
     Ok(row)
@@ -351,7 +369,7 @@ fn return_edited(
         Some(&dest),
         &format!("held_item #{} changed after its hold; restored", row.id),
     )?;
-    db.record_activity(
+    db.record_activity_localized(
         account_id,
         now,
         "conflict_edit_vs_delete",
@@ -360,6 +378,7 @@ fn return_edited(
         Some(row.size_bytes),
         "conflict",
         Some(RETURNED_DETAIL),
+        Some(&LocalizedMessage::new(JOURNAL_HOLDING_RETURNED_EDIT)),
     )?;
     Ok(())
 }

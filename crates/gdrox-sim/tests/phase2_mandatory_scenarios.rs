@@ -217,6 +217,11 @@ async fn scenario_folder_uncheck_cleans_os_junk_blocks_dirty_and_survives_midway
         }
         other => panic!("expected BlockedDirty, got {other:?}"),
     }
+    let blocked_msgs = journal_messages(&db, &acct, "selective_exclude");
+    assert_eq!(blocked_msgs.len(), 1);
+    assert_eq!(blocked_msgs[0].code, "journal_selective_blocked_dirty");
+    assert_eq!(blocked_msgs[0].args["count"], "1");
+    assert!(blocked_msgs[0].args["paths"].contains("unsaved-draft.txt"));
 
     // Remove the dirty draft (leaving `.DS_Store`!), then simulate a crash RIGHT AFTER Exclude commits!
     fs.hold(
@@ -259,6 +264,16 @@ async fn scenario_folder_uncheck_cleans_os_junk_blocks_dirty_and_survives_midway
     )
     .unwrap();
     assert!(matches!(ok, UncheckOutcome::ExcludedAndPurged { .. }));
+    let codes: Vec<String> = journal_messages(&db, &acct, "selective_exclude")
+        .into_iter()
+        .map(|m| m.code)
+        .collect();
+    assert!(codes.contains(&"journal_selective_removed_clean".to_string()));
+    let removed = journal_messages(&db, &acct, "selective_exclude")
+        .into_iter()
+        .find(|m| m.code == "journal_selective_removed_clean")
+        .unwrap();
+    assert!(removed.args["count"].parse::<u64>().unwrap() >= 1);
     assert!(
         fs.stat(&RelPath::new(vec!["Docs".into()]))
             .unwrap()
@@ -326,6 +341,9 @@ async fn scenario_detach_tags_folder_keeps_files_and_recheck_produces_union_merg
     )
     .unwrap();
     assert!(detached.local_copy_present);
+    let kept = journal_messages(&db, &acct, "selective_detach");
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].code, "journal_selective_detached_kept_local");
     assert!(
         detached
             .tag_value
@@ -346,6 +364,11 @@ async fn scenario_detach_tags_folder_keeps_files_and_recheck_produces_union_merg
     )
     .unwrap();
     assert!(!absent_detach.local_copy_present);
+    let detached_codes: Vec<String> = journal_messages(&db, &acct, "selective_detach")
+        .into_iter()
+        .map(|m| m.code)
+        .collect();
+    assert!(detached_codes.contains(&"journal_selective_detached_no_local".to_string()));
     assert!(absent_detach.tag_value.is_none());
     assert_eq!(
         db.list_selection_rules(&acct)
@@ -645,6 +668,9 @@ async fn scenario_apply_folder_selection_batch_preserves_kept_subfolders_and_is_
         ),
         "expected Applied with purged Work/Archive, Work/loose.txt & Work/Active/Old, got {applied:?}"
     );
+    let saved = journal_messages(&db, &acct, "selective_include");
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].code, "journal_selective_saved");
 
     assert_eq!(
         fs.read_file(&keep_rel),
@@ -806,6 +832,13 @@ async fn scenario_apply_folder_selection_batch_holds_temp_files_and_reports_ever
     assert_eq!(names, ["A", "B"]);
     assert!(db.list_selection_rules(&acct).unwrap().is_empty());
     assert_eq!(fs.read_file(&backup), Some(b"editor-backup".to_vec()));
+    let blocked_msgs = journal_messages(&db, &acct, "selective_exclude");
+    assert_eq!(blocked_msgs.len(), 2);
+    assert!(
+        blocked_msgs
+            .iter()
+            .all(|m| m.code == "journal_selective_blocked_dirty" && m.args["count"] == "1")
+    );
 
     // 2. Dev alone: the never-uploaded backup goes to Holding, the synced file is purged.
     let applied = gdrox_core::apply_folder_selection_batch(
@@ -833,6 +866,21 @@ async fn scenario_apply_folder_selection_batch_holds_temp_files_and_reports_ever
     let held = db.list_held_items(&acct).unwrap();
     assert_eq!(held.len(), 1);
     assert_eq!(held[0].original_rel_path, backup);
+    let reason_msg = held[0]
+        .reason_message
+        .clone()
+        .expect("hold reason has a code");
+    assert_eq!(reason_msg.code, "journal_held_unchecked_temp");
+    assert_eq!(reason_msg.args["folder"], "Dev");
+    let hold_entries = db
+        .query_activity(&acct, None, Some("selective_exclude_hold"), None, 10)
+        .unwrap();
+    assert_eq!(hold_entries.len(), 1);
+    assert_eq!(
+        hold_entries[0].detail.as_deref(),
+        Some(held[0].reason.as_str())
+    );
+    assert_eq!(hold_entries[0].detail_message.as_ref(), Some(&reason_msg));
 
     // 3. Restoring from Holding brings the backup's bytes back.
     let restored = restore_held_item(&acct, held[0].id, now, 255, &db, &fs).unwrap();
@@ -1135,6 +1183,21 @@ async fn scenario_uncheck_keeps_folder_in_holding_when_a_file_changes_before_the
     assert_eq!(held.len(), 1);
     assert_eq!(held[0].original_rel_path, RelPath::new(vec!["Docs".into()]));
     assert_eq!(held[0].size_bytes, b"unsaved new work".len() as u64);
+    let reason_msg = held[0]
+        .reason_message
+        .clone()
+        .expect("hold reason has a code");
+    assert_eq!(reason_msg.code, "journal_held_unchecked_changed");
+    assert!(reason_msg.args["paths"].contains("manual.pdf"));
+    let hold_entries = db
+        .query_activity(&acct, None, Some("selective_exclude_hold"), None, 10)
+        .unwrap();
+    assert_eq!(hold_entries.len(), 1);
+    assert_eq!(
+        hold_entries[0].detail.as_deref(),
+        Some(held[0].reason.as_str())
+    );
+    assert_eq!(hold_entries[0].detail_message.as_ref(), Some(&reason_msg));
 }
 
 /// #120: the same protection in the batch Save used by the app.
@@ -1562,4 +1625,44 @@ async fn holding_expiry_purge_goes_past_a_stuck_item() {
     let left = db.list_expired_held_items(&acct, now).unwrap();
     assert_eq!(left.len(), 1);
     assert_eq!(left[0].held_path, held_paths[2].display().to_string());
+}
+
+/// #366: the code and args of every Journal entry for `action`, newest first. Each entry must
+/// also keep its English `detail`, which the CLI prints.
+fn journal_messages(
+    db: &StateDb,
+    acct: &AccountId,
+    action: &str,
+) -> Vec<gdrox_core::types::LocalizedMessage> {
+    db.query_activity(acct, None, Some(action), None, 20)
+        .unwrap()
+        .into_iter()
+        .map(|e| {
+            assert!(e.detail.is_some(), "{action} lost its English detail");
+            e.detail_message
+                .unwrap_or_else(|| panic!("{action} entry has no code"))
+        })
+        .collect()
+}
+
+/// #366: a folder that was never downloaded is journaled as already absent.
+#[tokio::test]
+async fn scenario_uncheck_of_an_absent_folder_is_journaled_with_a_code() {
+    let acct = AccountId("acct1".into());
+    let db = StateDb::open_in_memory().unwrap();
+    let fs = SimFs::new(VolumeRules::macos_apfs_default());
+    let out = uncheck_folder(
+        &acct,
+        &FileId("dir-ghost".into()),
+        &RelPath::new(vec!["Ghost".into()]),
+        ts(1_800_000_000),
+        &db,
+        &fs,
+        None,
+    )
+    .unwrap();
+    assert_eq!(out, UncheckOutcome::ExcludedAlreadyAbsent);
+    let msgs = journal_messages(&db, &acct, "selective_exclude");
+    assert_eq!(msgs.len(), 1);
+    assert_eq!(msgs[0].code, "journal_selective_excluded_absent");
 }

@@ -402,5 +402,37 @@
             <string>deleting %lld Google Workspace stubs requires confirmation (the stub is tiny, the cloud document is not)</string>
         </dict>
     </dict>
+    <key>plural.journal_unsynced_items</key>
+    <dict>
+        <key>NSStringLocalizedFormatKey</key>
+        <string>%#@count@</string>
+        <key>count</key>
+        <dict>
+            <key>NSStringFormatSpecTypeKey</key>
+            <string>NSStringPluralRuleType</string>
+            <key>NSStringFormatValueTypeKey</key>
+            <string>lld</string>
+            <key>one</key>
+            <string>1 unsynced local item</string>
+            <key>other</key>
+            <string>%lld unsynced local items</string>
+        </dict>
+    </dict>
+    <key>plural.journal_clean_items</key>
+    <dict>
+        <key>NSStringLocalizedFormatKey</key>
+        <string>%#@count@</string>
+        <key>count</key>
+        <dict>
+            <key>NSStringFormatSpecTypeKey</key>
+            <string>NSStringPluralRuleType</string>
+            <key>NSStringFormatValueTypeKey</key>
+            <string>lld</string>
+            <key>one</key>
+            <string>1 clean local item</string>
+            <key>other</key>
+            <string>%lld clean local items</string>
+        </dict>
+    </dict>
 </dict>
 </plist>

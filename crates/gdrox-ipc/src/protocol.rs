@@ -119,6 +119,21 @@ pub const PERSISTED_MESSAGE_CODES: &[&str] = &[
     "journal_conflict_swap_recovered",
     "journal_conflict_staging_recovery_swap",
     "journal_conflict_verified_recovery_swap",
+    "journal_conflict_resolved_keep_both",
+    "journal_conflict_resolved_delete_again",
+    "journal_conflict_resolved_keep_remote",
+    "journal_conflict_resolved_keep_local",
+    "journal_holding_restored",
+    "journal_holding_deleted",
+    "journal_holding_returned_edit",
+    "journal_selective_excluded_absent",
+    "journal_selective_blocked_dirty",
+    "journal_selective_removed_clean",
+    "journal_selective_detached_kept_local",
+    "journal_selective_detached_no_local",
+    "journal_selective_saved",
+    "journal_held_unchecked_temp",
+    "journal_held_unchecked_changed",
 ];
 
 /// Every `conflict.kind` stored by `gdrox-core` (#264).
@@ -657,6 +672,25 @@ mod tests {
             assert!(
                 registered.contains(code),
                 "missing executor persisted code in PERSISTED_MESSAGE_CODES: {code}"
+            );
+        }
+    }
+
+    #[test]
+    fn conflict_holding_and_selective_codes_are_registered_in_protocol() {
+        let registered: HashSet<&str> = PERSISTED_MESSAGE_CODES.iter().copied().collect();
+        let mut seen = HashSet::new();
+        let groups = [
+            gdrox_core::conflicts::CONFLICT_PERSISTED_MESSAGE_CODES,
+            gdrox_core::holding::HOLDING_PERSISTED_MESSAGE_CODES,
+            gdrox_core::selective::SELECTIVE_PERSISTED_MESSAGE_CODES,
+        ];
+        assert_eq!(groups.iter().map(|g| g.len()).sum::<usize>(), 15);
+        for code in groups.iter().flat_map(|g| g.iter()) {
+            assert!(seen.insert(*code), "duplicate code: {code}");
+            assert!(
+                registered.contains(code),
+                "missing persisted code in PERSISTED_MESSAGE_CODES: {code}"
             );
         }
     }

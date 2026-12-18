@@ -32,9 +32,26 @@ use crate::traits::{
     FsError, LocalFs, RemoteError, RemoteProvider, SessionJournal, parent_dir_item,
 };
 use crate::types::{
-    AccountId, DurableItem, Entry, FileId, LocalFileId, OpId, RelPath, Replaced, UploadRequest,
-    UploadSession, UploadTarget, VolumeRules,
+    AccountId, DurableItem, Entry, FileId, LocalFileId, LocalizedMessage, OpId, RelPath, Replaced,
+    UploadRequest, UploadSession, UploadTarget, VolumeRules,
 };
+
+// Journal detail codes for resolving a conflict (#366). Each `record_activity_localized` call
+// below writes the English `detail` (what the CLI prints) and one of these codes, which the
+// macOS app renders in the active language. Keep this list, the `gdrox-ipc` registry and the
+// Swift renderer in step (a parity test checks all three).
+pub const JOURNAL_CONFLICT_RESOLVED_KEEP_BOTH: &str = "journal_conflict_resolved_keep_both";
+pub const JOURNAL_CONFLICT_RESOLVED_DELETE_AGAIN: &str = "journal_conflict_resolved_delete_again";
+pub const JOURNAL_CONFLICT_RESOLVED_KEEP_REMOTE: &str = "journal_conflict_resolved_keep_remote";
+pub const JOURNAL_CONFLICT_RESOLVED_KEEP_LOCAL: &str = "journal_conflict_resolved_keep_local";
+
+/// Every persisted message code written by `conflicts.rs` (#366).
+pub const CONFLICT_PERSISTED_MESSAGE_CODES: &[&str] = &[
+    JOURNAL_CONFLICT_RESOLVED_KEEP_BOTH,
+    JOURNAL_CONFLICT_RESOLVED_DELETE_AGAIN,
+    JOURNAL_CONFLICT_RESOLVED_KEEP_REMOTE,
+    JOURNAL_CONFLICT_RESOLVED_KEEP_LOCAL,
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConflictResolution {
@@ -362,7 +379,7 @@ async fn resolve_conflict_inner<R: RemoteProvider>(
     match resolution {
         ConflictResolution::KeepBoth => {
             db.update_conflict_status(conflict_id, "resolved_keep_both")?;
-            db.record_activity(
+            db.record_activity_localized(
                 account_id,
                 now,
                 "conflict_resolved",
@@ -371,6 +388,7 @@ async fn resolve_conflict_inner<R: RemoteProvider>(
                 None,
                 "ok",
                 Some("resolved: keep_both"),
+                Some(&LocalizedMessage::new(JOURNAL_CONFLICT_RESOLVED_KEEP_BOTH)),
             )?;
             Ok(format!(
                 "Resolved conflict #{conflict_id} (kept both versions)."
@@ -426,7 +444,7 @@ async fn resolve_conflict_inner<R: RemoteProvider>(
                 )?;
             }
             db.update_conflict_status(conflict_id, "resolved_delete_again")?;
-            db.record_activity(
+            db.record_activity_localized(
                 account_id,
                 now,
                 "conflict_resolved",
@@ -435,6 +453,9 @@ async fn resolve_conflict_inner<R: RemoteProvider>(
                 None,
                 "ok",
                 Some("resolved: delete_again"),
+                Some(&LocalizedMessage::new(
+                    JOURNAL_CONFLICT_RESOLVED_DELETE_AGAIN,
+                )),
             )?;
             Ok(format!(
                 "Resolved conflict #{conflict_id} (deleted again; local copy held 30d)."
@@ -491,7 +512,7 @@ async fn resolve_conflict_inner<R: RemoteProvider>(
                 )?;
             }
             db.update_conflict_status(conflict_id, "resolved_keep_remote")?;
-            db.record_activity(
+            db.record_activity_localized(
                 account_id,
                 now,
                 "conflict_resolved",
@@ -500,6 +521,9 @@ async fn resolve_conflict_inner<R: RemoteProvider>(
                 None,
                 "ok",
                 Some("resolved: keep_remote (conflicted copy moved to 30-day holding)"),
+                Some(&LocalizedMessage::new(
+                    JOURNAL_CONFLICT_RESOLVED_KEEP_REMOTE,
+                )),
             )?;
             Ok(format!(
                 "Resolved conflict #{conflict_id} (kept remote; local copy moved to 30-day holding)."
@@ -722,7 +746,7 @@ async fn resolve_conflict_inner<R: RemoteProvider>(
             let _ = fs.discard_snapshot(&snap);
 
             db.update_conflict_status(conflict_id, "resolved_keep_local")?;
-            db.record_activity(
+            db.record_activity_localized(
                 account_id,
                 now,
                 "conflict_resolved",
@@ -731,6 +755,7 @@ async fn resolve_conflict_inner<R: RemoteProvider>(
                 Some(snap_size),
                 "ok",
                 Some("resolved: keep_local (promoted local version; previous versions held 30d)"),
+                Some(&LocalizedMessage::new(JOURNAL_CONFLICT_RESOLVED_KEEP_LOCAL)),
             )?;
             Ok(format!(
                 "Resolved conflict #{conflict_id} (promoted local version to {orig_path})."

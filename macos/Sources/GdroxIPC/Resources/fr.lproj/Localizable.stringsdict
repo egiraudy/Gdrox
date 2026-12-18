@@ -402,5 +402,37 @@
             <string>la suppression de %lld liens Google Workspace nécessite une confirmation (le lien est minuscule, pas le document dans le cloud)</string>
         </dict>
     </dict>
+    <key>plural.journal_unsynced_items</key>
+    <dict>
+        <key>NSStringLocalizedFormatKey</key>
+        <string>%#@count@</string>
+        <key>count</key>
+        <dict>
+            <key>NSStringFormatSpecTypeKey</key>
+            <string>NSStringPluralRuleType</string>
+            <key>NSStringFormatValueTypeKey</key>
+            <string>lld</string>
+            <key>one</key>
+            <string>%lld élément local non synchronisé</string>
+            <key>other</key>
+            <string>%lld éléments locaux non synchronisés</string>
+        </dict>
+    </dict>
+    <key>plural.journal_clean_items</key>
+    <dict>
+        <key>NSStringLocalizedFormatKey</key>
+        <string>%#@count@</string>
+        <key>count</key>
+        <dict>
+            <key>NSStringFormatSpecTypeKey</key>
+            <string>NSStringPluralRuleType</string>
+            <key>NSStringFormatValueTypeKey</key>
+            <string>lld</string>
+            <key>one</key>
+            <string>%lld élément local à jour</string>
+            <key>other</key>
+            <string>%lld éléments locaux à jour</string>
+        </dict>
+    </dict>
 </dict>
 </plist>
