@@ -322,5 +322,69 @@
             <string>%lld días</string>
         </dict>
     </dict>
+    <key>plural.safety_ransomware_burst</key>
+    <dict>
+        <key>NSStringLocalizedFormatKey</key>
+        <string>%#@count@</string>
+        <key>count</key>
+        <dict>
+            <key>NSStringFormatSpecTypeKey</key>
+            <string>NSStringPluralRuleType</string>
+            <key>NSStringFormatValueTypeKey</key>
+            <string>lld</string>
+            <key>one</key>
+            <string>ráfaga de 1 cambio sospechoso (extensiones cambiadas, archivos reemplazados por copias renombradas o reescritos con contenido ilegible): posible ransomware; subidas en pausa</string>
+            <key>other</key>
+            <string>ráfaga de %lld cambios sospechosos (extensiones cambiadas, archivos reemplazados por copias renombradas o reescritos con contenido ilegible): posible ransomware; subidas en pausa</string>
+        </dict>
+    </dict>
+    <key>plural.safety_merge_same_name</key>
+    <dict>
+        <key>NSStringLocalizedFormatKey</key>
+        <string>%#@count@</string>
+        <key>count</key>
+        <dict>
+            <key>NSStringFormatSpecTypeKey</key>
+            <string>NSStringPluralRuleType</string>
+            <key>NSStringFormatValueTypeKey</key>
+            <string>lld</string>
+            <key>one</key>
+            <string>1 archivo comparte nombre con uno que ya existe allí (se conservarían ambos)</string>
+            <key>other</key>
+            <string>%lld archivos comparten nombre con uno que ya existe allí (se conservarían ambos)</string>
+        </dict>
+    </dict>
+    <key>plural.safety_shared_drive_local_items</key>
+    <dict>
+        <key>NSStringLocalizedFormatKey</key>
+        <string>%#@count@</string>
+        <key>count</key>
+        <dict>
+            <key>NSStringFormatSpecTypeKey</key>
+            <string>NSStringPluralRuleType</string>
+            <key>NSStringFormatValueTypeKey</key>
+            <string>lld</string>
+            <key>one</key>
+            <string>1 elemento local espera tu decisión</string>
+            <key>other</key>
+            <string>%lld elementos locales esperan tu decisión</string>
+        </dict>
+    </dict>
+    <key>plural.safety_workspace_stubs</key>
+    <dict>
+        <key>NSStringLocalizedFormatKey</key>
+        <string>%#@count@</string>
+        <key>count</key>
+        <dict>
+            <key>NSStringFormatSpecTypeKey</key>
+            <string>NSStringPluralRuleType</string>
+            <key>NSStringFormatValueTypeKey</key>
+            <string>lld</string>
+            <key>one</key>
+            <string>eliminar 1 enlace de Google Workspace requiere confirmación (el enlace es diminuto, el documento en la nube no)</string>
+            <key>other</key>
+            <string>eliminar %lld enlaces de Google Workspace requiere confirmación (el enlace es diminuto, el documento en la nube no)</string>
+        </dict>
+    </dict>
 </dict>
 </plist>

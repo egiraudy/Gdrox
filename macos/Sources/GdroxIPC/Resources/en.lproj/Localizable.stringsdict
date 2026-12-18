@@ -322,5 +322,69 @@
             <string>%lld days</string>
         </dict>
     </dict>
+    <key>plural.safety_ransomware_burst</key>
+    <dict>
+        <key>NSStringLocalizedFormatKey</key>
+        <string>%#@count@</string>
+        <key>count</key>
+        <dict>
+            <key>NSStringFormatSpecTypeKey</key>
+            <string>NSStringPluralRuleType</string>
+            <key>NSStringFormatValueTypeKey</key>
+            <string>lld</string>
+            <key>one</key>
+            <string>burst of 1 suspicious change (extensions changed, files replaced by renamed copies, or rewritten with unreadable content): possible ransomware; uploads paused</string>
+            <key>other</key>
+            <string>burst of %lld suspicious changes (extensions changed, files replaced by renamed copies, or rewritten with unreadable content): possible ransomware; uploads paused</string>
+        </dict>
+    </dict>
+    <key>plural.safety_merge_same_name</key>
+    <dict>
+        <key>NSStringLocalizedFormatKey</key>
+        <string>%#@count@</string>
+        <key>count</key>
+        <dict>
+            <key>NSStringFormatSpecTypeKey</key>
+            <string>NSStringPluralRuleType</string>
+            <key>NSStringFormatValueTypeKey</key>
+            <string>lld</string>
+            <key>one</key>
+            <string>1 file shares a name with a file already there (both would be kept)</string>
+            <key>other</key>
+            <string>%lld files share a name with a file already there (both would be kept)</string>
+        </dict>
+    </dict>
+    <key>plural.safety_shared_drive_local_items</key>
+    <dict>
+        <key>NSStringLocalizedFormatKey</key>
+        <string>%#@count@</string>
+        <key>count</key>
+        <dict>
+            <key>NSStringFormatSpecTypeKey</key>
+            <string>NSStringPluralRuleType</string>
+            <key>NSStringFormatValueTypeKey</key>
+            <string>lld</string>
+            <key>one</key>
+            <string>1 local item waits for your choice</string>
+            <key>other</key>
+            <string>%lld local items wait for your choice</string>
+        </dict>
+    </dict>
+    <key>plural.safety_workspace_stubs</key>
+    <dict>
+        <key>NSStringLocalizedFormatKey</key>
+        <string>%#@count@</string>
+        <key>count</key>
+        <dict>
+            <key>NSStringFormatSpecTypeKey</key>
+            <string>NSStringPluralRuleType</string>
+            <key>NSStringFormatValueTypeKey</key>
+            <string>lld</string>
+            <key>one</key>
+            <string>deleting 1 Google Workspace stub requires confirmation (the stub is tiny, the cloud document is not)</string>
+            <key>other</key>
+            <string>deleting %lld Google Workspace stubs requires confirmation (the stub is tiny, the cloud document is not)</string>
+        </dict>
+    </dict>
 </dict>
 </plist>

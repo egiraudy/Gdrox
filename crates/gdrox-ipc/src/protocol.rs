@@ -68,7 +68,22 @@ pub const AGENT_MESSAGE_CODES: &[&str] = &[
 /// Every structured persisted message `code` stored alongside `activity_log.detail`,
 /// `safety_hold.reason`, and `held_item.reason` (#340, #363).
 /// Keep in sync with `GdroxIPC` Swift mappings (`GdroxIPCTests` verifies every code).
-pub const PERSISTED_MESSAGE_CODES: &[&str] = &[];
+pub const PERSISTED_MESSAGE_CODES: &[&str] = &[
+    "safety_reason_ransomware_burst",
+    "safety_reason_upload_excluded_merge",
+    "safety_reason_preconditions_not_met",
+    "safety_reason_top_level_folder",
+    "safety_reason_shared_drive_access_lost",
+    "safety_reason_workspace_stubs",
+    "safety_reason_10m_count",
+    "safety_reason_10m_bytes",
+    "safety_reason_10m_ratio",
+    "safety_reason_24h_count",
+    "safety_reason_24h_ratio",
+    "journal_safety_hold",
+    "journal_safety_hold_approved",
+    "journal_safety_hold_restored",
+];
 
 /// Every `conflict.kind` stored by `gdrox-core` (#264).
 pub const CONFLICT_KINDS: &[&str] = &[
@@ -581,6 +596,17 @@ mod tests {
                 assert!(!code.is_empty());
                 assert!(group_seen.insert(*code), "duplicate domain code: {code}");
             }
+        }
+    }
+
+    #[test]
+    fn safety_persisted_codes_are_registered_in_protocol() {
+        let registered: HashSet<&str> = PERSISTED_MESSAGE_CODES.iter().copied().collect();
+        for code in gdrox_core::safety::SAFETY_PERSISTED_MESSAGE_CODES {
+            assert!(
+                registered.contains(*code),
+                "missing safety persisted code in PERSISTED_MESSAGE_CODES: {code}"
+            );
         }
     }
 

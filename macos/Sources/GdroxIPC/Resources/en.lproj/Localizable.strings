@@ -18,6 +18,8 @@
 "common.not_set" = "not set";
 "common.quit_gdrox" = "Quit Gdrox";
 "common.restart_agent" = "Restart agent";
+"common.yes" = "yes";
+"common.no" = "no";
 
 /* Alerts & Notifications */
 "alert.stub_open_failed.title" = "Cannot Open Google Workspace Stub";
@@ -269,6 +271,9 @@
 "journal.outcome.paused" = "Paused";
 "journal.outcome.dry_run_pending_review" = "Pending review";
 "journal.outcome.incomplete" = "Incomplete";
+"journal.detail.safety_hold" = "hold #%@: %@";
+"journal.detail.safety_hold_approved" = "hold #%@ (%@)";
+"journal.detail.safety_hold_restored" = "hold #%@ rejected; files kept";
 
 /* Holding Tab */
 "holding.empty.title" = "Holding Area Is Empty";
@@ -318,6 +323,17 @@
 "safety.direction.remote_to_local" = "Google Drive → Local Holding";
 "safety.direction.upload_ransomware_guard" = "Upload Guard (Ransomware)";
 "safety.direction.upload_merge_guard" = "Upload into Excluded Folder";
+"safety.reason.upload_excluded_merge_one" = "uploading %@ (%@) into excluded Drive folder: %@";
+"safety.reason.upload_excluded_merge_many" = "uploading %@ (%@) into excluded Drive folders: %@";
+"safety.reason.upload_excluded_merge_with_same_name" = "%@; %@";
+"safety.reason.preconditions_not_met" = "preconditions not met (sync folder verified: %@, scan complete: %@, account matches: %@, rebuild: %@)";
+"safety.reason.top_level_folder" = "a top-level folder disappeared";
+"safety.reason.shared_drive_access_lost" = "this account lost access to Shared Drive %@; %@";
+"safety.reason.10m_count" = "10-minute delete count (%@) exceeds limit (%@)";
+"safety.reason.10m_bytes" = "10-minute delete volume (%@) exceeds limit (%@)";
+"safety.reason.10m_ratio" = "10-minute delete ratio (%@/%@) exceeds %@%%";
+"safety.reason.24h_count" = "24-hour delete count (%@) exceeds limit (%@)";
+"safety.reason.24h_ratio" = "24-hour delete ratio (%@/%@) exceeds %@%%";
 
 /* Duplicate Names Tab */
 "duplicates.empty.title" = "No Duplicate / Disambiguated Names";
