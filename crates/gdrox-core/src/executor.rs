@@ -6419,6 +6419,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn executor_journal_codes_are_unique_and_complete() {
+        let codes = executor_persisted_message_codes();
+        let unique: HashSet<_> = codes.iter().collect();
+        assert_eq!(unique.len(), codes.len(), "duplicate journal code");
+        assert_eq!(codes.len(), 8 + FIXED_DETAIL_CODES.len());
+        assert!(codes.iter().all(|c| c.starts_with("journal_")));
+        assert!(codes.contains(&JOURNAL_INDEX_REBUILT));
+        assert!(codes.contains(&JD_TRASHED_TO_DRIVE.code));
+        assert_eq!(JD_SKIP_SYMLINK.message().code, "journal_skip_symlink");
+    }
+
+    #[test]
     fn symlink_is_reported_once_per_controller() {
         let c = SyncController::new();
         let link = RelPath::new(vec!["node_modules".into(), ".bin".into(), "esparse".into()]);

@@ -1002,3 +1002,41 @@ async fn create_dir_batch_yields_and_counts_already_existing_adoption() {
     w3.fs.power_cut();
     assert!(w3.fs.stat(&rel(&["Solo"])).unwrap().is_some());
 }
+
+/// #365: a skipped symlink is journaled once per controller, with a code the app can translate.
+#[tokio::test]
+async fn skipped_symlink_is_journaled_once_with_a_code() {
+    let w = World::new();
+    let mut p = w.plan();
+    for _ in 0..2 {
+        p.ops.push(gdrox_core::PlannedOp::SkipSymlink {
+            rel_path: rel(&["link"]),
+        });
+    }
+    execute_plan_with_options(
+        &w.ctx,
+        &w.acct,
+        &p,
+        &w.db,
+        &w.fs,
+        &w.remote,
+        &w.ctrl,
+        &ExecOptions::default(),
+    )
+    .await
+    .unwrap();
+    let rows =
+        w.db.query_activity(&w.acct, None, Some("skip_symlink"), None, 10)
+            .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0].detail.as_deref(),
+        Some("symlinks are never followed")
+    );
+    assert_eq!(
+        rows[0].detail_message,
+        Some(gdrox_core::types::LocalizedMessage::new(
+            "journal_skip_symlink"
+        ))
+    );
+}
