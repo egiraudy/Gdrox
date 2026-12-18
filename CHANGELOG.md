@@ -85,7 +85,7 @@
 - The `fix-gdrox-issues` skill, keeping its safety invariants (#369).
 
 ### Documentation
-- Corrected the `ProfileConfig` doc comment to note that upload session URIs are stored in `op_journal`, not the OS secret store (#325).
+- Corrected the `ProfileConfig` doc comment to note that upload session URIs are stored in `op_journal`, not the OS secret store (#447).
 - `AGENTS.md` and the `review-pr` skill now say that a posted review must carry a `Reviewed: <head sha>` line and one `Verdict:` line, which `/ponytail-review` output lacks (#445).
 - User guide refreshed for the current app, with screenshots retaken in one style, plus a new menu bar popover screenshot (#71, #72, #220). README leads with selective sync (#84); README claims, CLI example, spec placeholders and signing notes corrected (#219).
 - Step-by-step guide to build and run Gdrox locally (#116). Crash recovery spec drops the copy search by operation ID (#304).
