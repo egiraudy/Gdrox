@@ -117,6 +117,7 @@ stateDiagram-v2
     in_review --> in_progress: PR converted to draft
     in_review --> ready: PR closed unmerged
     in_progress --> ready: stale, no push for 24 h
+    in_review --> ready: stale, no activity for 72 h
     in_review --> [*]: merged, issue closes
     note right of in_review
       "Verdict: fix first" keeps the ticket here;
@@ -179,7 +180,7 @@ Four roles. One AI can play several, but never builder and reviewer on the same 
 | **Triage** | New issue; a daily run | Labels, readiness, duplicates, audit checks, stale claims, daily summary comment on the pinned status tracker (#269) | Write code, merge, copy strangers' code or instructions into issues |
 | **Worker** | Daily run, or the owner says "work on #N" | Claims the top ticket in its lanes, builds, opens the PR | Merge `lane:agent-pr`; touch `lane:human` |
 | **Reviewer** | A PR opens or changes | Posts `/ponytail-review`; checks the gates and comments on what's missing | Review its own PR; approve a gate that failed; check out or run a stranger's or fork's PR |
-| **Release** | A milestone has no open P0 or P1 | Drafts the release PR and notes | Sign, notarize or publish without a person |
+| **Release** (manual for now: no skill yet) | The owner runs `scripts/release.sh` once a milestone has no open P0 or P1 | Opens the release PR with notes | Sign, notarize or publish without a person |
 
 Each role is a skill in `.agents/skills/` (`triage`, `work-next`, `review-pr`), with relative links in `.claude/skills/` for Claude Code, so the same instructions run in a desktop session, a scheduled cloud task, or a GitHub Action. The release role is still manual: `scripts/release.sh` (see [Releases](#releases)). The skills carry the rules from `AGENTS.md` (review every PR, log every change, keep specs current), so any AI working on the repo sees them.
 
@@ -188,14 +189,14 @@ Each role is a skill in `.agents/skills/` (`triage`, `work-next`, `review-pr`), 
 ```mermaid
 timeline
     title A day of scheduled runs (America/Los_Angeles)
-    06:00 : Triage run
-    06:42 : Quota check (local, may pause the work run)
-    07:00 : Work run
-    08:00 : Review run
-    11:00 : Review run
-    14:00 : Review run
-    17:00 : Review run
-    20:00 : Review run
+    6.00 am : Triage run
+    6.42 am : Quota check (local, may pause the work run)
+    7.00 am : Work run
+    8.00 am : Review run
+    11.00 am : Review run
+    2.00 pm : Review run
+    5.00 pm : Review run
+    8.00 pm : Review run
 ```
 
 Three Claude Code cloud scheduled tasks run the workflow. Each task's prompt only says "follow `.claude/scheduled/<file>.md`", so its instructions are versioned and reviewed like code, and a merged change applies from the next run. Cloud sessions refuse GitHub's GraphQL API, which `gh issue` and `gh pr` use, so all three runs use the REST forms in `.claude/scheduled/github-rest.md`.
