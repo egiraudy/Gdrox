@@ -50,7 +50,7 @@ struct HoldingTab: View {
                                 l10n.formatBytes(item.size_bytes),
                                 l10n.formatTimestamp(item.held_at_pst),
                                 l10n.formatTimestamp(item.expires_at_pst),
-                                l10n.heldItemReason(item.reason)
+                                l10n.heldItemReason(item)
                             ))
                                 .font(.caption)
                                 .foregroundStyle(.secondary)

@@ -13,38 +13,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::BTreeMap;
-
+pub use gdrox_core::LocalizedMessage;
 use gdrox_core::{ProfileSyncMode, QueueSnapshot, SyncPlanReport};
 use serde::{Deserialize, Serialize};
 
 pub const PROTOCOL_VERSION: u32 = 1;
-
-/// Structured, localizable message accompanying an English fallback string over IPC (#264).
-///
-/// The Mac UI renders `code` + `args` in the active language and falls back to the English text
-/// if `code` is unrecognized or absent (older agents). CLI callers continue printing the English
-/// fallback text.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LocalizedMessage {
-    pub code: String,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub args: BTreeMap<String, String>,
-}
-
-impl LocalizedMessage {
-    pub fn new(code: impl Into<String>) -> Self {
-        Self {
-            code: code.into(),
-            args: BTreeMap::new(),
-        }
-    }
-
-    pub fn with_arg(mut self, key: impl Into<String>, value: impl ToString) -> Self {
-        self.args.insert(key.into(), value.to_string());
-        self
-    }
-}
 
 /// Every `sync_phase_code` the agent may report in [`ProfileStatusDto`].
 /// Keep in sync with `GdroxIPC` Swift mappings (`GdroxIPCTests` verifies every code).
@@ -91,6 +64,11 @@ pub const AGENT_MESSAGE_CODES: &[&str] = &[
     "error_unsupported_export_format",
     "error_export_too_large",
 ];
+
+/// Every structured persisted message `code` stored alongside `activity_log.detail`,
+/// `safety_hold.reason`, and `held_item.reason` (#340, #363).
+/// Keep in sync with `GdroxIPC` Swift mappings (`GdroxIPCTests` verifies every code).
+pub const PERSISTED_MESSAGE_CODES: &[&str] = &[];
 
 /// Every `conflict.kind` stored by `gdrox-core` (#264).
 pub const CONFLICT_KINDS: &[&str] = &[
@@ -448,6 +426,8 @@ pub struct ActivityItemDto {
     pub bytes: Option<u64>,
     pub outcome: String,
     pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail_message: Option<LocalizedMessage>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -476,6 +456,8 @@ pub struct HeldItemDto {
     pub id: i64,
     pub original_path: String,
     pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason_message: Option<LocalizedMessage>,
     pub size_bytes: u64,
     pub held_at_pst: String,
     pub expires_at_pst: String,
@@ -487,6 +469,8 @@ pub struct SafetyHoldDto {
     pub status: String,
     pub direction: String,
     pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason_message: Option<LocalizedMessage>,
     pub item_count: u64,
     pub total_bytes: u64,
     pub created_at_pst: String,
@@ -577,7 +561,11 @@ mod tests {
     #[test]
     fn localized_message_codes_are_unique_and_non_empty() {
         let mut seen = HashSet::new();
-        for code in AGENT_MESSAGE_CODES.iter().chain(SYNC_PHASE_CODES.iter()) {
+        for code in AGENT_MESSAGE_CODES
+            .iter()
+            .chain(SYNC_PHASE_CODES.iter())
+            .chain(PERSISTED_MESSAGE_CODES.iter())
+        {
             assert!(!code.is_empty());
             assert!(seen.insert(*code), "duplicate code: {code}");
         }
@@ -627,6 +615,89 @@ mod tests {
             }
             other => panic!("unexpected payload: {other:?}"),
         }
+    }
+
+    #[test]
+    fn persisted_dtos_round_trip_localized_messages_and_stay_backward_compatible() {
+        let act_msg = LocalizedMessage::new("act_code").with_arg("n", 3);
+        let hold_msg = LocalizedMessage::new("hold_code").with_arg("count", 10);
+        let held_msg = LocalizedMessage::new("held_code").with_arg("folder", "Taxes");
+
+        let env = ResponseEnvelope::ok(Response::ActivityLog {
+            entries: vec![ActivityItemDto {
+                id: 1,
+                timestamp_pst: "2026-12-15 10:00:00 PST".into(),
+                action: "download_new".into(),
+                rel_path: Some("a.txt".into()),
+                bytes: Some(42),
+                outcome: "ok".into(),
+                detail: Some("English detail".into()),
+                detail_message: Some(act_msg.clone()),
+            }],
+        });
+        let decoded: ResponseEnvelope =
+            serde_json::from_str(&serde_json::to_string(&env).unwrap()).unwrap();
+        match decoded.payload {
+            Some(Response::ActivityLog { entries }) => {
+                assert_eq!(entries[0].detail_message, Some(act_msg));
+            }
+            other => panic!("unexpected payload: {other:?}"),
+        }
+
+        let hold_env = ResponseEnvelope::ok(Response::SafetyHolds {
+            holds: vec![SafetyHoldDto {
+                id: 2,
+                status: "pending".into(),
+                direction: "local_to_remote".into(),
+                reason: "English reason".into(),
+                reason_message: Some(hold_msg.clone()),
+                item_count: 10,
+                total_bytes: 1024,
+                created_at_pst: "2026-12-15 10:00:00 PST".into(),
+                sample_paths: vec!["a.txt".into()],
+            }],
+        });
+        let decoded_hold: ResponseEnvelope =
+            serde_json::from_str(&serde_json::to_string(&hold_env).unwrap()).unwrap();
+        match decoded_hold.payload {
+            Some(Response::SafetyHolds { holds }) => {
+                assert_eq!(holds[0].reason_message, Some(hold_msg));
+            }
+            other => panic!("unexpected payload: {other:?}"),
+        }
+
+        let held_env = ResponseEnvelope::ok(Response::HoldingList {
+            items: vec![HeldItemDto {
+                id: 3,
+                original_path: "Taxes/tmp~".into(),
+                reason: "English held reason".into(),
+                reason_message: Some(held_msg.clone()),
+                size_bytes: 5,
+                held_at_pst: "2026-12-15 10:00:00 PST".into(),
+                expires_at_pst: "2027-01-14 10:00:00 PST".into(),
+            }],
+        });
+        let decoded_held: ResponseEnvelope =
+            serde_json::from_str(&serde_json::to_string(&held_env).unwrap()).unwrap();
+        match decoded_held.payload {
+            Some(Response::HoldingList { items }) => {
+                assert_eq!(items[0].reason_message, Some(held_msg));
+            }
+            other => panic!("unexpected payload: {other:?}"),
+        }
+
+        // Legacy JSON without `detail_message` or `reason_message` decodes cleanly.
+        let legacy_act = r#"{"id":1,"timestamp_pst":"2026-12-15 10:00:00 PST","action":"download_new","rel_path":null,"bytes":null,"outcome":"ok","detail":"Legacy"}"#;
+        let parsed_act: ActivityItemDto = serde_json::from_str(legacy_act).unwrap();
+        assert_eq!(parsed_act.detail_message, None);
+
+        let legacy_hold = r#"{"id":2,"status":"pending","direction":"local_to_remote","reason":"Legacy","item_count":1,"total_bytes":10,"created_at_pst":"2026-12-15 10:00:00 PST","sample_paths":[]}"#;
+        let parsed_hold: SafetyHoldDto = serde_json::from_str(legacy_hold).unwrap();
+        assert_eq!(parsed_hold.reason_message, None);
+
+        let legacy_held = r#"{"id":3,"original_path":"a.txt","reason":"replaced_version","size_bytes":10,"held_at_pst":"2026-12-15 10:00:00 PST","expires_at_pst":"2027-01-14 10:00:00 PST"}"#;
+        let parsed_held: HeldItemDto = serde_json::from_str(legacy_held).unwrap();
+        assert_eq!(parsed_held.reason_message, None);
     }
 
     #[test]

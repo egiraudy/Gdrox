@@ -30,11 +30,11 @@ use thiserror::Error;
 
 use crate::profile::ProfileSyncMode;
 use crate::types::{
-    AccountId, ActivityLogEntry, ChangeEntry, EntryKind, FeedId, FileId, LocalFileId, PageToken,
-    RelPath, RemoteItem, RevisionId, VolumeId,
+    AccountId, ActivityLogEntry, ChangeEntry, EntryKind, FeedId, FileId, LocalFileId,
+    LocalizedMessage, PageToken, RelPath, RemoteItem, RevisionId, VolumeId,
 };
 
-pub const CURRENT_SCHEMA_VERSION: i64 = 3;
+pub const CURRENT_SCHEMA_VERSION: i64 = 4;
 
 /// Idempotent additions applied on every open, so existing databases get them without a migration.
 const ENSURE_EXTRAS: &str = "CREATE TABLE IF NOT EXISTS op_seq (id INTEGER PRIMARY KEY AUTOINCREMENT);
@@ -166,6 +166,7 @@ pub struct DownloadCommitBatchItem {
     pub rel_path: RelPath,
     pub size: u64,
     pub detail: Option<&'static str>,
+    pub detail_message: Option<LocalizedMessage>,
 }
 
 /// Returns `true` when `next` differs from the previously persisted `LocalNodeRow` in any
@@ -212,6 +213,7 @@ pub struct HeldItemRow {
     pub original_rel_path: RelPath,
     pub held_path: String,
     pub reason: String,
+    pub reason_message: Option<LocalizedMessage>,
     pub size_bytes: u64,
     pub held_at: Timestamp,
     pub expires_at: Timestamp,
@@ -251,6 +253,7 @@ pub struct SafetyHoldRow {
     pub account_id: AccountId,
     pub direction: String,
     pub reason: String,
+    pub reason_message: Option<LocalizedMessage>,
     pub item_count: u64,
     pub total_bytes: u64,
     pub manifest_json: String,
@@ -382,14 +385,16 @@ impl StateDb {
         }
 
         let tx = conn.transaction()?;
-        if current_ver < 1 {
-            tx.execute_batch(SCHEMA_V1)?;
-        }
-        if current_ver < 2 {
-            tx.execute_batch(SCHEMA_V2)?;
-        }
-        if current_ver < 3 {
-            tx.execute_batch(SCHEMA_V3)?;
+        const MIGRATIONS: [(i64, &str); 4] = [
+            (1, SCHEMA_V1),
+            (2, SCHEMA_V2),
+            (3, SCHEMA_V3),
+            (4, SCHEMA_V4),
+        ];
+        for (version, sql) in MIGRATIONS {
+            if current_ver < version {
+                tx.execute_batch(sql)?;
+            }
         }
         tx.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)?;
         tx.commit()?;
@@ -617,14 +622,15 @@ impl StateDb {
             let mut synced_stmt = tx.prepare_cached(UPSERT_SYNCED_NODE_SQL)?;
             let mut del_stmt = tx.prepare_cached("DELETE FROM op_journal WHERE op_id = ?1")?;
             let mut act_stmt = tx.prepare_cached(
-                "INSERT INTO activity_log (account_id, timestamp_unix, timestamp_iso, action, file_id, rel_path_json, bytes, outcome, detail)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'ok', ?8)",
+                "INSERT INTO activity_log (account_id, timestamp_unix, timestamp_iso, action, file_id, rel_path_json, bytes, outcome, detail, detail_message_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'ok', ?8, ?9)",
             )?;
             for item in items {
                 exec_upsert_synced_node(&mut synced_stmt, &item.synced)?;
                 del_stmt.execute(params![item.op_id])?;
                 let rel_json = serde_json::to_string(item.rel_path.segments())
                     .map_err(|e| DbError::InvalidData(e.to_string()))?;
+                let detail_msg_json = encode_localized_message(item.detail_message.as_ref())?;
                 act_stmt.execute(params![
                     account_id.0,
                     ts_unix,
@@ -634,6 +640,7 @@ impl StateDb {
                     rel_json,
                     item.size as i64,
                     item.detail,
+                    detail_msg_json,
                 ])?;
             }
         }
@@ -1154,14 +1161,34 @@ impl StateDb {
         outcome: &str,
         detail: Option<&str>,
     ) -> Result<i64, DbError> {
+        self.record_activity_localized(
+            account_id, timestamp, action, file_id, rel_path, bytes, outcome, detail, None,
+        )
+    }
+
+    /// Appends an entry with an optional localizable detail message to the 45-day journal.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_activity_localized(
+        &self,
+        account_id: &AccountId,
+        timestamp: Timestamp,
+        action: &str,
+        file_id: Option<&FileId>,
+        rel_path: Option<&RelPath>,
+        bytes: Option<u64>,
+        outcome: &str,
+        detail: Option<&str>,
+        detail_message: Option<&LocalizedMessage>,
+    ) -> Result<i64, DbError> {
         let rel_json = rel_path
             .map(|p| serde_json::to_string(p.segments()))
             .transpose()
             .map_err(|e| DbError::InvalidData(e.to_string()))?;
+        let detail_msg_json = encode_localized_message(detail_message)?;
         let conn = self.lock_conn();
         conn.execute(
-            "INSERT INTO activity_log (account_id, timestamp_unix, timestamp_iso, action, file_id, rel_path_json, bytes, outcome, detail)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            "INSERT INTO activity_log (account_id, timestamp_unix, timestamp_iso, action, file_id, rel_path_json, bytes, outcome, detail, detail_message_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
                 account_id.0,
                 timestamp.as_second(),
@@ -1172,6 +1199,7 @@ impl StateDb {
                 bytes.map(|b| b as i64),
                 outcome,
                 detail,
+                detail_msg_json,
             ],
         )?;
         Ok(conn.last_insert_rowid())
@@ -1236,7 +1264,7 @@ impl StateDb {
         });
         let conn = self.lock_conn();
         let mut stmt = conn.prepare(
-            "SELECT id, timestamp_iso, action, file_id, rel_path_json, bytes, outcome, detail
+            "SELECT id, timestamp_iso, action, file_id, rel_path_json, bytes, outcome, detail, detail_message_json
              FROM activity_log
              WHERE account_id = ?1
                AND timestamp_unix >= ?2
@@ -1274,6 +1302,7 @@ impl StateDb {
                     bytes: row.get::<_, Option<i64>>(5)?.map(|b| b as u64),
                     outcome: row.get(6)?,
                     detail: row.get(7)?,
+                    detail_message: decode_localized_message(row.get(8)?),
                 })
             },
         )?;
@@ -1410,12 +1439,13 @@ impl StateDb {
     pub fn record_held_item(&self, item: &HeldItemRow) -> Result<i64, DbError> {
         let rel_json = serde_json::to_string(item.original_rel_path.segments())
             .map_err(|e| DbError::InvalidData(e.to_string()))?;
+        let reason_msg_json = encode_localized_message(item.reason_message.as_ref())?;
         let conn = self.lock_conn();
         conn.execute(
             "INSERT INTO held_item (
                 account_id, file_id, original_rel_path_json, held_path, reason,
-                size_bytes, held_at, expires_at, content_stamp
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                size_bytes, held_at, expires_at, content_stamp, reason_message_json
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
                 item.account_id.0,
                 item.file_id.as_ref().map(|f| f.0.as_str()),
@@ -1426,6 +1456,7 @@ impl StateDb {
                 format_rfc3339_utc(item.held_at),
                 format_rfc3339_utc(item.expires_at),
                 item.content_stamp,
+                reason_msg_json,
             ],
         )?;
         Ok(conn.last_insert_rowid())
@@ -1843,7 +1874,7 @@ impl StateDb {
     pub fn list_held_items(&self, account_id: &AccountId) -> Result<Vec<HeldItemRow>, DbError> {
         let conn = self.lock_conn();
         let mut stmt = conn.prepare(
-            "SELECT id, account_id, file_id, original_rel_path_json, held_path, reason, size_bytes, held_at, expires_at, content_stamp
+            "SELECT id, account_id, file_id, original_rel_path_json, held_path, reason, size_bytes, held_at, expires_at, content_stamp, reason_message_json
              FROM held_item WHERE account_id = ?1 ORDER BY id DESC",
         )?;
         let rows = stmt.query_map(params![account_id.0], row_to_held_item)?;
@@ -1874,7 +1905,7 @@ impl StateDb {
     pub fn get_held_item(&self, id: i64) -> Result<Option<HeldItemRow>, DbError> {
         self.lock_conn()
             .query_row(
-                "SELECT id, account_id, file_id, original_rel_path_json, held_path, reason, size_bytes, held_at, expires_at, content_stamp
+                "SELECT id, account_id, file_id, original_rel_path_json, held_path, reason, size_bytes, held_at, expires_at, content_stamp, reason_message_json
                  FROM held_item WHERE id = ?1",
                 params![id],
                 row_to_held_item,
@@ -1898,7 +1929,7 @@ impl StateDb {
         // order and the comparison can use `idx_held_expires` (#194).
         let conn = self.lock_conn();
         let mut stmt = conn.prepare(
-            "SELECT id, account_id, file_id, original_rel_path_json, held_path, reason, size_bytes, held_at, expires_at, content_stamp
+            "SELECT id, account_id, file_id, original_rel_path_json, held_path, reason, size_bytes, held_at, expires_at, content_stamp, reason_message_json
              FROM held_item WHERE account_id = ?1 AND expires_at <= ?2 ORDER BY id DESC",
         )?;
         let rows = stmt.query_map(
@@ -1919,10 +1950,35 @@ impl StateDb {
         manifest_json: &str,
         created_at: Timestamp,
     ) -> Result<i64, DbError> {
+        self.insert_safety_hold_localized(
+            account_id,
+            direction,
+            reason,
+            item_count,
+            total_bytes,
+            manifest_json,
+            created_at,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_safety_hold_localized(
+        &self,
+        account_id: &AccountId,
+        direction: &str,
+        reason: &str,
+        item_count: u64,
+        total_bytes: u64,
+        manifest_json: &str,
+        created_at: Timestamp,
+        reason_message: Option<&LocalizedMessage>,
+    ) -> Result<i64, DbError> {
+        let reason_msg_json = encode_localized_message(reason_message)?;
         let conn = self.lock_conn();
         conn.execute(
-            "INSERT INTO safety_hold (account_id, direction, reason, item_count, total_bytes, manifest_json, created_at, status)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending')",
+            "INSERT INTO safety_hold (account_id, direction, reason, item_count, total_bytes, manifest_json, created_at, status, reason_message_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', ?8)",
             params![
                 account_id.0,
                 direction,
@@ -1931,6 +1987,7 @@ impl StateDb {
                 total_bytes as i64,
                 manifest_json,
                 format_rfc3339_utc(created_at),
+                reason_msg_json,
             ],
         )?;
         Ok(conn.last_insert_rowid())
@@ -1943,7 +2000,7 @@ impl StateDb {
     ) -> Result<Vec<SafetyHoldRow>, DbError> {
         let conn = self.lock_conn();
         let mut stmt = conn.prepare(
-            "SELECT id, account_id, direction, reason, item_count, total_bytes, manifest_json, created_at, status
+            "SELECT id, account_id, direction, reason, item_count, total_bytes, manifest_json, created_at, status, reason_message_json
              FROM safety_hold
              WHERE account_id = ?1 AND (?2 IS NULL OR status = ?2)
              ORDER BY id DESC",
@@ -1959,7 +2016,7 @@ impl StateDb {
     pub fn get_safety_hold(&self, id: i64) -> Result<Option<SafetyHoldRow>, DbError> {
         self.lock_conn()
             .query_row(
-                "SELECT id, account_id, direction, reason, item_count, total_bytes, manifest_json, created_at, status
+                "SELECT id, account_id, direction, reason, item_count, total_bytes, manifest_json, created_at, status, reason_message_json
                  FROM safety_hold WHERE id = ?1",
                 params![id],
                 row_to_safety_hold,
@@ -1977,10 +2034,38 @@ impl StateDb {
         total_bytes: u64,
         manifest_json: &str,
     ) -> Result<(), DbError> {
+        self.update_safety_hold_contents_localized(
+            id,
+            reason,
+            item_count,
+            total_bytes,
+            manifest_json,
+            None,
+        )
+    }
+
+    /// Replaces a pending hold's contents and optional localized reason message.
+    pub fn update_safety_hold_contents_localized(
+        &self,
+        id: i64,
+        reason: &str,
+        item_count: u64,
+        total_bytes: u64,
+        manifest_json: &str,
+        reason_message: Option<&LocalizedMessage>,
+    ) -> Result<(), DbError> {
+        let reason_msg_json = encode_localized_message(reason_message)?;
         self.lock_conn().execute(
-            "UPDATE safety_hold SET reason = ?2, item_count = ?3, total_bytes = ?4, manifest_json = ?5
+            "UPDATE safety_hold SET reason = ?2, item_count = ?3, total_bytes = ?4, manifest_json = ?5, reason_message_json = ?6
              WHERE id = ?1 AND status = 'pending'",
-            params![id, reason, item_count as i64, total_bytes as i64, manifest_json],
+            params![
+                id,
+                reason,
+                item_count as i64,
+                total_bytes as i64,
+                manifest_json,
+                reason_msg_json,
+            ],
         )?;
         Ok(())
     }
@@ -2321,6 +2406,17 @@ fn row_to_conflict(row: &rusqlite::Row<'_>) -> rusqlite::Result<ConflictRow> {
     })
 }
 
+fn encode_localized_message(msg: Option<&LocalizedMessage>) -> Result<Option<String>, DbError> {
+    msg.map(serde_json::to_string)
+        .transpose()
+        .map_err(|e| DbError::InvalidData(e.to_string()))
+}
+
+fn decode_localized_message(raw: Option<String>) -> Option<LocalizedMessage> {
+    raw.as_deref()
+        .and_then(|json| serde_json::from_str::<LocalizedMessage>(json).ok())
+}
+
 fn row_to_held_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<HeldItemRow> {
     let rel_json: String = row.get(3)?;
     let segments: Vec<String> = serde_json::from_str(&rel_json).unwrap_or_default();
@@ -2333,6 +2429,7 @@ fn row_to_held_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<HeldItemRow> {
         original_rel_path: RelPath::new(segments),
         held_path: row.get(4)?,
         reason: row.get(5)?,
+        reason_message: decode_localized_message(row.get(10)?),
         size_bytes: row.get::<_, i64>(6)? as u64,
         held_at: parse_rfc3339_utc(&held_str).unwrap_or_else(Timestamp::now),
         expires_at: parse_rfc3339_utc(&exp_str).unwrap_or_else(Timestamp::now),
@@ -2347,6 +2444,7 @@ fn row_to_safety_hold(row: &rusqlite::Row<'_>) -> rusqlite::Result<SafetyHoldRow
         account_id: AccountId(row.get(1)?),
         direction: row.get(2)?,
         reason: row.get(3)?,
+        reason_message: decode_localized_message(row.get(9)?),
         item_count: row.get::<_, i64>(4)? as u64,
         total_bytes: row.get::<_, i64>(5)? as u64,
         manifest_json: row.get(6)?,
@@ -2585,6 +2683,14 @@ CREATE TABLE IF NOT EXISTS shared_drive (
 /// #276: what a Drive-deletion hold held, so an edit saved into Holding afterwards is seen.
 const SCHEMA_V3: &str = "ALTER TABLE held_item ADD COLUMN content_stamp TEXT;";
 
+/// #363: optional structured `{code, args}` JSON alongside the English text on Journal
+/// entries, Safety Gate holds and Holding items for UI localization.
+const SCHEMA_V4: &str = "
+ALTER TABLE activity_log ADD COLUMN detail_message_json TEXT;
+ALTER TABLE safety_hold ADD COLUMN reason_message_json TEXT;
+ALTER TABLE held_item ADD COLUMN reason_message_json TEXT;
+";
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2668,6 +2774,7 @@ mod tests {
                 original_rel_path: RelPath::new(vec![format!("f{i}")]),
                 held_path: format!("/h/{i}"),
                 reason: "test".into(),
+                reason_message: None,
                 size_bytes: 1,
                 held_at: base,
                 expires_at: base + SignedDuration::from_millis(offset_ms),
@@ -3468,5 +3575,340 @@ mod tests {
         let to_delete: Vec<FileId> = (0..50).map(|i| FileId(format!("f-{i}"))).collect();
         assert_eq!(db.delete_synced_nodes_batch(&acct, &to_delete).unwrap(), 50);
         assert_eq!(db.list_synced_nodes(&acct).unwrap().len(), 50);
+    }
+
+    #[test]
+    fn schema_v3_migrates_to_v4_preserving_existing_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.db");
+        let acct = AccountId("acct-v3".into());
+        let now = Timestamp::from_second(1_800_000_000).unwrap();
+        let ts_iso = format_rfc3339_utc(now);
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(SCHEMA_V1).unwrap();
+            conn.execute_batch(SCHEMA_V2).unwrap();
+            conn.execute_batch(SCHEMA_V3).unwrap();
+            conn.pragma_update(None, "user_version", 3).unwrap();
+
+            conn.execute(
+                "INSERT INTO activity_log (account_id, timestamp_unix, timestamp_iso, action, file_id, rel_path_json, bytes, outcome, detail)
+                 VALUES (?1, ?2, ?3, 'download_new', 'f1', '[\"Report.pdf\"]', 1024, 'ok', 'Restored from Read Only mode')",
+                params![acct.0, now.as_second(), ts_iso],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO safety_hold (account_id, direction, reason, item_count, total_bytes, manifest_json, created_at, status)
+                 VALUES (?1, 'local_to_remote', '10-minute delete threshold exceeded', 5, 2048, '{\"sample_paths\":[\"a.txt\"]}', ?2, 'pending')",
+                params![acct.0, ts_iso],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO held_item (account_id, file_id, original_rel_path_json, held_path, reason, size_bytes, held_at, expires_at, content_stamp)
+                 VALUES (?1, 'f2', '[\"Old.txt\"]', '/holding/Old.txt', 'remote_deleted_or_excluded', 512, ?2, ?2, 'stamp-1')",
+                params![acct.0, ts_iso],
+            )
+            .unwrap();
+        }
+
+        let db = StateDb::open(&path).unwrap();
+        db.quick_check().unwrap();
+        assert!(path.with_extension("v3.bak").exists());
+        let ver: i64 = db
+            .lock_conn()
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ver, 4);
+
+        let entries = db.query_activity(&acct, None, None, None, 10).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(
+            entries[0].detail.as_deref(),
+            Some("Restored from Read Only mode")
+        );
+        assert_eq!(entries[0].detail_message, None);
+
+        let holds = db.list_safety_holds(&acct, None).unwrap();
+        assert_eq!(holds.len(), 1);
+        assert_eq!(holds[0].reason, "10-minute delete threshold exceeded");
+        assert_eq!(holds[0].reason_message, None);
+
+        let held = db.list_held_items(&acct).unwrap();
+        assert_eq!(held.len(), 1);
+        assert_eq!(held[0].reason, "remote_deleted_or_excluded");
+        assert_eq!(held[0].reason_message, None);
+        assert_eq!(held[0].content_stamp.as_deref(), Some("stamp-1"));
+
+        // Writing new rows with LocalizedMessage works cleanly after migration.
+        let msg = LocalizedMessage::new("test_code").with_arg("count", 2);
+        db.record_activity_localized(
+            &acct,
+            now,
+            "download_new",
+            None,
+            None,
+            None,
+            "ok",
+            Some("New entry"),
+            Some(&msg),
+        )
+        .unwrap();
+        let all_entries = db.query_activity(&acct, None, None, None, 10).unwrap();
+        assert_eq!(all_entries.len(), 2);
+        assert_eq!(all_entries[0].detail_message, Some(msg));
+    }
+
+    #[test]
+    fn localized_messages_round_trip_and_hold_update_replaces_message() {
+        let db = StateDb::open_in_memory().unwrap();
+        let acct = AccountId("acct-l10n".into());
+        let now = Timestamp::from_second(1_800_000_000).unwrap();
+
+        let act_msg = LocalizedMessage::new("act_detail").with_arg("n", 7);
+        let id_plain = db
+            .record_activity(
+                &acct,
+                now,
+                "upload_new",
+                None,
+                None,
+                None,
+                "ok",
+                Some("Plain detail"),
+            )
+            .unwrap();
+        let id_loc = db
+            .record_activity_localized(
+                &acct,
+                now + SignedDuration::from_secs(1),
+                "upload_update",
+                None,
+                None,
+                None,
+                "ok",
+                Some("Localized detail"),
+                Some(&act_msg),
+            )
+            .unwrap();
+        assert_ne!(id_plain, id_loc);
+
+        // Batch download commit writes both localized and plain activity rows.
+        let dl_msg = LocalizedMessage::new("dl_restore").with_arg("mode", "read_only");
+        let op1 = db.next_op_id().unwrap();
+        let op2 = db.next_op_id().unwrap();
+        db.commit_downloads_batch(
+            &acct,
+            now + SignedDuration::from_secs(2),
+            &[
+                DownloadCommitBatchItem {
+                    synced: SyncedNodeRow {
+                        account_id: acct.clone(),
+                        file_id: FileId("dl-1".into()),
+                        local_file_id: LocalFileId(vec![1]),
+                        agreed_parent_file_id: Some(FileId("root".into())),
+                        agreed_drive_name: "a.txt".into(),
+                        agreed_local_name: "a.txt".into(),
+                        name_key: "a.txt".into(),
+                        is_stub: false,
+                        was_disambiguated: false,
+                        content_sha256: None,
+                        content_md5: None,
+                        revision_id: None,
+                        size: 10,
+                        mtime_nanos: 1,
+                    },
+                    op_id: op1,
+                    action: "restore_deleted",
+                    rel_path: RelPath::new(vec!["a.txt".into()]),
+                    size: 10,
+                    detail: Some("Restored"),
+                    detail_message: Some(dl_msg.clone()),
+                },
+                DownloadCommitBatchItem {
+                    synced: SyncedNodeRow {
+                        account_id: acct.clone(),
+                        file_id: FileId("dl-2".into()),
+                        local_file_id: LocalFileId(vec![2]),
+                        agreed_parent_file_id: Some(FileId("root".into())),
+                        agreed_drive_name: "b.txt".into(),
+                        agreed_local_name: "b.txt".into(),
+                        name_key: "b.txt".into(),
+                        is_stub: false,
+                        was_disambiguated: false,
+                        content_sha256: None,
+                        content_md5: None,
+                        revision_id: None,
+                        size: 20,
+                        mtime_nanos: 2,
+                    },
+                    op_id: op2,
+                    action: "download_new",
+                    rel_path: RelPath::new(vec!["b.txt".into()]),
+                    size: 20,
+                    detail: None,
+                    detail_message: None,
+                },
+            ],
+        )
+        .unwrap();
+
+        let activities = db.query_activity(&acct, None, None, None, 10).unwrap();
+        assert_eq!(activities.len(), 4);
+        let by_id: HashMap<i64, ActivityLogEntry> =
+            activities.into_iter().map(|e| (e.id, e)).collect();
+        assert_eq!(by_id[&id_plain].detail_message, None);
+        assert_eq!(by_id[&id_loc].detail.as_deref(), Some("Localized detail"));
+        assert_eq!(by_id[&id_loc].detail_message, Some(act_msg));
+        let dl1 = by_id
+            .values()
+            .find(|e| e.file_id == Some(FileId("dl-1".into())))
+            .unwrap();
+        assert_eq!(dl1.detail_message, Some(dl_msg));
+        let dl2 = by_id
+            .values()
+            .find(|e| e.file_id == Some(FileId("dl-2".into())))
+            .unwrap();
+        assert_eq!(dl2.detail_message, None);
+
+        // Corrupt JSON in detail_message_json falls back to None while keeping detail text.
+        db.lock_conn()
+            .execute(
+                "UPDATE activity_log SET detail_message_json = 'not json' WHERE id = ?1",
+                params![id_loc],
+            )
+            .unwrap();
+        let after_corrupt = db.query_activity(&acct, None, None, None, 10).unwrap();
+        let corrupted = after_corrupt.iter().find(|e| e.id == id_loc).unwrap();
+        assert_eq!(corrupted.detail.as_deref(), Some("Localized detail"));
+        assert_eq!(corrupted.detail_message, None);
+
+        // HeldItemRow round-trips through get, list, and list_expired.
+        let held_msg = LocalizedMessage::new("held_msg").with_arg("folder", "Taxes");
+        let held_with_msg = db
+            .record_held_item(&HeldItemRow {
+                id: 0,
+                account_id: acct.clone(),
+                file_id: None,
+                original_rel_path: RelPath::new(vec!["Taxes".into(), "tmp~".into()]),
+                held_path: "/holding/tmp".into(),
+                reason: "Temp file".into(),
+                reason_message: Some(held_msg.clone()),
+                size_bytes: 5,
+                held_at: now - SignedDuration::from_hours(48),
+                expires_at: now - SignedDuration::from_hours(1),
+                content_stamp: None,
+            })
+            .unwrap();
+        let held_plain = db
+            .record_held_item(&HeldItemRow {
+                id: 0,
+                account_id: acct.clone(),
+                file_id: None,
+                original_rel_path: RelPath::new(vec!["b.txt".into()]),
+                held_path: "/holding/b".into(),
+                reason: "replaced_version".into(),
+                reason_message: None,
+                size_bytes: 6,
+                held_at: now,
+                expires_at: now + SignedDuration::from_hours(24),
+                content_stamp: None,
+            })
+            .unwrap();
+        assert_eq!(
+            db.get_held_item(held_with_msg)
+                .unwrap()
+                .unwrap()
+                .reason_message,
+            Some(held_msg.clone())
+        );
+        assert_eq!(
+            db.get_held_item(held_plain)
+                .unwrap()
+                .unwrap()
+                .reason_message,
+            None
+        );
+        let listed_held = db.list_held_items(&acct).unwrap();
+        assert_eq!(listed_held.len(), 2);
+        let expired = db.list_expired_held_items(&acct, now).unwrap();
+        assert_eq!(expired.len(), 1);
+        assert_eq!(expired[0].id, held_with_msg);
+        assert_eq!(expired[0].reason_message, Some(held_msg));
+
+        // SafetyHoldRow insert, list, get, update_localized, and update (clearing message).
+        let hold_msg1 = LocalizedMessage::new("hold_reason_1").with_arg("count", 10);
+        let hold_msg2 = LocalizedMessage::new("hold_reason_2").with_arg("count", 25);
+        let hid_plain = db
+            .insert_safety_hold(&acct, "local_to_remote", "plain reason", 3, 30, "{}", now)
+            .unwrap();
+        let hid_loc = db
+            .insert_safety_hold_localized(
+                &acct,
+                "local_to_remote",
+                "first reason",
+                10,
+                100,
+                "{}",
+                now,
+                Some(&hold_msg1),
+            )
+            .unwrap();
+        assert_ne!(hid_plain, hid_loc);
+        assert_eq!(
+            db.get_safety_hold(hid_plain)
+                .unwrap()
+                .unwrap()
+                .reason_message,
+            None
+        );
+        assert_eq!(
+            db.get_safety_hold(hid_loc).unwrap().unwrap().reason_message,
+            Some(hold_msg1)
+        );
+        assert_eq!(db.list_safety_holds(&acct, None).unwrap().len(), 2);
+
+        db.update_safety_hold_contents_localized(
+            hid_loc,
+            "second reason",
+            25,
+            250,
+            "{\"k\":1}",
+            Some(&hold_msg2),
+        )
+        .unwrap();
+        let updated = db.get_safety_hold(hid_loc).unwrap().unwrap();
+        assert_eq!(updated.reason, "second reason");
+        assert_eq!(updated.reason_message, Some(hold_msg2.clone()));
+
+        // Updating without a localized message clears reason_message instead of keeping stale JSON.
+        db.update_safety_hold_contents(hid_loc, "fallback only", 30, 300, "{}")
+            .unwrap();
+        let cleared = db.get_safety_hold(hid_loc).unwrap().unwrap();
+        assert_eq!(cleared.reason, "fallback only");
+        assert_eq!(cleared.reason_message, None);
+
+        // Re-apply localized message, approve the hold, and verify non-pending holds are untouched.
+        db.update_safety_hold_contents_localized(
+            hid_loc,
+            "final pending",
+            31,
+            310,
+            "{}",
+            Some(&hold_msg2),
+        )
+        .unwrap();
+        db.update_safety_hold_status(hid_loc, "approved").unwrap();
+        db.update_safety_hold_contents_localized(
+            hid_loc,
+            "should not overwrite",
+            99,
+            999,
+            "{}",
+            None,
+        )
+        .unwrap();
+        let approved = db.get_safety_hold(hid_loc).unwrap().unwrap();
+        assert_eq!(approved.reason, "final pending");
+        assert_eq!(approved.reason_message, Some(hold_msg2));
     }
 }

@@ -25,9 +25,9 @@ pub mod transport;
 pub use protocol::{
     ACTIVITY_ACTIONS, ACTIVITY_OUTCOMES, AGENT_MESSAGE_CODES, ActivityItemDto, BUILD, BadgeState,
     CONFLICT_KINDS, ConflictDto, DisambiguatedItemDto, FolderSelectionChangeDto, FolderTreeNodeDto,
-    HELD_ITEM_REASONS, HeldItemDto, LocalizedMessage, PROTOCOL_VERSION, ProfileSettingsDto,
-    ProfileStatusDto, Request, Response, ResponseEnvelope, SAFETY_HOLD_STATUSES, SYNC_PHASE_CODES,
-    SafetyHoldDto, SharedDriveDto, VERSION, VERSION_LINE,
+    HELD_ITEM_REASONS, HeldItemDto, LocalizedMessage, PERSISTED_MESSAGE_CODES, PROTOCOL_VERSION,
+    ProfileSettingsDto, ProfileStatusDto, Request, Response, ResponseEnvelope,
+    SAFETY_HOLD_STATUSES, SYNC_PHASE_CODES, SafetyHoldDto, SharedDriveDto, VERSION, VERSION_LINE,
 };
 pub use transport::{
     IpcError, call_unix_socket, read_frame, set_no_sigpipe, verify_peer_same_uid, write_frame,

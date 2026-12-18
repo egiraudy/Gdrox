@@ -2076,6 +2076,7 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                         original_rel_path: rel_path.clone(),
                         held_path: held.path.display().to_string(),
                         reason: reason.clone(),
+                        reason_message: None,
                         size_bytes: *size,
                         held_at: ctx.now,
                         expires_at: ctx.now
@@ -4945,6 +4946,7 @@ fn commit_displaced_after_swap(
                 original_rel_path: pre.rel_path.clone(),
                 held_path: held_path.display().to_string(),
                 reason: (*reason).into(),
+                reason_message: None,
                 size_bytes: *size,
                 held_at: ctx.now,
                 expires_at: ctx.now + SignedDuration::from_hours(HOLDING_RETENTION_DAYS * 24),
@@ -5115,6 +5117,7 @@ fn prepare_download_commit_row(
         rel_path: pre.rel_path.clone(),
         size,
         detail: restored,
+        detail_message: None,
     };
     let conflict = edit_beat_delete.then(|| EditBeatDeleteConflict {
         file_id: pre.file_id.clone(),
@@ -5238,6 +5241,7 @@ pub async fn recover_on_launch<R: RemoteProvider>(
                         original_rel_path: pre.rel_path,
                         held_path,
                         reason: pre.reason,
+                        reason_message: None,
                         size_bytes: pre.size,
                         held_at: pre.held_at,
                         expires_at: pre.held_at

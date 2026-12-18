@@ -204,6 +204,7 @@ async fn hold_recovery_records_the_item_next_to_earlier_ones() {
         original_rel_path: rel("earlier.txt"),
         held_path: "/held/earlier.txt".into(),
         reason: "drive_deleted".into(),
+        reason_message: None,
         size_bytes: 1,
         held_at: t0(),
         expires_at: t0() + SignedDuration::from_hours(30 * 24),

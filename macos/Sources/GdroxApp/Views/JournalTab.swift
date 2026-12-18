@@ -83,13 +83,14 @@ struct JournalTab: View {
                     Text(l10n.activityOutcome(entry.outcome))
                         .font(.caption)
                         .frame(width: 75, alignment: .leading)
+                    let renderedDetail = l10n.activityDetail(entry)
                     VStack(alignment: .leading, spacing: 1) {
-                        Text(entry.rel_path ?? entry.detail ?? "-").lineLimit(1)
-                        if entry.rel_path != nil, let detail = entry.detail, !detail.isEmpty {
+                        Text(entry.rel_path ?? renderedDetail ?? "-").lineLimit(1)
+                        if entry.rel_path != nil, let detail = renderedDetail, !detail.isEmpty {
                             Text(detail).font(.caption).foregroundStyle(.secondary).lineLimit(2)
                         }
                     }
-                    .help(entry.detail ?? "")
+                    .help(renderedDetail ?? "")
                     Spacer()
                     if let b = entry.bytes {
                         Text(l10n.formatBytes(b)).font(.caption).foregroundStyle(.secondary)
