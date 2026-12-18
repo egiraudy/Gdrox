@@ -157,7 +157,7 @@ The triage agent checks these and lists any that are missing:
 ### Merge gates
 All of these must pass before a merge, by a person or by automation:
 1. CI is green: fmt, clippy, Rust tests, Swift tests (plus the `mutants` check in `.github/workflows/mutants.yml` on PRs touching `crates/gdrox-core/src/`).
-2. A review comment from someone other than the builder ends in `Verdict: Ship.`
+2. A review comment from someone other than the builder ends in `Verdict: Ship.` The builder puts `Builder: <session id>` in the PR body and the reviewer puts `Reviewer: <session id>` in the review, and the merge gate ignores a review whose reviewer is the builder.
 3. The PR body has `Fixes #N` (or `Part of #N` for a step of a bigger ticket).
 4. The PR body has a `Specs:` line, either naming the spec sections changed or saying `n/a` with a reason.
 5. The PR adds a line to `CHANGELOG.md` under *Unreleased*, and its body has a `Changelog:` line naming the section. `scripts/check-pr.sh` checks the line; the review checks the diff. The release PR is the exception: it turns *Unreleased* into the version entry.
@@ -241,7 +241,7 @@ flowchart TD
     veto -->|new push| rg
 ```
 
-- **`review-gate` status, on every PR into `main`:** the owner's account's latest comment with a `Reviewed: <head commit>` line decides. It's success only when that comment has exactly one `Verdict:` line and it is `Verdict: Ship.`. It's failure otherwise, and pending when no comment names the head. Both lines count only at the start of a line, outside quotes, code blocks (fenced with ``` or ~~~, closed or not) and HTML comments. A new push has no status until it's reviewed again.
+- **`review-gate` status, on every PR into `main`:** the owner's account's latest comment with a `Reviewed: <head commit>` line decides, among the comments that count as independent: when the PR body has a `Builder: <session id>` line, a review counts only with exactly one `Reviewer: <session id>` line naming a different session (`scripts/review-identity.sh`, tested by `scripts/tests/review-identity.test.sh`). A review without it, or from the builder's own session, is ignored and the status stays pending, so a session cannot turn the gate green on its own PR (#443). A PR body with no `Builder:` line (one the owner built by hand) has no session to compare, so any review counts. It's success only when that comment has exactly one `Verdict:` line and it is `Verdict: Ship.`. It's failure otherwise, and pending when no comment names the head. Both lines count only at the start of a line, outside quotes, code blocks (fenced with ``` or ~~~, closed or not) and HTML comments. A new push has no status until it's reviewed again.
 - **Merge, when the repository variable `AUTO_MERGE` is `on` (it is, at the time of writing).** Common prerequisites for every auto-merge:
   - the PR comes from a branch of this repository, by the owner's account, into `main`, is not a draft, does not conflict with `main`, and does not carry the `hold` label;
   - `review-gate` is success;
@@ -265,7 +265,7 @@ flowchart TD
 - **Tripwires:**
   - **Post-merge CI failure** (`merge-gate-tripwire.yml`): triggers when `CI` fails on `main` for a merge-gate commit. It never pushes to `main`: it sets `AUTO_MERGE=off`, opens a `chore: revert #N after main CI failure` PR (reusing an existing open one for that commit), and posts an alert on #269 linking the failed run and the revert PR. Setting the variable needs an owner-provisioned repository secret `AUTO_MERGE_PAUSE_TOKEN` (a fine-grained token with **Variables: Read and write**), and opening the PR with `GITHUB_TOKEN` needs **Settings → Actions → General → Allow GitHub Actions to create and approve pull requests**. When either is missing, the tripwire alerts loudly on #269 so the owner can flip `AUTO_MERGE=off` or open the PR by hand. Revert PRs opened by `GITHUB_TOKEN` don't start `pull_request` workflows until a push or reopen.
   - **Weekly digest** (`merge-gate-digest.yml`): summarizes the past 7 days of auto-merges, follow-up `fix:` PRs that reference an earlier auto-merged PR, and `main` CI failures or tripwire revert PRs.
-- **Limit:** agents act through the owner's account, so GitHub can't tell their comments, statuses or labels from the owner's. The gate stops mistakes and work from strangers. Against an agent run that was itself manipulated, the protection is the separate builder and reviewer sessions, plus the path list.
+- **Limit:** agents act through the owner's account, so GitHub can't tell their comments, statuses or labels from the owner's. The `Builder:`/`Reviewer:` session ids catch an honest mistake, a session reviewing its own PR, but a session that lies about its id is not stopped. The gate stops mistakes and work from strangers. Against an agent run that was itself manipulated, the protection is the separate builder and reviewer sessions, plus the path list.
 
 ## Releases
 - One milestone per version (`v0.2.0`). Triage puts every `sev:P0`/`P1` in the next milestone.
