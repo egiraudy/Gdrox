@@ -85,6 +85,7 @@
 - The `fix-gdrox-issues` skill, keeping its safety invariants (#369).
 
 ### Documentation
+- `AGENTS.md` and the `review-pr` skill now say that a posted review must carry a `Reviewed: <head sha>` line and one `Verdict:` line, which `/ponytail-review` output lacks (#444).
 - User guide refreshed for the current app, with screenshots retaken in one style, plus a new menu bar popover screenshot (#71, #72, #220). README leads with selective sync (#84); README claims, CLI example, spec placeholders and signing notes corrected (#219).
 - Step-by-step guide to build and run Gdrox locally (#116). Crash recovery spec drops the copy search by operation ID (#304).
 

@@ -117,4 +117,6 @@ For a **diff-only review** (a PR from a fork or another author, unless the user 
 
 ## When you finish
 
+Whichever tool wrote the review, the comment you post ends with `Reviewed: <full head commit sha>` and exactly one `Verdict:` line, each at the start of its own line and outside quotes and code blocks. A review without the `Reviewed:` line leaves `review-gate` pending; `/ponytail-review` output has neither line, so add them before posting. A push after the review needs a new one.
+
 Tell the user the verdict, the must-fix findings in a line each, and the PR link. Don't merge, even with a Ship verdict: merging is the owner's call (or automation's, for `lane:auto` once enabled).
