@@ -10,7 +10,7 @@ on:
     # deleted: a removed review must stop counting.
     types: [created, edited, deleted]
   workflow_run:
-    workflows: [CI, Tickets]
+    workflows: [CI, Tickets, Mutants]
     types: [completed]
 
 permissions: {}
@@ -45,12 +45,18 @@ jobs:
           AUTO_MERGE: ${{ vars.AUTO_MERGE }}
           # Must match the job names in ci.yml and tickets.yml, and the ruleset on main.
           REQUIRED_CHECKS: check-portable check-macos dependencies pr-gates
-          # What may merge with no person: user docs, specs, tests, and pure SwiftUI views under
-          # macos/Sources/GdroxApp/Views/. Never other production code (including GdroxApp.swift,
-          # GdroxViewModel.swift, AttentionNotifier.swift, GdroxIPC/, GdroxFinderSync/,
-          # GdroxSupervisor/, updater code, or Rust source), CI, scripts, the agents' rules, the
-          # commands people run (development, build, OAuth setup) or legal pages.
-          ALLOWED_PATHS: ^(CHANGELOG\.md|docs/user-guide\.md|docs/origin\.md|docs/images/[^/]+|specs/[^/]+\.md|crates/[^/]+/tests/.+|macos/Tests/.+|macos/Sources/GdroxApp/Views/[^/]+\.swift)$
+          # Hard-stop files always require a person to merge, even if an issue is labeled lane:auto (#407):
+          # 1. Invariant-enforcing files (SafetyGate, Holding, StateDb/migrations, LocalFs::purge, Drive trash path).
+          HARD_STOP_INVARIANT_PATHS: ^(crates/gdrox-core/src/(safety|holding|db)(\.rs|/.*)|crates/gdrox-platform-macos/src/local_fs(\.rs|/.*)|crates/gdrox-drive/src/client(\.rs|/.*))$
+          # 2. Security, credentials, FFI, IPC protocol, updater, and signing/packaging files.
+          HARD_STOP_SECURITY_PATHS: ^(crates/gdrox-core/src/updater(\.rs|/.*)|crates/gdrox-drive/src/(oauth|tls)(\.rs|/.*)|crates/gdrox-platform-macos/src/(host|bridge)(\.rs|/.*)|crates/gdrox-platform-macos/objc/.*|crates/gdrox-ipc/.*|macos/Sources/(GdroxIPC|GdroxSupervisor|GdroxFinderSync)/.*|macos/Packaging/.*)$
+          # 3. Gate, CI, scripts, agent rules, dependency/build manifests, and setup/legal docs.
+          HARD_STOP_GOVERNANCE_PATHS: ^(\.github/.*|scripts/.*|\.agents/.*|\.claude/.*|\.cargo/.*|AGENTS\.md|CLAUDE\.md|Cargo\.toml|.+/Cargo\.toml|Cargo\.lock|deny\.toml|rust-toolchain\.toml|rustfmt\.toml|crates/[^/]+/build\.rs|macos/Package\.(swift|resolved)|LICENSE|NOTICE|TRADEMARKS\.md|docs/(ticket-workflow|development|build-from-source|oauth-setup|privacy-policy|terms-of-service)\.md)$
+          # Always-allowed lane:auto paths (docs, specs, tests, pure SwiftUI views).
+          BASE_ALLOWED_PATHS: ^(CHANGELOG\.md|docs/user-guide\.md|docs/origin\.md|docs/images/[^/]+|specs/[^/]+\.md|crates/[^/]+/tests/.+|macos/Tests/.+|macos/Sources/GdroxApp/Views/[^/]+\.swift)$
+          # Non-hard-stop data-safety crate source files allowed in lane:auto only for size:S fixes with a
+          # simulator test under crates/gdrox-sim/tests/ and (for gdrox-core) green `mutants` check.
+          DATA_SAFETY_SRC_PATHS: ^crates/(gdrox-core|gdrox-drive|gdrox-platform-macos)/src/.+\.rs$
         run: |
           set -euo pipefail
           # Drops HTML comments and fenced code blocks (``` or ~~~, closed or not), so quoted examples
@@ -96,6 +102,41 @@ jobs:
             echo "#$PR: a fork, another author's PR or a draft: a person merges"; exit 0
           fi
 
+          # Inspect changed files before checking linked issues, so data-safety source changes can
+          # enforce size:S, non-P0/P1, non-feature, simulator tests, and (for gdrox-core) mutants.
+          # The files list stops at 3000: refuse when it doesn't cover every changed file.
+          files_json="$(gh api --paginate "repos/$R/pulls/$PR/files" \
+            --jq '.[] | {filename, previous_filename: (.previous_filename // ""), status, additions}')"
+          listed_count="$(printf '%s\n' "$files_json" | jq -s 'length')"
+          if [ "$listed_count" -ne "$(field .changed_files)" ]; then
+            echo "#$PR: the files list doesn't cover all $(field .changed_files) changed files"; exit 0
+          fi
+          files="$(printf '%s\n' "$files_json" | jq -r '.filename, .previous_filename' | grep . || true)"
+          if [ -z "$files" ]; then echo "#$PR: no changed files"; exit 0; fi
+
+          # Hard-stop files always require a person, even when labeled lane:auto.
+          hard_stop="$(printf '%s\n' "$files" \
+            | grep -E "$HARD_STOP_INVARIANT_PATHS|$HARD_STOP_SECURITY_PATHS|$HARD_STOP_GOVERNANCE_PATHS" || true)"
+          if [ -n "$hard_stop" ]; then
+            echo "#$PR: touches hard-stop file(s); a person must merge:"; printf '%s\n' "$hard_stop"; exit 0
+          fi
+
+          ds_files="$(printf '%s\n' "$files" | grep -E "$DATA_SAFETY_SRC_PATHS" || true)"
+          outside="$(printf '%s\n' "$files" | grep -vE "$BASE_ALLOWED_PATHS" | grep -vE "$DATA_SAFETY_SRC_PATHS" || true)"
+          if [ -n "$outside" ]; then
+            echo "#$PR: changes files outside the lane:auto paths:"; printf '%s\n' "$outside"; exit 0
+          fi
+
+          if [ -n "$ds_files" ]; then
+            # Data-safety source fixes must add or update at least one simulator test under crates/gdrox-sim/tests/.
+            sim_tests="$(printf '%s\n' "$files_json" | jq -r '
+              select((.filename | test("^crates/gdrox-sim/tests/.+\\.rs$"))
+                     and .status != "removed" and (.additions > 0)) | .filename')"
+            if [ -z "$sim_tests" ]; then
+              echo "#$PR: touches data-safety source without adding or updating a simulator test under crates/gdrox-sim/tests/"; exit 0
+            fi
+          fi
+
           # Every issue GitHub will close on merge, however it was linked (keyword forms, other repos,
           # the sidebar), not only the `Fixes #N` this script could parse.
           closing="$(gh api graphql -F owner="${R%/*}" -F name="${R#*/}" -F n="$PR" -f query='
@@ -109,10 +150,21 @@ jobs:
             echo "#$PR: closes an issue in another repository"; exit 0
           fi
           for n in $(printf '%s' "$closing" | jq -r '.nodes[].number'); do
-            ok="$(gh api "repos/$R/issues/$n" --jq "[.labels[].name] as \$l | (.pull_request == null)
-                and .state == \"open\" and .user.login == \"$OWNER\" and (\$l | index(\"lane:auto\") != null)
-                and ((\$l | index(\"type:feature\")) == null or (\$l | index(\"approved\")) != null)")"
-            [ "$ok" = true ] || { echo "#$PR: #$n is not an open lane:auto issue the owner opened"; exit 0; }
+            if [ -n "$ds_files" ]; then
+              ok="$(gh api "repos/$R/issues/$n" --jq "[.labels[].name] as \$l | (.pull_request == null)
+                  and .state == \"open\" and .user.login == \"$OWNER\"
+                  and (\$l | index(\"lane:auto\") != null)
+                  and (\$l | index(\"size:S\") != null)
+                  and (\$l | index(\"sev:P0\") == null)
+                  and (\$l | index(\"sev:P1\") == null)
+                  and (\$l | index(\"type:feature\") == null)")"
+              [ "$ok" = true ] || { echo "#$PR: #$n does not meet data-safety lane:auto rules (open owner issue, lane:auto, size:S, not sev:P0/P1, not type:feature)"; exit 0; }
+            else
+              ok="$(gh api "repos/$R/issues/$n" --jq "[.labels[].name] as \$l | (.pull_request == null)
+                  and .state == \"open\" and .user.login == \"$OWNER\" and (\$l | index(\"lane:auto\") != null)
+                  and ((\$l | index(\"type:feature\")) == null or (\$l | index(\"approved\")) != null)")"
+              [ "$ok" = true ] || { echo "#$PR: #$n is not an open lane:auto issue the owner opened"; exit 0; }
+            fi
           done
 
           # GitHub also closes issues a commit message names (`Fixes #N`, `owner/repo#N`, a URL), and
@@ -127,22 +179,15 @@ jobs:
             echo "#$PR: a commit message closes an issue:"; printf '%s\n' "$closers"; exit 0
           fi
 
-          # The files list stops at 3000: refuse when it doesn't cover every changed file.
-          listed="$(gh api --paginate "repos/$R/pulls/$PR/files" --jq '.[] | [.filename, (.previous_filename // "")] | @tsv')"
-          if [ "$(printf '%s\n' "$listed" | grep -c .)" -ne "$(field .changed_files)" ]; then
-            echo "#$PR: the files list doesn't cover all $(field .changed_files) changed files"; exit 0
-          fi
-          files="$(printf '%s\n' "$listed" | tr '\t' '\n' | grep . || true)"
-          outside="$(printf '%s\n' "$files" | grep -vE "$ALLOWED_PATHS" || true)"
-          if [ -n "$outside" ]; then
-            echo "#$PR: changes files outside the lane:auto paths:"; printf '%s\n' "$outside"; exit 0
-          fi
-
           runs="$(gh api "repos/$R/commits/$sha/check-runs?per_page=100" \
-            --jq '.check_runs | group_by(.name) | map(max_by(.started_at)) | .[] | "\(.name) \(.conclusion)"')"
+            --jq '.check_runs | group_by(.name) | map(max_by(.id)) | .[] | "\(.name) \(.conclusion)"')"
           for c in $REQUIRED_CHECKS; do
             printf '%s\n' "$runs" | grep -qxF "$c success" || { echo "#$PR: $c is not green yet"; exit 0; }
           done
+          if [ -n "$ds_files" ] && printf '%s\n' "$ds_files" | grep -qE '^crates/gdrox-core/src/'; then
+            printf '%s\n' "$runs" | grep -qxF "mutants success" \
+              || { echo "#$PR: mutants is not green yet (0 new missed mutants required for gdrox-core lane:auto)"; exit 0; }
+          fi
 
           # sha pins the merge to the reviewed head: a newer push makes it fail. The gate writes the
           # merge commit's message itself, so no PR title or body text can close an issue through it.

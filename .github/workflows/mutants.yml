@@ -1,0 +1,61 @@
+name: Mutants
+
+# Mechanical mutation check for PRs touching crates/gdrox-core/src/ (#407).
+# Enforced by merge-gate.yml for lane:auto PRs in gdrox-core (0 new missed mutants).
+# For lane:agent-pr PRs, accepted equivalent mutants may still be documented for human review.
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'crates/gdrox-core/src/**'
+
+permissions: {}
+
+concurrency:
+  group: mutants-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  mutants:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Generate gdrox-core diff
+        id: diff
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          git diff "$BASE_SHA...HEAD" -- 'crates/gdrox-core/src/' > "$RUNNER_TEMP/pr.diff"
+          if [ -s "$RUNNER_TEMP/pr.diff" ]; then
+            echo "has_diff=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "No diff in crates/gdrox-core/src/; skipping cargo-mutants."
+            echo "has_diff=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Install the pinned Rust (rust-toolchain.toml)
+        if: steps.diff.outputs.has_diff == 'true'
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        if: steps.diff.outputs.has_diff == 'true'
+      - uses: taiki-e/install-action@v2
+        if: steps.diff.outputs.has_diff == 'true'
+        with:
+          tool: cargo-mutants
+      - name: Run cargo-mutants on gdrox-core diff
+        if: steps.diff.outputs.has_diff == 'true'
+        run: |
+          set -euo pipefail
+          listed="$(cargo mutants -p gdrox-core --in-diff "$RUNNER_TEMP/pr.diff" --list)"
+          if [ -z "$listed" ]; then
+            echo "0 mutants generated for crates/gdrox-core/src/ diff."
+            exit 0
+          fi
+          printf '%s\n' "$listed"
+          cargo mutants -p gdrox-core --in-diff "$RUNNER_TEMP/pr.diff" -j 3 --minimum-test-timeout 120 --no-shuffle
