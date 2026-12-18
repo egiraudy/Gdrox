@@ -85,6 +85,7 @@
 
 ### Tests
 - Simulator and unit coverage for: local delete of a file the user doesn't own, the `incompleteSearch` guard (#60, #64); Safety Gate windows, approval scope and trash/folder-create recovery (#230); launch recovery of uploads, downloads and holds (#231); swapped-download size checks (#234); Safety Gate, selective sync and conflict gaps (#242, #313); planner and executor mutation gaps (#347, #356); StateDb counters, Shared Drive flags and selection rule removal (#403). Audit batch 4 expanded runtime coverage (#26).
+- Tests for the sync controller's pause, shutdown and preemption flags and the per-folder pending and active counts the app shows (#PR).
 - `cargo-deny` and `cargo-mutants` are set up (#229).
 
 ### Dependencies
