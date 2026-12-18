@@ -46,13 +46,124 @@ use crate::traits::{
 };
 use crate::types::{
     AccountId, ActiveWorkerInfo, Depth, DurableItem, EntryKind, FeedId, FileId, Fingerprint,
-    LocalFileId, MetadataChange, OpId, ProfileId, QueueSnapshot, RelPath, RemoteItem, Replaced,
-    RevisionId, Staged, UploadRequest, UploadSession, UploadTarget, WorkerDirection,
+    LocalFileId, LocalizedMessage, MetadataChange, OpId, ProfileId, QueueSnapshot, RelPath,
+    RemoteItem, Replaced, RevisionId, Staged, UploadRequest, UploadSession, UploadTarget,
+    WorkerDirection,
 };
 
 pub const HOLDING_RETENTION_DAYS: i64 = 30;
 pub const DEFAULT_CONCURRENT_DOWNLOADS: usize = 8;
 pub const DEFAULT_CONCURRENT_UPLOADS: usize = 6;
+
+// Journal detail codes (#365). Each `record_activity_localized` call in this file writes the
+// English `detail` (what the CLI and `latest_activity_for_file` return) and one of these codes,
+// which the macOS app renders in the active language. Names, paths and raw error text travel as
+// message args and are never translated. Keep `EXECUTOR_PERSISTED_MESSAGE_CODES`, the
+// `gdrox-ipc` registry and the Swift renderer in step (a parity test checks all three).
+
+/// A fixed English journal sentence and the code that stands for it.
+#[derive(Clone, Copy)]
+pub(crate) struct FixedDetail {
+    pub code: &'static str,
+    pub text: &'static str,
+}
+
+impl FixedDetail {
+    pub(crate) fn message(self) -> LocalizedMessage {
+        LocalizedMessage::new(self.code)
+    }
+}
+
+pub const JOURNAL_RENAMED_LOCAL: &str = "journal_renamed_local";
+pub const JOURNAL_RENAMED_REMOTE: &str = "journal_renamed_remote";
+pub const JOURNAL_HOLD_LOCAL: &str = "journal_hold_local";
+pub const JOURNAL_SELECTIVE_MERGE: &str = "journal_selective_merge";
+pub const JOURNAL_REPLACE_PARTIAL: &str = "journal_replace_partial";
+pub const JOURNAL_DOWNLOAD_RECOVERY_FAILED: &str = "journal_download_recovery_failed";
+pub const JOURNAL_INDEX_REBUILT: &str = "journal_index_rebuilt";
+pub const JOURNAL_SHARED_DRIVE_ACCESS_REVOKED: &str = "journal_shared_drive_access_revoked";
+
+macro_rules! fixed_details {
+    ($($name:ident = $code:literal, $text:literal;)+) => {
+        $(const $name: FixedDetail = FixedDetail { code: $code, text: $text };)+
+        /// Codes of the fixed sentences, for the registry and the parity test.
+        const FIXED_DETAIL_CODES: &[&str] = &[$($code),+];
+    };
+}
+
+fixed_details! {
+    JD_RESTORE_READ_ONLY = "journal_restore_read_only",
+        "deleted on this Mac and downloaded again: Read Only mode never changes Google Drive. \
+         Enable Write Mode to move deletions to Drive Trash.";
+    JD_RESTORE_NOT_TRASHABLE = "journal_restore_not_trashable",
+        "deleted on this Mac and downloaded again: Gdrox can't move it to Drive Trash \
+         (not yours to trash, or edited on Drive).";
+    JD_CONFLICT_EDIT_EDIT_LOCAL_PRESERVED = "journal_conflict_edit_edit_local_preserved",
+        "both local and remote edited; local preserved as conflicted copy";
+    JD_CONFLICT_EDIT_VS_DELETE_LOCAL_KEPT = "journal_conflict_edit_vs_delete_local_kept",
+        "local edit preserved after remote delete";
+    JD_SKIP_SYMLINK = "journal_skip_symlink", "symlinks are never followed";
+    JD_SKIP_DETACHED_COLLISION = "journal_skip_detached_collision",
+        "left unsynced because a detached Google Drive folder has this name; \
+         rename the local folder or re-include the Drive folder to sync";
+    JD_DETACH_MOVED_ITEM = "journal_detach_moved_item",
+        "stopped syncing item moved into detached folder; Drive copy kept";
+    JD_NAME_HELD = "journal_name_held", "another synced item still holds this name";
+    JD_TRASH_DENIED = "journal_trash_denied",
+        "not owner / lacks canTrash permission; file will be restored locally";
+    JD_TRASH_ABORTED_REMOTE_EDITED = "journal_trash_aborted_remote_edited",
+        "remote file was edited before trash; edit wins and will be re-downloaded";
+    JD_TRASH_FOLDER_KEPT_UNCONFIRMED = "journal_trash_folder_kept_unconfirmed",
+        "kept Drive folder: could not confirm its current contents on Drive";
+    JD_TRASH_FOLDER_KEPT_CHILDREN = "journal_trash_folder_kept_children",
+        "kept Drive folder because non-trashed remote children remain";
+    JD_TRASHED_TO_DRIVE = "journal_trashed_to_drive", "moved to Google Drive Trash";
+    JD_PACKAGE_NOTE = "journal_package_note",
+        "synced macOS package as folder; Google Drive does not preserve all macOS package metadata";
+    JD_STUB_DUPLICATE_LOCAL = "journal_stub_duplicate_local",
+        "local copy of a Google Workspace stub was left local and not uploaded as JSON; duplicate it in Drive instead";
+    JD_CONFLICT_UPLOAD_REMOTE_DELETED = "journal_conflict_upload_remote_deleted",
+        "remote file deleted during upload; local edit preserved as new file";
+    JD_CONFLICT_REMOTE_CHANGED_BEFORE_UPLOAD = "journal_conflict_remote_changed_before_upload",
+        "remote changed before upload; local edit saved as conflicted copy";
+    JD_CONFLICT_REVISION_RACE = "journal_conflict_revision_race",
+        "concurrent remote revision landed during upload; downloaded as conflicted copy";
+    JD_EDIT_BEAT_DELETE = "journal_edit_beat_delete",
+        "deleted on this Mac but edited on Drive: the edit was kept";
+    JD_UPLOAD_NEW_RECOVERED = "journal_upload_new_recovered",
+        "verified idempotent upload after lost reply";
+    JD_UPLOAD_NEW_RESUMED = "journal_upload_new_resumed",
+        "resumed upload from persisted session URI";
+    JD_UPLOAD_UPDATE_RESUMED = "journal_upload_update_resumed",
+        "resumed upload update from persisted session URI";
+    JD_DOWNLOAD_RECOVERY_MISMATCH = "journal_download_recovery_mismatch",
+        "file changed after the interrupted download; not recorded as the Drive version";
+    JD_SWAP_RACE = "journal_conflict_swap_race", "app saved during download swap";
+    JD_SWAP_INTERRUPTED = "journal_conflict_swap_interrupted",
+        "old version preserved after an interrupted download swap";
+    JD_SWAP_RECOVERED = "journal_conflict_swap_recovered",
+        "local edit preserved during swapped recovery";
+    JD_STAGING_RECOVERY_SWAP = "journal_conflict_staging_recovery_swap",
+        "local edit preserved during staging recovery swap";
+    JD_VERIFIED_RECOVERY_SWAP = "journal_conflict_verified_recovery_swap",
+        "local edit preserved during verified recovery swap";
+}
+
+/// Every persisted message code written by `executor.rs` (#365).
+pub fn executor_persisted_message_codes() -> Vec<&'static str> {
+    let mut codes = vec![
+        JOURNAL_RENAMED_LOCAL,
+        JOURNAL_RENAMED_REMOTE,
+        JOURNAL_HOLD_LOCAL,
+        JOURNAL_SELECTIVE_MERGE,
+        JOURNAL_REPLACE_PARTIAL,
+        JOURNAL_DOWNLOAD_RECOVERY_FAILED,
+        JOURNAL_INDEX_REBUILT,
+        JOURNAL_SHARED_DRIVE_ACCESS_REVOKED,
+    ];
+    codes.extend_from_slice(FIXED_DETAIL_CODES);
+    codes
+}
 
 #[derive(Debug, Error)]
 pub enum ExecError {
@@ -1844,7 +1955,7 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                     size: fp.size,
                     mtime_nanos: fp.mtime_nanos,
                 })?;
-                db.record_activity(
+                db.record_activity_localized(
                     account_id,
                     ctx.now,
                     if restored.is_some() {
@@ -1856,7 +1967,8 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                     Some(rel_path),
                     Some(fp.size),
                     "ok",
-                    restored,
+                    restored.map(|d| d.text),
+                    restored.map(FixedDetail::message).as_ref(),
                 )?;
                 queue.queued_downloads = queue.queued_downloads.saturating_sub(1);
                 controller.set_snapshot(queue.clone());
@@ -2015,7 +2127,7 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                         continue;
                     }
                     db.upsert_synced_node(&row)?;
-                    db.record_activity(
+                    db.record_activity_localized(
                         account_id,
                         ctx.now,
                         "rename_local",
@@ -2024,6 +2136,7 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                         None,
                         "ok",
                         Some(&format!("from {}", from)),
+                        Some(&LocalizedMessage::new(JOURNAL_RENAMED_LOCAL).with_arg("from", from)),
                     )?;
                     summary.completed_ops += 1;
                 }
@@ -2095,7 +2208,7 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                         Some(rel_path),
                         reason,
                     )?;
-                    db.record_activity(
+                    db.record_activity_localized(
                         account_id,
                         ctx.now,
                         "hold_local",
@@ -2104,6 +2217,7 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                         Some(*size),
                         "ok",
                         Some(reason),
+                        Some(&LocalizedMessage::new(JOURNAL_HOLD_LOCAL).with_arg("reason", reason)),
                     )?;
                     summary.completed_ops += 1;
                 } else {
@@ -2309,7 +2423,7 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                         existing_synced.as_ref().map(|s| s.mtime_nanos).unwrap_or(0)
                     }),
                 })?;
-                db.record_activity(
+                db.record_activity_localized(
                     account_id,
                     ctx.now,
                     "rename_remote",
@@ -2318,6 +2432,11 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                     None,
                     "ok",
                     Some(&format!("{old_drive_name} -> {new_drive_name}")),
+                    Some(
+                        &LocalizedMessage::new(JOURNAL_RENAMED_REMOTE)
+                            .with_arg("old", old_drive_name)
+                            .with_arg("new", new_drive_name),
+                    ),
                 )?;
                 queue.queued_metadata_ops = queue.queued_metadata_ops.saturating_sub(1);
                 controller.set_snapshot(queue.clone());
@@ -2460,7 +2579,7 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                     Some(remote_revision_id),
                     ctx.now,
                 )?;
-                db.record_activity(
+                db.record_activity_localized(
                     account_id,
                     ctx.now,
                     "conflict_edit_edit",
@@ -2469,6 +2588,7 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                     Some(*local_size),
                     "conflict",
                     Some("both local and remote edited; local preserved as conflicted copy"),
+                    Some(&JD_CONFLICT_EDIT_EDIT_LOCAL_PRESERVED.message()),
                 )?;
                 controller.set_snapshot(queue.clone());
                 summary.completed_ops += completed;
@@ -2539,7 +2659,7 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                     None,
                     ctx.now,
                 )?;
-                db.record_activity(
+                db.record_activity_localized(
                     account_id,
                     ctx.now,
                     "conflict_edit_vs_delete",
@@ -2548,12 +2668,13 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                     Some(*local_size),
                     "conflict",
                     Some("local edit preserved after remote delete"),
+                    Some(&JD_CONFLICT_EDIT_VS_DELETE_LOCAL_KEPT.message()),
                 )?;
                 controller.set_snapshot(queue.clone());
                 summary.conflicts_recorded += 1;
             }
             PlannedOp::SkipSymlink { rel_path } if controller.first_symlink_report(rel_path) => {
-                db.record_activity(
+                db.record_activity_localized(
                     account_id,
                     ctx.now,
                     "skip_symlink",
@@ -2562,6 +2683,7 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                     None,
                     "skipped",
                     Some("symlinks are never followed"),
+                    Some(&JD_SKIP_SYMLINK.message()),
                 )?;
             }
             PlannedOp::SkipSymlink { .. } => {}
@@ -2569,7 +2691,7 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                 rel_path,
                 folder_id,
             } if controller.first_detached_collision_report(rel_path) => {
-                db.record_activity(
+                db.record_activity_localized(
                     account_id,
                     ctx.now,
                     "skip_detached_collision",
@@ -2577,10 +2699,8 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                     Some(rel_path),
                     None,
                     "skipped",
-                    Some(
-                        "left unsynced because a detached Google Drive folder has this name; \
-                         rename the local folder or re-include the Drive folder to sync",
-                    ),
+                    Some(JD_SKIP_DETACHED_COLLISION.text),
+                    Some(&JD_SKIP_DETACHED_COLLISION.message()),
                 )?;
             }
             PlannedOp::SkipDetachedCollision { .. } => {}
@@ -2597,7 +2717,7 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                         "; {same_name_files} file(s) share a name with a file already there (both kept)"
                     ));
                 }
-                db.record_activity(
+                db.record_activity_localized(
                     account_id,
                     ctx.now,
                     "selective_merge",
@@ -2606,6 +2726,10 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                     None,
                     "ok",
                     Some(&detail),
+                    Some(
+                        &LocalizedMessage::new(JOURNAL_SELECTIVE_MERGE)
+                            .with_arg("same_name", same_name_files),
+                    ),
                 )?;
             }
             PlannedOp::DetachSyncedItem {
@@ -2619,7 +2743,7 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                     db.set_selection_rule(account_id, file_id, SelectionMode::Detached, None)?;
                 }
                 db.delete_synced_node(account_id, file_id)?;
-                db.record_activity(
+                db.record_activity_localized(
                     account_id,
                     ctx.now,
                     "detach_moved_item",
@@ -2628,6 +2752,7 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                     None,
                     "ok",
                     Some("stopped syncing item moved into detached folder; Drive copy kept"),
+                    Some(&JD_DETACH_MOVED_ITEM.message()),
                 )?;
                 summary.completed_ops += 1;
             }
@@ -2779,12 +2904,12 @@ fn log_name_deferral(
     file_id: &FileId,
     rel_path: &RelPath,
 ) -> Result<(), ExecError> {
-    const DETAIL: &str = "another synced item still holds this name";
+    const DETAIL: &str = JD_NAME_HELD.text;
     let latest = db.latest_activity_for_file(account_id, file_id)?;
     if latest.is_none_or(|(_, outcome, detail)| {
         outcome != "deferred" || detail.as_deref() != Some(DETAIL)
     }) {
-        db.record_activity(
+        db.record_activity_localized(
             account_id,
             ctx.now,
             action,
@@ -2793,6 +2918,7 @@ fn log_name_deferral(
             None,
             "deferred",
             Some(DETAIL),
+            Some(&JD_NAME_HELD.message()),
         )?;
     }
     Ok(())
@@ -3571,7 +3697,7 @@ async fn run_journaled_trash_remote<R: RemoteProvider>(
     };
     if !may_trash {
         db.upsert_remote_node(account_id, &item_feed, &meta, None)?;
-        db.record_activity(
+        db.record_activity_localized(
             account_id,
             ctx.now,
             "trash_remote_denied",
@@ -3580,6 +3706,7 @@ async fn run_journaled_trash_remote<R: RemoteProvider>(
             Some(size),
             "skipped",
             Some("not owner / lacks canTrash permission; file will be restored locally"),
+            Some(&JD_TRASH_DENIED.message()),
         )?;
         return Ok(false);
     }
@@ -3600,7 +3727,7 @@ async fn run_journaled_trash_remote<R: RemoteProvider>(
         };
         if rev_changed || hash_changed {
             db.upsert_remote_node(account_id, &item_feed, &meta, None)?;
-            db.record_activity(
+            db.record_activity_localized(
                 account_id,
                 ctx.now,
                 "trash_remote_aborted",
@@ -3609,6 +3736,7 @@ async fn run_journaled_trash_remote<R: RemoteProvider>(
                 Some(size),
                 "skipped",
                 Some("remote file was edited before trash; edit wins and will be re-downloaded"),
+                Some(&JD_TRASH_ABORTED_REMOTE_EDITED.message()),
             )?;
             return Ok(false);
         }
@@ -3632,7 +3760,7 @@ async fn run_journaled_trash_remote<R: RemoteProvider>(
             PullEnd::Current => {}
             PullEnd::Interrupted => return Err(ExecError::Remote(RemoteError::Interrupted)),
             PullEnd::Incomplete => {
-                db.record_activity(
+                db.record_activity_localized(
                     account_id,
                     ctx.now,
                     "trash_remote_folder_kept",
@@ -3641,6 +3769,7 @@ async fn run_journaled_trash_remote<R: RemoteProvider>(
                     None,
                     "skipped",
                     Some("kept Drive folder: could not confirm its current contents on Drive"),
+                    Some(&JD_TRASH_FOLDER_KEPT_UNCONFIRMED.message()),
                 )?;
                 return Ok(false);
             }
@@ -3648,7 +3777,7 @@ async fn run_journaled_trash_remote<R: RemoteProvider>(
 
         // Verify no non-trashed children remain under this folder on Drive.
         if db.has_live_remote_child(account_id, file_id)? {
-            db.record_activity(
+            db.record_activity_localized(
                 account_id,
                 ctx.now,
                 "trash_remote_folder_kept",
@@ -3657,6 +3786,7 @@ async fn run_journaled_trash_remote<R: RemoteProvider>(
                 None,
                 "skipped",
                 Some("kept Drive folder because non-trashed remote children remain"),
+                Some(&JD_TRASH_FOLDER_KEPT_CHILDREN.message()),
             )?;
             return Ok(false);
         }
@@ -3696,7 +3826,7 @@ async fn run_journaled_trash_remote<R: RemoteProvider>(
         Some(rel_path),
         "local deletion propagated to Google Drive Trash (trashed=true)",
     )?;
-    db.record_activity(
+    db.record_activity_localized(
         account_id,
         ctx.now,
         "trash_remote",
@@ -3705,6 +3835,7 @@ async fn run_journaled_trash_remote<R: RemoteProvider>(
         Some(size),
         "ok",
         Some("moved to Google Drive Trash"),
+        Some(&JD_TRASHED_TO_DRIVE.message()),
     )?;
     db.remove_journal_op(op_id_num)?;
     Ok(true)
@@ -3797,13 +3928,11 @@ async fn run_journaled_create_dir<R: RemoteProvider>(
         &created.id,
     )?;
     let pkg_note = if crate::planner::is_macos_package_name(local_name) {
-        Some(
-            "synced macOS package as folder; Google Drive does not preserve all macOS package metadata",
-        )
+        Some(JD_PACKAGE_NOTE)
     } else {
         None
     };
-    db.record_activity(
+    db.record_activity_localized(
         account_id,
         ctx.now,
         "create_remote_dir",
@@ -3811,7 +3940,8 @@ async fn run_journaled_create_dir<R: RemoteProvider>(
         Some(rel_path),
         None,
         "ok",
-        pkg_note,
+        pkg_note.map(|d| d.text),
+        pkg_note.map(FixedDetail::message).as_ref(),
     )?;
     db.remove_journal_op(op_id_num)?;
     Ok(created)
@@ -3858,7 +3988,7 @@ async fn run_journaled_upload_new<R: RemoteProvider>(
             .is_some()
     {
         let _ = fs.discard_snapshot(&snapshot);
-        db.record_activity(
+        db.record_activity_localized(
             account_id,
             ctx.now,
             "stub_duplicate_local",
@@ -3867,6 +3997,7 @@ async fn run_journaled_upload_new<R: RemoteProvider>(
             Some(snap_size),
             "skipped",
             Some("local copy of a Google Workspace stub was left local and not uploaded as JSON; duplicate it in Drive instead"),
+            Some(&JD_STUB_DUPLICATE_LOCAL.message()),
         )?;
         return Ok(None);
     }
@@ -4069,7 +4200,7 @@ async fn run_journaled_upload_update<R: RemoteProvider>(
             None,
             ctx.now,
         )?;
-        db.record_activity(
+        db.record_activity_localized(
             account_id,
             ctx.now,
             "conflict_edit_vs_delete",
@@ -4078,6 +4209,7 @@ async fn run_journaled_upload_update<R: RemoteProvider>(
             Some(snap_size),
             "conflict",
             Some("remote file deleted during upload; local edit preserved as new file"),
+            Some(&JD_CONFLICT_UPLOAD_REMOTE_DELETED.message()),
         )?;
         return Ok(ExecutionSummary {
             completed_ops: 1,
@@ -4147,7 +4279,7 @@ async fn run_journaled_upload_update<R: RemoteProvider>(
             Some(head_rev),
             ctx.now,
         )?;
-        db.record_activity(
+        db.record_activity_localized(
             account_id,
             ctx.now,
             "conflict_edit_edit",
@@ -4156,6 +4288,7 @@ async fn run_journaled_upload_update<R: RemoteProvider>(
             Some(snap_size),
             "conflict",
             Some("remote changed before upload; local edit saved as conflicted copy"),
+            Some(&JD_CONFLICT_REMOTE_CHANGED_BEFORE_UPLOAD.message()),
         )?;
         return Ok(ExecutionSummary {
             completed_ops: 1,
@@ -4300,7 +4433,7 @@ enum DisplacedCommit {
         conflict_local_id: Option<LocalFileId>,
         size: u64,
         conflict_kind: &'static str,
-        activity_detail: String,
+        activity_detail: FixedDetail,
         from_staging: bool,
     },
 }
@@ -4461,7 +4594,7 @@ async fn stage_and_install_download<R: RemoteProvider>(
                         displaced.path == staged.path,
                         "swap_race_conflict",
                         "replaced_version",
-                        "app saved during download swap",
+                        JD_SWAP_RACE,
                         fs,
                     )?;
                     new
@@ -4643,7 +4776,7 @@ pub(crate) async fn recover_missed_revisions<R: RemoteProvider>(
                             Some(&missed.id),
                             now,
                         );
-                        let _ = db.record_activity(
+                        let _ = db.record_activity_localized(
                             account_id,
                             now,
                             "conflict_revision_race",
@@ -4652,6 +4785,7 @@ pub(crate) async fn recover_missed_revisions<R: RemoteProvider>(
                             missed.size,
                             "conflict",
                             Some("concurrent remote revision landed during upload; downloaded as conflicted copy"),
+                            Some(&JD_CONFLICT_REVISION_RACE.message()),
                         );
                         conflicts_recorded += 1;
                     }
@@ -4690,7 +4824,7 @@ fn record_partial_replace(
         Some(&pre.rel_path),
         &format!("partial replacement stopped midway; leftovers=[{list}]"),
     );
-    let _ = db.record_activity(
+    let _ = db.record_activity_localized(
         account_id,
         ctx.now,
         "replace_partial",
@@ -4699,6 +4833,7 @@ fn record_partial_replace(
         None,
         "deferred",
         Some(&format!("partial replacement; leftovers preserved: {list}")),
+        Some(&LocalizedMessage::new(JOURNAL_REPLACE_PARTIAL).with_arg("leftovers", &list)),
     );
     Ok(())
 }
@@ -4715,7 +4850,7 @@ fn recover_install(
     staged: &Staged,
     row: &crate::db::OpJournalRow,
     verified: (u64, String, String),
-    detail: &str,
+    detail: FixedDetail,
     db: &StateDb,
     fs: &dyn LocalFs,
 ) -> Result<(), ExecError> {
@@ -4770,7 +4905,7 @@ fn recover_install(
         Err(ExecError::Fs(e)) => {
             let _ = fs.discard_staged(staged);
             db.remove_journal_op(row.op_id)?;
-            db.record_activity(
+            db.record_activity_localized(
                 account_id,
                 ctx.now,
                 "download_recovery_failed",
@@ -4779,6 +4914,9 @@ fn recover_install(
                 None,
                 "error",
                 Some(&format!("could not install the recovered download: {e}")),
+                Some(
+                    &LocalizedMessage::new(JOURNAL_DOWNLOAD_RECOVERY_FAILED).with_arg("error", &e),
+                ),
             )?;
             return Ok(());
         }
@@ -4855,7 +4993,7 @@ fn prepare_displaced_after_swap(
     in_staging: bool,
     conflict_kind: &'static str,
     held_reason: &'static str,
-    activity_detail: &str,
+    activity_detail: FixedDetail,
     fs: &dyn LocalFs,
 ) -> Result<DisplacedCommit, ExecError> {
     let (disp_size, disp_sha256, disp_md5) = fs.hash_held(displaced)?;
@@ -4880,7 +5018,7 @@ fn prepare_displaced_after_swap(
             conflict_local_id: conflict_entry.map(|e| e.fingerprint.local_file_id),
             size: disp_size,
             conflict_kind,
-            activity_detail: activity_detail.to_string(),
+            activity_detail,
             from_staging: in_staging,
         })
     } else {
@@ -4921,7 +5059,7 @@ fn commit_displaced_after_swap(
                 Some(&pre.revision_id),
                 ctx.now,
             )?;
-            db.record_activity(
+            db.record_activity_localized(
                 account_id,
                 ctx.now,
                 "conflict_preserved",
@@ -4929,7 +5067,8 @@ fn commit_displaced_after_swap(
                 Some(conflict_path),
                 Some(*size),
                 "conflict",
-                Some(activity_detail),
+                Some(activity_detail.text),
+                Some(&activity_detail.message()),
             )?;
             Ok(true)
         }
@@ -5010,7 +5149,7 @@ fn recover_interrupted_swap(
         true,
         "swap_race_conflict_recovered",
         "replaced_version_recovered",
-        "old version preserved after an interrupted download swap",
+        JD_SWAP_INTERRUPTED,
         fs,
     )?;
     fs.make_durable(&[parent_dir_item(&pre.rel_path), DurableItem::StagingDir])?;
@@ -5036,16 +5175,14 @@ fn restore_note(
     account_id: &AccountId,
     file_id: &FileId,
     db: &StateDb,
-) -> Result<Option<&'static str>, ExecError> {
+) -> Result<Option<FixedDetail>, ExecError> {
     if db.get_synced_node(account_id, file_id)?.is_none() {
         return Ok(None);
     }
     Ok(Some(if ctx.sync_mode == ProfileSyncMode::ReadOnly {
-        "deleted on this Mac and downloaded again: Read Only mode never changes Google Drive. \
-         Enable Write Mode to move deletions to Drive Trash."
+        JD_RESTORE_READ_ONLY
     } else {
-        "deleted on this Mac and downloaded again: Gdrox can't move it to Drive Trash \
-         (not yours to trash, or edited on Drive)."
+        JD_RESTORE_NOT_TRASHABLE
     }))
 }
 
@@ -5116,8 +5253,8 @@ fn prepare_download_commit_row(
         },
         rel_path: pre.rel_path.clone(),
         size,
-        detail: restored,
-        detail_message: None,
+        detail: restored.map(|d| d.text),
+        detail_message: restored.map(FixedDetail::message),
     };
     let conflict = edit_beat_delete.then(|| EditBeatDeleteConflict {
         file_id: pre.file_id.clone(),
@@ -5147,7 +5284,7 @@ fn record_edit_beat_delete_conflict(
         Some(&conflict.revision_id),
         ctx.now,
     )?;
-    db.record_activity(
+    db.record_activity_localized(
         account_id,
         ctx.now,
         "conflict_edit_vs_delete",
@@ -5156,6 +5293,7 @@ fn record_edit_beat_delete_conflict(
         Some(conflict.size),
         "conflict",
         Some("deleted on this Mac but edited on Drive: the edit was kept"),
+        Some(&JD_EDIT_BEAT_DELETE.message()),
     )?;
     Ok(())
 }
@@ -5381,7 +5519,7 @@ pub async fn recover_on_launch<R: RemoteProvider>(
                             size: pre.snapshot_size,
                             mtime_nanos: pre.snapshot_mtime_nanos,
                         })?;
-                        db.record_activity(
+                        db.record_activity_localized(
                             account_id,
                             ctx.now,
                             "upload_new_recovered",
@@ -5390,6 +5528,7 @@ pub async fn recover_on_launch<R: RemoteProvider>(
                             Some(pre.snapshot_size),
                             "ok",
                             Some("verified idempotent upload after lost reply"),
+                            Some(&JD_UPLOAD_NEW_RECOVERED.message()),
                         )?;
                     }
                     Err(RemoteError::Interrupted) => {
@@ -5484,7 +5623,7 @@ pub async fn recover_on_launch<R: RemoteProvider>(
                                         &pre.parent_file_id,
                                         &item.id,
                                     )?;
-                                    db.record_activity(
+                                    db.record_activity_localized(
                                         account_id,
                                         ctx.now,
                                         "upload_new_resumed",
@@ -5493,6 +5632,7 @@ pub async fn recover_on_launch<R: RemoteProvider>(
                                         Some(pre.snapshot_size),
                                         "ok",
                                         Some("resumed upload from persisted session URI"),
+                                        Some(&JD_UPLOAD_NEW_RESUMED.message()),
                                     )?;
                                 }
                                 Err(RemoteError::Interrupted) => {
@@ -5648,7 +5788,7 @@ pub async fn recover_on_launch<R: RemoteProvider>(
                                         size: pre.snapshot_size,
                                         mtime_nanos: pre.snapshot_mtime_nanos,
                                     })?;
-                                    db.record_activity(
+                                    db.record_activity_localized(
                                         account_id,
                                         ctx.now,
                                         "upload_update_resumed",
@@ -5657,6 +5797,7 @@ pub async fn recover_on_launch<R: RemoteProvider>(
                                         Some(pre.snapshot_size),
                                         "ok",
                                         Some("resumed upload update from persisted session URI"),
+                                        Some(&JD_UPLOAD_UPDATE_RESUMED.message()),
                                     )?;
                                 }
                                 Err(RemoteError::Interrupted) => {
@@ -5756,7 +5897,7 @@ pub async fn recover_on_launch<R: RemoteProvider>(
                         &staged,
                         &staged_row,
                         (size, sha256, md5),
-                        "local edit preserved during staging recovery swap",
+                        JD_STAGING_RECOVERY_SWAP,
                         db,
                         fs,
                     )?;
@@ -5780,7 +5921,7 @@ pub async fn recover_on_launch<R: RemoteProvider>(
                         &staged,
                         &row,
                         verified,
-                        "local edit preserved during verified recovery swap",
+                        JD_VERIFIED_RECOVERY_SWAP,
                         db,
                         fs,
                     )?;
@@ -5811,7 +5952,7 @@ pub async fn recover_on_launch<R: RemoteProvider>(
                             in_staging,
                             "swap_race_conflict_recovered",
                             "replaced_version_recovered",
-                            "local edit preserved during swapped recovery",
+                            JD_SWAP_RECOVERED,
                             fs,
                         ) {
                             let mut durable =
@@ -5855,7 +5996,7 @@ pub async fn recover_on_launch<R: RemoteProvider>(
                     });
                     let Some((actual_size, sha, md5)) = verified else {
                         db.remove_journal_op(row.op_id)?;
-                        db.record_activity(
+                        db.record_activity_localized(
                             account_id,
                             ctx.now,
                             "download_recovery_mismatch",
@@ -5864,6 +6005,7 @@ pub async fn recover_on_launch<R: RemoteProvider>(
                             None,
                             "skipped",
                             Some("file changed after the interrupted download; not recorded as the Drive version"),
+                            Some(&JD_DOWNLOAD_RECOVERY_MISMATCH.message()),
                         )?;
                         recovered += 1;
                         continue;
@@ -5997,7 +6139,7 @@ async fn relist_feed<R: RemoteProvider>(
     if !incomplete {
         db.save_cursor(account_id, feed, &start_tok, watcher_token)?;
     }
-    db.record_activity(
+    db.record_activity_localized(
         account_id,
         now,
         "index_rebuilt",
@@ -6008,6 +6150,7 @@ async fn relist_feed<R: RemoteProvider>(
         Some(&format!(
             "rebuilt remote index ({total} items, zero inferred deletes)"
         )),
+        Some(&LocalizedMessage::new(JOURNAL_INDEX_REBUILT).with_arg("total", total)),
     )?;
     Ok((total, !incomplete))
 }
@@ -6184,7 +6327,7 @@ pub async fn sync_shared_drives_discovery<R: RemoteProvider>(
         if !live_ids.contains(&old.drive_id) {
             let affected = db.mark_shared_drive_revoked(account_id, &old.drive_id)?;
             if affected > 0 {
-                db.record_activity(
+                db.record_activity_localized(
                     account_id,
                     now,
                     "shared_drive_access_revoked",
@@ -6196,6 +6339,11 @@ pub async fn sync_shared_drives_discovery<R: RemoteProvider>(
                         "account lost access to Shared Drive '{}' ({affected} item(s) marked for local quarantine)",
                         old.name
                     )),
+                    Some(
+                        &LocalizedMessage::new(JOURNAL_SHARED_DRIVE_ACCESS_REVOKED)
+                            .with_arg("drive", &old.name)
+                            .with_arg("items", affected),
+                    ),
                 )?;
             }
         }
@@ -6269,6 +6417,18 @@ fn local_tree_size(fs: &dyn LocalFs, path: &RelPath) -> Result<u64, FsError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn executor_journal_codes_are_unique_and_complete() {
+        let codes = executor_persisted_message_codes();
+        let unique: HashSet<_> = codes.iter().collect();
+        assert_eq!(unique.len(), codes.len(), "duplicate journal code");
+        assert_eq!(codes.len(), 8 + FIXED_DETAIL_CODES.len());
+        assert!(codes.iter().all(|c| c.starts_with("journal_")));
+        assert!(codes.contains(&JOURNAL_INDEX_REBUILT));
+        assert!(codes.contains(&JD_TRASHED_TO_DRIVE.code));
+        assert_eq!(JD_SKIP_SYMLINK.message().code, "journal_skip_symlink");
+    }
 
     #[test]
     fn symlink_is_reported_once_per_controller() {

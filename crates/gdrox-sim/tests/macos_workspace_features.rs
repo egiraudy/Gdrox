@@ -322,6 +322,11 @@ async fn macos_package_bundle_syncs_as_folder_with_grouped_children() {
         logs.iter()
             .any(|l| l.detail.as_deref().unwrap_or("").contains("macOS package"))
     );
+    // The same entry carries a code, so the app can show it in the active language (#365).
+    assert!(logs.iter().any(|l| l.detail_message
+        == Some(gdrox_core::types::LocalizedMessage::new(
+            "journal_package_note"
+        ))));
 
     // Subsequent sync cycle is completely converged (zero ops).
     let p1 = plan(&ctx, &build_state(&db, &acct, &fs));

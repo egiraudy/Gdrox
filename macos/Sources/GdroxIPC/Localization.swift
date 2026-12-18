@@ -204,6 +204,42 @@ public struct GdroxL10n: Equatable, Sendable {
         "journal_safety_hold",
         "journal_safety_hold_approved",
         "journal_safety_hold_restored",
+        "journal_renamed_local",
+        "journal_renamed_remote",
+        "journal_hold_local",
+        "journal_selective_merge",
+        "journal_replace_partial",
+        "journal_download_recovery_failed",
+        "journal_index_rebuilt",
+        "journal_shared_drive_access_revoked",
+        "journal_restore_read_only",
+        "journal_restore_not_trashable",
+        "journal_conflict_edit_edit_local_preserved",
+        "journal_conflict_edit_vs_delete_local_kept",
+        "journal_skip_symlink",
+        "journal_skip_detached_collision",
+        "journal_detach_moved_item",
+        "journal_name_held",
+        "journal_trash_denied",
+        "journal_trash_aborted_remote_edited",
+        "journal_trash_folder_kept_unconfirmed",
+        "journal_trash_folder_kept_children",
+        "journal_trashed_to_drive",
+        "journal_package_note",
+        "journal_stub_duplicate_local",
+        "journal_conflict_upload_remote_deleted",
+        "journal_conflict_remote_changed_before_upload",
+        "journal_conflict_revision_race",
+        "journal_edit_beat_delete",
+        "journal_upload_new_recovered",
+        "journal_upload_new_resumed",
+        "journal_upload_update_resumed",
+        "journal_download_recovery_mismatch",
+        "journal_conflict_swap_race",
+        "journal_conflict_swap_interrupted",
+        "journal_conflict_swap_recovered",
+        "journal_conflict_staging_recovery_swap",
+        "journal_conflict_verified_recovery_swap",
     ]
 
     /// Every `conflict.kind` stored by `gdrox-core` (mirrors `CONFLICT_KINDS` in `gdrox-ipc`).
@@ -593,6 +629,61 @@ public struct GdroxL10n: Equatable, Sendable {
             )
         case "journal_safety_hold_restored":
             return format("journal.detail.safety_hold_restored", strArg("id"))
+        case "journal_restore_read_only": return string("journal.detail.restore_read_only")
+        case "journal_restore_not_trashable": return string("journal.detail.restore_not_trashable")
+        case "journal_conflict_edit_edit_local_preserved": return string("journal.detail.conflict_edit_edit_local_preserved")
+        case "journal_conflict_edit_vs_delete_local_kept": return string("journal.detail.conflict_edit_vs_delete_local_kept")
+        case "journal_skip_symlink": return string("journal.detail.skip_symlink")
+        case "journal_skip_detached_collision": return string("journal.detail.skip_detached_collision")
+        case "journal_detach_moved_item": return string("journal.detail.detach_moved_item")
+        case "journal_name_held": return string("journal.detail.name_held")
+        case "journal_trash_denied": return string("journal.detail.trash_denied")
+        case "journal_trash_aborted_remote_edited": return string("journal.detail.trash_aborted_remote_edited")
+        case "journal_trash_folder_kept_unconfirmed": return string("journal.detail.trash_folder_kept_unconfirmed")
+        case "journal_trash_folder_kept_children": return string("journal.detail.trash_folder_kept_children")
+        case "journal_trashed_to_drive": return string("journal.detail.trashed_to_drive")
+        case "journal_package_note": return string("journal.detail.package_note")
+        case "journal_stub_duplicate_local": return string("journal.detail.stub_duplicate_local")
+        case "journal_conflict_upload_remote_deleted": return string("journal.detail.conflict_upload_remote_deleted")
+        case "journal_conflict_remote_changed_before_upload": return string("journal.detail.conflict_remote_changed_before_upload")
+        case "journal_conflict_revision_race": return string("journal.detail.conflict_revision_race")
+        case "journal_edit_beat_delete": return string("journal.detail.edit_beat_delete")
+        case "journal_upload_new_recovered": return string("journal.detail.upload_new_recovered")
+        case "journal_upload_new_resumed": return string("journal.detail.upload_new_resumed")
+        case "journal_upload_update_resumed": return string("journal.detail.upload_update_resumed")
+        case "journal_download_recovery_mismatch": return string("journal.detail.download_recovery_mismatch")
+        case "journal_conflict_swap_race": return string("journal.detail.conflict_swap_race")
+        case "journal_conflict_swap_interrupted": return string("journal.detail.conflict_swap_interrupted")
+        case "journal_conflict_swap_recovered": return string("journal.detail.conflict_swap_recovered")
+        case "journal_conflict_staging_recovery_swap": return string("journal.detail.conflict_staging_recovery_swap")
+        case "journal_conflict_verified_recovery_swap": return string("journal.detail.conflict_verified_recovery_swap")
+        case "journal_renamed_local":
+            return format("journal.detail.renamed_local", strArg("from"))
+        case "journal_renamed_remote":
+            return format("journal.detail.renamed_remote", strArg("old"), strArg("new"))
+        case "journal_hold_local":
+            return heldItemReason(strArg("reason"))
+        case "journal_selective_merge":
+            let base = string("journal.detail.selective_merge")
+            let sameName = intArg("same_name")
+            guard sameName > 0 else { return base }
+            return format(
+                "journal.detail.selective_merge_same_name",
+                base,
+                plural("plural.journal_same_name_files", count: sameName)
+            )
+        case "journal_replace_partial":
+            return format("journal.detail.replace_partial", strArg("leftovers"))
+        case "journal_download_recovery_failed":
+            return format("journal.detail.download_recovery_failed", strArg("error"))
+        case "journal_index_rebuilt":
+            return format("journal.detail.index_rebuilt", plural("plural.items", count: intArg("total")))
+        case "journal_shared_drive_access_revoked":
+            return format(
+                "journal.detail.shared_drive_access_revoked",
+                strArg("drive"),
+                plural("plural.items", count: intArg("items"))
+            )
         default:
             return nil
         }

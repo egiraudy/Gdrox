@@ -83,6 +83,42 @@ pub const PERSISTED_MESSAGE_CODES: &[&str] = &[
     "journal_safety_hold",
     "journal_safety_hold_approved",
     "journal_safety_hold_restored",
+    "journal_renamed_local",
+    "journal_renamed_remote",
+    "journal_hold_local",
+    "journal_selective_merge",
+    "journal_replace_partial",
+    "journal_download_recovery_failed",
+    "journal_index_rebuilt",
+    "journal_shared_drive_access_revoked",
+    "journal_restore_read_only",
+    "journal_restore_not_trashable",
+    "journal_conflict_edit_edit_local_preserved",
+    "journal_conflict_edit_vs_delete_local_kept",
+    "journal_skip_symlink",
+    "journal_skip_detached_collision",
+    "journal_detach_moved_item",
+    "journal_name_held",
+    "journal_trash_denied",
+    "journal_trash_aborted_remote_edited",
+    "journal_trash_folder_kept_unconfirmed",
+    "journal_trash_folder_kept_children",
+    "journal_trashed_to_drive",
+    "journal_package_note",
+    "journal_stub_duplicate_local",
+    "journal_conflict_upload_remote_deleted",
+    "journal_conflict_remote_changed_before_upload",
+    "journal_conflict_revision_race",
+    "journal_edit_beat_delete",
+    "journal_upload_new_recovered",
+    "journal_upload_new_resumed",
+    "journal_upload_update_resumed",
+    "journal_download_recovery_mismatch",
+    "journal_conflict_swap_race",
+    "journal_conflict_swap_interrupted",
+    "journal_conflict_swap_recovered",
+    "journal_conflict_staging_recovery_swap",
+    "journal_conflict_verified_recovery_swap",
 ];
 
 /// Every `conflict.kind` stored by `gdrox-core` (#264).
@@ -606,6 +642,21 @@ mod tests {
             assert!(
                 registered.contains(*code),
                 "missing safety persisted code in PERSISTED_MESSAGE_CODES: {code}"
+            );
+        }
+    }
+
+    #[test]
+    fn executor_persisted_codes_are_registered_in_protocol() {
+        let registered: HashSet<&str> = PERSISTED_MESSAGE_CODES.iter().copied().collect();
+        let executor_codes = gdrox_core::executor::executor_persisted_message_codes();
+        assert!(executor_codes.len() >= 36, "executor lost journal codes");
+        let mut seen = HashSet::new();
+        for code in executor_codes {
+            assert!(seen.insert(code), "duplicate executor code: {code}");
+            assert!(
+                registered.contains(code),
+                "missing executor persisted code in PERSISTED_MESSAGE_CODES: {code}"
             );
         }
     }
