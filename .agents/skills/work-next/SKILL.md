@@ -76,7 +76,7 @@ gh issue edit N --remove-label status:in-progress --add-label status:in-review
 
 Then get a review by another agent, using the `review-pr` skill in a fresh session. Never review your own PR.
 
-**Start the review in its own session (desktop sessions with `start_session`).** Don't just say "ask for a review". Right after the PR opens, start it:
+**Start the review in its own session (desktop sessions with `start_session`).** Don't just say "ask for a review". But don't offer or start it while CI runs: a review posted before the checks finish marks the head commit reviewed without covering the CI result. Read the head commit's check runs (as `review-pr` gate 1 does). Until the four required checks (`check-portable`, `check-macos`, `dependencies`, `pr-gates`) have finished, plus `mutants` when the PR changes `crates/gdrox-core/src/`, tell the owner "PR opened, CI running, review after CI" and ask nothing more. Once they have finished, start the review:
 - Call `start_session` with `context: "fresh"` and a brief that names the PR (`Run the review-pr skill on PR #P, which fixes #N. You did not build it. Post the review on the PR. Never merge, push or edit labels.`). Use `initiation: "own_initiative"`, so the owner starts it with one click; use `"user_asked"` when the owner asked you to work through the queue or to automate reviews.
 - Don't wait for it. When its turn ends, a note quotes its verdict; if it says `Verdict: fix … first.`, fix the findings under step 6 and start a new review of the new head commit.
 - Cloud scheduled runs skip this: the review run (`.claude/scheduled/review.md`) already reviews every owner PR, in its own session.
