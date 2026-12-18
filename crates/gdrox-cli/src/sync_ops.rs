@@ -557,7 +557,7 @@ pub async fn run_read_only_sync_once(
     let sync_plan = compute_plan(cfg, &db, &fs, root_folder_id, &root_info)?;
     let exec_started = Instant::now();
     let ctrl = SyncController::new();
-    // The host keeps resumable upload sessions in the Keychain, as the agent does.
+    // Resumable upload sessions are journaled in `op_journal` (#82), not the Keychain.
     let opts = gdrox_core::ExecOptions {
         host: Some((host, &cfg.profile_id)),
         ..gdrox_core::ExecOptions::default()

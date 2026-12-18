@@ -1870,6 +1870,7 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                 fs.write_staged(&staged, 0, &bytes)?;
                 fs.make_durable(&[DurableItem::Staged(staged.path.clone())])?;
                 let mut stub_durable = vec![parent_dir_item(rel_path), DurableItem::StagingDir];
+                let mut displaced_stub = None;
                 let fp = if replacing_existing {
                     let cur = fs.stat(rel_path)?.ok_or(FsError::NotFound)?;
                     // Replace only this item's own shortcut: the file it owns, or an unowned one
@@ -1898,6 +1899,7 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                             if displaced.path != staged.path {
                                 stub_durable.push(DurableItem::HoldingDir);
                             }
+                            displaced_stub = Some((displaced, cur.fingerprint.size));
                             new
                         }
                         Replaced::Stale | Replaced::Busy | Replaced::Partial { .. } => {
@@ -1931,6 +1933,22 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                     },
                 );
                 fs.make_durable(&stub_durable)?;
+                if let Some((displaced, old_size)) = displaced_stub {
+                    db.record_held_item(&HeldItemRow {
+                        id: 0,
+                        account_id: account_id.clone(),
+                        file_id: Some(file_id.clone()),
+                        original_rel_path: rel_path.clone(),
+                        held_path: displaced.path.display().to_string(),
+                        reason: "replaced_version".into(),
+                        reason_message: None,
+                        size_bytes: old_size,
+                        held_at: ctx.now,
+                        expires_at: ctx.now
+                            + SignedDuration::from_hours(HOLDING_RETENTION_DAYS * 24),
+                        content_stamp: None,
+                    })?;
+                }
                 if let Some(echo) = opts.echo {
                     echo.record_local_write(rel_path, &fp);
                 }

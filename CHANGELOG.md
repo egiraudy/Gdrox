@@ -16,6 +16,7 @@
 - Journal entries written while syncing (downloads, uploads, renames, deletions, conflicts, crash recovery) now show their detail in the active macOS app language; older entries and the CLI keep the English text (#365).
 - Journal entries for resolved conflicts, Holding (restore, delete, edit brought back) and folder selection (uncheck, detach, save) now show their detail in the active macOS app language, and so do the two Holding reasons written when a folder is unchecked; older entries and the CLI keep the English text (#437).
 - Journal entries about sync mode, saved settings and configuration, renames that settle a name clash, offline-copy exports and automatic pauses now show their detail in the active macOS app language, whether the agent or the CLI wrote them; older entries and CLI output keep the English text (#438).
+- Hygiene bundle from #226: record replaced stubs in Holding, write migration backups via a temp file before replacing the old backup, avoid re-logging already-trashed Shared Drive revocations, create agent logs `0600` append-only, loop on extended 429 rate-limit deadlines, drop unused `download_file_range`, and fix `--yes`, `delete-again`, and upload-session docs/help (#261).
 
 ### Sync engine: planner, renames and conflicts
 - Local and remote discovery are decoupled from transfers, with bounded concurrent workers (#25).

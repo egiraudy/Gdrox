@@ -175,7 +175,7 @@ When the same file is modified on both your Mac and Google Drive simultaneously 
 - **Keep Both**, **Keep Remote**, or **Keep Local** settle the conflict.
 - For a file edited on one side and deleted on the other: **Keep Edited File**, or **Delete Again** (the file goes to the Holding area and Drive Trash through the Safety Gate).
 
-A discarded copy is never deleted outright: it goes to the Holding area. From the command line: `gdrox conflicts resolve <ID> --resolution keep-both|keep-remote|keep-local`.
+A discarded copy is never deleted outright: it goes to the Holding area. From the command line: `gdrox conflicts resolve <ID> --resolution keep-both|keep-remote|keep-local|delete-again`.
 
 ---
 

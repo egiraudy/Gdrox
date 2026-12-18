@@ -275,13 +275,17 @@ impl QuotaGovernor {
             PriorityLane::BulkTransfers => 0.15,
         };
         // Drive throttles per user: every lane waits out a recorded 429 back-off (#150).
-        let throttled = self
-            .rate_limited_until
-            .lock()
-            .unwrap()
-            .map(|t| t.saturating_duration_since(Instant::now()))
-            .unwrap_or_default();
-        if !throttled.is_zero() {
+        // Re-check after sleeping so a back-off extended mid-sleep is honored too.
+        loop {
+            let throttled = self
+                .rate_limited_until
+                .lock()
+                .unwrap()
+                .map(|t| t.saturating_duration_since(Instant::now()))
+                .unwrap_or_default();
+            if throttled.is_zero() {
+                break;
+            }
             tokio::time::sleep(throttled).await;
         }
         loop {
@@ -770,5 +774,27 @@ mod tests {
         assert_eq!(cfg.initial_concurrency, 8);
         assert!(cfg.max_concurrency >= 8);
         assert_eq!(cfg.min_write_interval_ms, 100);
+    }
+
+    #[tokio::test]
+    async fn acquire_units_waits_for_extended_rate_limit() {
+        let gov = std::sync::Arc::new(QuotaGovernor::new(QuotaConfig {
+            units_per_minute: 100_000,
+            ..QuotaConfig::default()
+        }));
+        let start = Instant::now();
+        *gov.rate_limited_until.lock().unwrap() = Some(start + Duration::from_millis(80));
+        let gov_ext = gov.clone();
+        let extender = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            *gov_ext.rate_limited_until.lock().unwrap() = Some(start + Duration::from_millis(200));
+        });
+        gov.acquire_units(1, PriorityLane::MetadataWrites).await;
+        extender.await.unwrap();
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(190),
+            "returned before extended deadline: {elapsed:?}"
+        );
     }
 }

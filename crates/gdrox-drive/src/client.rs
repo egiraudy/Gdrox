@@ -497,23 +497,6 @@ impl DriveClient {
         parse_bytes_response(resp).await
     }
 
-    pub async fn download_file_range(
-        &self,
-        file_id: &str,
-        start: u64,
-        end_inclusive: u64,
-    ) -> Result<(u16, Bytes), RemoteError> {
-        let token = self.bearer_token().await?;
-        let req = self
-            .http
-            .get(format!("{DRIVE_API_BASE}/files/{file_id}"))
-            .bearer_auth(token)
-            .query(&[("alt", "media")])
-            .header(RANGE, format!("bytes={start}-{end_inclusive}"));
-        let resp = self.send_logged("files.get(media)", req).await?;
-        parse_bytes_response(resp).await
-    }
-
     /// Initiates a Google Drive resumable upload session (Create with optional reserved ID or Update)
     /// and returns the opaque `Location` session URI (must be stored as a secret, never logged).
     pub async fn initiate_resumable_upload(
