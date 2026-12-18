@@ -412,7 +412,11 @@ jobs:
             failed=0
             while IFS= read -r n; do
               [ -n "$n" ] || continue
-              if ! process_pr "$n"; then
+              set +e
+              ( set -euo pipefail; process_pr "$n" )
+              rc=$?
+              set -e
+              if [ "$rc" -ne 0 ]; then
                 echo "::error::#$n: failed to process PR in merge-gate sweep"
                 failed=1
               fi
