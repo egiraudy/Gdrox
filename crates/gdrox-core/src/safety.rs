@@ -31,7 +31,42 @@ use serde::{Deserialize, Serialize};
 
 use crate::db::{DbError, HeldItemRow, StateDb};
 use crate::planner::PlannedOp;
-use crate::types::{AccountId, FileId};
+use crate::types::{AccountId, FileId, LocalizedMessage};
+
+/// Structured message codes for Safety Gate hold reasons and Journal entries (#364).
+pub const SAFETY_REASON_RANSOMWARE_BURST: &str = "safety_reason_ransomware_burst";
+pub const SAFETY_REASON_UPLOAD_EXCLUDED_MERGE: &str = "safety_reason_upload_excluded_merge";
+pub const SAFETY_REASON_PRECONDITIONS_NOT_MET: &str = "safety_reason_preconditions_not_met";
+pub const SAFETY_REASON_TOP_LEVEL_FOLDER: &str = "safety_reason_top_level_folder";
+pub const SAFETY_REASON_SHARED_DRIVE_ACCESS_LOST: &str = "safety_reason_shared_drive_access_lost";
+pub const SAFETY_REASON_WORKSPACE_STUBS: &str = "safety_reason_workspace_stubs";
+pub const SAFETY_REASON_10M_COUNT: &str = "safety_reason_10m_count";
+pub const SAFETY_REASON_10M_BYTES: &str = "safety_reason_10m_bytes";
+pub const SAFETY_REASON_10M_RATIO: &str = "safety_reason_10m_ratio";
+pub const SAFETY_REASON_24H_COUNT: &str = "safety_reason_24h_count";
+pub const SAFETY_REASON_24H_RATIO: &str = "safety_reason_24h_ratio";
+
+pub const JOURNAL_SAFETY_HOLD: &str = "journal_safety_hold";
+pub const JOURNAL_SAFETY_HOLD_APPROVED: &str = "journal_safety_hold_approved";
+pub const JOURNAL_SAFETY_HOLD_RESTORED: &str = "journal_safety_hold_restored";
+
+/// Every persisted message code emitted by `safety.rs` (#364).
+pub const SAFETY_PERSISTED_MESSAGE_CODES: &[&str] = &[
+    SAFETY_REASON_RANSOMWARE_BURST,
+    SAFETY_REASON_UPLOAD_EXCLUDED_MERGE,
+    SAFETY_REASON_PRECONDITIONS_NOT_MET,
+    SAFETY_REASON_TOP_LEVEL_FOLDER,
+    SAFETY_REASON_SHARED_DRIVE_ACCESS_LOST,
+    SAFETY_REASON_WORKSPACE_STUBS,
+    SAFETY_REASON_10M_COUNT,
+    SAFETY_REASON_10M_BYTES,
+    SAFETY_REASON_10M_RATIO,
+    SAFETY_REASON_24H_COUNT,
+    SAFETY_REASON_24H_RATIO,
+    JOURNAL_SAFETY_HOLD,
+    JOURNAL_SAFETY_HOLD_APPROVED,
+    JOURNAL_SAFETY_HOLD_RESTORED,
+];
 
 /// Zero-sized capability token required by [`crate::LocalFs::purge`].
 ///
@@ -366,11 +401,14 @@ impl SafetyGate {
                 let reason = format!(
                     "burst of {ext_change_count} suspicious changes (extensions changed, files replaced by renamed copies, or rewritten with unreadable content): possible ransomware; uploads paused"
                 );
+                let reason_message = LocalizedMessage::new(SAFETY_REASON_RANSOMWARE_BURST)
+                    .with_arg("count", ext_change_count);
                 let hold_id = create_or_reuse_hold(
                     db,
                     account_id,
                     dir,
                     &reason,
+                    &reason_message,
                     ext_change_count,
                     0,
                     &manifest,
@@ -506,17 +544,33 @@ impl SafetyGate {
             // The user chose "Keep Paused" for exactly these folders: stay paused quietly (#125).
             return Ok(ops.iter().cloned().partition(|op| in_merge(op)));
         }
+        let folders =
+            manifest.sample_paths[..manifest.sample_paths.len().min(SAMPLE_PATHS)].join(", ");
         let mut reason = format!(
-            "uploading {items} item(s) ({bytes} B) into excluded Drive folder(s): {}",
-            manifest.sample_paths[..manifest.sample_paths.len().min(SAMPLE_PATHS)].join(", ")
+            "uploading {items} item(s) ({bytes} B) into excluded Drive folder(s): {folders}"
         );
+        let mut reason_message = LocalizedMessage::new(SAFETY_REASON_UPLOAD_EXCLUDED_MERGE)
+            .with_arg("items", items)
+            .with_arg("bytes", bytes)
+            .with_arg("folders", &folders)
+            .with_arg("folder_count", merges.len());
         if same_name > 0 {
             reason.push_str(&format!(
                 "; {same_name} file(s) share a name with a file already there (both would be kept)"
             ));
+            reason_message = reason_message.with_arg("same_name", same_name);
         }
-        let hold_id =
-            create_or_reuse_hold(db, account_id, dir, &reason, items, bytes, &manifest, now)?;
+        let hold_id = create_or_reuse_hold(
+            db,
+            account_id,
+            dir,
+            &reason,
+            &reason_message,
+            items,
+            bytes,
+            &manifest,
+            now,
+        )?;
         *first_hold_id = Some(hold_id);
         *first_hold_reason = Some(reason);
         Ok(ops.iter().cloned().partition(|op| in_merge(op)))
@@ -544,11 +598,17 @@ impl SafetyGate {
                 preconditions.account_matches,
                 preconditions.rebuild_in_progress
             );
+            let reason_message = LocalizedMessage::new(SAFETY_REASON_PRECONDITIONS_NOT_MET)
+                .with_arg("root_verified", preconditions.root_verified)
+                .with_arg("scan_complete", preconditions.scan_complete)
+                .with_arg("account_matches", preconditions.account_matches)
+                .with_arg("rebuild", preconditions.rebuild_in_progress);
             let hold_id = create_or_reuse_hold(
                 db,
                 account_id,
                 dir,
                 &reason,
+                &reason_message,
                 batch_items,
                 batch_bytes,
                 &manifest,
@@ -579,64 +639,104 @@ impl SafetyGate {
         let proj_24h_items = items_24h + batch_items;
 
         let t = self.thresholds;
-        let mut tripped_reason: Option<String> = None;
+        let mut tripped_reason: Option<(String, LocalizedMessage)> = None;
 
         if t.pause_on_top_level_folder && top_level_disappeared {
             let revoked = revoked_shared_drive_roots(batch);
             tripped_reason = Some(if revoked.is_empty() {
-                "a top-level folder disappeared".into()
+                (
+                    "a top-level folder disappeared".into(),
+                    LocalizedMessage::new(SAFETY_REASON_TOP_LEVEL_FOLDER),
+                )
             } else {
                 // Not a deletion: Drive no longer lists the drive for this account (#197).
-                format!(
-                    "this account lost access to Shared Drive {}; its {batch_items} local item(s) wait for your choice",
-                    revoked.join(", ")
+                let drives = revoked.join(", ");
+                (
+                    format!(
+                        "this account lost access to Shared Drive {drives}; its {batch_items} local item(s) wait for your choice"
+                    ),
+                    LocalizedMessage::new(SAFETY_REASON_SHARED_DRIVE_ACCESS_LOST)
+                        .with_arg("drives", drives)
+                        .with_arg("items", batch_items),
                 )
             });
         } else if direction == DeleteDirection::LocalToRemote && stub_deletions > 0 {
-            tripped_reason = Some(format!(
-                "deleting {stub_deletions} Google Workspace stub(s) requires confirmation (the stub is tiny, the cloud document is not)"
+            tripped_reason = Some((
+                format!(
+                    "deleting {stub_deletions} Google Workspace stub(s) requires confirmation (the stub is tiny, the cloud document is not)"
+                ),
+                LocalizedMessage::new(SAFETY_REASON_WORKSPACE_STUBS)
+                    .with_arg("count", stub_deletions),
             ));
         } else if proj_10m_items > t.window_10m_max_items {
-            tripped_reason = Some(format!(
-                "10-minute delete count ({proj_10m_items}) exceeds limit ({})",
-                t.window_10m_max_items
+            tripped_reason = Some((
+                format!(
+                    "10-minute delete count ({proj_10m_items}) exceeds limit ({})",
+                    t.window_10m_max_items
+                ),
+                LocalizedMessage::new(SAFETY_REASON_10M_COUNT)
+                    .with_arg("count", proj_10m_items)
+                    .with_arg("limit", t.window_10m_max_items),
             ));
         } else if proj_10m_bytes > t.window_10m_max_bytes {
-            tripped_reason = Some(format!(
-                "10-minute delete volume ({proj_10m_bytes} B) exceeds limit ({} B)",
-                t.window_10m_max_bytes
+            tripped_reason = Some((
+                format!(
+                    "10-minute delete volume ({proj_10m_bytes} B) exceeds limit ({} B)",
+                    t.window_10m_max_bytes
+                ),
+                LocalizedMessage::new(SAFETY_REASON_10M_BYTES)
+                    .with_arg("bytes", proj_10m_bytes)
+                    .with_arg("limit_bytes", t.window_10m_max_bytes),
             ));
         } else if proj_10m_items >= t.window_10m_min_percent_items
             && total_synced > 0
             && proj_10m_items.saturating_mul(100)
                 > total_synced.saturating_mul(t.window_10m_max_percent)
         {
-            tripped_reason = Some(format!(
-                "10-minute delete ratio ({proj_10m_items}/{total_synced}) exceeds {}%",
-                t.window_10m_max_percent
+            tripped_reason = Some((
+                format!(
+                    "10-minute delete ratio ({proj_10m_items}/{total_synced}) exceeds {}%",
+                    t.window_10m_max_percent
+                ),
+                LocalizedMessage::new(SAFETY_REASON_10M_RATIO)
+                    .with_arg("count", proj_10m_items)
+                    .with_arg("total", total_synced)
+                    .with_arg("percent", t.window_10m_max_percent),
             ));
         } else if proj_24h_items > t.window_24h_max_items {
-            tripped_reason = Some(format!(
-                "24-hour delete count ({proj_24h_items}) exceeds limit ({})",
-                t.window_24h_max_items
+            tripped_reason = Some((
+                format!(
+                    "24-hour delete count ({proj_24h_items}) exceeds limit ({})",
+                    t.window_24h_max_items
+                ),
+                LocalizedMessage::new(SAFETY_REASON_24H_COUNT)
+                    .with_arg("count", proj_24h_items)
+                    .with_arg("limit", t.window_24h_max_items),
             ));
         } else if proj_24h_items >= t.window_10m_min_percent_items
             && total_synced > 0
             && proj_24h_items.saturating_mul(100)
                 > total_synced.saturating_mul(t.window_24h_max_percent)
         {
-            tripped_reason = Some(format!(
-                "24-hour delete ratio ({proj_24h_items}/{total_synced}) exceeds {}%",
-                t.window_24h_max_percent
+            tripped_reason = Some((
+                format!(
+                    "24-hour delete ratio ({proj_24h_items}/{total_synced}) exceeds {}%",
+                    t.window_24h_max_percent
+                ),
+                LocalizedMessage::new(SAFETY_REASON_24H_RATIO)
+                    .with_arg("count", proj_24h_items)
+                    .with_arg("total", total_synced)
+                    .with_arg("percent", t.window_24h_max_percent),
             ));
         }
 
-        if let Some(reason) = tripped_reason {
+        if let Some((reason, reason_message)) = tripped_reason {
             let hold_id = create_or_reuse_hold(
                 db,
                 account_id,
                 dir,
                 &reason,
+                &reason_message,
                 batch_items,
                 batch_bytes,
                 &manifest,
@@ -689,7 +789,10 @@ impl SafetyGate {
                 hold.item_count, hold.total_bytes
             ),
         )?;
-        db.record_activity(
+        let detail_message = LocalizedMessage::new(JOURNAL_SAFETY_HOLD_APPROVED)
+            .with_arg("id", hold_id)
+            .with_arg("count", hold.item_count);
+        db.record_activity_localized(
             account_id,
             now,
             "safety_hold_approved",
@@ -698,6 +801,7 @@ impl SafetyGate {
             Some(hold.total_bytes),
             "approved",
             Some(&format!("hold #{hold_id} ({} items)", hold.item_count)),
+            Some(&detail_message),
         )?;
         Ok(())
     }
@@ -745,7 +849,9 @@ impl SafetyGate {
             None,
             &format!("hold_id={hold_id}, items={}", hold.item_count),
         )?;
-        db.record_activity(
+        let detail_message =
+            LocalizedMessage::new(JOURNAL_SAFETY_HOLD_RESTORED).with_arg("id", hold_id);
+        db.record_activity_localized(
             account_id,
             now,
             "safety_hold_restored",
@@ -754,6 +860,7 @@ impl SafetyGate {
             None,
             "restored",
             Some(&format!("hold #{hold_id} rejected; files kept")),
+            Some(&detail_message),
         )?;
         Ok(())
     }
@@ -1038,12 +1145,23 @@ fn summarize_delete_ops(ops: &[PlannedOp]) -> (u64, u64, bool, u64, SafetyHoldMa
     )
 }
 
+fn journal_safety_hold_message(id: i64, reason_message: &LocalizedMessage) -> LocalizedMessage {
+    let mut msg = LocalizedMessage::new(JOURNAL_SAFETY_HOLD)
+        .with_arg("id", id)
+        .with_arg("reason_code", &reason_message.code);
+    for (k, v) in &reason_message.args {
+        msg.args.insert(k.clone(), v.clone());
+    }
+    msg
+}
+
 #[allow(clippy::too_many_arguments)]
 fn create_or_reuse_hold(
     db: &StateDb,
     account_id: &AccountId,
     direction: &str,
     reason: &str,
+    reason_message: &LocalizedMessage,
     item_count: u64,
     total_bytes: u64,
     manifest: &SafetyHoldManifest,
@@ -1071,12 +1189,13 @@ fn create_or_reuse_hold(
             continue;
         }
         if kept.is_none() {
-            db.update_safety_hold_contents(
+            db.update_safety_hold_contents_localized(
                 existing.id,
                 reason,
                 item_count,
                 total_bytes,
                 &manifest_json,
+                Some(reason_message),
             )?;
             db.append_audit_log(
                 account_id,
@@ -1106,7 +1225,7 @@ fn create_or_reuse_hold(
         return Ok(id);
     }
 
-    let id = db.insert_safety_hold(
+    let id = db.insert_safety_hold_localized(
         account_id,
         direction,
         reason,
@@ -1114,6 +1233,7 @@ fn create_or_reuse_hold(
         total_bytes,
         &manifest_json,
         now,
+        Some(reason_message),
     )?;
     db.append_audit_log(
         account_id,
@@ -1123,7 +1243,8 @@ fn create_or_reuse_hold(
         None,
         &format!("hold_id={id}, direction={direction}, items={item_count}, reason={reason}"),
     )?;
-    db.record_activity(
+    let detail_message = journal_safety_hold_message(id, reason_message);
+    db.record_activity_localized(
         account_id,
         now,
         "safety_hold",
@@ -1132,6 +1253,7 @@ fn create_or_reuse_hold(
         Some(total_bytes),
         "paused_for_review",
         Some(&format!("hold #{id}: {reason}")),
+        Some(&detail_message),
     )?;
     Ok(id)
 }
@@ -1452,6 +1574,7 @@ mod tests {
             &acct,
             "remote_to_local",
             "test",
+            &LocalizedMessage::new(SAFETY_REASON_TOP_LEVEL_FOLDER),
             1,
             1,
             &summarize_delete_ops(&deletes(1, 1)).4,
@@ -1852,7 +1975,18 @@ mod tests {
             sample_paths: vec!["a".into()],
         };
         for (dir, approvable) in [("remote_to_local", false), ("upload_merge_guard", true)] {
-            let id = create_or_reuse_hold(&db, &acct, dir, "r", 1, 1, &manifest, now).unwrap();
+            let id = create_or_reuse_hold(
+                &db,
+                &acct,
+                dir,
+                "r",
+                &LocalizedMessage::new(SAFETY_REASON_TOP_LEVEL_FOLDER),
+                1,
+                1,
+                &manifest,
+                now,
+            )
+            .unwrap();
             db.update_safety_hold_status(id, "restored").unwrap();
             assert_eq!(
                 SafetyGate::approve_hold(&db, &acct, id, now).is_ok(),
@@ -1955,5 +2089,428 @@ mod tests {
         pdf[..4].copy_from_slice(b"%PDF");
         assert!(!looks_scrambled(&pdf));
         assert!(!looks_scrambled(&[b'a'; 4096]));
+    }
+
+    // ---- #364: localized hold reasons and Journal details ----------------------------------
+
+    fn assert_hold_and_journal(
+        db: &StateDb,
+        acct: &AccountId,
+        hold_id: i64,
+        expected_reason: &str,
+        expected_msg: &LocalizedMessage,
+    ) {
+        let hold = db.get_safety_hold(hold_id).unwrap().unwrap();
+        assert_eq!(hold.reason, expected_reason);
+        assert_eq!(hold.reason_message.as_ref(), Some(expected_msg));
+
+        let entries = db
+            .query_activity(acct, None, Some("safety_hold"), None, 50)
+            .unwrap();
+        let entry = entries
+            .iter()
+            .find(|e| {
+                e.detail_message
+                    .as_ref()
+                    .and_then(|m| m.args.get("id"))
+                    .map(String::as_str)
+                    == Some(&hold_id.to_string())
+            })
+            .expect("safety_hold activity entry for hold");
+        assert_eq!(
+            entry.detail.as_deref(),
+            Some(format!("hold #{hold_id}: {expected_reason}").as_str())
+        );
+        let expected_journal = journal_safety_hold_message(hold_id, expected_msg);
+        assert_eq!(entry.detail_message.as_ref(), Some(&expected_journal));
+    }
+
+    #[test]
+    fn all_eleven_hold_reasons_emit_expected_localized_messages() {
+        let acct = AccountId("acct-1".into());
+        let now = Timestamp::from_second(1_796_400_000).unwrap();
+
+        // 1. Ransomware burst
+        {
+            let db = StateDb::open_in_memory().unwrap();
+            let rename = PlannedOp::MoveOrRenameRemote {
+                file_id: FileId("f1".into()),
+                rel_path: rel(&["a.docx.locked"]),
+                local_file_id: crate::types::LocalFileId(vec![1]),
+                old_parent_file_id: None,
+                new_parent_file_id: None,
+                new_parent_rel_path: RelPath::root(),
+                old_drive_name: "a.docx".into(),
+                new_drive_name: "a.docx.locked".into(),
+                new_local_name: "a.docx.locked".into(),
+                name_key: "a.docx.locked".into(),
+                is_stub: false,
+                is_case_only: false,
+            };
+            let limits = SafetyThresholds {
+                ransomware_ext_change_burst: 1,
+                ..small_limits()
+            };
+            let d = SafetyGate::new(limits)
+                .evaluate_plan(&db, &acct, now, ready(), &[rename])
+                .unwrap();
+            let id = d.hold_id.unwrap();
+            let reason = d.hold_reason.unwrap();
+            let msg = LocalizedMessage::new(SAFETY_REASON_RANSOMWARE_BURST).with_arg("count", 1);
+            assert_hold_and_journal(&db, &acct, id, &reason, &msg);
+        }
+
+        // 2a. Upload into excluded Drive folder (1 folder, no same_name)
+        {
+            let db = StateDb::open_in_memory().unwrap();
+            let mut ops = vec![merge(0)];
+            ops.extend((0..6).map(|i| upload(&["Archive", &format!("f{i}")], 10)));
+            let d = SafetyGate::new(small_limits())
+                .evaluate_plan(&db, &acct, now, ready(), &ops)
+                .unwrap();
+            let id = d.hold_id.unwrap();
+            let reason = d.hold_reason.unwrap();
+            let msg = LocalizedMessage::new(SAFETY_REASON_UPLOAD_EXCLUDED_MERGE)
+                .with_arg("items", 6)
+                .with_arg("bytes", 60)
+                .with_arg("folders", "Archive")
+                .with_arg("folder_count", 1);
+            assert_hold_and_journal(&db, &acct, id, &reason, &msg);
+        }
+
+        // 2b. Upload into excluded Drive folders (> SAMPLE_PATHS folders, with same_name > 0)
+        {
+            let db = StateDb::open_in_memory().unwrap();
+            let mut ops = Vec::new();
+            for i in 0..=SAMPLE_PATHS {
+                let folder = format!("Ex{i:02}");
+                ops.push(PlannedOp::MergeIntoExcluded {
+                    rel_path: rel(&[&folder]),
+                    folder_id: FileId(format!("ex-{i}")),
+                    same_name_files: if i == 0 { 2 } else { 0 },
+                });
+                ops.push(upload(&[&folder, "f.txt"], 50));
+            }
+            let d = SafetyGate::new(small_limits())
+                .evaluate_plan(&db, &acct, now, ready(), &ops)
+                .unwrap();
+            let id = d.hold_id.unwrap();
+            let reason = d.hold_reason.unwrap();
+            let expected_folders = (0..SAMPLE_PATHS)
+                .map(|i| format!("Ex{i:02}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let msg = LocalizedMessage::new(SAFETY_REASON_UPLOAD_EXCLUDED_MERGE)
+                .with_arg("items", SAMPLE_PATHS + 1)
+                .with_arg("bytes", (SAMPLE_PATHS + 1) * 50)
+                .with_arg("folders", &expected_folders)
+                .with_arg("folder_count", SAMPLE_PATHS + 1)
+                .with_arg("same_name", 2);
+            assert_hold_and_journal(&db, &acct, id, &reason, &msg);
+        }
+
+        // 3. Preconditions not met
+        {
+            let db = StateDb::open_in_memory().unwrap();
+            let bad = SafetyPreconditions {
+                root_verified: false,
+                scan_complete: true,
+                account_matches: false,
+                rebuild_in_progress: true,
+            };
+            let d = SafetyGate::new(small_limits())
+                .evaluate_plan(&db, &acct, now, bad, &deletes(1, 1))
+                .unwrap();
+            let id = d.hold_id.unwrap();
+            let reason = d.hold_reason.unwrap();
+            let msg = LocalizedMessage::new(SAFETY_REASON_PRECONDITIONS_NOT_MET)
+                .with_arg("root_verified", false)
+                .with_arg("scan_complete", true)
+                .with_arg("account_matches", false)
+                .with_arg("rebuild", true);
+            assert_hold_and_journal(&db, &acct, id, &reason, &msg);
+        }
+
+        // 4. Top-level folder disappeared
+        {
+            let db = StateDb::open_in_memory().unwrap();
+            let ops = vec![PlannedOp::HoldLocal {
+                file_id: FileId("top".into()),
+                rel_path: rel(&["Work"]),
+                size: 0,
+                is_dir: true,
+                reason: "remote_deleted_or_excluded".into(),
+            }];
+            let d = SafetyGate::new(small_limits())
+                .evaluate_plan(&db, &acct, now, ready(), &ops)
+                .unwrap();
+            let id = d.hold_id.unwrap();
+            let reason = d.hold_reason.unwrap();
+            let msg = LocalizedMessage::new(SAFETY_REASON_TOP_LEVEL_FOLDER);
+            assert_hold_and_journal(&db, &acct, id, &reason, &msg);
+        }
+
+        // 5. Lost access to Shared Drive
+        {
+            let db = StateDb::open_in_memory().unwrap();
+            let ops = vec![
+                PlannedOp::HoldLocal {
+                    file_id: FileId("sd".into()),
+                    rel_path: rel(&["Team"]),
+                    size: 0,
+                    is_dir: true,
+                    reason: "shared_access_revoked".into(),
+                },
+                PlannedOp::HoldLocal {
+                    file_id: FileId("sd-f".into()),
+                    rel_path: rel(&["Team", "a.txt"]),
+                    size: 10,
+                    is_dir: false,
+                    reason: "shared_access_revoked".into(),
+                },
+            ];
+            let d = SafetyGate::new(small_limits())
+                .evaluate_plan(&db, &acct, now, ready(), &ops)
+                .unwrap();
+            let id = d.hold_id.unwrap();
+            let reason = d.hold_reason.unwrap();
+            let msg = LocalizedMessage::new(SAFETY_REASON_SHARED_DRIVE_ACCESS_LOST)
+                .with_arg("drives", "'Team'")
+                .with_arg("items", 2);
+            assert_hold_and_journal(&db, &acct, id, &reason, &msg);
+        }
+
+        // 6. Google Workspace stubs deleted
+        {
+            let db = StateDb::open_in_memory().unwrap();
+            let ops = vec![
+                PlannedOp::TrashRemote {
+                    file_id: FileId("st-1".into()),
+                    rel_path: rel(&["Notes.gdoc"]),
+                    size: 120,
+                    is_dir: false,
+                    is_stub: true,
+                },
+                PlannedOp::TrashRemote {
+                    file_id: FileId("st-2".into()),
+                    rel_path: rel(&["Sheet.gsheet"]),
+                    size: 120,
+                    is_dir: false,
+                    is_stub: true,
+                },
+            ];
+            let d = SafetyGate::new(small_limits())
+                .evaluate_plan(&db, &acct, now, ready(), &ops)
+                .unwrap();
+            let id = d.hold_id.unwrap();
+            let reason = d.hold_reason.unwrap();
+            let msg = LocalizedMessage::new(SAFETY_REASON_WORKSPACE_STUBS).with_arg("count", 2);
+            assert_hold_and_journal(&db, &acct, id, &reason, &msg);
+        }
+
+        // 7. 10-minute count limit
+        {
+            let db = StateDb::open_in_memory().unwrap();
+            add_synced(&db, &acct, 100);
+            db.record_delete_ledger(
+                &acct,
+                "remote_to_local",
+                now - SignedDuration::from_mins(5),
+                3,
+                0,
+            )
+            .unwrap();
+            let d = SafetyGate::new(small_limits())
+                .evaluate_plan(&db, &acct, now, ready(), &deletes(3, 1))
+                .unwrap();
+            let id = d.hold_id.unwrap();
+            let reason = d.hold_reason.unwrap();
+            let msg = LocalizedMessage::new(SAFETY_REASON_10M_COUNT)
+                .with_arg("count", 6)
+                .with_arg("limit", 5);
+            assert_hold_and_journal(&db, &acct, id, &reason, &msg);
+        }
+
+        // 8. 10-minute volume limit
+        {
+            let db = StateDb::open_in_memory().unwrap();
+            add_synced(&db, &acct, 100);
+            db.record_delete_ledger(
+                &acct,
+                "remote_to_local",
+                now - SignedDuration::from_mins(5),
+                1,
+                900,
+            )
+            .unwrap();
+            let d = SafetyGate::new(small_limits())
+                .evaluate_plan(&db, &acct, now, ready(), &deletes(1, 101))
+                .unwrap();
+            let id = d.hold_id.unwrap();
+            let reason = d.hold_reason.unwrap();
+            let msg = LocalizedMessage::new(SAFETY_REASON_10M_BYTES)
+                .with_arg("bytes", 1001)
+                .with_arg("limit_bytes", 1000);
+            assert_hold_and_journal(&db, &acct, id, &reason, &msg);
+        }
+
+        // 9. 10-minute ratio limit
+        {
+            let db = StateDb::open_in_memory().unwrap();
+            add_synced(&db, &acct, 10);
+            db.record_delete_ledger(
+                &acct,
+                "remote_to_local",
+                now - SignedDuration::from_mins(5),
+                1,
+                0,
+            )
+            .unwrap();
+            let d = SafetyGate::new(small_limits())
+                .evaluate_plan(&db, &acct, now, ready(), &deletes(3, 1))
+                .unwrap();
+            let id = d.hold_id.unwrap();
+            let reason = d.hold_reason.unwrap();
+            let msg = LocalizedMessage::new(SAFETY_REASON_10M_RATIO)
+                .with_arg("count", 4)
+                .with_arg("total", 10)
+                .with_arg("percent", 30);
+            assert_hold_and_journal(&db, &acct, id, &reason, &msg);
+        }
+
+        // 10. 24-hour count limit
+        {
+            let db = StateDb::open_in_memory().unwrap();
+            add_synced(&db, &acct, 100);
+            db.record_delete_ledger(
+                &acct,
+                "remote_to_local",
+                now - SignedDuration::from_mins(120),
+                6,
+                0,
+            )
+            .unwrap();
+            let d = SafetyGate::new(small_limits())
+                .evaluate_plan(&db, &acct, now, ready(), &deletes(3, 1))
+                .unwrap();
+            let id = d.hold_id.unwrap();
+            let reason = d.hold_reason.unwrap();
+            let msg = LocalizedMessage::new(SAFETY_REASON_24H_COUNT)
+                .with_arg("count", 9)
+                .with_arg("limit", 8);
+            assert_hold_and_journal(&db, &acct, id, &reason, &msg);
+        }
+
+        // 11. 24-hour ratio limit
+        {
+            let db = StateDb::open_in_memory().unwrap();
+            add_synced(&db, &acct, 20);
+            db.record_delete_ledger(
+                &acct,
+                "remote_to_local",
+                now - SignedDuration::from_mins(120),
+                8,
+                0,
+            )
+            .unwrap();
+            let limits = SafetyThresholds {
+                window_24h_max_items: 1000,
+                window_24h_max_percent: 50,
+                ..small_limits()
+            };
+            let d = SafetyGate::new(limits)
+                .evaluate_plan(&db, &acct, now, ready(), &deletes(3, 1))
+                .unwrap();
+            let id = d.hold_id.unwrap();
+            let reason = d.hold_reason.unwrap();
+            let msg = LocalizedMessage::new(SAFETY_REASON_24H_RATIO)
+                .with_arg("count", 11)
+                .with_arg("total", 20)
+                .with_arg("percent", 50);
+            assert_hold_and_journal(&db, &acct, id, &reason, &msg);
+        }
+    }
+
+    #[test]
+    fn approve_restore_and_reuse_emit_expected_localized_messages() {
+        let db = StateDb::open_in_memory().unwrap();
+        let acct = AccountId("acct-1".into());
+        let now = Timestamp::from_second(1_796_400_000).unwrap();
+        add_synced(&db, &acct, 100);
+
+        // Trigger a 10m count hold first.
+        let gate = SafetyGate::new(small_limits());
+        let first = deletes(6, 10);
+        let d1 = gate
+            .evaluate_plan(&db, &acct, now, ready(), &first)
+            .unwrap();
+        let hold_id = d1.hold_id.unwrap();
+        assert_eq!(
+            db.get_safety_hold(hold_id).unwrap().unwrap().reason_message,
+            Some(
+                LocalizedMessage::new(SAFETY_REASON_10M_COUNT)
+                    .with_arg("count", 6)
+                    .with_arg("limit", 5)
+            )
+        );
+
+        // Reuse the pending hold with an overlapping batch that triggers a different reason.
+        let mut grown = first;
+        grown.push(PlannedOp::HoldLocal {
+            file_id: FileId("top-dir".into()),
+            rel_path: rel(&["Work"]),
+            size: 0,
+            is_dir: true,
+            reason: "remote_deleted_or_excluded".into(),
+        });
+        let d2 = gate
+            .evaluate_plan(&db, &acct, now, ready(), &grown)
+            .unwrap();
+        assert_eq!(d2.hold_id, Some(hold_id));
+        let reused = db.get_safety_hold(hold_id).unwrap().unwrap();
+        assert_eq!(reused.reason, "a top-level folder disappeared");
+        assert_eq!(
+            reused.reason_message,
+            Some(LocalizedMessage::new(SAFETY_REASON_TOP_LEVEL_FOLDER))
+        );
+
+        // Approve emits localized Journal entry.
+        SafetyGate::approve_hold(&db, &acct, hold_id, now).unwrap();
+        let approved = db
+            .query_activity(&acct, None, Some("safety_hold_approved"), None, 10)
+            .unwrap();
+        assert_eq!(approved.len(), 1);
+        assert_eq!(
+            approved[0].detail.as_deref(),
+            Some(format!("hold #{hold_id} (7 items)").as_str())
+        );
+        assert_eq!(
+            approved[0].detail_message,
+            Some(
+                LocalizedMessage::new(JOURNAL_SAFETY_HOLD_APPROVED)
+                    .with_arg("id", hold_id)
+                    .with_arg("count", 7)
+            )
+        );
+
+        // Restore a second hold emits localized Journal entry.
+        let d3 = gate
+            .evaluate_plan(&db, &acct, now, ready(), &deletes(6, 10))
+            .unwrap();
+        let hold2 = d3.hold_id.unwrap();
+        assert_ne!(hold2, hold_id);
+        SafetyGate::restore_hold(&db, &acct, hold2, now).unwrap();
+        let restored = db
+            .query_activity(&acct, None, Some("safety_hold_restored"), None, 10)
+            .unwrap();
+        assert_eq!(restored.len(), 1);
+        assert_eq!(
+            restored[0].detail.as_deref(),
+            Some(format!("hold #{hold2} rejected; files kept").as_str())
+        );
+        assert_eq!(
+            restored[0].detail_message,
+            Some(LocalizedMessage::new(JOURNAL_SAFETY_HOLD_RESTORED).with_arg("id", hold2))
+        );
     }
 }

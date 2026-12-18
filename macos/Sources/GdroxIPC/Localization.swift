@@ -189,7 +189,22 @@ public struct GdroxL10n: Equatable, Sendable {
 
     /// Every persisted message `code` stored alongside `activity_log.detail`, `safety_hold.reason`,
     /// and `held_item.reason` (mirrors `PERSISTED_MESSAGE_CODES` in `gdrox-ipc`, #363).
-    public static let knownPersistedMessageCodes: [String] = []
+    public static let knownPersistedMessageCodes: [String] = [
+        "safety_reason_ransomware_burst",
+        "safety_reason_upload_excluded_merge",
+        "safety_reason_preconditions_not_met",
+        "safety_reason_top_level_folder",
+        "safety_reason_shared_drive_access_lost",
+        "safety_reason_workspace_stubs",
+        "safety_reason_10m_count",
+        "safety_reason_10m_bytes",
+        "safety_reason_10m_ratio",
+        "safety_reason_24h_count",
+        "safety_reason_24h_ratio",
+        "journal_safety_hold",
+        "journal_safety_hold_approved",
+        "journal_safety_hold_restored",
+    ]
 
     /// Every `conflict.kind` stored by `gdrox-core` (mirrors `CONFLICT_KINDS` in `gdrox-ipc`).
     public static let knownConflictKinds: [String] = [
@@ -445,6 +460,11 @@ public struct GdroxL10n: Equatable, Sendable {
         Int64(clamping: bytes).formatted(.byteCount(style: .file).locale(locale))
     }
 
+    /// Formats a plain integer count using the active app locale.
+    public func formatNumber(_ value: UInt64) -> String {
+        value.formatted(.number.locale(locale))
+    }
+
     /// Parses an agent timestamp (`YYYY-MM-DD HH:MM:SS <ABBR>`) without allocating `DateFormatter`s
     /// and renders date & time in the active app locale while preserving the configured display
     /// timezone abbreviation.
@@ -546,7 +566,124 @@ public struct GdroxL10n: Equatable, Sendable {
     /// Renders a structured persisted message code stored in SQLite (`activity_log.detail_message_json`,
     /// `safety_hold.reason_message_json`, or `held_item.reason_message_json`).
     public func renderPersistedMessage(code: String, args: [String: String] = [:]) -> String? {
+        func intArg(_ name: String) -> Int64 {
+            args[name].flatMap(Int64.init) ?? 0
+        }
+        func strArg(_ name: String) -> String {
+            args[name] ?? ""
+        }
+
+        if let reason = renderSafetyReason(code: code, args: args) {
+            return reason
+        }
+
         switch code {
+        case "journal_safety_hold":
+            guard let reasonCode = args["reason_code"],
+                  let renderedReason = renderSafetyReason(code: reasonCode, args: args)
+            else {
+                return nil
+            }
+            return format("journal.detail.safety_hold", strArg("id"), renderedReason)
+        case "journal_safety_hold_approved":
+            return format(
+                "journal.detail.safety_hold_approved",
+                strArg("id"),
+                plural("plural.items", count: intArg("count"))
+            )
+        case "journal_safety_hold_restored":
+            return format("journal.detail.safety_hold_restored", strArg("id"))
+        default:
+            return nil
+        }
+    }
+
+    private func renderSafetyReason(code: String, args: [String: String]) -> String? {
+        func intArg(_ name: String) -> Int64 {
+            args[name].flatMap(Int64.init) ?? 0
+        }
+        func uIntArg(_ name: String) -> UInt64 {
+            args[name].flatMap(UInt64.init) ?? 0
+        }
+        func strArg(_ name: String) -> String {
+            args[name] ?? ""
+        }
+        func boolLabel(_ name: String) -> String {
+            string(args[name] == "true" ? "common.yes" : "common.no")
+        }
+
+        switch code {
+        case "safety_reason_ransomware_burst":
+            return plural("plural.safety_ransomware_burst", count: intArg("count"))
+        case "safety_reason_upload_excluded_merge":
+            let key = intArg("folder_count") == 1
+                ? "safety.reason.upload_excluded_merge_one"
+                : "safety.reason.upload_excluded_merge_many"
+            let base = format(
+                key,
+                plural("plural.items", count: intArg("items")),
+                formatBytes(uIntArg("bytes")),
+                strArg("folders")
+            )
+            let sameName = intArg("same_name")
+            if sameName > 0 {
+                return format(
+                    "safety.reason.upload_excluded_merge_with_same_name",
+                    base,
+                    plural("plural.safety_merge_same_name", count: sameName)
+                )
+            }
+            return base
+        case "safety_reason_preconditions_not_met":
+            return format(
+                "safety.reason.preconditions_not_met",
+                boolLabel("root_verified"),
+                boolLabel("scan_complete"),
+                boolLabel("account_matches"),
+                boolLabel("rebuild")
+            )
+        case "safety_reason_top_level_folder":
+            return string("safety.reason.top_level_folder")
+        case "safety_reason_shared_drive_access_lost":
+            return format(
+                "safety.reason.shared_drive_access_lost",
+                strArg("drives"),
+                plural("plural.safety_shared_drive_local_items", count: intArg("items"))
+            )
+        case "safety_reason_workspace_stubs":
+            return plural("plural.safety_workspace_stubs", count: intArg("count"))
+        case "safety_reason_10m_count":
+            return format(
+                "safety.reason.10m_count",
+                formatNumber(uIntArg("count")),
+                formatNumber(uIntArg("limit"))
+            )
+        case "safety_reason_10m_bytes":
+            return format(
+                "safety.reason.10m_bytes",
+                formatBytes(uIntArg("bytes")),
+                formatBytes(uIntArg("limit_bytes"))
+            )
+        case "safety_reason_10m_ratio":
+            return format(
+                "safety.reason.10m_ratio",
+                formatNumber(uIntArg("count")),
+                formatNumber(uIntArg("total")),
+                formatNumber(uIntArg("percent"))
+            )
+        case "safety_reason_24h_count":
+            return format(
+                "safety.reason.24h_count",
+                formatNumber(uIntArg("count")),
+                formatNumber(uIntArg("limit"))
+            )
+        case "safety_reason_24h_ratio":
+            return format(
+                "safety.reason.24h_ratio",
+                formatNumber(uIntArg("count")),
+                formatNumber(uIntArg("total")),
+                formatNumber(uIntArg("percent"))
+            )
         default:
             return nil
         }

@@ -18,6 +18,8 @@
 "common.not_set" = "non défini";
 "common.quit_gdrox" = "Quitter Gdrox";
 "common.restart_agent" = "Redémarrer l’agent";
+"common.yes" = "oui";
+"common.no" = "non";
 
 /* Alerts & Notifications */
 "alert.stub_open_failed.title" = "Impossible d’ouvrir le lien Google Workspace";
@@ -269,6 +271,9 @@
 "journal.outcome.paused" = "En pause";
 "journal.outcome.dry_run_pending_review" = "En attente de validation";
 "journal.outcome.incomplete" = "Incomplet";
+"journal.detail.safety_hold" = "blocage #%@ : %@";
+"journal.detail.safety_hold_approved" = "blocage #%@ (%@)";
+"journal.detail.safety_hold_restored" = "blocage #%@ rejeté ; fichiers conservés";
 
 /* Holding Tab */
 "holding.empty.title" = "La zone de rétention est vide";
@@ -318,6 +323,17 @@
 "safety.direction.remote_to_local" = "Google Drive → Rétention locale";
 "safety.direction.upload_ransomware_guard" = "Garde d’envoi (rançongiciel)";
 "safety.direction.upload_merge_guard" = "Envoi vers un dossier exclu";
+"safety.reason.upload_excluded_merge_one" = "envoi de %@ (%@) vers un dossier Drive exclu : %@";
+"safety.reason.upload_excluded_merge_many" = "envoi de %@ (%@) vers des dossiers Drive exclus : %@";
+"safety.reason.upload_excluded_merge_with_same_name" = "%@ ; %@";
+"safety.reason.preconditions_not_met" = "conditions préalables non remplies (dossier vérifié : %@, analyse terminée : %@, compte concordant : %@, reconstruction : %@)";
+"safety.reason.top_level_folder" = "un dossier racine a disparu";
+"safety.reason.shared_drive_access_lost" = "ce compte a perdu l’accès au Drive partagé %@ ; %@";
+"safety.reason.10m_count" = "nombre de suppressions sur 10 minutes (%@) supérieur à la limite (%@)";
+"safety.reason.10m_bytes" = "volume de suppressions sur 10 minutes (%@) supérieur à la limite (%@)";
+"safety.reason.10m_ratio" = "taux de suppression sur 10 minutes (%@/%@) supérieur à %@ %%";
+"safety.reason.24h_count" = "nombre de suppressions sur 24 heures (%@) supérieur à la limite (%@)";
+"safety.reason.24h_ratio" = "taux de suppression sur 24 heures (%@/%@) supérieur à %@ %%";
 
 /* Duplicate Names Tab */
 "duplicates.empty.title" = "Aucun nom en double / désambiguïsé";

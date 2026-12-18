@@ -1534,6 +1534,19 @@ private func extractFormatSpecifiers(_ s: String) -> [String] {
         "dest_path": "/Users/test/Desktop/out.pdf",
         "format": "rtf",
         "url": "https://drive.google.com/open?id=abc",
+        "items": "12",
+        "folder_count": "2",
+        "same_name": "3",
+        "root_verified": "false",
+        "scan_complete": "true",
+        "account_matches": "false",
+        "rebuild": "true",
+        "drives": "'Team'",
+        "limit": "100",
+        "limit_bytes": "5368709120",
+        "total": "25",
+        "percent": "10",
+        "reason_code": "safety_reason_10m_count",
     ]
 
     for code in AppLanguage.supportedCodes {
@@ -1893,4 +1906,179 @@ private func extractFormatSpecifiers(_ s: String) -> [String] {
     #expect(es.safetyHoldReason(message: unknown, fallback: "English hold fallback") == "English hold fallback")
     #expect(fr.heldItemReason(message: unknown, fallback: "replaced_version") == fr.heldItemReason("replaced_version"))
     #expect(fr.heldItemReason(message: unknown, fallback: "English held fallback") == "English held fallback")
+}
+
+/// #364: all 11 Safety Gate hold reasons and 3 Journal detail codes render in en, fr, and es
+/// with pluralization and locale-formatted counts/sizes, and fall back cleanly when incomplete.
+@Test func safetyHoldReasonsAndJournalDetailsRenderInAllLanguages() {
+    let en = GdroxL10n(languageCode: "en")
+    let fr = GdroxL10n(languageCode: "fr")
+    let es = GdroxL10n(languageCode: "es")
+
+    let makeHold: (LocalizedMessageDTO?, String) -> SafetyHoldDTO = { msg, fallback in
+        SafetyHoldDTO(
+            id: 7,
+            status: "pending",
+            direction: "local_to_remote",
+            reason: fallback,
+            item_count: 5,
+            total_bytes: 1024,
+            created_at_pst: "2026-12-18 10:00:00 PST",
+            sample_paths: ["a.txt"],
+            reason_message: msg
+        )
+    }
+
+    // 1. Ransomware burst (singular and plural)
+    let burstOne = LocalizedMessageDTO(code: "safety_reason_ransomware_burst", args: ["count": "1"])
+    let burstMany = LocalizedMessageDTO(code: "safety_reason_ransomware_burst", args: ["count": "25"])
+    #expect(en.safetyHoldReason(makeHold(burstOne, "en")).contains("1 suspicious change"))
+    #expect(en.safetyHoldReason(makeHold(burstMany, "en")).contains("25 suspicious changes"))
+    #expect(fr.safetyHoldReason(makeHold(burstOne, "en")).contains("1 modification suspecte"))
+    #expect(fr.safetyHoldReason(makeHold(burstMany, "en")).contains("25 modifications suspectes"))
+    #expect(es.safetyHoldReason(makeHold(burstOne, "en")).contains("1 cambio sospechoso"))
+    #expect(es.safetyHoldReason(makeHold(burstMany, "en")).contains("25 cambios sospechosos"))
+
+    // 2. Upload into excluded Drive folder(s) (1 folder vs many, with and without same_name, locale bytes)
+    let mergeOne = LocalizedMessageDTO(
+        code: "safety_reason_upload_excluded_merge",
+        args: ["items": "1", "bytes": "1500000", "folders": "Archive", "folder_count": "1"]
+    )
+    let mergeManyWithDup = LocalizedMessageDTO(
+        code: "safety_reason_upload_excluded_merge",
+        args: [
+            "items": "6", "bytes": "1500000", "folders": "Archive, Backup",
+            "folder_count": "2", "same_name": "2",
+        ]
+    )
+    let enMergeOne = en.safetyHoldReason(makeHold(mergeOne, "en"))
+    let frMergeOne = fr.safetyHoldReason(makeHold(mergeOne, "en"))
+    let esMergeOne = es.safetyHoldReason(makeHold(mergeOne, "en"))
+    #expect(enMergeOne.contains("1 item") && enMergeOne.contains(en.formatBytes(1_500_000)) && enMergeOne.contains("excluded Drive folder: Archive"))
+    #expect(frMergeOne.contains("1 élément") && frMergeOne.contains(fr.formatBytes(1_500_000)) && frMergeOne.contains("dossier Drive exclu : Archive"))
+    #expect(esMergeOne.contains("1 elemento") && esMergeOne.contains(es.formatBytes(1_500_000)) && esMergeOne.contains("carpeta excluida de Drive: Archive"))
+
+    let enMergeMany = en.safetyHoldReason(makeHold(mergeManyWithDup, "en"))
+    let frMergeMany = fr.safetyHoldReason(makeHold(mergeManyWithDup, "en"))
+    let esMergeMany = es.safetyHoldReason(makeHold(mergeManyWithDup, "en"))
+    #expect(enMergeMany.contains("excluded Drive folders: Archive, Backup") && enMergeMany.contains("2 files share a name"))
+    #expect(frMergeMany.contains("dossiers Drive exclus : Archive, Backup") && frMergeMany.contains("2 fichiers portent le même nom"))
+    #expect(esMergeMany.contains("carpetas excluidas de Drive: Archive, Backup") && esMergeMany.contains("2 archivos comparten nombre"))
+
+    // 3. Preconditions not met
+    let pre = LocalizedMessageDTO(
+        code: "safety_reason_preconditions_not_met",
+        args: ["root_verified": "false", "scan_complete": "true", "account_matches": "false", "rebuild": "true"]
+    )
+    #expect(en.safetyHoldReason(makeHold(pre, "en")).contains("sync folder verified: no, scan complete: yes"))
+    #expect(fr.safetyHoldReason(makeHold(pre, "en")).contains("dossier vérifié : non, analyse terminée : oui"))
+    #expect(es.safetyHoldReason(makeHold(pre, "en")).contains("carpeta verificada: no, escaneo completo: sí"))
+
+    // 4. Top-level folder disappeared
+    let topFolder = LocalizedMessageDTO(code: "safety_reason_top_level_folder", args: [:])
+    #expect(en.safetyHoldReason(makeHold(topFolder, "en")) == "a top-level folder disappeared")
+    #expect(fr.safetyHoldReason(makeHold(topFolder, "en")) == "un dossier racine a disparu")
+    #expect(es.safetyHoldReason(makeHold(topFolder, "en")) == "desapareció una carpeta raíz")
+
+    // 5. Shared Drive access lost
+    let sharedDrive = LocalizedMessageDTO(
+        code: "safety_reason_shared_drive_access_lost",
+        args: ["drives": "'Team'", "items": "3"]
+    )
+    #expect(en.safetyHoldReason(makeHold(sharedDrive, "en")).contains("Shared Drive 'Team'; 3 local items wait"))
+    #expect(fr.safetyHoldReason(makeHold(sharedDrive, "en")).contains("Drive partagé 'Team' ; 3 éléments locaux"))
+    #expect(es.safetyHoldReason(makeHold(sharedDrive, "en")).contains("unidad compartida 'Team'; 3 elementos locales"))
+
+    // 6. Google Workspace stubs deleted (singular and plural)
+    let stubOne = LocalizedMessageDTO(code: "safety_reason_workspace_stubs", args: ["count": "1"])
+    let stubMany = LocalizedMessageDTO(code: "safety_reason_workspace_stubs", args: ["count": "4"])
+    #expect(en.safetyHoldReason(makeHold(stubOne, "en")).contains("1 Google Workspace stub"))
+    #expect(en.safetyHoldReason(makeHold(stubMany, "en")).contains("4 Google Workspace stubs"))
+    #expect(fr.safetyHoldReason(makeHold(stubOne, "en")).contains("1 lien Google Workspace"))
+    #expect(fr.safetyHoldReason(makeHold(stubMany, "en")).contains("4 liens Google Workspace"))
+    #expect(es.safetyHoldReason(makeHold(stubOne, "en")).contains("1 enlace de Google Workspace"))
+    #expect(es.safetyHoldReason(makeHold(stubMany, "en")).contains("4 enlaces de Google Workspace"))
+
+    // 7–11. Rolling 10-minute and 24-hour count/bytes/ratio limits
+    let m10Count = LocalizedMessageDTO(code: "safety_reason_10m_count", args: ["count": "1200", "limit": "100"])
+    #expect(en.safetyHoldReason(makeHold(m10Count, "en")) == "10-minute delete count (1,200) exceeds limit (100)")
+    #expect(fr.safetyHoldReason(makeHold(m10Count, "en")).contains("supérieur à la limite (100)"))
+    #expect(es.safetyHoldReason(makeHold(m10Count, "en")).contains("supera el límite (100)"))
+
+    let m10Bytes = LocalizedMessageDTO(
+        code: "safety_reason_10m_bytes",
+        args: ["bytes": "6000000000", "limit_bytes": "5000000000"]
+    )
+    #expect(en.safetyHoldReason(makeHold(m10Bytes, "en")).contains(en.formatBytes(6_000_000_000)) && en.safetyHoldReason(makeHold(m10Bytes, "en")).contains(en.formatBytes(5_000_000_000)))
+    #expect(fr.safetyHoldReason(makeHold(m10Bytes, "en")).contains(fr.formatBytes(6_000_000_000)) && fr.safetyHoldReason(makeHold(m10Bytes, "en")).contains(fr.formatBytes(5_000_000_000)))
+    #expect(es.safetyHoldReason(makeHold(m10Bytes, "en")).contains(es.formatBytes(6_000_000_000)) && es.safetyHoldReason(makeHold(m10Bytes, "en")).contains(es.formatBytes(5_000_000_000)))
+
+    let m10Ratio = LocalizedMessageDTO(code: "safety_reason_10m_ratio", args: ["count": "25", "total": "100", "percent": "10"])
+    #expect(en.safetyHoldReason(makeHold(m10Ratio, "en")) == "10-minute delete ratio (25/100) exceeds 10%")
+    #expect(fr.safetyHoldReason(makeHold(m10Ratio, "en")) == "taux de suppression sur 10 minutes (25/100) supérieur à 10 %")
+    #expect(es.safetyHoldReason(makeHold(m10Ratio, "en")) == "porcentaje de eliminaciones en 10 minutos (25/100) supera el 10%")
+
+    let m24Count = LocalizedMessageDTO(code: "safety_reason_24h_count", args: ["count": "600", "limit": "500"])
+    #expect(en.safetyHoldReason(makeHold(m24Count, "en")) == "24-hour delete count (600) exceeds limit (500)")
+    #expect(fr.safetyHoldReason(makeHold(m24Count, "en")).contains("24 heures (600)"))
+    #expect(es.safetyHoldReason(makeHold(m24Count, "en")).contains("24 horas (600)"))
+
+    let m24Ratio = LocalizedMessageDTO(code: "safety_reason_24h_ratio", args: ["count": "30", "total": "100", "percent": "25"])
+    #expect(en.safetyHoldReason(makeHold(m24Ratio, "en")) == "24-hour delete ratio (30/100) exceeds 25%")
+    #expect(fr.safetyHoldReason(makeHold(m24Ratio, "en")) == "taux de suppression sur 24 heures (30/100) supérieur à 25 %")
+    #expect(es.safetyHoldReason(makeHold(m24Ratio, "en")) == "porcentaje de eliminaciones en 24 horas (30/100) supera el 25%")
+
+    // Journal details (3): safety_hold, safety_hold_approved, safety_hold_restored
+    let makeActivity: (LocalizedMessageDTO?, String) -> ActivityItemDTO = { msg, detail in
+        ActivityItemDTO(
+            id: 1,
+            timestamp_pst: "2026-12-18 10:00:00 PST",
+            action: "safety_hold",
+            rel_path: nil,
+            bytes: nil,
+            outcome: "paused_for_review",
+            detail: detail,
+            detail_message: msg
+        )
+    }
+
+    let jHold = LocalizedMessageDTO(
+        code: "journal_safety_hold",
+        args: ["id": "7", "reason_code": "safety_reason_top_level_folder"]
+    )
+    #expect(en.activityDetail(makeActivity(jHold, "en")) == "hold #7: a top-level folder disappeared")
+    #expect(fr.activityDetail(makeActivity(jHold, "en")) == "blocage #7 : un dossier racine a disparu")
+    #expect(es.activityDetail(makeActivity(jHold, "en")) == "retención #7: desapareció una carpeta raíz")
+
+    let jApprovedOne = LocalizedMessageDTO(
+        code: "journal_safety_hold_approved",
+        args: ["id": "7", "count": "1"]
+    )
+    let jApprovedMany = LocalizedMessageDTO(
+        code: "journal_safety_hold_approved",
+        args: ["id": "7", "count": "12"]
+    )
+    #expect(en.activityDetail(makeActivity(jApprovedOne, "en")) == "hold #7 (1 item)")
+    #expect(en.activityDetail(makeActivity(jApprovedMany, "en")) == "hold #7 (12 items)")
+    #expect(fr.activityDetail(makeActivity(jApprovedOne, "en")) == "blocage #7 (1 élément)")
+    #expect(fr.activityDetail(makeActivity(jApprovedMany, "en")) == "blocage #7 (12 éléments)")
+    #expect(es.activityDetail(makeActivity(jApprovedOne, "en")) == "retención #7 (1 elemento)")
+    #expect(es.activityDetail(makeActivity(jApprovedMany, "en")) == "retención #7 (12 elementos)")
+
+    let jRestored = LocalizedMessageDTO(code: "journal_safety_hold_restored", args: ["id": "7"])
+    #expect(en.activityDetail(makeActivity(jRestored, "en")) == "hold #7 rejected; files kept")
+    #expect(fr.activityDetail(makeActivity(jRestored, "en")) == "blocage #7 rejeté ; fichiers conservés")
+    #expect(es.activityDetail(makeActivity(jRestored, "en")) == "retención #7 rechazada; archivos conservados")
+
+    // Missing or unknown reason_code in journal_safety_hold falls back to stored English detail.
+    let jUnknownReason = LocalizedMessageDTO(
+        code: "journal_safety_hold",
+        args: ["id": "7", "reason_code": "future_reason"]
+    )
+    #expect(fr.activityDetail(makeActivity(jUnknownReason, "hold #7: future English reason")) == "hold #7: future English reason")
+
+    // Legacy hold saved without reason_message keeps showing its English reason.
+    let legacyHold = makeHold(nil, "a top-level folder disappeared")
+    #expect(fr.safetyHoldReason(legacyHold) == "a top-level folder disappeared")
+    #expect(es.safetyHoldReason(legacyHold) == "a top-level folder disappeared")
 }

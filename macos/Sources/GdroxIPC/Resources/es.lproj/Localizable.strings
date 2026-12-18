@@ -18,6 +18,8 @@
 "common.not_set" = "sin definir";
 "common.quit_gdrox" = "Salir de Gdrox";
 "common.restart_agent" = "Reiniciar agente";
+"common.yes" = "sí";
+"common.no" = "no";
 
 /* Alerts & Notifications */
 "alert.stub_open_failed.title" = "No se puede abrir el enlace de Google Workspace";
@@ -269,6 +271,9 @@
 "journal.outcome.paused" = "En pausa";
 "journal.outcome.dry_run_pending_review" = "Pendiente de revisión";
 "journal.outcome.incomplete" = "Incompleto";
+"journal.detail.safety_hold" = "retención #%@: %@";
+"journal.detail.safety_hold_approved" = "retención #%@ (%@)";
+"journal.detail.safety_hold_restored" = "retención #%@ rechazada; archivos conservados";
 
 /* Holding Tab */
 "holding.empty.title" = "El área de retención está vacía";
@@ -318,6 +323,17 @@
 "safety.direction.remote_to_local" = "Google Drive → Retención local";
 "safety.direction.upload_ransomware_guard" = "Protección de subida (ransomware)";
 "safety.direction.upload_merge_guard" = "Subida a carpeta excluida";
+"safety.reason.upload_excluded_merge_one" = "subiendo %@ (%@) a una carpeta excluida de Drive: %@";
+"safety.reason.upload_excluded_merge_many" = "subiendo %@ (%@) a carpetas excluidas de Drive: %@";
+"safety.reason.upload_excluded_merge_with_same_name" = "%@; %@";
+"safety.reason.preconditions_not_met" = "no se cumplen las condiciones previas (carpeta verificada: %@, escaneo completo: %@, cuenta coincidente: %@, reconstrucción: %@)";
+"safety.reason.top_level_folder" = "desapareció una carpeta raíz";
+"safety.reason.shared_drive_access_lost" = "esta cuenta perdió el acceso a la unidad compartida %@; %@";
+"safety.reason.10m_count" = "número de eliminaciones en 10 minutos (%@) supera el límite (%@)";
+"safety.reason.10m_bytes" = "volumen de eliminaciones en 10 minutos (%@) supera el límite (%@)";
+"safety.reason.10m_ratio" = "porcentaje de eliminaciones en 10 minutos (%@/%@) supera el %@%%";
+"safety.reason.24h_count" = "número de eliminaciones en 24 horas (%@) supera el límite (%@)";
+"safety.reason.24h_ratio" = "porcentaje de eliminaciones en 24 horas (%@/%@) supera el %@%%";
 
 /* Duplicate Names Tab */
 "duplicates.empty.title" = "Sin nombres duplicados ni desambiguados";
