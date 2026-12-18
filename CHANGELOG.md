@@ -112,4 +112,5 @@
 - CI jobs run with a read-only token (#418).
 - Merge gate now runs an hourly sweep and applies a 24-hour veto auto-merge window (with a `hold` label and owner comment/review vetoes) for eligible `sev:P2`/`P3` `lane:agent-pr` PRs while keeping `sev:P0`/`P1`, features, auth, IPC, updater, and hard-stop files approve-first (#417).
 - CodeQL security scanning runs on GitHub Actions and Rust on every PR, push to `main`, and weekly schedule as a non-required check (#421).
+- A complete issue the owner files, with its labels and Goal, Fix and Done when sections in place, goes straight to `status:ready` instead of waiting for the daily triage run (#433).
 
