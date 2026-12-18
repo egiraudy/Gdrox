@@ -24,6 +24,7 @@ pub mod db;
 pub mod executor;
 pub mod hash;
 pub mod holding;
+pub mod journal_messages;
 pub mod naming;
 pub mod planner;
 pub mod profile;

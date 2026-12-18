@@ -28,11 +28,11 @@ use gdrox_core::{
     ProfileSyncMode, RelPath, RemoteProvider, SafetyGate, SafetyHoldManifest, SafetyPreconditions,
     StateDb, StubKind, SyncController, TreeState, append_google_url_hints, build_folder_tree,
     compute_pending_by_folder, delete_held_item, detach_folder, detect_system_timezone,
-    empty_holding, execute_plan_with_options, plan, poll_feed_changes, purge_expired_held_items,
-    rebuild_remote_index_no_deletes, recheck_folder_preview, recover_on_launch, resolve_conflict,
-    resolve_conflict_paths, resolve_folder_rel_path, resolve_timezone, restore_held_item,
-    return_edited_held_items, should_poll_shared_drive, sync_shared_drives_discovery,
-    validate_timezone,
+    empty_holding, execute_plan_with_options, journal_messages, plan, poll_feed_changes,
+    purge_expired_held_items, rebuild_remote_index_no_deletes, recheck_folder_preview,
+    recover_on_launch, resolve_conflict, resolve_conflict_paths, resolve_folder_rel_path,
+    resolve_timezone, restore_held_item, return_edited_held_items, should_poll_shared_drive,
+    sync_shared_drives_discovery, validate_timezone,
 };
 use gdrox_drive::oauth::load_credentials;
 use gdrox_drive::{DriveClient, DriveProvider, QuotaConfig, QuotaGovernor};
@@ -507,6 +507,9 @@ async fn main() -> Result<()> {
                                             &acct,
                                             "root_unmounted_paused",
                                             "the sync folder or a folder above it was moved, renamed, deleted or unmounted",
+                                            &LocalizedMessage::new(
+                                                journal_messages::JOURNAL_PAUSE_ROOT_MOVED,
+                                            ),
                                         );
                                     }
                                     None => {
@@ -1098,7 +1101,7 @@ async fn dispatch_request(
                 cfg.updated_at = Timestamp::now();
                 st.profiles.save(&cfg)?;
                 if let Some(acct) = &cfg.account_id {
-                    st.db.record_activity(
+                    st.db.record_activity_localized(
                         acct,
                         Timestamp::now(),
                         "mode_approved",
@@ -1107,6 +1110,7 @@ async fn dispatch_request(
                         None,
                         "ok",
                         Some(&format!("sync_mode={:?}", cfg.sync_mode)),
+                        Some(&journal_messages::mode_approved(cfg.sync_mode)),
                     )?;
                 }
                 Ok(())
@@ -1606,7 +1610,7 @@ async fn dispatch_request(
             if let Ok(mut baseline) = state.scan_baseline.lock() {
                 *baseline = None; // a full scan next cycle, so the rename can't be missed
             }
-            state.db.record_activity(
+            state.db.record_activity_localized(
                 &acct,
                 Timestamp::now(),
                 "rename_disambiguated",
@@ -1617,6 +1621,11 @@ async fn dispatch_request(
                 Some(&format!(
                     "renamed '{old_rel}' -> '{new_rel}' on this Mac; Google Drive follows"
                 )),
+                Some(
+                    &LocalizedMessage::new(journal_messages::JOURNAL_RENAME_DISAMBIGUATED)
+                        .with_arg("from", old_rel.to_string())
+                        .with_arg("to", new_rel.to_string()),
+                ),
             )?;
             Ok(Response::localized_message(
                 format!(
@@ -1823,7 +1832,7 @@ async fn dispatch_request(
                 cfg.updated_at = Timestamp::now();
                 st.profiles.save(&cfg)?;
                 if let Some(acct) = &cfg.account_id {
-                    st.db.record_activity(
+                    st.db.record_activity_localized(
                         acct,
                         Timestamp::now(),
                         "settings_updated",
@@ -1834,6 +1843,13 @@ async fn dispatch_request(
                         Some(&format!(
                             "pause_on_metered={pause_on_metered}, dl={dl:?}, ul={ul:?}, timezone={saved_tz}, debug_api_logging={}",
                             cfg.debug_api_logging
+                        )),
+                        Some(&journal_messages::settings_updated(
+                            pause_on_metered,
+                            dl,
+                            ul,
+                            &saved_tz,
+                            cfg.debug_api_logging,
                         )),
                     )?;
                 }
@@ -1874,7 +1890,7 @@ async fn dispatch_request(
                 cfg.updated_at = Timestamp::now();
                 st.profiles.save(&cfg)?;
                 if let Some(acct) = &cfg.account_id {
-                    st.db.record_activity(
+                    st.db.record_activity_localized(
                         acct,
                         Timestamp::now(),
                         "mode_changed",
@@ -1883,6 +1899,7 @@ async fn dispatch_request(
                         None,
                         "ok",
                         Some(&format!("sync_mode={:?}", cfg.sync_mode)),
+                        Some(&journal_messages::mode_changed(cfg.sync_mode)),
                     )?;
                 }
                 Ok(())
@@ -1988,7 +2005,7 @@ async fn dispatch_request(
                 .install_export(&staged, &name.to_string_lossy())
                 .map_err(|e| export_install_error(e, &dest))?;
             let _ = fs::remove_dir(&tmp_dir);
-            let _ = state.db.record_activity(
+            let _ = state.db.record_activity_localized(
                 &acct,
                 Timestamp::now(),
                 "export_offline_copy",
@@ -2003,6 +2020,11 @@ async fn dispatch_request(
                 Some(bytes),
                 "ok",
                 Some(&format!("exported {format} to {dest_path}")),
+                Some(
+                    &LocalizedMessage::new(journal_messages::JOURNAL_EXPORT_OFFLINE_COPY)
+                        .with_arg("format", &format)
+                        .with_arg("dest", &dest_path),
+                ),
             );
             Ok(Response::localized_message(
                 format!("Exported {bytes} bytes to {dest_path}"),
@@ -2076,23 +2098,26 @@ async fn run_sync_cycle_checked(
         Ok(outcome) => return Ok(outcome),
         Err(e) => e,
     };
-    let (reason, detail) = if is_disk_full(&err) {
+    let (reason, detail, message) = if is_disk_full(&err) {
         warn!(error = %err, "disk full; pausing profile");
         (
             "disk_full_paused",
             format!("Disk is full; free up space, then resume ({err})"),
+            LocalizedMessage::new(journal_messages::JOURNAL_PAUSE_DISK_FULL)
+                .with_arg("error", err.to_string()),
         )
     } else if is_auth_revoked(&err) {
         warn!("OAuth access revoked; pausing profile with zero deletes");
         (
             "auth_revoked_paused",
             "OAuth token revoked (invalid_grant); sign in again to resume".to_string(),
+            LocalizedMessage::new(journal_messages::JOURNAL_PAUSE_AUTH_REVOKED),
         )
     } else {
         return Err(err);
     };
     let acct = load_cfg(state)?.account_id.context("account_id missing")?;
-    pause_profile_due_to_error(state, &acct, reason, &detail)?;
+    pause_profile_due_to_error(state, &acct, reason, &detail, &message)?;
     Ok(SyncCycleOutcome::IdleOrComplete)
 }
 
@@ -2166,13 +2191,27 @@ async fn run_sync_cycle(
         Ok(i) => i,
         Err(e) => {
             warn!(error = %e, "sync root probe failed (unmounted or inaccessible); pausing profile");
-            pause_profile_due_to_error(state, &acct, "root_unmounted_paused", &e.to_string())?;
+            pause_profile_due_to_error(
+                state,
+                &acct,
+                "root_unmounted_paused",
+                &e.to_string(),
+                &LocalizedMessage::new(journal_messages::JOURNAL_PAUSE_ROOT_UNAVAILABLE)
+                    .with_arg("error", e.to_string()),
+            )?;
             return Ok(SyncCycleOutcome::IdleOrComplete);
         }
     };
     if let Err(e) = fs.claim_or_verify_marker(&state.profile_id, &acct) {
         warn!(error = %e, "sync root marker verification failed; pausing profile");
-        pause_profile_due_to_error(state, &acct, "root_marker_mismatch", &e.to_string())?;
+        pause_profile_due_to_error(
+            state,
+            &acct,
+            "root_marker_mismatch",
+            &e.to_string(),
+            &LocalizedMessage::new(journal_messages::JOURNAL_PAUSE_ROOT_MARKER)
+                .with_arg("error", e.to_string()),
+        )?;
         return Ok(SyncCycleOutcome::IdleOrComplete);
     }
 
@@ -2180,7 +2219,14 @@ async fn run_sync_cycle(
     if timer_due(&state.db, "quick_check", SignedDuration::from_hours(24))? {
         if let Err(e) = state.db.quick_check() {
             warn!(error = %e, "periodic SQLite quick_check failed; pausing profile");
-            pause_profile_due_to_error(state, &acct, "db_corrupt_paused", &e.to_string())?;
+            pause_profile_due_to_error(
+                state,
+                &acct,
+                "db_corrupt_paused",
+                &e.to_string(),
+                &LocalizedMessage::new(journal_messages::JOURNAL_PAUSE_DB_CORRUPT)
+                    .with_arg("error", e.to_string()),
+            )?;
             return Ok(SyncCycleOutcome::IdleOrComplete);
         }
         state
@@ -2223,6 +2269,7 @@ async fn run_sync_cycle(
                 &acct,
                 "auth_revoked_paused",
                 "OAuth token revoked (invalid_grant); sign in again to resume",
+                &LocalizedMessage::new(journal_messages::JOURNAL_PAUSE_AUTH_REVOKED),
             )?;
             return Ok(SyncCycleOutcome::IdleOrComplete);
         }
@@ -2272,6 +2319,7 @@ async fn run_sync_cycle(
                         &acct,
                         "auth_revoked_paused",
                         "OAuth token revoked during weekly reconciliation",
+                        &LocalizedMessage::new(journal_messages::JOURNAL_PAUSE_AUTH_REVOKED),
                     )?;
                     return Ok(SyncCycleOutcome::IdleOrComplete);
                 }
@@ -2407,6 +2455,7 @@ async fn run_sync_cycle(
                 &acct,
                 "auth_revoked_paused",
                 "OAuth token revoked (invalid_grant); sign in again to resume",
+                &LocalizedMessage::new(journal_messages::JOURNAL_PAUSE_AUTH_REVOKED),
             )?;
             return Ok(SyncCycleOutcome::IdleOrComplete);
         }
@@ -2514,6 +2563,7 @@ fn pause_profile_due_to_error(
     acct: &AccountId,
     action: &str,
     detail: &str,
+    message: &LocalizedMessage,
 ) -> Result<()> {
     state.controller.pause();
     state.interrupt.notify_waiters();
@@ -2523,7 +2573,7 @@ fn pause_profile_due_to_error(
         cfg.updated_at = Timestamp::now();
         let _ = state.profiles.save(&cfg);
     }
-    let _ = state.db.record_activity(
+    let _ = state.db.record_activity_localized(
         acct,
         Timestamp::now(),
         action,
@@ -2532,6 +2582,7 @@ fn pause_profile_due_to_error(
         None,
         "paused",
         Some(detail),
+        Some(message),
     );
     Ok(())
 }

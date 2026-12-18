@@ -325,6 +325,20 @@
 "journal.detail.selective_saved" = "saved folder selection";
 "journal.detail.held_unchecked_temp" = "temp/backup file or symlink from unchecked folder '%@'";
 "journal.detail.held_unchecked_changed" = "changed while being unchecked, kept in Holding instead of deleting: %@";
+"journal.detail.mode_approved" = "report approved, sync mode is now %@";
+"journal.detail.mode_changed" = "sync mode changed to %@";
+"journal.detail.config_saved" = "configuration saved, sync folder: %@, awaiting review";
+"journal.detail.settings_updated" = "settings saved. Pause on metered networks: %@. Download limit: %@. Upload limit: %@. Time zone: %@. API debug logging: %@";
+"journal.detail.no_limit" = "no limit";
+"journal.detail.rate_per_second" = "%@/s";
+"journal.detail.rename_disambiguated" = "renamed '%@' to '%@' on this Mac; Google Drive follows";
+"journal.detail.export_offline_copy" = "exported as %@ to %@";
+"journal.detail.pause_root_moved" = "paused: the sync folder or a folder above it was moved, renamed, deleted or unmounted";
+"journal.detail.pause_root_unavailable" = "paused: the sync folder is unavailable (%@)";
+"journal.detail.pause_root_marker" = "paused: the sync folder does not match this profile (%@)";
+"journal.detail.pause_db_corrupt" = "paused: the sync database failed its integrity check (%@)";
+"journal.detail.pause_auth_revoked" = "paused: Google sign-in was revoked; sign in again to resume";
+"journal.detail.pause_disk_full" = "paused: the disk is full; free up space, then resume (%@)";
 
 /* Holding Tab */
 "holding.empty.title" = "Holding Area Is Empty";

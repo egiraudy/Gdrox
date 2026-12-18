@@ -2195,3 +2195,47 @@ private func extractFormatSpecifiers(_ s: String) -> [String] {
     // Older entries (no code) keep their stored English.
     #expect(fr.heldItemReason(message: nil, fallback: "stored English reason") == "stored English reason")
 }
+
+/// #367: details written by the agent and the CLI (mode, settings, rename, export, pauses)
+/// render in the active language, with the sync mode named as elsewhere in the app.
+@Test func agentAndCliJournalDetailsRenderInAllLanguages() {
+    let en = GdroxL10n(languageCode: "en")
+    let fr = GdroxL10n(languageCode: "fr")
+    let es = GdroxL10n(languageCode: "es")
+    func item(_ code: String, _ args: [String: String] = [:]) -> ActivityItemDTO {
+        ActivityItemDTO(
+            id: 1,
+            timestamp_pst: "2026-12-18 10:00:00 PST",
+            action: "mode_changed",
+            rel_path: nil,
+            bytes: nil,
+            outcome: "ok",
+            detail: "sync_mode=ReadWrite",
+            detail_message: LocalizedMessageDTO(code: code, args: args)
+        )
+    }
+
+    let changed = item("journal_mode_changed", ["mode": "read_write"])
+    #expect(en.activityDetail(changed) == "sync mode changed to Write Mode")
+    #expect(fr.activityDetail(changed) == "mode de synchronisation changé en Mode écriture")
+    #expect(es.activityDetail(item("journal_mode_approved", ["mode": "read_only"]))
+        == "informe aprobado, el modo de sincronización ahora es Solo lectura")
+
+    // Settings read as a sentence; a missing limit means "no limit".
+    let settings = item("journal_settings_updated", [
+        "pause_on_metered": "true", "timezone": "Europe/Paris", "debug_api_logging": "false",
+    ])
+    #expect(en.activityDetail(settings) == "settings saved. Pause on metered networks: yes. Download limit: no limit. Upload limit: no limit. Time zone: Europe/Paris. API debug logging: no")
+    #expect(fr.activityDetail(settings)?.contains("aucune limite") == true)
+
+    // A pause translates the sentence and passes the raw error through as a value.
+    let pause = item("journal_pause_root_unavailable", ["error": "No such file"])
+    #expect(en.activityDetail(pause) == "paused: the sync folder is unavailable (No such file)")
+    #expect(fr.activityDetail(pause) == "en pause : le dossier de synchronisation est indisponible (No such file)")
+
+    let rename = item("journal_rename_disambiguated", ["from": "a (1).txt", "to": "a.txt"])
+    #expect(fr.activityDetail(rename) == "« a (1).txt » renommé en « a.txt » sur ce Mac ; Google Drive suivra")
+
+    // Older entries keep their stored English detail.
+    #expect(fr.activityDetail(item("journal_from_the_future")) == "sync_mode=ReadWrite")
+}

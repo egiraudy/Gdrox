@@ -382,7 +382,8 @@ fn record_config_saved(
         Some(&root_info.volume_id),
         Some(&root_info.root_file_id),
     )?;
-    db.record_activity(
+    let root = root_path.display().to_string();
+    db.record_activity_localized(
         account_id,
         Timestamp::now(),
         "config_saved",
@@ -390,7 +391,8 @@ fn record_config_saved(
         None,
         None,
         "dry_run_pending_review",
-        Some(&format!("root={}", root_path.display())),
+        Some(&format!("root={root}")),
+        Some(&gdrox_core::journal_messages::config_saved(&root)),
     )?;
     Ok(())
 }

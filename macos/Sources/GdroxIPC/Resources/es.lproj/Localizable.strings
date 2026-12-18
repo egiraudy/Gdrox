@@ -325,6 +325,20 @@
 "journal.detail.selective_saved" = "selección de carpetas guardada";
 "journal.detail.held_unchecked_temp" = "archivo temporal/de copia de seguridad o enlace simbólico de la carpeta desmarcada «%@»";
 "journal.detail.held_unchecked_changed" = "cambió mientras se desmarcaba; conservado en retención en lugar de eliminarse: %@";
+"journal.detail.mode_approved" = "informe aprobado, el modo de sincronización ahora es %@";
+"journal.detail.mode_changed" = "modo de sincronización cambiado a %@";
+"journal.detail.config_saved" = "configuración guardada, carpeta de sincronización: %@, pendiente de revisión";
+"journal.detail.settings_updated" = "ajustes guardados. Pausar en redes de datos limitados: %@. Límite de descarga: %@. Límite de subida: %@. Zona horaria: %@. Registro de depuración de la API: %@";
+"journal.detail.no_limit" = "sin límite";
+"journal.detail.rate_per_second" = "%@/s";
+"journal.detail.rename_disambiguated" = "«%@» renombrado a «%@» en este Mac; Google Drive lo seguirá";
+"journal.detail.export_offline_copy" = "exportado como %@ en %@";
+"journal.detail.pause_root_moved" = "en pausa: la carpeta de sincronización, o una carpeta superior, se movió, renombró, eliminó o desmontó";
+"journal.detail.pause_root_unavailable" = "en pausa: la carpeta de sincronización no está disponible (%@)";
+"journal.detail.pause_root_marker" = "en pausa: la carpeta de sincronización no corresponde a este perfil (%@)";
+"journal.detail.pause_db_corrupt" = "en pausa: la base de datos de sincronización no superó la comprobación de integridad (%@)";
+"journal.detail.pause_auth_revoked" = "en pausa: se revocó el inicio de sesión de Google; vuelve a iniciar sesión para reanudar";
+"journal.detail.pause_disk_full" = "en pausa: el disco está lleno; libera espacio y reanuda (%@)";
 
 /* Holding Tab */
 "holding.empty.title" = "El área de retención está vacía";
