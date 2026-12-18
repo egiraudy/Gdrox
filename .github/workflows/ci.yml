@@ -29,6 +29,7 @@ jobs:
         run: |
           scripts/tests/check-ready.test.sh
           scripts/tests/ticket-text.test.sh
+          scripts/tests/unblock.test.sh
       - name: Format check
         run: cargo fmt --all -- --check
       - name: Test portable crates

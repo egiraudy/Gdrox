@@ -2,7 +2,8 @@
 # Reads one issue body or comment on stdin and answers a question about it, ignoring HTML comments,
 # fenced code, quoted lines and inline code (so an example never counts). Used by tickets.yml (#441).
 #   blockers  print the issue number of every "Blocked by #N" (one per line)
-#   umbrella  exit 0 if the text says "Split into ..." AND names at least one blocker, else 1
+#   umbrella  exit 0 if a line starts with "Split into" (markdown emphasis or a heading mark allowed)
+#             AND the text names at least one blocker, else 1
 # The same strip rules live in scripts/check-ready.sh and scripts/check-pr.sh: change them together.
 set -euo pipefail
 mode="${1:-}"
@@ -23,7 +24,7 @@ blockers() {
 case "$mode" in
   blockers) blockers ;;
   umbrella)
-    printf '%s' "$text" | grep -qiE '(^|[^[:alnum:]_])split[[:space:]]+into([^[:alnum:]_]|$)' &&
+    printf '%s' "$text" | grep -qiE '^[[:space:]*_#-]*split[[:space:]]+into([^[:alnum:]_]|$)' &&
       [ -n "$(blockers)" ] ;;
   *) echo "usage: ticket-text.sh blockers|umbrella < text" >&2; exit 2 ;;
 esac
