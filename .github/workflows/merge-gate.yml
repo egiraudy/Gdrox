@@ -43,6 +43,10 @@ jobs:
       checks: read
       actions: write # dispatch CI and the Tickets sweep on main after a merge
     steps:
+      # Every one of these events checks out the default branch, so scripts/ is main's, never the PR's.
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: scripts
       - name: Review gate, then auto-merge eligible PRs
         env:
           GH_TOKEN: ${{ github.token }}
@@ -86,7 +90,12 @@ jobs:
             # 1. review-gate: the owner's latest comment that names this head decides. It counts as Ship
             #    only with exactly one `Verdict:` line, and that line is Ship. Comments are fetched into
             #    a variable so a failed page stops the job.
-            local all_comments review verdict state desc current_rg
+            local all_comments review verdict state desc current_rg builders ignored
+            # The PR body names the session that built it (`Builder: <id>`). A review counts only
+            # with a `Reviewer: <id>` line naming a different one: every agent comments through the
+            # owner's account, so this is the only way to tell a self-written review (#443).
+            builders="$(field '.body // ""' | scripts/review-identity.sh builder)"
+            ignored=0
             all_comments="$(gh api --paginate "repos/$R/issues/$PR/comments?per_page=100" \
               --jq '.[] | [.id, .user.login, (.created_at // ""), (.body // "")] | @json')"
             review=""
@@ -97,11 +106,20 @@ jobs:
               [ "$clogin" = "$OWNER" ] || continue
               cbody="$(printf '%s' "$row" | jq -r '.[3]')"
               text="$(printf '%s' "$cbody" | strip)"
-              if printf '%s\n' "$text" | grep -qE "^Reviewed: $sha[[:space:]]*$"; then review="$text"; fi
+              if printf '%s\n' "$text" | grep -qE "^Reviewed: $sha[[:space:]]*$"; then
+                if printf '%s' "$text" | scripts/review-identity.sh independent "$builders"; then
+                  review="$text"
+                else
+                  ignored=$((ignored + 1))
+                fi
+              fi
             done <<< "$all_comments"
             verdict="$(printf '%s\n' "$review" | grep -E '^Verdict:' || true)"
             if [ -z "$review" ]; then
               state=pending; desc="Waiting for a review naming ${sha:0:7}"
+              if [ "$ignored" -gt 0 ]; then
+                desc="Waiting for a review by another session than the builder (Reviewer: line) for ${sha:0:7}"
+              fi
             elif [ "$(printf '%s\n' "$verdict" | wc -l)" -eq 1 ] \
                 && printf '%s\n' "$verdict" | grep -qE '^Verdict: Ship\.[[:space:]]*$'; then
               state=success; desc="Verdict: Ship. for ${sha:0:7}"

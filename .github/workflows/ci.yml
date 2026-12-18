@@ -28,6 +28,7 @@ jobs:
       - name: Test the ticket scripts
         run: |
           scripts/tests/check-ready.test.sh
+          scripts/tests/review-identity.test.sh
           scripts/tests/ticket-text.test.sh
           scripts/tests/unblock.test.sh
       - name: Format check

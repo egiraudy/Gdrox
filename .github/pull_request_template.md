@@ -9,4 +9,6 @@ Fixes #
 
 **Changelog:** <!-- the CHANGELOG.md section you added a line to -->
 
+Builder: <!-- your session id, when an agent built this; the merge gate ignores a review by the same session -->
+
 <!-- Workflow and merge gates: docs/ticket-workflow.md -->
