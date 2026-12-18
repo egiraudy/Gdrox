@@ -26,7 +26,9 @@ jobs:
         run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
       - name: Test the ticket scripts
-        run: scripts/tests/check-ready.test.sh
+        run: |
+          scripts/tests/check-ready.test.sh
+          scripts/tests/ticket-text.test.sh
       - name: Format check
         run: cargo fmt --all -- --check
       - name: Test portable crates

@@ -320,36 +320,13 @@ jobs:
         run: |
           set -euo pipefail
           # Only owner-authored text counts (body when opened by the owner, plus owner comments),
-          # stripped of HTML comments, fenced code blocks, quoted lines and inline code. Moves to
-          # status:triage (not ready) so triage re-checks readiness and any non-issue blockers.
-          extract_blockers() {
-            perl -0ne '
-              s/\r\n?/\n/g;
-              s/<!--.*?-->//gs;
-              s/^[ ]{0,3}(`{3,}|~{3,})[^\n]*(?:\n.*?(?:^[ ]{0,3}\1[ \t]*$|\z)|\z)//gms;
-              s/^[ ]{0,3}>[^\n]*$//gm;
-              s/(?<!`)(`+)(?!`)[^\n]*?(?<!`)\1(?!`)//g;
-              while (/(?:^|[^A-Za-z0-9_])blocked[ \t]+by[ \t]+(#[0-9]+(?:[ \t]*(?:,[ \t]*(?:(?:and|&)[ \t]+)?(?:by[ \t]+)?|(?:and|&)[ \t]+(?:by[ \t]+)?|\/[ \t]*)#[0-9]+)*)/gi) {
-                my $span = $1;
-                while ($span =~ /#([0-9]+)/g) { print "$1\n"; }
-              }
-            '
-          }
-
-          # An owner comment saying "Split into ..." marks an umbrella ticket: its sub-issues are its
-          # blockers, and once they all close there is nothing left to do on it (#441). Same
-          # stripping as extract_blockers, so a quoted or fenced example does not count.
-          is_split() {
-            perl -0ne '
-              s/\r\n?/\n/g;
-              s/<!--.*?-->//gs;
-              s/^[ ]{0,3}(`{3,}|~{3,})[^\n]*(?:\n.*?(?:^[ ]{0,3}\1[ \t]*$|\z)|\z)//gms;
-              s/^[ ]{0,3}>[^\n]*$//gm;
-              s/(?<!`)(`+)(?!`)[^\n]*?(?<!`)\1(?!`)//g;
-              $found = 1 if /(?:^|[^A-Za-z0-9_])split[ \t]+into\b/i;
-              END { exit($found ? 0 : 1) }
-            '
-          }
+          # read by scripts/ticket-text.sh, which ignores HTML comments, fenced code, quoted lines
+          # and inline code. Moves to status:triage (not ready) so triage re-checks readiness and any
+          # non-issue blockers, or to status:ready when scripts/check-ready.sh passes (#441).
+          extract_blockers() { scripts/ticket-text.sh blockers; }
+          # An owner comment saying "Split into ..." and naming its sub-issues marks an umbrella
+          # ticket: once they all close there is nothing left to do on it, so it closes itself.
+          is_split() { scripts/ticket-text.sh umbrella; }
 
           nl=$'\n'
           err_file="$(mktemp)"
