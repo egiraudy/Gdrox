@@ -27,7 +27,7 @@ Work on, in this order:
 3. `status:in-progress` and `status:in-review` issues, for the stale check;
 4. every open `status:blocked` issue, regardless of whether its comments changed since the last summary (closing a blocker does not update the blocked issue; check both the body and comments for `Blocked by #N`);
 5. `status:needs-info` issues whose comments changed since the last summary (the gap may be filled).
-6. issues the `ready-fast-path` job moved to `status:ready` since the last summary (its comment names `scripts/check-ready.sh`, #431). It only runs the mechanical checks, and your own labeling as the owner can trigger it before you have judged an issue. Run the duplicate search and the open-question check on each; if one fails, set `status:triage` or `status:needs-info` and say why in a comment.
+6. issues the `ready-fast-path` job, or the unblock step ("Unblocked (… closed) and complete on every mechanical check"), moved to `status:ready` since the last summary (its comment names `scripts/check-ready.sh`, #431). It only runs the mechanical checks, and your own labeling as the owner can trigger it before you have judged an issue. Run the duplicate search and the open-question check on each; if one fails, set `status:triage` or `status:needs-info` and say why in a comment.
 
 ## 2. Label each new issue
 
@@ -115,7 +115,7 @@ Filing many issues at once is fine; the owner has asked for this. Changing code 
 - **`status:in-progress`, no push to its branch and no comment for 24 h:** unassign, set `status:ready`, and comment that the claim lapsed. Check first with `gh pr list --search "<N>"` and the branch's last commit.
 - **`status:in-review` with no PR activity for 72 h:** comment on the PR asking the owner for a decision, and list it in the summary under "Waiting on the owner".
 - **An open PR that conflicts with `main`** (`gh pr list --base main --state open --json number,mergeable --jq '.[]|select(.mergeable=="CONFLICTING")'`): `tickets.yml` already comments on it once per head commit. If it is still conflicting 24 h after that comment, list it in the summary under "Waiting on the owner". Triage doesn't merge `main` itself: it changes labels and comments only.
-- **`status:blocked` whose blocker is closed:** check every open `status:blocked` issue (both body and comments for `Blocked by #N`, ignoring quoted or fenced examples), even when its `updatedAt` hasn't changed. `tickets.yml` already returns issues to `status:triage` once all owner-authored `Blocked by #N` references are closed; if any still slipped through, move it back to `status:triage` and run it through steps 2–3 again.
+- **`status:blocked` whose blocker is closed:** check every open `status:blocked` issue (both body and comments for `Blocked by #N`, ignoring quoted or fenced examples), even when its `updatedAt` hasn't changed. `tickets.yml` (`scripts/unblock.sh`) already does this once all owner-authored `Blocked by #N` references are closed: it moves the issue to `status:ready` when `scripts/check-ready.sh` passes, else to `status:triage`, and closes a "Split into …" umbrella whose sub-issues are all closed. If any still slipped through, move it to `status:triage` and run it through steps 2–3 again.
 
 ## 6. Daily summary
 

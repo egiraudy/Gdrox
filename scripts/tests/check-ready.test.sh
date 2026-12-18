@@ -51,6 +51,11 @@ run "Blocked by in code is an example" 0 "ready:" "$GOOD_LABELS" "$GOOD_BODY"$'\
 run "Blocked by in an owner comment" 1 "owner comment names a blocker" "$GOOD_LABELS" "$GOOD_BODY" $'Waiting.\nBlocked by #12'
 run "Blocked by in a comment's code is an example" 0 "ready:" "$GOOD_LABELS" "$GOOD_BODY" $'Use `Blocked by #12`.'
 run "unclosed fence in one comment does not hide a blocker in the next" 1 "owner comment names a blocker" "$GOOD_LABELS" "$GOOD_BODY" $'```\nunclosed\x1eBlocked by #12'
+# BLOCKERS_CLOSED=1: the unblock step has checked every blocker is closed, so the lines are history.
+got="$(BLOCKERS_CLOSED=1 ISSUE_LABELS="$GOOD_LABELS" ISSUE_BODY="$GOOD_BODY"$'\nBlocked by #12' ISSUE_COMMENTS=$'Blocked by #13' ISSUE_AUTHOR=Owner OWNER=owner "$script" 2>&1)"; rc=$?
+if [ "$rc" -eq 0 ] && grep -qF "ready:" <<< "$got"; then echo "ok   closed blockers are ignored"; else echo "FAIL closed blockers: $rc $got"; fails=$((fails + 1)); fi
+got="$(BLOCKERS_CLOSED=1 ISSUE_LABELS="${GOOD_LABELS/size:S/size:L}" ISSUE_BODY="$GOOD_BODY"$'\nBlocked by #12' ISSUE_AUTHOR=Owner OWNER=owner "$script" 2>&1)"; rc=$?
+if [ "$rc" -eq 1 ] && grep -qF "size:S or size:M" <<< "$got"; then echo "ok   closed blockers do not hide other failures"; else echo "FAIL other failures: $rc $got"; fails=$((fails + 1)); fi
 run "issue by someone else" 1 "not filed by the repository owner" "$GOOD_LABELS" "$GOOD_BODY" "" stranger
 run "no author given" 1 "not filed by the repository owner" "$GOOD_LABELS" "$GOOD_BODY" "" ""
 run "author compared ignoring case" 0 "ready:" "$GOOD_LABELS" "$GOOD_BODY" "" OWNER
