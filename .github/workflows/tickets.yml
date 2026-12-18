@@ -197,7 +197,7 @@ jobs:
   ready-fast-path:
     if: >-
       github.event_name == 'issues' &&
-      contains(fromJSON('["opened", "reopened", "labeled"]'), github.event.action) &&
+      contains(fromJSON('["opened", "labeled"]'), github.event.action) &&
       github.event.issue.user.login == github.repository_owner &&
       github.event.issue.number != 269
     runs-on: ubuntu-latest
@@ -232,18 +232,23 @@ jobs:
           # The body is untrusted text: it reaches the script only through the environment.
           ISSUE_LABELS="$(jq -r '.labels[].name' <<< "$issue")"
           ISSUE_BODY="$(jq -r '.body // ""' <<< "$issue")"
-          export ISSUE_LABELS ISSUE_BODY
+          ISSUE_AUTHOR="$(jq -r '.user.login' <<< "$issue")"
+          # Only the owner's comments, for a "Blocked by #N" added after the issue was filed. A
+          # stranger's text never reaches the script. A label can arrive days after the issue.
+          comments="$(gh api --paginate "repos/$GH_REPO/issues/$N/comments?per_page=100")"
+          ISSUE_COMMENTS="$(jq -r --arg owner "$OWNER" '.[] | select((.user.login | ascii_downcase) == ($owner | ascii_downcase)) | .body' <<< "$comments")"
+          export ISSUE_LABELS ISSUE_BODY ISSUE_AUTHOR ISSUE_COMMENTS
           if ! verdict="$(scripts/check-ready.sh)"; then
             echo "$verdict"; echo "#$N: left for the triage run"; exit 0
           fi
           args=(--add-label status:ready)
           if grep -qxF status:triage <<< "$ISSUE_LABELS"; then args+=(--remove-label status:triage); fi
           gh issue edit "$N" "${args[@]}" >/dev/null
-          # The triage sweep may have given status:triage between our read and our write: keep one status.
+          gh issue comment "$N" --body "Complete on every mechanical check of the Definition of Ready (labels, Goal/Fix/Done when, size, no blocker): moved to status:ready without waiting for the daily triage run. Duplicates were not searched. (\`scripts/check-ready.sh\`, #431)" >/dev/null
+          # The triage sweep may have given status:triage up to now: keep one status.
           for extra in $(gh issue view "$N" --json labels --jq '.labels[].name | select(startswith("status:") and . != "status:ready")'); do
             gh issue edit "$N" --remove-label "$extra" >/dev/null
           done
-          gh issue comment "$N" --body "Complete on every mechanical check of the Definition of Ready (labels, Goal/Fix/Done when, size, no blocker): moved to status:ready without waiting for the daily triage run. Duplicates were not searched. (\`scripts/check-ready.sh\`, #431)" >/dev/null
           echo "#$N: status:ready"
           # A label set with this token starts no workflow, so native-status won't run for it.
           gh api -X PATCH "repos/$GH_REPO/issues/$N" -f status='Todo' --silent \

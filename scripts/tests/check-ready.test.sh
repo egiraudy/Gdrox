@@ -8,10 +8,10 @@ fails=0
 GOOD_LABELS=$'type:chore\narea:tooling\nlane:agent-pr\nsize:S\nsource:user\nstatus:triage'
 GOOD_BODY=$'## Goal\nDo it.\n\n## Fix\nLike so.\n\n## Done when\n- [ ] it works'
 
-# run <name> <expected exit> <expected output fragment> <labels> <body>
+# run <name> <expected exit> <expected output fragment> <labels> <body> [comments] [author]
 run() {
   local name="$1" want="$2" frag="$3" out got
-  out="$(ISSUE_LABELS="$4" ISSUE_BODY="$5" "$script" 2>&1)"; got=$?
+  out="$(ISSUE_LABELS="$4" ISSUE_BODY="$5" ISSUE_COMMENTS="${6:-}" ISSUE_AUTHOR="${7-Owner}" OWNER=owner "$script" 2>&1)"; got=$?
   if [ "$got" -ne "$want" ] || ! printf '%s' "$out" | grep -qF -- "$frag"; then
     echo "FAIL $name: exit $got (want $want), output: $out"; fails=$((fails + 1))
   else
@@ -48,6 +48,12 @@ run "safety bug with repro" 0 "ready:" $'type:bug\nsev:P1\narea:executor\nlane:a
 run "non-safety bug needs no repro" 0 "ready:" $'type:bug\nsev:P3\narea:cli\nlane:agent-pr\nsize:S' "$GOOD_BODY"
 run "Blocked by" 1 "Blocked by #N" "$GOOD_LABELS" "$GOOD_BODY"$'\nBlocked by #12'
 run "Blocked by in code is an example" 0 "ready:" "$GOOD_LABELS" "$GOOD_BODY"$'\nUse `Blocked by #12` to block.'
+run "Blocked by in an owner comment" 1 "owner comment names a blocker" "$GOOD_LABELS" "$GOOD_BODY" $'Waiting.\nBlocked by #12'
+run "Blocked by in a comment's code is an example" 0 "ready:" "$GOOD_LABELS" "$GOOD_BODY" $'Use `Blocked by #12`.'
+run "issue by someone else" 1 "not filed by the repository owner" "$GOOD_LABELS" "$GOOD_BODY" "" stranger
+run "no author given" 1 "not filed by the repository owner" "$GOOD_LABELS" "$GOOD_BODY" "" ""
+run "author compared ignoring case" 0 "ready:" "$GOOD_LABELS" "$GOOD_BODY" "" OWNER
+run "safety bug saying no repro yet" 1 "needs a repro" $'type:bug\nsev:P1\narea:executor\nlane:agent-pr\nsize:S' "$GOOD_BODY"$'\nNo repro yet.'
 run "several reasons are all listed" 1 "no Done when" "${GOOD_LABELS/size:S/size:L}" $'## Goal\nx\n## Fix\ny'
 
 [ "$fails" -eq 0 ] && echo "all passed" || { echo "$fails failed"; exit 1; }
