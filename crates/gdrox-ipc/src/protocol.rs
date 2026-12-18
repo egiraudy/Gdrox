@@ -134,6 +134,18 @@ pub const PERSISTED_MESSAGE_CODES: &[&str] = &[
     "journal_selective_saved",
     "journal_held_unchecked_temp",
     "journal_held_unchecked_changed",
+    "journal_mode_approved",
+    "journal_mode_changed",
+    "journal_config_saved",
+    "journal_settings_updated",
+    "journal_rename_disambiguated",
+    "journal_export_offline_copy",
+    "journal_pause_root_moved",
+    "journal_pause_root_unavailable",
+    "journal_pause_root_marker",
+    "journal_pause_db_corrupt",
+    "journal_pause_auth_revoked",
+    "journal_pause_disk_full",
 ];
 
 /// Every `conflict.kind` stored by `gdrox-core` (#264).
@@ -688,6 +700,19 @@ mod tests {
         assert_eq!(groups.iter().map(|g| g.len()).sum::<usize>(), 15);
         for code in groups.iter().flat_map(|g| g.iter()) {
             assert!(seen.insert(*code), "duplicate code: {code}");
+            assert!(
+                registered.contains(code),
+                "missing persisted code in PERSISTED_MESSAGE_CODES: {code}"
+            );
+        }
+    }
+
+    #[test]
+    fn agent_and_cli_codes_are_registered_in_protocol() {
+        let registered: HashSet<&str> = PERSISTED_MESSAGE_CODES.iter().copied().collect();
+        let codes = gdrox_core::journal_messages::AGENT_CLI_PERSISTED_MESSAGE_CODES;
+        assert_eq!(codes.len(), 12);
+        for code in codes {
             assert!(
                 registered.contains(code),
                 "missing persisted code in PERSISTED_MESSAGE_CODES: {code}"

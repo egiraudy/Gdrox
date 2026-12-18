@@ -255,6 +255,18 @@ public struct GdroxL10n: Equatable, Sendable {
         "journal_selective_saved",
         "journal_held_unchecked_temp",
         "journal_held_unchecked_changed",
+        "journal_mode_approved",
+        "journal_mode_changed",
+        "journal_config_saved",
+        "journal_settings_updated",
+        "journal_rename_disambiguated",
+        "journal_export_offline_copy",
+        "journal_pause_root_moved",
+        "journal_pause_root_unavailable",
+        "journal_pause_root_marker",
+        "journal_pause_db_corrupt",
+        "journal_pause_auth_revoked",
+        "journal_pause_disk_full",
     ]
 
     /// Every `conflict.kind` stored by `gdrox-core` (mirrors `CONFLICT_KINDS` in `gdrox-ipc`).
@@ -698,6 +710,35 @@ public struct GdroxL10n: Equatable, Sendable {
             return format("journal.detail.held_unchecked_temp", strArg("folder"))
         case "journal_held_unchecked_changed":
             return format("journal.detail.held_unchecked_changed", strArg("paths"))
+        case "journal_mode_approved":
+            return format("journal.detail.mode_approved", syncModeName(strArg("mode")))
+        case "journal_mode_changed":
+            return format("journal.detail.mode_changed", syncModeName(strArg("mode")))
+        case "journal_config_saved":
+            return format("journal.detail.config_saved", strArg("root"))
+        case "journal_settings_updated":
+            return format(
+                "journal.detail.settings_updated",
+                string(args["pause_on_metered"] == "true" ? "common.yes" : "common.no"),
+                rateLimitLabel(args["download_bytes_per_sec"]),
+                rateLimitLabel(args["upload_bytes_per_sec"]),
+                strArg("timezone"),
+                string(args["debug_api_logging"] == "true" ? "common.yes" : "common.no")
+            )
+        case "journal_rename_disambiguated":
+            return format("journal.detail.rename_disambiguated", strArg("from"), strArg("to"))
+        case "journal_export_offline_copy":
+            return format("journal.detail.export_offline_copy", strArg("format"), strArg("dest"))
+        case "journal_pause_root_moved": return string("journal.detail.pause_root_moved")
+        case "journal_pause_root_unavailable":
+            return format("journal.detail.pause_root_unavailable", strArg("error"))
+        case "journal_pause_root_marker":
+            return format("journal.detail.pause_root_marker", strArg("error"))
+        case "journal_pause_db_corrupt":
+            return format("journal.detail.pause_db_corrupt", strArg("error"))
+        case "journal_pause_auth_revoked": return string("journal.detail.pause_auth_revoked")
+        case "journal_pause_disk_full":
+            return format("journal.detail.pause_disk_full", strArg("error"))
         case "journal_renamed_local":
             return format("journal.detail.renamed_local", strArg("from"))
         case "journal_renamed_remote":
@@ -728,6 +769,21 @@ public struct GdroxL10n: Equatable, Sendable {
         default:
             return nil
         }
+    }
+
+    /// The sync mode named as elsewhere in the app (`read_only` -> "Read-Only").
+    private func syncModeName(_ mode: String) -> String {
+        switch mode {
+        case "read_only": return string("sync_mode.read_only")
+        case "read_write": return string("sync_mode.read_write")
+        default: return mode
+        }
+    }
+
+    /// A transfer limit in bytes per second, or "no limit" when the agent left it out.
+    private func rateLimitLabel(_ raw: String?) -> String {
+        guard let raw, let bytes = UInt64(raw) else { return string("journal.detail.no_limit") }
+        return format("journal.detail.rate_per_second", formatBytes(bytes))
     }
 
     private func renderSafetyReason(code: String, args: [String: String]) -> String? {

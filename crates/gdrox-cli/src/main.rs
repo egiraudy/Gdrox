@@ -1273,7 +1273,7 @@ async fn main() -> Result<()> {
                 profiles.save(&cfg)?;
                 if let Some(acct) = &cfg.account_id {
                     let db = sync_ops::open_profile_db(&profiles, &profile_id)?;
-                    db.record_activity(
+                    db.record_activity_localized(
                         acct,
                         Timestamp::now(),
                         "mode_approved",
@@ -1282,6 +1282,7 @@ async fn main() -> Result<()> {
                         None,
                         "ok",
                         Some(&format!("sync_mode={:?}", cfg.sync_mode)),
+                        Some(&gdrox_core::journal_messages::mode_approved(cfg.sync_mode)),
                     )?;
                 }
                 println!(
@@ -1576,7 +1577,7 @@ async fn main() -> Result<()> {
                 profiles.save(&cfg)?;
                 if let Some(acct) = &cfg.account_id {
                     let db = sync_ops::open_profile_db(&profiles, &profile_id)?;
-                    db.record_activity(
+                    db.record_activity_localized(
                         acct,
                         Timestamp::now(),
                         "mode_changed",
@@ -1585,6 +1586,7 @@ async fn main() -> Result<()> {
                         None,
                         "ok",
                         Some(&format!("sync_mode={new_mode:?}")),
+                        Some(&gdrox_core::journal_messages::mode_changed(new_mode)),
                     )?;
                 }
                 println!("Profile '{}' sync mode set to {:?}.", profile_id, new_mode);
