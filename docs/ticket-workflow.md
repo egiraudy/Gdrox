@@ -146,6 +146,7 @@ All of these must pass before a merge, by a person or by automation:
 7. Features: every linked `type:feature` issue carries `approved`. New behavior a user can see counts as a feature even when its issue was filed under another type; triage corrects the type.
 8. Merge rights: automation immediately for `lane:auto`; automation after a 24-hour veto window for eligible `sev:P2`/`P3` `lane:agent-pr` PRs (no hard-stop files, not `sev:P0`/`P1` or `type:feature`, not held/vetoed); a person for everything else. Whenever a PR closes several issues, the strictest `lane:` among them applies (`lane:human` > `lane:agent-pr` > `lane:auto`).
 9. The PR does not conflict with `main`. GitHub starts no workflow on a conflicting PR, so it shows no checks, and a CI result or `Verdict: Ship.` from before `main` moved does not cover what would merge. The builder merges `origin/main` into the branch (never a rebase or force-push; `Cargo.lock` is regenerated with `cargo update -w`, not merged by hand), reruns the local gates and asks for a fresh review. The daily `Tickets` sweep comments once per head commit on every open PR that conflicts (#391).
+10. Dependabot PRs (`.github/dependabot.yml`, weekly Cargo and GitHub Actions updates) are the exception: their generated body can't carry the `Fixes`, `Specs` and `Changelog` lines, so `pr-gates` skips them. A skipped check never reports `success`, so the merge gate never merges them; the owner reviews and merges each one.
 
 ### Audits and other big reports
 1. File the report as one `type:audit` issue.
