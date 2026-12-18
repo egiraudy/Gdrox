@@ -21,10 +21,7 @@ Anything that could lose, corrupt or expose user data, including:
 - a break of the three safety invariants in [`AGENTS.md`](AGENTS.md): Gdrox calling Drive's `files.delete` or `emptyTrash`, unlinking user data outside `LocalFs::purge` without a `PurgePermit`, or deleting when it should have paused or merged;
 - a way around the Safety Gate or Holding area;
 - leaked or mishandled OAuth tokens, Keychain items or upload session URLs;
-- unsafe handling of the local state database, the agent's IPC socket, or the updater (for example an unsigned or tampered update being accepted);
-- a vulnerable dependency that Gdrox's use actually reaches.
-
-Out of scope: problems that need an attacker who already controls the user's Mac account or Google account, and bugs with no security impact (open a normal issue for those).
+- unsafe handling of the local state database, the agent's IPC socket, or the updater (for example an unsigned or tampered update being accepted).
 
 ## What to expect
 
