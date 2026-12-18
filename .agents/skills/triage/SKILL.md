@@ -27,7 +27,7 @@ Work on, in this order:
 3. `status:in-progress` and `status:in-review` issues, for the stale check;
 4. every open `status:blocked` issue, regardless of whether its comments changed since the last summary (closing a blocker does not update the blocked issue; check both the body and comments for `Blocked by #N`);
 5. `status:needs-info` issues whose comments changed since the last summary (the gap may be filled).
-6. issues the `ready-fast-path` job moved to `status:ready` since the last summary (its comment names `scripts/check-ready.sh`, #431). It only runs the mechanical checks, and your own labeling as the owner can trigger it before you have judged an issue. Run the duplicate search and the open-question check on each; if one fails, set `status:triage` or `status:needs-info` and say why in a comment.
+6. issues the `ready-fast-path` job, or the unblock step ("Unblocked (… closed) and complete on every mechanical check"), moved to `status:ready` since the last summary (its comment names `scripts/check-ready.sh`, #431). It only runs the mechanical checks, and your own labeling as the owner can trigger it before you have judged an issue. Run the duplicate search and the open-question check on each; if one fails, set `status:triage` or `status:needs-info` and say why in a comment.
 
 ## 2. Label each new issue
 

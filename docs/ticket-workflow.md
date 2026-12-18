@@ -67,7 +67,7 @@ Each label belongs to one group. A ticket carries **exactly one** label from `ty
 | `status:ready` | Can be picked up. | Triage agent, once [Ready](#definition-of-ready) holds; the [fast path](#definition-of-ready) for a complete owner-filed issue; or automation when an unmerged PR closes. |
 | `status:in-progress` | Claimed. A branch exists. | The worker that claims it; or automation when a PR converts to draft. |
 | `status:in-review` | A PR is open and linked. | Automation, when a PR with `Fixes #N` opens. |
-| `status:blocked` | Waiting on another ticket (one `Blocked by #N` per blocker, each on its own line in the body or an owner comment, so `tickets.yml` sees them all). | Anyone. `tickets.yml` moves it back to `status:triage` once all named blockers close. |
+| `status:blocked` | Waiting on another ticket (one `Blocked by #N` per blocker, each on its own line in the body or an owner comment, so `tickets.yml` sees them all). | Anyone. `tickets.yml` moves it out once all named blockers close: to `status:ready` if the mechanical [fast-path](#definition-of-ready) checks pass, else to `status:triage`. |
 | *(closed)* | Done, or rejected with a reason. | The merge, via `Fixes #N`; or a person. `tickets.yml` removes the `status:` label. |
 
 #### Native status
@@ -125,7 +125,7 @@ stateDiagram-v2
     end note
 ```
 
-Two states sit outside the main path: `status:blocked` returns to `status:triage` once every `Blocked by #N` ticket closes, and `status:backlog` moves in and out only when the owner says so.
+Two states sit outside the main path: `status:blocked` returns to `status:triage` (or straight to `status:ready` when the fast-path checks pass, with the closed blockers not counted) once every `Blocked by #N` ticket closes, and `status:backlog` moves in and out only when the owner says so.
 
 | Step | Who | Entry check | Exit |
 |---|---|---|---|
@@ -152,7 +152,7 @@ The triage agent checks these and lists any that are missing:
 4. `size:S` or `size:M`.
 5. No open `Blocked by #N`, and no question waiting for the owner.
 
-**Fast path:** the mechanical half of this list does not need an AI. When the owner opens an issue or adds a label to it, the `ready-fast-path` job in `tickets.yml` runs `scripts/check-ready.sh` on the live labels and body. If every check passes, it sets `status:ready` itself and comments that it did; otherwise it changes nothing and the issue waits for the triage run. It checks: exactly one `type:` (not `type:audit`, `type:manual-check` or `type:release`), exactly one `lane:` (not `lane:human`), an `area:`, one `sev:` on a bug, `size:S` or `size:M`, no `hold`, `approved` on a feature, a **Goal**/**What happens**, **Fix**/**Proposal** and **Done when** section, a repro on a data-safety bug ("no repro yet" does not count), no `Blocked by #N` in the body or in any owner comment, and no `status:` label other than `status:triage`, on an issue filed by the owner. It never sets or lowers a lane, never looks at issues from anyone else, and does not search for duplicates. Because every agent labels through the owner's account, it can fire while triage is still labeling an issue it has not judged yet, so the triage run also reads the issues this job moved since its last summary and sends one back to `status:triage` or `status:needs-info` if it fails the duplicate or open-question check. The script's tests are `scripts/tests/check-ready.test.sh`, run by CI.
+**Fast path:** the mechanical half of this list does not need an AI. When the owner opens an issue or adds a label to it, the `ready-fast-path` job in `tickets.yml` runs `scripts/check-ready.sh` on the live labels and body. If every check passes, it sets `status:ready` itself and comments that it did; otherwise it changes nothing and the issue waits for the triage run. It checks: exactly one `type:` (not `type:audit`, `type:manual-check` or `type:release`), exactly one `lane:` (not `lane:human`), an `area:`, one `sev:` on a bug, `size:S` or `size:M`, no `hold`, `approved` on a feature, a **Goal**/**What happens**, **Fix**/**Proposal** and **Done when** section, a repro on a data-safety bug ("no repro yet" does not count), no `Blocked by #N` in the body or in any owner comment, and no `status:` label other than `status:triage`, on an issue filed by the owner. It never sets or lowers a lane, never looks at issues from anyone else, and does not search for duplicates. Because every agent labels through the owner's account, (the unblock step of `tickets.yml` runs the same script, with the now-closed blockers not counted, so a ticket whose last blocker closes goes straight to ready) it can fire while triage is still labeling an issue it has not judged yet, so the triage run also reads the issues this job moved since its last summary and sends one back to `status:triage` or `status:needs-info` if it fails the duplicate or open-question check. The script's tests are `scripts/tests/check-ready.test.sh`, run by CI.
 
 ### Merge gates
 All of these must pass before a merge, by a person or by automation:
@@ -217,7 +217,7 @@ Triage, building and reviewing run as separate sessions, so triage's exposure to
 
 | Workflow | Runs | Does |
 |---|---|---|
-| `tickets.yml` | On PR and issue events; daily at 06:17 UTC | Checks each PR's title, issue link and `Specs:`/`Changelog:` lines (`scripts/check-pr.sh`); moves the issues a PR fixes to `status:in-review` (back to `status:ready` and unassigned if the PR closes unmerged, to `status:in-progress` if converted to draft); gives `status:triage` to open issues with no status, or `status:ready` via the [fast path](#definition-of-ready); removes `status:` labels from closed issues; returns `status:blocked` issues to `status:triage` once their owner-authored blockers close; syncs the [native status](#native-status); comments on open PRs that conflict with `main`. |
+| `tickets.yml` | On PR and issue events; daily at 06:17 UTC | Checks each PR's title, issue link and `Specs:`/`Changelog:` lines (`scripts/check-pr.sh`); moves the issues a PR fixes to `status:in-review` (back to `status:ready` and unassigned if the PR closes unmerged, to `status:in-progress` if converted to draft); gives `status:triage` to open issues with no status, or `status:ready` via the [fast path](#definition-of-ready); removes `status:` labels from closed issues; returns `status:blocked` issues to `status:triage`, or to `status:ready` when `scripts/check-ready.sh` passes, once their owner-authored blockers close; syncs the [native status](#native-status); comments on open PRs that conflict with `main`. |
 | `merge-gate.yml` | On owner comments and finished checks; hourly at `:13` UTC | Posts `review-gate`; merges eligible PRs. See the [merge gate](#merge-gate). |
 | `merge-gate-digest.yml` | Mondays 14:23 UTC | Posts the merge-gate digest on #269. |
 | `merge-gate-tripwire.yml` | When `CI` fails on `main` after a gate merge | Pauses auto-merge and opens a revert PR. |

@@ -271,8 +271,13 @@ jobs:
       group: triage-sweep
       cancel-in-progress: false
     permissions:
+      contents: read
       issues: write
     steps:
+      # The default branch's script, so an issue can't change the check that judges it.
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: scripts
       - name: Give status:triage to open issues with no status label
         env:
           GH_TOKEN: ${{ github.token }}
@@ -412,9 +417,28 @@ jobs:
             now="$(gh issue view "$n" --json state,labels \
               --jq '[.state, (.labels[].name | select(startswith("status:")))] | join(",")')"
             if [ "$now" != OPEN,status:blocked ]; then echo "#$n: is $now now, left alone"; continue; fi
-            gh issue edit "$n" --remove-label status:blocked --add-label status:triage >/dev/null
-            gh issue comment "$n" --body "Unblocked ($list closed). Moved to status:triage." >/dev/null
-            echo "#$n: status:triage (was status:blocked; $list closed)"
+            # Every blocker is closed: if the mechanical half of the Definition of Ready also holds
+            # (scripts/check-ready.sh, #441), the ticket is workable now, not at the next triage run.
+            # Only the owner's own tickets are judged, and only their text reaches the script.
+            target=status:triage
+            if [ "$author" = "$OWNER" ]; then
+              ISSUE_LABELS="$(gh issue view "$n" --json labels --jq '.labels[].name | select(. != "status:blocked")'; echo status:triage)"
+              ISSUE_BODY="$body"
+              ISSUE_AUTHOR="$author"
+              ISSUE_COMMENTS="$(printf '%s' "$comments" | jq -rs --arg owner "$OWNER" '[.[] | select(.[0] == $owner) | .[2]] | join("\u001e")')"
+              export ISSUE_LABELS ISSUE_BODY ISSUE_AUTHOR ISSUE_COMMENTS
+              if BLOCKERS_CLOSED=1 scripts/check-ready.sh >/dev/null; then target=status:ready; fi
+            fi
+            gh issue edit "$n" --remove-label status:blocked --add-label "$target" >/dev/null
+            if [ "$target" = status:ready ]; then
+              gh issue comment "$n" --body "Unblocked ($list closed) and complete on every mechanical check of the Definition of Ready: moved to status:ready without waiting for the daily triage run. Duplicates were not searched. (\`scripts/check-ready.sh\`, #441)" >/dev/null
+              # A label set with this token starts no workflow, so native-status won't run for it.
+              gh api -X PATCH "repos/$GH_REPO/issues/$n" -f status='Todo' --silent \
+                || echo "::warning::#$n: native status not set; the daily sweep retries"
+            else
+              gh issue comment "$n" --body "Unblocked ($list closed). Moved to status:triage." >/dev/null
+            fi
+            echo "#$n: $target (was status:blocked; $list closed)"
           done <<< "$blocked"
 
   # Labels are the source of truth; GitHub's native issue status (public preview) is a copy of them

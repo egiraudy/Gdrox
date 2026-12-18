@@ -6,6 +6,8 @@
 # Reads ISSUE_LABELS (one label per line), ISSUE_BODY, ISSUE_AUTHOR and OWNER, and optionally
 # ISSUE_COMMENTS (the owner's comments on the issue, only, separated by \x1e), from the environment, never from
 # arguments: the body and comments are untrusted text.
+# BLOCKERS_CLOSED=1 (set only by the unblock step of tickets.yml, which has just checked that every
+# named blocker is closed) skips the "Blocked by #N" check, since those lines are now history.
 # Prints every reason the issue stays in triage and exits 1 if there is any; exits 0 when it is ready.
 # Usage: ISSUE_LABELS=... ISSUE_BODY=... scripts/check-ready.sh
 set -euo pipefail
@@ -86,7 +88,7 @@ fi
 
 # Same blocker syntax as extract_blockers in tickets.yml: change them together. The owner's
 # comments count too: a "Blocked by #N" comment keeps the issue out however late a label arrives.
-if printf '%s\n%s' "$body" "$comments" | grep -qiE '(^|[^[:alnum:]_])blocked[[:space:]]+by[[:space:]]+#[0-9]+'; then
+if [ "${BLOCKERS_CLOSED:-}" != 1 ] && printf '%s\n%s' "$body" "$comments" | grep -qiE '(^|[^[:alnum:]_])blocked[[:space:]]+by[[:space:]]+#[0-9]+'; then
   no "the body or an owner comment names a blocker (Blocked by #N)"
 fi
 
