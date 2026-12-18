@@ -336,10 +336,29 @@ jobs:
             '
           }
 
+          # An owner comment saying "Split into ..." marks an umbrella ticket: its sub-issues are its
+          # blockers, and once they all close there is nothing left to do on it (#441). Same
+          # stripping as extract_blockers, so a quoted or fenced example does not count.
+          is_split() {
+            perl -0ne '
+              s/\r\n?/\n/g;
+              s/<!--.*?-->//gs;
+              s/^[ ]{0,3}(`{3,}|~{3,})[^\n]*(?:\n.*?(?:^[ ]{0,3}\1[ \t]*$|\z)|\z)//gms;
+              s/^[ ]{0,3}>[^\n]*$//gm;
+              s/(?<!`)(`+)(?!`)[^\n]*?(?<!`)\1(?!`)//g;
+              $found = 1 if /(?:^|[^A-Za-z0-9_])split[ \t]+into\b/i;
+              END { exit($found ? 0 : 1) }
+            '
+          }
+
           nl=$'\n'
           err_file="$(mktemp)"
           trap 'rm -f "$err_file"' EXIT
 
+          # Closing an umbrella can unblock the ticket waiting on it, and a close made with this
+          # token starts no workflow: so go round again until a pass changes nothing.
+          for pass in 1 2 3 4 5; do
+          changed=false
           blocked="$(gh api --paginate "repos/$GH_REPO/issues?state=open&labels=status:blocked&per_page=100" \
             --jq '.[] | select(.pull_request == null) | [.number, .user.login, (.body // "")] | @json')"
           while IFS= read -r row; do
@@ -356,12 +375,14 @@ jobs:
             comments="$(gh api --paginate "repos/$GH_REPO/issues/$n/comments?per_page=100" \
               --jq '.[] | [.user.login, (.created_at // ""), (.body // "")] | @json')"
             last_unblock=""
+            split=false
             while IFS= read -r crow; do
               [ -n "$crow" ] || continue
               cauthor="$(printf '%s' "$crow" | jq -r '.[0]')"
               ccreated="$(printf '%s' "$crow" | jq -r '.[1]')"
               cbody="$(printf '%s' "$crow" | jq -r '.[2]')"
               if [ "$cauthor" = "$OWNER" ]; then
+                if printf '%s' "$cbody" | is_split; then split=true; fi
                 found="$(printf '%s' "$cbody" | extract_blockers)"
                 if [ -n "$found" ]; then
                   raw="${raw:+$raw$nl}$found"
@@ -417,6 +438,16 @@ jobs:
             now="$(gh issue view "$n" --json state,labels \
               --jq '[.state, (.labels[].name | select(startswith("status:")))] | join(",")')"
             if [ "$now" != OPEN,status:blocked ]; then echo "#$n: is $now now, left alone"; continue; fi
+            # An umbrella whose sub-issues are all closed has nothing left: close it, which in turn
+            # frees whatever waits on it (next pass).
+            if [ "$split" = true ] && [ "$author" = "$OWNER" ]; then
+              gh issue edit "$n" --remove-label status:blocked >/dev/null
+              gh issue close "$n" --reason completed --comment "Closed: split into sub-issues ($list), and they are all closed. (#441)" >/dev/null
+              echo "#$n: closed (split; $list closed)"
+              changed=true
+              continue
+            fi
+
             # Every blocker is closed: if the mechanical half of the Definition of Ready also holds
             # (scripts/check-ready.sh, #441), the ticket is workable now, not at the next triage run.
             # Only the owner's own tickets are judged, and only their text reaches the script.
@@ -439,7 +470,10 @@ jobs:
               gh issue comment "$n" --body "Unblocked ($list closed). Moved to status:triage." >/dev/null
             fi
             echo "#$n: $target (was status:blocked; $list closed)"
+            changed=true
           done <<< "$blocked"
+          [ "$changed" = true ] || break
+          done
 
   # Labels are the source of truth; GitHub's native issue status (public preview) is a copy of them
   # (docs/ticket-workflow.md, Native status). Its own job, so a failure here never stops the labels.

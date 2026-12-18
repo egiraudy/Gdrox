@@ -125,7 +125,7 @@ stateDiagram-v2
     end note
 ```
 
-Two states sit outside the main path: `status:blocked` returns to `status:triage` (or straight to `status:ready` when the fast-path checks pass, with the closed blockers not counted) once every `Blocked by #N` ticket closes, and `status:backlog` moves in and out only when the owner says so.
+An umbrella ticket is marked by an owner comment saying "Split into …" (its sub-issues are its `Blocked by #N` lines): when they all close, `tickets.yml` closes it as completed instead of moving it on, which in turn unblocks whatever waits on it. Two states sit outside the main path: `status:blocked` returns to `status:triage` (or straight to `status:ready` when the fast-path checks pass, with the closed blockers not counted) once every `Blocked by #N` ticket closes, and `status:backlog` moves in and out only when the owner says so.
 
 | Step | Who | Entry check | Exit |
 |---|---|---|---|
