@@ -102,4 +102,4 @@
 - Merge-gate tripwires: post-merge CI failures on main pause auto-merge, open a revert PR and alert #269, and a weekly digest summarizes auto-merges, follow-up fixes and failures (#412).
 - Pure SwiftUI views extracted into `macos/Sources/GdroxApp/Views/` and allowlisted in the merge gate so UI-only `area:mac-app` fixes can auto-merge via `lane:auto` (#413).
 - Merge gate now enforces a hard-stop list of invariant-enforcing, security, and governance files, allowing `size:S`, simulator-tested, mutation-clean fixes in other data-safety crate files to auto-merge via `lane:auto` with mechanical `cargo-mutants` CI enforcement (#414).
-- CI jobs run with a read-only token (#415).
+- CI jobs run with a read-only token (#418).
