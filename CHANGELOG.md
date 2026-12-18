@@ -15,7 +15,7 @@
 - Safety Gate hold reasons and their Journal entries now show in the active macOS app language (English, French, and Spanish) with locale-formatted counts and sizes (#430).
 - Journal entries written while syncing (downloads, uploads, renames, deletions, conflicts, crash recovery) now show their detail in the active macOS app language; older entries and the CLI keep the English text (#365).
 - Journal entries for resolved conflicts, Holding (restore, delete, edit brought back) and folder selection (uncheck, detach, save) now show their detail in the active macOS app language, and so do the two Holding reasons written when a folder is unchecked; older entries and the CLI keep the English text (#437).
-- Journal entries about sync mode, saved settings and configuration, renames that settle a name clash, offline-copy exports and automatic pauses now show their detail in the active macOS app language, whether the agent or the CLI wrote them; older entries and CLI output keep the English text (#PR).
+- Journal entries about sync mode, saved settings and configuration, renames that settle a name clash, offline-copy exports and automatic pauses now show their detail in the active macOS app language, whether the agent or the CLI wrote them; older entries and CLI output keep the English text (#438).
 
 ### Sync engine: planner, renames and conflicts
 - Local and remote discovery are decoupled from transfers, with bounded concurrent workers (#25).
