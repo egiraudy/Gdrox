@@ -36,8 +36,9 @@ pub enum ProfileSyncMode {
 
 /// Non-secret metadata for a profile, stored in `<data_dir>/profiles/<id>/profile.json`.
 ///
-/// Secrets (OAuth client secret, refresh token, access token, upload session URIs)
-/// are NEVER written to this file; they live exclusively in the OS secret store.
+/// Secrets (OAuth client secret, refresh token, access token) are NEVER written to this file;
+/// they live exclusively in the OS secret store. Upload session URIs are never written here
+/// either; they are journaled in plaintext in `op_journal` (`state.db`, #82).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProfileConfig {
     pub profile_id: ProfileId,
