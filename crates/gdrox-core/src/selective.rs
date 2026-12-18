@@ -32,8 +32,67 @@ use crate::safety::SafetyGate;
 use crate::stubs::is_drive_folder;
 use crate::traits::{FsError, LocalFs, parent_dir_item};
 use crate::types::{
-    AccountId, Depth, DurableItem, EntryKind, FileId, ItemTag, OpId, ProfileId, RelPath, RemoteItem,
+    AccountId, Depth, DurableItem, EntryKind, FileId, ItemTag, LocalizedMessage, OpId, ProfileId,
+    RelPath, RemoteItem,
 };
+
+// Journal detail codes written here (#366). The English `detail` stays what the CLI prints; the
+// macOS app renders the code in the active language. The two `JOURNAL_HELD_UNCHECKED_*` codes
+// are also saved as the Holding item's `reason_message`. Folder and file names travel as args
+// and are never translated. Keep this list, the `gdrox-ipc` registry and the Swift renderer in
+// step (a parity test checks all three).
+pub const JOURNAL_SELECTIVE_EXCLUDED_ABSENT: &str = "journal_selective_excluded_absent";
+pub const JOURNAL_SELECTIVE_BLOCKED_DIRTY: &str = "journal_selective_blocked_dirty";
+pub const JOURNAL_SELECTIVE_REMOVED_CLEAN: &str = "journal_selective_removed_clean";
+pub const JOURNAL_SELECTIVE_DETACHED_KEPT_LOCAL: &str = "journal_selective_detached_kept_local";
+pub const JOURNAL_SELECTIVE_DETACHED_NO_LOCAL: &str = "journal_selective_detached_no_local";
+pub const JOURNAL_SELECTIVE_SAVED: &str = "journal_selective_saved";
+pub const JOURNAL_HELD_UNCHECKED_TEMP: &str = "journal_held_unchecked_temp";
+pub const JOURNAL_HELD_UNCHECKED_CHANGED: &str = "journal_held_unchecked_changed";
+
+/// Every persisted message code written by `selective.rs` (#366).
+pub const SELECTIVE_PERSISTED_MESSAGE_CODES: &[&str] = &[
+    JOURNAL_SELECTIVE_EXCLUDED_ABSENT,
+    JOURNAL_SELECTIVE_BLOCKED_DIRTY,
+    JOURNAL_SELECTIVE_REMOVED_CLEAN,
+    JOURNAL_SELECTIVE_DETACHED_KEPT_LOCAL,
+    JOURNAL_SELECTIVE_DETACHED_NO_LOCAL,
+    JOURNAL_SELECTIVE_SAVED,
+    JOURNAL_HELD_UNCHECKED_TEMP,
+    JOURNAL_HELD_UNCHECKED_CHANGED,
+];
+
+/// Journals that an uncheck was blocked by unsynced local items (best effort: a journal write
+/// failure must not hide the blocked outcome).
+fn record_blocked_dirty(
+    account_id: &AccountId,
+    folder_id: &FileId,
+    folder_rel_path: &RelPath,
+    dirty_paths: &[RelPath],
+    now: Timestamp,
+    db: &StateDb,
+) {
+    let preview: Vec<String> = dirty_paths.iter().take(5).map(|p| p.to_string()).collect();
+    let detail = format!(
+        "blocked by {} dirty/unsynced local item(s): {}",
+        dirty_paths.len(),
+        preview.join(", ")
+    );
+    let message = LocalizedMessage::new(JOURNAL_SELECTIVE_BLOCKED_DIRTY)
+        .with_arg("count", dirty_paths.len())
+        .with_arg("paths", preview.join(", "));
+    let _ = db.record_activity_localized(
+        account_id,
+        now,
+        "selective_exclude",
+        Some(folder_id),
+        Some(folder_rel_path),
+        None,
+        "blocked",
+        Some(&detail),
+        Some(&message),
+    );
+}
 
 #[derive(Debug, Error)]
 pub enum SelectiveError {
@@ -619,7 +678,7 @@ pub fn uncheck_folder(
         }
         db.set_selection_rule(account_id, folder_id, SelectionMode::Exclude, None)?;
         remove_subtree_synced_rows(account_id, folder_id, db, fs)?;
-        db.record_activity(
+        db.record_activity_localized(
             account_id,
             now,
             "selective_exclude",
@@ -628,6 +687,7 @@ pub fn uncheck_folder(
             None,
             "ok",
             Some("excluded (already absent locally)"),
+            Some(&LocalizedMessage::new(JOURNAL_SELECTIVE_EXCLUDED_ABSENT)),
         )?;
         return Ok(UncheckOutcome::ExcludedAlreadyAbsent);
     };
@@ -662,21 +722,13 @@ pub fn uncheck_folder(
     dirty_paths.extend(temp_paths);
 
     if !dirty_paths.is_empty() {
-        let preview: Vec<String> = dirty_paths.iter().take(5).map(|p| p.to_string()).collect();
-        let detail = format!(
-            "blocked by {} dirty/unsynced local item(s): {}",
-            dirty_paths.len(),
-            preview.join(", ")
-        );
-        let _ = db.record_activity(
+        record_blocked_dirty(
             account_id,
+            folder_id,
+            folder_rel_path,
+            &dirty_paths,
             now,
-            "selective_exclude",
-            Some(folder_id),
-            Some(folder_rel_path),
-            None,
-            "blocked",
-            Some(&detail),
+            db,
         );
         return Ok(UncheckOutcome::BlockedDirty { dirty_paths });
     }
@@ -739,7 +791,7 @@ pub fn uncheck_folder(
         Some(folder_rel_path),
         &format!("clean uncheck purged {purged_items} local item(s); Drive untouched"),
     )?;
-    db.record_activity(
+    db.record_activity_localized(
         account_id,
         now,
         "selective_exclude",
@@ -748,6 +800,9 @@ pub fn uncheck_folder(
         None,
         "ok",
         Some(&format!("removed {purged_items} clean local item(s)")),
+        Some(
+            &LocalizedMessage::new(JOURNAL_SELECTIVE_REMOVED_CLEAN).with_arg("count", purged_items),
+        ),
     )?;
 
     Ok(UncheckOutcome::ExcludedAndPurged { purged_items })
@@ -829,10 +884,16 @@ pub fn detach_folder(
     let to_remove = detached_subtree_rows_to_drop(&remote, folder_id, &rules);
     let removed = drop_synced_rows(account_id, &to_remove, db, fs)?;
 
-    let detail = if local_copy_present {
-        "kept local copies, stopped syncing"
+    let (detail, detail_code) = if local_copy_present {
+        (
+            "kept local copies, stopped syncing",
+            JOURNAL_SELECTIVE_DETACHED_KEPT_LOCAL,
+        )
     } else {
-        "stopped syncing (no local copy found on disk)"
+        (
+            "stopped syncing (no local copy found on disk)",
+            JOURNAL_SELECTIVE_DETACHED_NO_LOCAL,
+        )
     };
     db.append_audit_log(
         account_id,
@@ -842,7 +903,7 @@ pub fn detach_folder(
         Some(&folder_rel_path),
         detail,
     )?;
-    db.record_activity(
+    db.record_activity_localized(
         account_id,
         now,
         "selective_detach",
@@ -851,6 +912,7 @@ pub fn detach_folder(
         None,
         "ok",
         Some(detail),
+        Some(&LocalizedMessage::new(detail_code)),
     )?;
 
     Ok(DetachOutcome {
@@ -1394,22 +1456,7 @@ pub fn apply_folder_selection_batch(
         }
 
         if !dirty_paths.is_empty() {
-            let preview: Vec<String> = dirty_paths.iter().take(5).map(|p| p.to_string()).collect();
-            let detail = format!(
-                "blocked by {} dirty/unsynced local item(s): {}",
-                dirty_paths.len(),
-                preview.join(", ")
-            );
-            let _ = db.record_activity(
-                account_id,
-                now,
-                "selective_exclude",
-                Some(fid),
-                Some(&folder_rel),
-                None,
-                "blocked",
-                Some(&detail),
-            );
+            record_blocked_dirty(account_id, fid, &folder_rel, &dirty_paths, now, db);
             blocked.push(BlockedFolder {
                 folder_name: item_name.clone(),
                 dirty_paths,
@@ -1531,7 +1578,7 @@ pub fn apply_folder_selection_batch(
                             RelPath::new(vec![remote_by_id[&ch.folder_id].name.clone()])
                         })
                 };
-                db.record_activity(
+                db.record_activity_localized(
                     account_id,
                     now,
                     "selective_include",
@@ -1540,6 +1587,7 @@ pub fn apply_folder_selection_batch(
                     None,
                     "ok",
                     Some("saved folder selection"),
+                    Some(&LocalizedMessage::new(JOURNAL_SELECTIVE_SAVED)),
                 )?;
             }
             FolderSelectionChangeMode::Exclude | FolderSelectionChangeMode::Inherit => {}
@@ -1561,6 +1609,8 @@ pub fn apply_folder_selection_batch(
                 "temp/backup file or symlink from unchecked folder '{}'",
                 target.owner_name
             );
+            let reason_message = LocalizedMessage::new(JOURNAL_HELD_UNCHECKED_TEMP)
+                .with_arg("folder", &target.owner_name);
             db.record_held_item(&HeldItemRow {
                 id: 0,
                 account_id: account_id.clone(),
@@ -1568,13 +1618,13 @@ pub fn apply_folder_selection_batch(
                 original_rel_path: temp.clone(),
                 held_path: held.path.display().to_string(),
                 reason: reason.clone(),
-                reason_message: None,
+                reason_message: Some(reason_message.clone()),
                 size_bytes: entry.fingerprint.size,
                 held_at: now,
                 expires_at: now + SignedDuration::from_hours(HOLDING_RETENTION_DAYS * 24),
                 content_stamp: None,
             })?;
-            db.record_activity(
+            db.record_activity_localized(
                 account_id,
                 now,
                 "selective_exclude_hold",
@@ -1583,6 +1633,7 @@ pub fn apply_folder_selection_batch(
                 Some(entry.fingerprint.size),
                 "held",
                 Some(&reason),
+                Some(&reason_message),
             )?;
             held_total += 1;
         }
@@ -1693,6 +1744,8 @@ fn keep_held_after_change(
         "changed while being unchecked, kept in Holding instead of deleting: {}",
         preview.join(", ")
     );
+    let reason_message =
+        LocalizedMessage::new(JOURNAL_HELD_UNCHECKED_CHANGED).with_arg("paths", preview.join(", "));
     db.record_held_item(&HeldItemRow {
         id: 0,
         account_id: account_id.clone(),
@@ -1700,13 +1753,13 @@ fn keep_held_after_change(
         original_rel_path: held.original_path.clone(),
         held_path: held.path.display().to_string(),
         reason: reason.clone(),
-        reason_message: None,
+        reason_message: Some(reason_message.clone()),
         size_bytes,
         held_at: now,
         expires_at: now + SignedDuration::from_hours(HOLDING_RETENTION_DAYS * 24),
         content_stamp: None,
     })?;
-    db.record_activity(
+    db.record_activity_localized(
         account_id,
         now,
         "selective_exclude_hold",
@@ -1715,6 +1768,7 @@ fn keep_held_after_change(
         Some(size_bytes),
         "held",
         Some(&reason),
+        Some(&reason_message),
     )?;
     Ok(())
 }

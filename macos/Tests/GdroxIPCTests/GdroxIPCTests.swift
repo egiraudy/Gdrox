@@ -1554,6 +1554,8 @@ private func extractFormatSpecifiers(_ s: String) -> [String] {
         "leftovers": "a.tmp, b.tmp",
         "error": "No space left on device",
         "drive": "Team Drive",
+        "paths": "Docs/a.txt, Docs/b.txt",
+        "folder": "Docs",
     ]
 
     for code in AppLanguage.supportedCodes {
@@ -2142,4 +2144,54 @@ private func extractFormatSpecifiers(_ s: String) -> [String] {
     // An unknown code keeps the stored English detail.
     let unknown = make("journal_from_the_future", [:], "stored English detail")
     #expect(fr.activityDetail(unknown) == "stored English detail")
+}
+
+/// #366: details of resolved conflicts, Holding and folder selection render in the active
+/// language, and the two Holding reasons written when unchecking a folder do too.
+@Test func conflictHoldingAndSelectionJournalDetailsRenderInAllLanguages() {
+    let en = GdroxL10n(languageCode: "en")
+    let fr = GdroxL10n(languageCode: "fr")
+    let es = GdroxL10n(languageCode: "es")
+    let make: (String, [String: String]) -> ActivityItemDTO = { code, args in
+        ActivityItemDTO(
+            id: 1,
+            timestamp_pst: "2026-12-18 10:00:00 PST",
+            action: "selective_exclude",
+            rel_path: nil,
+            bytes: nil,
+            outcome: "ok",
+            detail: "stored English detail",
+            detail_message: LocalizedMessageDTO(code: code, args: args)
+        )
+    }
+
+    // Fixed sentences differ per language.
+    let keepBoth = make("journal_conflict_resolved_keep_both", [:])
+    #expect(en.activityDetail(keepBoth) == "resolved: kept both versions")
+    #expect(fr.activityDetail(keepBoth) == "résolu : les deux versions sont conservées")
+    #expect(es.activityDetail(keepBoth) == "resuelto: se conservaron ambas versiones")
+
+    // The Holding item number is passed as a value.
+    let restored = make("journal_holding_restored", ["id": "7"])
+    #expect(en.activityDetail(restored) == "from Holding #7")
+    #expect(fr.activityDetail(restored) == "depuis la rétention n° 7")
+
+    // Counts use plural forms; paths pass through untouched.
+    let one = make("journal_selective_blocked_dirty", ["count": "1", "paths": "Docs/a.txt"])
+    let many = make("journal_selective_blocked_dirty", ["count": "3", "paths": "Docs/a.txt, Docs/b.txt, Docs/c.txt"])
+    #expect(en.activityDetail(one) == "blocked by 1 unsynced local item: Docs/a.txt")
+    #expect(fr.activityDetail(many) == "bloqué par 3 éléments locaux non synchronisés : Docs/a.txt, Docs/b.txt, Docs/c.txt")
+    let removed = make("journal_selective_removed_clean", ["count": "1"])
+    #expect(en.activityDetail(removed) == "removed 1 clean local item")
+    #expect(es.activityDetail(make("journal_selective_removed_clean", ["count": "4"])) == "eliminado: 4 elementos locales al día")
+
+    // The two Holding reasons shown in the Holding tab use the same codes.
+    let temp = LocalizedMessageDTO(code: "journal_held_unchecked_temp", args: ["folder": "Docs"])
+    #expect(en.heldItemReason(message: temp, fallback: "x") == "temp/backup file or symlink from unchecked folder 'Docs'")
+    #expect(fr.heldItemReason(message: temp, fallback: "x") == "fichier temporaire/de sauvegarde ou lien symbolique du dossier décoché « Docs »")
+    let changed = LocalizedMessageDTO(code: "journal_held_unchecked_changed", args: ["paths": "a.txt"])
+    #expect(es.heldItemReason(message: changed, fallback: "x") == "cambió mientras se desmarcaba; conservado en retención en lugar de eliminarse: a.txt")
+
+    // Older entries (no code) keep their stored English.
+    #expect(fr.heldItemReason(message: nil, fallback: "stored English reason") == "stored English reason")
 }

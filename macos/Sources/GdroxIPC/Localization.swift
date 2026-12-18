@@ -240,6 +240,21 @@ public struct GdroxL10n: Equatable, Sendable {
         "journal_conflict_swap_recovered",
         "journal_conflict_staging_recovery_swap",
         "journal_conflict_verified_recovery_swap",
+        "journal_conflict_resolved_keep_both",
+        "journal_conflict_resolved_delete_again",
+        "journal_conflict_resolved_keep_remote",
+        "journal_conflict_resolved_keep_local",
+        "journal_holding_restored",
+        "journal_holding_deleted",
+        "journal_holding_returned_edit",
+        "journal_selective_excluded_absent",
+        "journal_selective_blocked_dirty",
+        "journal_selective_removed_clean",
+        "journal_selective_detached_kept_local",
+        "journal_selective_detached_no_local",
+        "journal_selective_saved",
+        "journal_held_unchecked_temp",
+        "journal_held_unchecked_changed",
     ]
 
     /// Every `conflict.kind` stored by `gdrox-core` (mirrors `CONFLICT_KINDS` in `gdrox-ipc`).
@@ -657,6 +672,32 @@ public struct GdroxL10n: Equatable, Sendable {
         case "journal_conflict_swap_recovered": return string("journal.detail.conflict_swap_recovered")
         case "journal_conflict_staging_recovery_swap": return string("journal.detail.conflict_staging_recovery_swap")
         case "journal_conflict_verified_recovery_swap": return string("journal.detail.conflict_verified_recovery_swap")
+        case "journal_conflict_resolved_keep_both": return string("journal.detail.conflict_resolved_keep_both")
+        case "journal_conflict_resolved_delete_again": return string("journal.detail.conflict_resolved_delete_again")
+        case "journal_conflict_resolved_keep_remote": return string("journal.detail.conflict_resolved_keep_remote")
+        case "journal_conflict_resolved_keep_local": return string("journal.detail.conflict_resolved_keep_local")
+        case "journal_holding_restored": return format("journal.detail.holding_restored", strArg("id"))
+        case "journal_holding_deleted": return format("journal.detail.holding_deleted", strArg("id"))
+        case "journal_holding_returned_edit": return string("journal.detail.holding_returned_edit")
+        case "journal_selective_excluded_absent": return string("journal.detail.selective_excluded_absent")
+        case "journal_selective_blocked_dirty":
+            return format(
+                "journal.detail.selective_blocked_dirty",
+                plural("plural.journal_unsynced_items", count: intArg("count")),
+                strArg("paths")
+            )
+        case "journal_selective_removed_clean":
+            return format(
+                "journal.detail.selective_removed_clean",
+                plural("plural.journal_clean_items", count: intArg("count"))
+            )
+        case "journal_selective_detached_kept_local": return string("journal.detail.selective_detached_kept_local")
+        case "journal_selective_detached_no_local": return string("journal.detail.selective_detached_no_local")
+        case "journal_selective_saved": return string("journal.detail.selective_saved")
+        case "journal_held_unchecked_temp":
+            return format("journal.detail.held_unchecked_temp", strArg("folder"))
+        case "journal_held_unchecked_changed":
+            return format("journal.detail.held_unchecked_changed", strArg("paths"))
         case "journal_renamed_local":
             return format("journal.detail.renamed_local", strArg("from"))
         case "journal_renamed_remote":

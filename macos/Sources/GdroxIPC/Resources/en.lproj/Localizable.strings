@@ -310,6 +310,21 @@
 "journal.detail.download_recovery_failed" = "could not install the recovered download: %@";
 "journal.detail.index_rebuilt" = "rebuilt remote index (%@, zero inferred deletes)";
 "journal.detail.shared_drive_access_revoked" = "account lost access to Shared Drive '%@' (%@ marked for local quarantine)";
+"journal.detail.conflict_resolved_keep_both" = "resolved: kept both versions";
+"journal.detail.conflict_resolved_delete_again" = "resolved: deleted again (local copy held for 30 days)";
+"journal.detail.conflict_resolved_keep_remote" = "resolved: kept the Drive version (conflicted copy moved to Holding for 30 days)";
+"journal.detail.conflict_resolved_keep_local" = "resolved: kept the local version (previous versions held for 30 days)";
+"journal.detail.holding_restored" = "from Holding #%@";
+"journal.detail.holding_deleted" = "deleted Holding item #%@";
+"journal.detail.holding_returned_edit" = "edited in Holding after it was deleted on Google Drive: brought back so the edit isn't lost";
+"journal.detail.selective_excluded_absent" = "unchecked (the folder was not on this Mac)";
+"journal.detail.selective_blocked_dirty" = "blocked by %@: %@";
+"journal.detail.selective_removed_clean" = "removed %@";
+"journal.detail.selective_detached_kept_local" = "kept local copies, stopped syncing";
+"journal.detail.selective_detached_no_local" = "stopped syncing (no local copy found on disk)";
+"journal.detail.selective_saved" = "saved folder selection";
+"journal.detail.held_unchecked_temp" = "temp/backup file or symlink from unchecked folder '%@'";
+"journal.detail.held_unchecked_changed" = "changed while being unchecked, kept in Holding instead of deleting: %@";
 
 /* Holding Tab */
 "holding.empty.title" = "Holding Area Is Empty";

@@ -310,6 +310,21 @@
 "journal.detail.download_recovery_failed" = "no se pudo instalar la descarga recuperada: %@";
 "journal.detail.index_rebuilt" = "índice remoto reconstruido (%@, ninguna eliminación inferida)";
 "journal.detail.shared_drive_access_revoked" = "la cuenta perdió el acceso a la unidad compartida «%@» (%@ marcados para cuarentena local)";
+"journal.detail.conflict_resolved_keep_both" = "resuelto: se conservaron ambas versiones";
+"journal.detail.conflict_resolved_delete_again" = "resuelto: eliminado de nuevo (copia local conservada 30 días)";
+"journal.detail.conflict_resolved_keep_remote" = "resuelto: se conservó la versión de Drive (copia en conflicto movida a retención durante 30 días)";
+"journal.detail.conflict_resolved_keep_local" = "resuelto: se conservó la versión local (versiones anteriores en retención durante 30 días)";
+"journal.detail.holding_restored" = "desde la retención n.º %@";
+"journal.detail.holding_deleted" = "elemento n.º %@ de la retención eliminado";
+"journal.detail.holding_returned_edit" = "editado en retención tras eliminarse en Google Drive: devuelto a su sitio para no perder la edición";
+"journal.detail.selective_excluded_absent" = "desmarcada (la carpeta no estaba en este Mac)";
+"journal.detail.selective_blocked_dirty" = "bloqueado por %@: %@";
+"journal.detail.selective_removed_clean" = "eliminado: %@";
+"journal.detail.selective_detached_kept_local" = "copias locales conservadas, sincronización detenida";
+"journal.detail.selective_detached_no_local" = "sincronización detenida (no se encontró copia local en el disco)";
+"journal.detail.selective_saved" = "selección de carpetas guardada";
+"journal.detail.held_unchecked_temp" = "archivo temporal/de copia de seguridad o enlace simbólico de la carpeta desmarcada «%@»";
+"journal.detail.held_unchecked_changed" = "cambió mientras se desmarcaba; conservado en retención en lugar de eliminarse: %@";
 
 /* Holding Tab */
 "holding.empty.title" = "El área de retención está vacía";

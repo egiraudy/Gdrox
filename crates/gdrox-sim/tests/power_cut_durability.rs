@@ -281,6 +281,10 @@ async fn power_cut_after_replace_with_failed_hold_preserves_staged_displaced() {
     w.fs.power_cut();
     assert_eq!(w.fs.read_file(&restored_path), Some(b"old".to_vec()));
     assert_eq!(w.fs.staged_count(), 0);
+    let restored = journal_messages(&w, "holding_restored");
+    assert_eq!(restored.len(), 1);
+    assert_eq!(restored[0].code, "journal_holding_restored");
+    assert_eq!(restored[0].args["id"], held[0].id.to_string());
 }
 
 #[tokio::test]
@@ -547,6 +551,10 @@ async fn power_cut_after_holding_delete_purge_and_return_edited() {
     delete_held_item(&w.acct, row_a.id, w.ctx.now, &w.db, &w.fs).unwrap();
     w.fs.power_cut();
     assert_eq!(w.fs.held_count(), 2);
+    let deleted = journal_messages(&w, "holding_delete");
+    assert_eq!(deleted.len(), 1);
+    assert_eq!(deleted[0].code, "journal_holding_deleted");
+    assert_eq!(deleted[0].args["id"], row_a.id.to_string());
 
     // App edits c.txt in Holding -> return_edited_held_items restores it.
     w.fs.edit_held_file(
@@ -566,6 +574,9 @@ async fn power_cut_after_holding_delete_purge_and_return_edited() {
     w.fs.power_cut();
     assert_eq!(w.fs.read_file(&rel(&["c.txt"])), Some(b"C edited".to_vec()));
     assert_eq!(w.fs.held_count(), 1);
+    let returned_msgs = journal_messages(&w, "conflict_edit_vs_delete");
+    assert_eq!(returned_msgs.len(), 1);
+    assert_eq!(returned_msgs[0].code, "journal_holding_returned_edit");
 
     // b.txt expires after 31 days -> purge_expired_held_items removes it from Holding.
     let later = w.ctx.now + SignedDuration::from_hours(31 * 24);
@@ -637,6 +648,9 @@ async fn power_cut_after_conflict_resolutions() {
     );
     assert_eq!(w.fs.read_file(&copy_path), None);
     assert_eq!(w.fs.held_count(), 2);
+    let resolved = journal_messages(&w, "conflict_resolved");
+    assert_eq!(resolved.len(), 1);
+    assert_eq!(resolved[0].code, "journal_conflict_resolved_keep_local");
 
     // 2. KeepRemote: holds conflicted copy and removes it from sync root.
     let mut w2 = World::new();
@@ -677,6 +691,9 @@ async fn power_cut_after_conflict_resolutions() {
     w2.fs.power_cut();
     assert_eq!(w2.fs.read_file(&copy_b), None);
     assert_eq!(w2.fs.held_count(), 1);
+    let resolved = journal_messages(&w2, "conflict_resolved");
+    assert_eq!(resolved.len(), 1);
+    assert_eq!(resolved[0].code, "journal_conflict_resolved_keep_remote");
 
     // 3. DeleteAgain on edit_vs_delete: holds local file and removes it from sync root.
     let mut w3 = World::new();
@@ -703,6 +720,9 @@ async fn power_cut_after_conflict_resolutions() {
     .unwrap();
     w3.fs.power_cut();
     assert_eq!(w3.fs.read_file(&rel(&["c.txt"])), None);
+    let resolved = journal_messages(&w3, "conflict_resolved");
+    assert_eq!(resolved.len(), 1);
+    assert_eq!(resolved[0].code, "journal_conflict_resolved_delete_again");
     assert_eq!(w3.fs.held_count(), 1);
 }
 
@@ -1039,4 +1059,60 @@ async fn skipped_symlink_is_journaled_once_with_a_code() {
             "journal_skip_symlink"
         ))
     );
+}
+
+/// #366: the code (and args) of every Journal entry for `action`, newest first. Each entry must
+/// also keep its English `detail`, which the CLI prints.
+fn journal_messages(w: &World, action: &str) -> Vec<gdrox_core::types::LocalizedMessage> {
+    w.db.query_activity(&w.acct, None, Some(action), None, 20)
+        .unwrap()
+        .into_iter()
+        .map(|e| {
+            assert!(e.detail.is_some(), "{action} lost its English detail");
+            e.detail_message
+                .unwrap_or_else(|| panic!("{action} entry has no code"))
+        })
+        .collect()
+}
+
+/// #366: keeping both versions of a conflict is journaled with a code the app can translate.
+#[tokio::test]
+async fn keep_both_resolution_is_journaled_with_a_code() {
+    let pre = SafetyPreconditions {
+        root_verified: true,
+        scan_complete: true,
+        account_matches: true,
+        rebuild_in_progress: false,
+    };
+    let mut w = World::new();
+    w.remote
+        .put_file("a", "root", "a.txt", "r1", b"base".to_vec(), t0());
+    w.converge().await;
+    w.fs.edit_file_in_place(&rel(&["a.txt"]), b"local edit".to_vec());
+    w.remote.put_file(
+        "a",
+        "root",
+        "a.txt",
+        "r2",
+        b"remote edit".to_vec(),
+        t0() + SignedDuration::from_hours(1),
+    );
+    w.cycle().await.unwrap();
+    let cid = w.db.list_conflicts(&w.acct, Some("open")).unwrap()[0].id;
+    resolve_conflict(
+        &w.acct,
+        cid,
+        ConflictResolution::KeepBoth,
+        ProfileSyncMode::ReadWrite,
+        pre,
+        w.ctx.now + SignedDuration::from_secs(120),
+        &w.db,
+        &w.fs,
+        &w.remote,
+    )
+    .await
+    .unwrap();
+    let resolved = journal_messages(&w, "conflict_resolved");
+    assert_eq!(resolved.len(), 1);
+    assert_eq!(resolved[0].code, "journal_conflict_resolved_keep_both");
 }
