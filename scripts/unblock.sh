@@ -23,7 +23,7 @@ trap 'rm -f "$err_file"' EXIT
 
 # Closing an umbrella can unblock the ticket waiting on it, and a close made with this
 # token starts no workflow: so go round again until a pass changes nothing.
-  for _ in 1 2 3 4 5; do
+for _ in 1 2 3 4 5; do
   changed=false
   blocked="$(gh api --paginate "repos/$GH_REPO/issues?state=open&labels=status:blocked&per_page=100" \
     --jq '.[] | select(.pull_request == null) | [.number, .user.login, (.body // "")] | @json')"
@@ -139,4 +139,4 @@ trap 'rm -f "$err_file"' EXIT
     changed=true
   done <<< "$blocked"
   [ "$changed" = true ] || break
-  done
+done
