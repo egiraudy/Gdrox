@@ -105,4 +105,5 @@
 - Merge gate now enforces a hard-stop list of invariant-enforcing, security, and governance files, allowing `size:S`, simulator-tested, mutation-clean fixes in other data-safety crate files to auto-merge via `lane:auto` with mechanical `cargo-mutants` CI enforcement (#414).
 - CI jobs run with a read-only token (#418).
 - Merge gate now runs an hourly sweep and applies a 24-hour veto auto-merge window (with a `hold` label and owner comment/review vetoes) for eligible `sev:P2`/`P3` `lane:agent-pr` PRs while keeping `sev:P0`/`P1`, features, auth, IPC, updater, and hard-stop files approve-first (#417).
+- CodeQL security scanning runs on GitHub Actions and Rust on every PR, push to `main`, and weekly schedule as a non-required check (#421).
 
