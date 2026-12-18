@@ -7,6 +7,10 @@ on:
   # The merge gate runs CI on main after its merges, which start no workflow by themselves.
   workflow_dispatch:
 
+# Jobs only read the repo; the default token would also be able to write.
+permissions:
+  contents: read
+
 # A newer push to the same PR cancels the run still going; runs on main always finish.
 concurrency:
   group: ci-${{ github.ref }}
