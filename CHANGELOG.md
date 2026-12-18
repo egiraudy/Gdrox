@@ -101,3 +101,4 @@
 - Every agent is told to claim a ticket before writing code (#385). Workflow lanes, area lists and bundle rollup aligned, Phase 0 table archived, and phase 3 documented (#397, #306). Skills moved to `.agents/skills` with Claude Code links (#394).
 - Merge-gate tripwires: post-merge CI failures on main pause auto-merge, open a revert PR and alert #269, and a weekly digest summarizes auto-merges, follow-up fixes and failures (#412).
 - Pure SwiftUI views extracted into `macos/Sources/GdroxApp/Views/` and allowlisted in the merge gate so UI-only `area:mac-app` fixes can auto-merge via `lane:auto` (#413).
+- Merge gate now enforces a hard-stop list of invariant-enforcing, security, and governance files, allowing `size:S`, simulator-tested, mutation-clean fixes in other data-safety crate files to auto-merge via `lane:auto` with mechanical `cargo-mutants` CI enforcement (#PR).
