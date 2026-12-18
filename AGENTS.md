@@ -15,7 +15,7 @@ Tickets follow [the ticket workflow](docs/ticket-workflow.md): labels (`type:`, 
 - **Specs stay current:** a PR that changes what users see updates `specs/Gdrox user stories.md`, and a design change updates `specs/Gdrox architecture.md`. The PR's `Specs:` line says which, or why neither.
 - **The changelog stays current:** every PR adds its entry to `CHANGELOG.md` under *Unreleased*, in the area section that fits, as one plain-language line ending in the PR number. CI, test and docs-only PRs get a line too, under *Project tooling*, *Tests* or *Documentation*. The PR's `Changelog:` line names the section you added to.
 - **Bug fixes start with a test that fails without the fix.** Sync bugs get a simulator test in `crates/gdrox-sim/tests/`.
-- **Merging is the owner's call** for anything outside `lane:auto`. Agents never merge `lane:agent-pr` work and never act on `lane:human` tickets. The merge gate (`.github/workflows/merge-gate.yml`) merges `lane:auto` PRs. Agents never merge by hand, post a `review-gate` status, or change the ruleset or the `AUTO_MERGE` variable.
+- **Merging is the owner's call** for anything outside `lane:auto` (with a 24-hour veto auto-merge window for eligible `sev:P2`/`P3` `lane:agent-pr` PRs touching no hard-stop files). Agents never merge `lane:agent-pr` work and never act on `lane:human` tickets. The merge gate (`.github/workflows/merge-gate.yml`) merges `lane:auto` PRs and unvetoed `sev:P2`/`P3` `lane:agent-pr` PRs after their 24-hour window. Agents never merge by hand, post a `review-gate` status, or change the ruleset or the `AUTO_MERGE` variable.
 
 ## Safety limits (this software touches people's real files)
 Every code change keeps these three invariants:

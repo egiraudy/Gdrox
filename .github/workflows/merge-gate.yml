@@ -1,9 +1,10 @@
 name: Merge gate
 
-# Phase 4 of docs/ticket-workflow.md: the `review-gate` status and the auto-merge of `lane:auto` PRs.
-# issue_comment and workflow_run always run this file as it is on main, so a PR can't change what
-# judges it. Comment and PR text is untrusted: it is only matched, never run, and reaches the
-# shell through the API, never through `${{ }}`.
+# Phase 4 of docs/ticket-workflow.md: the `review-gate` status, immediate auto-merge of `lane:auto`
+# PRs, and the 24-hour veto auto-merge window for eligible `sev:P2`/`sev:P3` `lane:agent-pr` PRs.
+# issue_comment, workflow_run, schedule, and workflow_dispatch always run this file as it is on
+# main, so a PR can't change what judges it. Comment and PR text is untrusted: it is only matched,
+# never run, and reaches the shell through the API, never through `${{ }}`.
 
 on:
   issue_comment:
@@ -12,6 +13,10 @@ on:
   workflow_run:
     workflows: [CI, Tickets, Mutants]
     types: [completed]
+  schedule:
+    # Hourly sweep for the 24-hour veto auto-merge window (#408).
+    - cron: "13 * * * *"
+  workflow_dispatch:
 
 permissions: {}
 
@@ -22,30 +27,35 @@ jobs:
       (github.event_name == 'issue_comment' && github.event.issue.pull_request &&
        github.event.comment.user.login == github.repository_owner) ||
       (github.event_name == 'workflow_run' && github.event.workflow_run.event == 'pull_request' &&
-       github.event.workflow_run.pull_requests[0] != null)
+       github.event.workflow_run.pull_requests[0] != null) ||
+      github.event_name == 'schedule' ||
+      github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     concurrency:
-      group: merge-gate-${{ github.event.issue.number || github.event.workflow_run.pull_requests[0].number }}
+      group: merge-gate-${{ github.event.issue.number || github.event.workflow_run.pull_requests[0].number || 'sweep' }}
       cancel-in-progress: false
     permissions:
       contents: write # merge
-      pull-requests: read
+      pull-requests: write # post 24-hour veto window notice
       issues: read
       statuses: write # review-gate
       checks: read
       actions: write # dispatch CI and the Tickets sweep on main after a merge
     steps:
-      - name: Review gate, then merge a lane:auto PR
+      - name: Review gate, then auto-merge eligible PRs
         env:
           GH_TOKEN: ${{ github.token }}
           R: ${{ github.repository }}
           OWNER: ${{ github.repository_owner }}
-          PR: ${{ github.event.issue.number || github.event.workflow_run.pull_requests[0].number }}
+          EVENT_NAME: ${{ github.event_name }}
+          PR: ${{ github.event.issue.number || github.event.workflow_run.pull_requests[0].number || '' }}
           AUTO_MERGE: ${{ vars.AUTO_MERGE }}
+          VETO_WINDOW_SECONDS: "86400"
           # Must match the job names in ci.yml and tickets.yml, and the ruleset on main.
           REQUIRED_CHECKS: check-portable check-macos dependencies pr-gates
-          # Hard-stop files always require a person to merge, even if an issue is labeled lane:auto (#407):
+          # Hard-stop files always require a person to merge, even if an issue is labeled lane:auto (#407)
+          # or eligible for the 24-hour veto window (#408):
           # 1. Invariant-enforcing files (SafetyGate, Holding, StateDb/migrations, LocalFs::purge, Drive trash path).
           HARD_STOP_INVARIANT_PATHS: ^(crates/gdrox-core/src/(safety|holding|db)(\.rs|/.*)|crates/gdrox-platform-macos/src/local_fs(\.rs|/.*)|crates/gdrox-drive/src/client(\.rs|/.*))$
           # 2. Security, credentials, FFI, IPC protocol, updater, and signing/packaging files.
@@ -61,139 +71,357 @@ jobs:
           set -euo pipefail
           # Drops HTML comments and fenced code blocks (``` or ~~~, closed or not), so quoted examples
           # never count.
-          strip() { perl -0pe 's/<!--.*?-->//gs; s/^(```|~~~).*?(?:^\1[^\n]*$|\z)//gms'; }
+          strip() { perl -0pe 's/\r\n?/\n/g; s/<!--.*?-->//gs; s/^(```|~~~).*?(?:^\1[^\n]*$|\z)//gms'; }
 
-          pr_json="$(gh api "repos/$R/pulls/$PR")"
-          field() { printf '%s' "$pr_json" | jq -r "$1"; }
-          sha="$(field .head.sha)"
-          if [ "$(field .state)" != open ] || [ "$(field .base.ref)" != main ]; then
-            echo "#$PR: closed or not into main: left alone"; exit 0
-          fi
-
-          # 1. review-gate: the owner's latest comment that names this head decides. It counts as Ship
-          #    only with exactly one `Verdict:` line, and that line is Ship. Comments are fetched into
-          #    a variable so a failed page stops the job.
-          comments="$(gh api --paginate "repos/$R/issues/$PR/comments" \
-            --jq ".[] | select(.user.login == \"$OWNER\") | .body | @json")"
-          review=""
-          while IFS= read -r body; do
-            [ -n "$body" ] || continue
-            text="$(printf '%s' "$body" | jq -r . | strip)"
-            if printf '%s\n' "$text" | grep -qE "^Reviewed: $sha[[:space:]]*$"; then review="$text"; fi
-          done <<< "$comments"
-          verdict="$(printf '%s\n' "$review" | grep -E '^Verdict:' || true)"
-          if [ -z "$review" ]; then
-            state=pending; desc="Waiting for a review naming ${sha:0:7}"
-          elif [ "$(printf '%s\n' "$verdict" | wc -l)" -eq 1 ] \
-              && printf '%s\n' "$verdict" | grep -qE '^Verdict: Ship\.[[:space:]]*$'; then
-            state=success; desc="Verdict: Ship. for ${sha:0:7}"
-          else
-            state=failure; desc="The review of ${sha:0:7} asks for fixes"
-          fi
-          gh api "repos/$R/statuses/$sha" -f state="$state" -f context=review-gate \
-            -f description="$desc" >/dev/null
-          echo "#$PR review-gate: $state ($desc)"
-          [ "$state" = success ] || exit 0
-
-          # 2. Auto-merge, lane:auto only, behind the owner's switch.
-          if [ "$AUTO_MERGE" != on ]; then echo "AUTO_MERGE is not on: a person merges"; exit 0; fi
-          if [ "$(field .head.repo.full_name)" != "$R" ] || [ "$(field .user.login)" != "$OWNER" ] \
-              || [ "$(field .draft)" != false ]; then
-            echo "#$PR: a fork, another author's PR or a draft: a person merges"; exit 0
-          fi
-
-          # Inspect changed files before checking linked issues, so data-safety source changes can
-          # enforce size:S, non-P0/P1, non-feature, simulator tests, and (for gdrox-core) mutants.
-          # The files list stops at 3000: refuse when it doesn't cover every changed file.
-          files_json="$(gh api --paginate "repos/$R/pulls/$PR/files" \
-            --jq '.[] | {filename, previous_filename: (.previous_filename // ""), status, additions}')"
-          listed_count="$(printf '%s\n' "$files_json" | jq -s 'length')"
-          if [ "$listed_count" -ne "$(field .changed_files)" ]; then
-            echo "#$PR: the files list doesn't cover all $(field .changed_files) changed files"; exit 0
-          fi
-          files="$(printf '%s\n' "$files_json" | jq -r '.filename, .previous_filename' | grep . || true)"
-          if [ -z "$files" ]; then echo "#$PR: no changed files"; exit 0; fi
-
-          # Hard-stop files always require a person, even when labeled lane:auto.
-          hard_stop="$(printf '%s\n' "$files" \
-            | grep -E "$HARD_STOP_INVARIANT_PATHS|$HARD_STOP_SECURITY_PATHS|$HARD_STOP_GOVERNANCE_PATHS" || true)"
-          if [ -n "$hard_stop" ]; then
-            echo "#$PR: touches hard-stop file(s); a person must merge:"; printf '%s\n' "$hard_stop"; exit 0
-          fi
-
-          ds_files="$(printf '%s\n' "$files" | grep -E "$DATA_SAFETY_SRC_PATHS" || true)"
-          outside="$(printf '%s\n' "$files" | grep -vE "$BASE_ALLOWED_PATHS" | grep -vE "$DATA_SAFETY_SRC_PATHS" || true)"
-          if [ -n "$outside" ]; then
-            echo "#$PR: changes files outside the lane:auto paths:"; printf '%s\n' "$outside"; exit 0
-          fi
-
-          if [ -n "$ds_files" ]; then
-            # Data-safety source fixes must add or update at least one simulator test under crates/gdrox-sim/tests/.
-            sim_tests="$(printf '%s\n' "$files_json" | jq -r '
-              select((.filename | test("^crates/gdrox-sim/tests/.+\\.rs$"))
-                     and .status != "removed" and (.additions > 0)) | .filename')"
-            if [ -z "$sim_tests" ]; then
-              echo "#$PR: touches data-safety source without adding or updating a simulator test under crates/gdrox-sim/tests/"; exit 0
+          process_pr() {
+            local PR="$1"
+            local pr_json sha
+            pr_json="$(gh api "repos/$R/pulls/$PR")"
+            field() { printf '%s' "$pr_json" | jq -r "$1"; }
+            sha="$(field .head.sha)"
+            if [ "$(field .state)" != open ] || [ "$(field .base.ref)" != main ]; then
+              echo "#$PR: closed or not into main: left alone"; return 0
             fi
-          fi
 
-          # Every issue GitHub will close on merge, however it was linked (keyword forms, other repos,
-          # the sidebar), not only the `Fixes #N` this script could parse.
-          closing="$(gh api graphql -F owner="${R%/*}" -F name="${R#*/}" -F n="$PR" -f query='
-            query($owner: String!, $name: String!, $n: Int!) {
-              repository(owner: $owner, name: $name) { pullRequest(number: $n) {
-                closingIssuesReferences(first: 50) { totalCount nodes { number repository { nameWithOwner } } }
-              } } }' --jq '.data.repository.pullRequest.closingIssuesReferences')"
-          total="$(printf '%s' "$closing" | jq '.totalCount')"
-          if [ "$total" -eq 0 ] || [ "$total" -gt 50 ]; then echo "#$PR: closes $total issues"; exit 0; fi
-          if printf '%s' "$closing" | jq -e --arg r "$R" 'any(.nodes[]; .repository.nameWithOwner != $r)' >/dev/null; then
-            echo "#$PR: closes an issue in another repository"; exit 0
-          fi
-          for n in $(printf '%s' "$closing" | jq -r '.nodes[].number'); do
-            if [ -n "$ds_files" ]; then
-              ok="$(gh api "repos/$R/issues/$n" --jq "[.labels[].name] as \$l | (.pull_request == null)
-                  and .state == \"open\" and .user.login == \"$OWNER\"
-                  and (\$l | index(\"lane:auto\") != null)
-                  and (\$l | index(\"size:S\") != null)
-                  and (\$l | index(\"sev:P0\") == null)
-                  and (\$l | index(\"sev:P1\") == null)
-                  and (\$l | index(\"type:feature\") == null)")"
-              [ "$ok" = true ] || { echo "#$PR: #$n does not meet data-safety lane:auto rules (open owner issue, lane:auto, size:S, not sev:P0/P1, not type:feature)"; exit 0; }
+            # 1. review-gate: the owner's latest comment that names this head decides. It counts as Ship
+            #    only with exactly one `Verdict:` line, and that line is Ship. Comments are fetched into
+            #    a variable so a failed page stops the job.
+            local all_comments review verdict state desc current_rg
+            all_comments="$(gh api --paginate "repos/$R/issues/$PR/comments?per_page=100" \
+              --jq '.[] | [.id, .user.login, (.created_at // ""), (.body // "")] | @json')"
+            review=""
+            while IFS= read -r row; do
+              [ -n "$row" ] || continue
+              local clogin cbody text
+              clogin="$(printf '%s' "$row" | jq -r '.[1]')"
+              [ "$clogin" = "$OWNER" ] || continue
+              cbody="$(printf '%s' "$row" | jq -r '.[3]')"
+              text="$(printf '%s' "$cbody" | strip)"
+              if printf '%s\n' "$text" | grep -qE "^Reviewed: $sha[[:space:]]*$"; then review="$text"; fi
+            done <<< "$all_comments"
+            verdict="$(printf '%s\n' "$review" | grep -E '^Verdict:' || true)"
+            if [ -z "$review" ]; then
+              state=pending; desc="Waiting for a review naming ${sha:0:7}"
+            elif [ "$(printf '%s\n' "$verdict" | wc -l)" -eq 1 ] \
+                && printf '%s\n' "$verdict" | grep -qE '^Verdict: Ship\.[[:space:]]*$'; then
+              state=success; desc="Verdict: Ship. for ${sha:0:7}"
             else
-              ok="$(gh api "repos/$R/issues/$n" --jq "[.labels[].name] as \$l | (.pull_request == null)
-                  and .state == \"open\" and .user.login == \"$OWNER\" and (\$l | index(\"lane:auto\") != null)
-                  and ((\$l | index(\"type:feature\")) == null or (\$l | index(\"approved\")) != null)")"
-              [ "$ok" = true ] || { echo "#$PR: #$n is not an open lane:auto issue the owner opened"; exit 0; }
+              state=failure; desc="The review of ${sha:0:7} asks for fixes"
             fi
-          done
 
-          # GitHub also closes issues a commit message names (`Fixes #N`, `owner/repo#N`, a URL), and
-          # those aren't in closingIssuesReferences: refuse any PR whose commits do that. The commits
-          # list stops at 250, so a longer PR waits for a person.
-          if [ "$(field .commits)" -gt 250 ]; then echo "#$PR: over 250 commits"; exit 0; fi
-          messages="$(gh api --paginate "repos/$R/pulls/$PR/commits" --jq '.[].commit.message')"
-          closers="$(printf '%s\n' "$messages" \
-            | grep -iE '(^|[^[:alnum:]])(close[sd]?|fix(e[sd])?|resolve[sd]?):?[[:space:]]+([[:alnum:]_.-]+/[[:alnum:]_.-]+#[0-9]+|#[0-9]+|https?://)' \
-            || true)"
-          if [ -n "$closers" ]; then
-            echo "#$PR: a commit message closes an issue:"; printf '%s\n' "$closers"; exit 0
+            if [ "$EVENT_NAME" = schedule ] || [ "$EVENT_NAME" = workflow_dispatch ]; then
+              if [ "$state" != success ]; then
+                echo "#$PR review-gate: $state ($desc)"
+                return 0
+              fi
+              current_rg="$(gh api "repos/$R/commits/$sha/status" \
+                --jq '[.statuses[] | select(.context == "review-gate") | .state] | .[0] // ""')"
+              if [ "$current_rg" != success ]; then
+                gh api "repos/$R/statuses/$sha" -f state="$state" -f context=review-gate \
+                  -f description="$desc" >/dev/null
+              fi
+            else
+              gh api "repos/$R/statuses/$sha" -f state="$state" -f context=review-gate \
+                -f description="$desc" >/dev/null
+            fi
+            echo "#$PR review-gate: $state ($desc)"
+            [ "$state" = success ] || return 0
+
+            # 2. Auto-merge, behind the owner's switch.
+            if [ "$AUTO_MERGE" != on ]; then echo "AUTO_MERGE is not on: a person merges"; return 0; fi
+            if [ "$(field .head.repo.full_name)" != "$R" ] || [ "$(field .user.login)" != "$OWNER" ] \
+                || [ "$(field .draft)" != false ]; then
+              echo "#$PR: a fork, another author's PR or a draft: a person merges"; return 0
+            fi
+            if [ "$(field '[.labels[].name] | index("hold") != null')" = true ]; then
+              echo "#$PR: has hold label; auto-merge paused"; return 0
+            fi
+
+            # Inspect changed files before checking linked issues, so data-safety source changes and
+            # hard-stop protections apply consistently across lane:auto and the 24-hour veto window.
+            # The files list stops at 3000: refuse when it doesn't cover every changed file.
+            local files_json listed_count files hard_stop ds_files core_ds_files outside sim_tests
+            files_json="$(gh api --paginate "repos/$R/pulls/$PR/files" \
+              --jq '.[] | {filename, previous_filename: (.previous_filename // ""), status, additions}')"
+            listed_count="$(printf '%s\n' "$files_json" | jq -s 'length')"
+            if [ "$listed_count" -ne "$(field .changed_files)" ]; then
+              echo "#$PR: the files list doesn't cover all $(field .changed_files) changed files"; return 0
+            fi
+            files="$(printf '%s\n' "$files_json" | jq -r '.filename, .previous_filename' | grep . || true)"
+            if [ -z "$files" ]; then echo "#$PR: no changed files"; return 0; fi
+
+            # Hard-stop files always require a person to approve and merge.
+            hard_stop="$(printf '%s\n' "$files" \
+              | grep -E "$HARD_STOP_INVARIANT_PATHS|$HARD_STOP_SECURITY_PATHS|$HARD_STOP_GOVERNANCE_PATHS" || true)"
+            if [ -n "$hard_stop" ]; then
+              echo "#$PR: touches hard-stop file(s); a person must merge:"; printf '%s\n' "$hard_stop"; return 0
+            fi
+
+            ds_files="$(printf '%s\n' "$files" | grep -E "$DATA_SAFETY_SRC_PATHS" || true)"
+            core_ds_files="$(printf '%s\n' "$files" | grep -E '^crates/gdrox-core/src/' || true)"
+
+            # Every issue GitHub will close on merge, however it was linked (keyword forms, other repos,
+            # the sidebar), not only the `Fixes #N` this script could parse.
+            local closing total all_lane_auto all_veto_agent_pr mode
+            closing="$(gh api graphql -F owner="${R%/*}" -F name="${R#*/}" -F n="$PR" -f query='
+              query($owner: String!, $name: String!, $n: Int!) {
+                repository(owner: $owner, name: $name) { pullRequest(number: $n) {
+                  closingIssuesReferences(first: 50) { totalCount nodes { number repository { nameWithOwner } } }
+                } } }' --jq '.data.repository.pullRequest.closingIssuesReferences')"
+            total="$(printf '%s' "$closing" | jq '.totalCount')"
+            if [ "$total" -eq 0 ] || [ "$total" -gt 50 ]; then echo "#$PR: closes $total issues"; return 0; fi
+            if printf '%s' "$closing" | jq -e --arg r "$R" 'any(.nodes[]; .repository.nameWithOwner != $r)' >/dev/null; then
+              echo "#$PR: closes an issue in another repository"; return 0
+            fi
+
+            all_lane_auto=true
+            all_veto_agent_pr=true
+            for n in $(printf '%s' "$closing" | jq -r '.nodes[].number'); do
+              local issue_json base_ok auto_ok veto_ok
+              issue_json="$(gh api "repos/$R/issues/$n")"
+              base_ok="$(printf '%s' "$issue_json" | jq --arg owner "$OWNER" '
+                [.labels[].name] as $l
+                | (.pull_request == null)
+                  and .state == "open"
+                  and .user.login == $owner
+                  and ($l | index("hold") == null)
+                  and ($l | index("lane:human") == null)')"
+              if [ "$base_ok" != true ]; then
+                echo "#$PR: #$n is not an open owner issue without hold or lane:human"; return 0
+              fi
+
+              if [ -n "$ds_files" ]; then
+                auto_ok="$(printf '%s' "$issue_json" | jq '
+                  [.labels[].name] as $l
+                  | ($l | index("lane:auto") != null)
+                    and ($l | index("size:S") != null)
+                    and ($l | index("sev:P0") == null)
+                    and ($l | index("sev:P1") == null)
+                    and ($l | index("type:feature") == null)')"
+              else
+                auto_ok="$(printf '%s' "$issue_json" | jq '
+                  [.labels[].name] as $l
+                  | ($l | index("lane:auto") != null)
+                    and (($l | index("type:feature") == null) or ($l | index("approved") != null))')"
+              fi
+              [ "$auto_ok" = true ] || all_lane_auto=false
+
+              veto_ok="$(printf '%s' "$issue_json" | jq '
+                [.labels[].name] as $l
+                | ($l | index("lane:agent-pr") != null)
+                  and (($l | index("sev:P2") != null) or ($l | index("sev:P3") != null))
+                  and ($l | index("sev:P0") == null)
+                  and ($l | index("sev:P1") == null)
+                  and ($l | index("type:feature") == null)
+                  and ($l | index("lane:human") == null)')"
+              [ "$veto_ok" = true ] || all_veto_agent_pr=false
+            done
+
+            if [ "$all_lane_auto" = true ]; then
+              outside="$(printf '%s\n' "$files" | grep -vE "$BASE_ALLOWED_PATHS" | grep -vE "$DATA_SAFETY_SRC_PATHS" || true)"
+              if [ -n "$outside" ]; then
+                echo "#$PR: changes files outside the lane:auto paths:"; printf '%s\n' "$outside"; return 0
+              fi
+              if [ -n "$ds_files" ]; then
+                # Data-safety source fixes must add or update at least one simulator test under crates/gdrox-sim/tests/.
+                sim_tests="$(printf '%s\n' "$files_json" | jq -r '
+                  select((.filename | test("^crates/gdrox-sim/tests/.+\\.rs$"))
+                         and .status != "removed" and (.additions > 0)) | .filename')"
+                if [ -z "$sim_tests" ]; then
+                  echo "#$PR: touches data-safety source without adding or updating a simulator test under crates/gdrox-sim/tests/"; return 0
+                fi
+              fi
+              mode=auto
+            elif [ "$all_veto_agent_pr" = true ]; then
+              mode=veto
+            else
+              echo "#$PR: linked issue(s) require manual approval (not eligible for lane:auto or 24-hour veto)"; return 0
+            fi
+
+            # GitHub also closes issues a commit message names (`Fixes #N`, `owner/repo#N`, a URL), and
+            # those aren't in closingIssuesReferences: refuse any PR whose commits do that. The commits
+            # list stops at 250, so a longer PR waits for a person.
+            if [ "$(field .commits)" -gt 250 ]; then echo "#$PR: over 250 commits"; return 0; fi
+            local messages closers
+            messages="$(gh api --paginate "repos/$R/pulls/$PR/commits" --jq '.[].commit.message')"
+            closers="$(printf '%s\n' "$messages" \
+              | grep -iE '(^|[^[:alnum:]])(close[sd]?|fix(e[sd])?|resolve[sd]?):?[[:space:]]+([[:alnum:]_.-]+/[[:alnum:]_.-]+#[0-9]+|#[0-9]+|https?://)' \
+              || true)"
+            if [ -n "$closers" ]; then
+              echo "#$PR: a commit message closes an issue:"; printf '%s\n' "$closers"; return 0
+            fi
+
+            local runs
+            runs="$(gh api --paginate "repos/$R/commits/$sha/check-runs?per_page=100" --jq '.check_runs' \
+              | jq -rs '(add // []) | group_by(.name) | map(max_by(.id)) | .[] | "\(.name) \(.conclusion)"')"
+            for c in $REQUIRED_CHECKS; do
+              printf '%s\n' "$runs" | grep -qxF "$c success" || { echo "#$PR: $c is not green yet"; return 0; }
+            done
+            if [ -n "$core_ds_files" ]; then
+              printf '%s\n' "$runs" | grep -qxF "mutants success" \
+                || { echo "#$PR: mutants is not green yet (0 new missed mutants required for gdrox-core auto-merge)"; return 0; }
+            fi
+
+            local mergeable mergeable_state
+            mergeable="$(field '.mergeable // ""')"
+            mergeable_state="$(field '.mergeable_state // ""')"
+            if [ "$mergeable" = false ] || [ "$mergeable_state" = dirty ]; then
+              echo "#$PR: conflicts with main; leaving alone"; return 0
+            fi
+
+            # 3. For sev:P2/P3 lane:agent-pr PRs, enforce the 24-hour veto window before merging.
+            if [ "$mode" = veto ]; then
+              local veto_notices first_notice_at current_notice_id current_notice_at
+              veto_notices=""
+              first_notice_at=""
+              current_notice_id=""
+              current_notice_at=""
+              while IFS= read -r row; do
+                [ -n "$row" ] || continue
+                local cid clogin cat cbody nsha
+                cid="$(printf '%s' "$row" | jq -r '.[0]')"
+                clogin="$(printf '%s' "$row" | jq -r '.[1]')"
+                cat="$(printf '%s' "$row" | jq -r '.[2]')"
+                cbody="$(printf '%s' "$row" | jq -r '.[3]')"
+                [ "$clogin" = "github-actions[bot]" ] || continue
+                nsha="$(printf '%s' "$cbody" | perl -0ne 'if (/<!-- merge-gate-veto:([0-9a-f]{40}) -->/) { print "$1\n"; exit }')"
+                [ -n "$nsha" ] || continue
+                veto_notices="${veto_notices}${cid} ${cat} ${nsha}"$'\n'
+                if [ -z "$first_notice_at" ] || [[ "$cat" < "$first_notice_at" ]]; then
+                  first_notice_at="$cat"
+                fi
+                if [ "$nsha" = "$sha" ] && [ -z "$current_notice_id" ]; then
+                  current_notice_id="$cid"
+                  current_notice_at="$cat"
+                fi
+              done <<< "$all_comments"
+
+              if [ -n "$first_notice_at" ]; then
+                # Check owner issue comments posted after any veto notice. A comment after a notice for
+                # the current head SHA always vetoes; a comment after an older commit's notice vetoes
+                # unless it is strictly a fresh review (`Reviewed: <other-sha>` + `Verdict:`).
+                while IFS= read -r row; do
+                  [ -n "$row" ] || continue
+                  local cid clogin cat cbody
+                  cid="$(printf '%s' "$row" | jq -r '.[0]')"
+                  clogin="$(printf '%s' "$row" | jq -r '.[1]')"
+                  [ "$clogin" = "$OWNER" ] || continue
+                  cat="$(printf '%s' "$row" | jq -r '.[2]')"
+                  cbody="$(printf '%s' "$row" | jq -r '.[3]')"
+                  while IFS=' ' read -r nid nat nsha; do
+                    [ -n "$nid" ] || continue
+                    if [ "$cid" -gt "$nid" ] || [[ "$cat" > "$nat" ]]; then
+                      if [ "$nsha" = "$sha" ]; then
+                        echo "#$PR: vetoed by owner comment ($cid) after notice for $sha"
+                        return 0
+                      fi
+                      local stripped reviewed_shas has_verdict
+                      stripped="$(printf '%s' "$cbody" | strip)"
+                      reviewed_shas="$(printf '%s\n' "$stripped" | perl -ne 'print "$1\n" if /^Reviewed:[ \t]*([0-9a-f]{40})[ \t]*$/')"
+                      has_verdict=false
+                      if printf '%s\n' "$stripped" | grep -qE '^Verdict:'; then has_verdict=true; fi
+                      if [ -n "$reviewed_shas" ] && [ "$has_verdict" = true ] && ! printf '%s\n' "$reviewed_shas" | grep -qxF "$nsha"; then
+                        continue
+                      fi
+                      echo "#$PR: vetoed by owner comment ($cid) after earlier notice ($nsha); auto-merge cancelled"
+                      return 0
+                    fi
+                  done <<< "$veto_notices"
+                done <<< "$all_comments"
+
+                # Check owner inline review comments and submitted PR reviews since the first notice.
+                local inline_veto review_veto
+                inline_veto="$(gh api --paginate "repos/$R/pulls/$PR/comments?per_page=100" --jq '.[]' \
+                  | jq -s --arg owner "$OWNER" --arg since "$first_notice_at" \
+                    '[.[] | select(.user.login == $owner and (.created_at // "") >= $since)] | length')"
+                if [ "$inline_veto" -gt 0 ]; then
+                  echo "#$PR: vetoed by owner inline review comment after $first_notice_at"
+                  return 0
+                fi
+
+                review_veto="$(gh api --paginate "repos/$R/pulls/$PR/reviews?per_page=100" --jq '.[]' \
+                  | jq -s --arg owner "$OWNER" --arg since "$first_notice_at" \
+                    '[.[] | select(.user.login == $owner and (.submitted_at // "") != "" and .submitted_at >= $since and (.state != "APPROVED" or ((.body // "") | test("\\S"))))] | length')"
+                if [ "$review_veto" -gt 0 ]; then
+                  echo "#$PR: vetoed by owner PR review after $first_notice_at"
+                  return 0
+                fi
+              fi
+
+              if [ -z "$current_notice_id" ]; then
+                local earliest_iso notice_body
+                earliest_iso="$(date -u -d "+${VETO_WINDOW_SECONDS} seconds" +%Y-%m-%dT%H:%M:%SZ)"
+                notice_body="$(cat <<EOF
+          <!-- merge-gate-veto:$sha -->
+          ## ⏳ 24-hour veto window open
+
+          All checks are green and \`review-gate\` passed for \`${sha:0:7}\` (\`lane:agent-pr\`, \`sev:P2\`/\`P3\`, no hard-stop files).
+
+          - **Earliest auto-merge:** \`$earliest_iso\` (24 hours from this notice)
+          - **To veto:** add the \`hold\` label or post any comment on this PR
+          - **To reset the clock:** push a new commit (requires a fresh review and green checks)
+          EOF
+          )"
+                gh api -X POST "repos/$R/issues/$PR/comments" -f body="$notice_body" --silent
+                echo "#$PR: posted 24-hour veto notice for $sha (earliest merge: $earliest_iso)"
+                return 0
+              fi
+
+              local notice_epoch now_epoch elapsed remaining
+              notice_epoch="$(date -u -d "$current_notice_at" +%s)"
+              now_epoch="$(date -u +%s)"
+              elapsed=$((now_epoch - notice_epoch))
+              if [ "$elapsed" -lt "$VETO_WINDOW_SECONDS" ]; then
+                remaining=$((VETO_WINDOW_SECONDS - elapsed))
+                echo "#$PR: veto window open for $sha (${elapsed}s elapsed, ${remaining}s remaining)"
+                return 0
+              fi
+              echo "#$PR: 24-hour veto window elapsed for $sha (${elapsed}s >= ${VETO_WINDOW_SECONDS}s); merging"
+            fi
+
+            # sha pins the merge to the reviewed head: a newer push makes it fail. The gate writes the
+            # merge commit's message itself, so no PR title or body text can close an issue through it.
+            local err_file
+            err_file="$(mktemp)"
+            if ! gh api -X PUT "repos/$R/pulls/$PR/merge" -f merge_method=merge -f sha="$sha" \
+                -f commit_title="Merge pull request #$PR" -f commit_message="Merged by the merge gate." >/dev/null 2>"$err_file"; then
+              if grep -qE 'HTTP (405|409)' "$err_file"; then
+                echo "#$PR: merge refused (405/409 — head changed, conflicted, or blocked by ruleset); leaving for next run"
+                rm -f "$err_file"
+                return 0
+              fi
+              cat "$err_file" >&2
+              rm -f "$err_file"
+              return 1
+            fi
+            rm -f "$err_file"
+            echo "#$PR: merged at $sha ($mode)"
+            # A GITHUB_TOKEN merge starts no workflows: run CI on main and the status sweep by hand.
+            gh workflow run ci.yml --repo "$R" --ref main
+            gh workflow run tickets.yml --repo "$R" --ref main
+          }
+
+          if [ "$EVENT_NAME" = schedule ] || [ "$EVENT_NAME" = workflow_dispatch ]; then
+            if [ "$AUTO_MERGE" != on ]; then
+              echo "AUTO_MERGE is not on: skipping sweep"
+              exit 0
+            fi
+            prs="$(gh api --paginate "repos/$R/pulls?state=open&base=main&per_page=100" --jq '.[]' \
+              | jq -r --arg r "$R" --arg owner "$OWNER" \
+                'select((.head.repo.full_name // "") == $r and .user.login == $owner and .draft == false) | .number')"
+            failed=0
+            while IFS= read -r n; do
+              [ -n "$n" ] || continue
+              set +e
+              ( set -euo pipefail; process_pr "$n" )
+              rc=$?
+              set -e
+              if [ "$rc" -ne 0 ]; then
+                echo "::error::#$n: failed to process PR in merge-gate sweep"
+                failed=1
+              fi
+            done <<< "$prs"
+            exit "$failed"
+          else
+            process_pr "$PR"
           fi
-
-          runs="$(gh api "repos/$R/commits/$sha/check-runs?per_page=100" \
-            --jq '.check_runs | group_by(.name) | map(max_by(.id)) | .[] | "\(.name) \(.conclusion)"')"
-          for c in $REQUIRED_CHECKS; do
-            printf '%s\n' "$runs" | grep -qxF "$c success" || { echo "#$PR: $c is not green yet"; exit 0; }
-          done
-          if [ -n "$ds_files" ] && printf '%s\n' "$ds_files" | grep -qE '^crates/gdrox-core/src/'; then
-            printf '%s\n' "$runs" | grep -qxF "mutants success" \
-              || { echo "#$PR: mutants is not green yet (0 new missed mutants required for gdrox-core lane:auto)"; exit 0; }
-          fi
-
-          # sha pins the merge to the reviewed head: a newer push makes it fail. The gate writes the
-          # merge commit's message itself, so no PR title or body text can close an issue through it.
-          gh api -X PUT "repos/$R/pulls/$PR/merge" -f merge_method=merge -f sha="$sha" \
-            -f commit_title="Merge pull request #$PR" -f commit_message="Merged by the merge gate." >/dev/null
-          echo "#$PR: merged at $sha"
-          # A GITHUB_TOKEN merge starts no workflows: run CI on main and the status sweep by hand.
-          gh workflow run ci.yml --repo "$R" --ref main
-          gh workflow run tickets.yml --repo "$R" --ref main
