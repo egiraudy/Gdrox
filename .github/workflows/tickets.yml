@@ -188,6 +188,67 @@ jobs:
             fi
           done
 
+  # An issue the owner filed with every label and section already in place goes straight to
+  # status:ready instead of waiting up to a day for the triage run (#431). The checks are
+  # scripts/check-ready.sh, the mechanical half of the Definition of Ready. This only advances an
+  # issue: it never sets or lowers a lane, and anything it can't place stays for triage.
+  # shortcut: no duplicate search here; an issue fast-tracked this way is not seen by the next
+  # triage run, which only reads status:triage.
+  ready-fast-path:
+    if: >-
+      github.event_name == 'issues' &&
+      contains(fromJSON('["opened", "reopened", "labeled"]'), github.event.action) &&
+      github.event.issue.user.login == github.repository_owner &&
+      github.event.issue.number != 269
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    # `gh issue create --label a --label b` fires one event per label: take them one at a time.
+    # Each run reads the issue fresh, so a run that waits behind a newer one still sees every label.
+    concurrency:
+      group: ready-fast-path-${{ github.event.issue.number }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      # The default branch's script, so an issue can't change the check that judges it.
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: scripts
+      - name: Move a complete owner-filed issue to status:ready
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          OWNER: ${{ github.repository_owner }}
+          N: ${{ github.event.issue.number }}
+        run: |
+          set -euo pipefail
+          issue="$(gh api "repos/$GH_REPO/issues/$N")"
+          # The event payload can be older than the labels added right after it: judge the live issue.
+          if [ "$(jq -r '.state' <<< "$issue")" != open ] || [ "$(jq -r '.pull_request != null' <<< "$issue")" = true ] \
+            || [ "$(jq -r '.user.login | ascii_downcase' <<< "$issue")" != "$(tr '[:upper:]' '[:lower:]' <<< "$OWNER")" ]; then
+            echo "#$N: not an open issue by the owner, left alone"; exit 0
+          fi
+          # The body is untrusted text: it reaches the script only through the environment.
+          ISSUE_LABELS="$(jq -r '.labels[].name' <<< "$issue")"
+          ISSUE_BODY="$(jq -r '.body // ""' <<< "$issue")"
+          export ISSUE_LABELS ISSUE_BODY
+          if ! verdict="$(scripts/check-ready.sh)"; then
+            echo "$verdict"; echo "#$N: left for the triage run"; exit 0
+          fi
+          args=(--add-label status:ready)
+          if grep -qxF status:triage <<< "$ISSUE_LABELS"; then args+=(--remove-label status:triage); fi
+          gh issue edit "$N" "${args[@]}" >/dev/null
+          # The triage sweep may have given status:triage between our read and our write: keep one status.
+          for extra in $(gh issue view "$N" --json labels --jq '.labels[].name | select(startswith("status:") and . != "status:ready")'); do
+            gh issue edit "$N" --remove-label "$extra" >/dev/null
+          done
+          gh issue comment "$N" --body "Complete on every mechanical check of the Definition of Ready (labels, Goal/Fix/Done when, size, no blocker): moved to status:ready without waiting for the daily triage run. Duplicates were not searched. (\`scripts/check-ready.sh\`, #431)" >/dev/null
+          echo "#$N: status:ready"
+          # A label set with this token starts no workflow, so native-status won't run for it.
+          gh api -X PATCH "repos/$GH_REPO/issues/$N" -f status='Todo' --silent \
+            || echo "::warning::#$N: native status not set; the daily sweep retries"
+
   triage-sweep:
     if: github.event_name != 'pull_request' && github.event.action != 'labeled'
     runs-on: ubuntu-latest
