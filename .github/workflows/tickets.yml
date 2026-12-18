@@ -16,7 +16,9 @@ permissions: {}
 
 jobs:
   pr-gates:
-    if: github.event_name == 'pull_request' && github.event.action != 'closed'
+    # Dependabot writes its own PR body, which can't carry the Fixes, Specs and Changelog lines.
+    # The skipped check never turns `success`, so the merge gate never auto-merges these PRs: the owner merges them.
+    if: github.event_name == 'pull_request' && github.event.action != 'closed' && github.event.pull_request.user.login != 'dependabot[bot]'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:

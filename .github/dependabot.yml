@@ -1,0 +1,27 @@
+# No SwiftPM entry: macos/Package.swift has no external packages. Add one (directory: /macos) with the first dependency.
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    labels: [type:chore, area:tooling]
+    commit-message:
+      prefix: "chore"
+    groups:
+      cargo-minor-patch:
+        update-types: [minor, patch]
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 3
+    labels: [type:chore, area:tooling]
+    commit-message:
+      prefix: "chore"
+    groups:
+      actions:
+        patterns: ["*"]
+        update-types: [minor, patch]
