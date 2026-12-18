@@ -57,7 +57,7 @@ label status:blocked        b60205 "Waiting on another ticket (Blocked by #N)"
 
 echo "lane:"
 label lane:auto     c2e0c6 "An agent may build and merge once every gate passes"
-label lane:agent-pr bfdadc "An agent builds; a person merges"
+label lane:agent-pr bfdadc "An agent builds; person merges (24h veto for sev:P2/P3 non-hard-stop)"
 label lane:human    e99695 "A person does it or decides"
 
 echo "approval:"
@@ -70,6 +70,7 @@ label size:L f9d0c4 "Bigger: split before it is ready"
 
 echo "other:"
 label breaking         b60205 "Changes a stored format, IPC protocol or CLI flag"
+label hold             d93f0b "Veto/pause merge-gate auto-merge on this PR"
 label source:user      ededed "Asked for by the owner"
 label source:mutants   ededed "Found by a mutation run"
 label source:audit-117 ededed "From audit #117"

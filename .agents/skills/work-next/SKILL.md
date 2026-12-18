@@ -82,7 +82,7 @@ Then get a review by another agent, using the `review-pr` skill in a fresh sessi
 - Cloud scheduled runs skip this: the review run (`.claude/scheduled/review.md`) already reviews every owner PR, in its own session.
 
 Merging:
-- **`lane:agent-pr`:** a person merges. Stop here and tell them the PR is ready.
+- **`lane:agent-pr`:** a person merges (or, for eligible `sev:P2`/`P3` PRs touching no hard-stop files, the merge gate opens a 24-hour veto window once CI is green and `Verdict: Ship.` is posted). Stop here and tell them the PR is ready.
 - **`lane:auto`:** the merge gate merges it once CI is green and a review from someone else ends in `Verdict: Ship.`, if its changed files stay inside the merge gate's allowed paths and the owner has `AUTO_MERGE` on (`docs/ticket-workflow.md`, Merge gate). Otherwise a person merges. Never merge it yourself.
 
 ## 6. Review feedback

@@ -102,3 +102,4 @@
 - Merge-gate tripwires: post-merge CI failures on main pause auto-merge, open a revert PR and alert #269, and a weekly digest summarizes auto-merges, follow-up fixes and failures (#412).
 - Pure SwiftUI views extracted into `macos/Sources/GdroxApp/Views/` and allowlisted in the merge gate so UI-only `area:mac-app` fixes can auto-merge via `lane:auto` (#413).
 - Merge gate now enforces a hard-stop list of invariant-enforcing, security, and governance files, allowing `size:S`, simulator-tested, mutation-clean fixes in other data-safety crate files to auto-merge via `lane:auto` with mechanical `cargo-mutants` CI enforcement (#414).
+- Merge gate now runs an hourly sweep and applies a 24-hour veto auto-merge window (with a `hold` label and owner comment/review vetoes) for eligible `sev:P2`/`P3` `lane:agent-pr` PRs while keeping `sev:P0`/`P1`, features, auth, IPC, updater, and hard-stop files approve-first (#TBD).
