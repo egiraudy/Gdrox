@@ -1446,3 +1446,108 @@ async fn uncheck_blocks_on_items_moved_to_the_top_or_into_a_recreated_folder() {
     assert_eq!(blocked[0].folder_name, "D");
     assert_eq!(blocked[0].dirty_paths, vec![rel(&["D", "y.txt"])]);
 }
+
+/// #249: unchecking `Work` while `Work/Active` stays selected checks a package directly under
+/// `Work` like a folder. An unsynced edit inside `Work/Doc.pages` blocks the Save, and nothing
+/// moves, instead of the package going to Holding after the fact.
+#[tokio::test]
+async fn partial_uncheck_blocks_on_an_unsynced_edit_inside_a_package() {
+    let w = World::new();
+    w.remote.put_folder("work", "root", "Work", t0());
+    w.remote.put_folder("active", "work", "Active", t0());
+    w.remote
+        .put_file("k", "active", "k.txt", "r1", b"k".to_vec(), t0());
+    w.cycle().await;
+    w.fs.seed_package(rel(&["Work", "Doc.pages"]));
+    w.fs.seed_file(rel(&["Work", "Doc.pages", "index.zip"]), b"v1".to_vec());
+    w.cycle().await;
+    w.fs.edit_file_in_place(
+        &rel(&["Work", "Doc.pages", "index.zip"]),
+        b"v2 unsynced edit".to_vec(),
+    );
+    let rules_before = w.db.list_selection_rules(&w.acct).unwrap();
+
+    let out = apply_folder_selection_batch(
+        &w.acct,
+        &FileId("root".into()),
+        &[
+            FolderSelectionChange {
+                folder_id: FileId("work".into()),
+                mode: FolderSelectionChangeMode::Exclude,
+            },
+            FolderSelectionChange {
+                folder_id: FileId("active".into()),
+                mode: FolderSelectionChangeMode::Include,
+            },
+        ],
+        t0(),
+        &w.db,
+        &w.fs,
+    )
+    .unwrap();
+    let ApplySelectionBatchOutcome::BlockedDirty { blocked } = out else {
+        panic!("expected BlockedDirty, got {out:?}");
+    };
+    assert_eq!(blocked.len(), 1);
+    assert_eq!(blocked[0].folder_name, "Work");
+    assert_eq!(
+        blocked[0].dirty_paths,
+        vec![rel(&["Work", "Doc.pages", "index.zip"])]
+    );
+    assert_eq!(
+        w.fs.read_file(&rel(&["Work", "Doc.pages", "index.zip"])),
+        Some(b"v2 unsynced edit".to_vec())
+    );
+    assert!(w.db.list_held_items(&w.acct).unwrap().is_empty());
+    assert_eq!(w.db.list_selection_rules(&w.acct).unwrap(), rules_before);
+}
+
+/// #249: with no edit inside it, the same package is purged with the rest of `Work`, and its
+/// contents count toward the purged items.
+#[tokio::test]
+async fn partial_uncheck_purges_a_clean_package_with_its_contents() {
+    let w = World::new();
+    w.remote.put_folder("work", "root", "Work", t0());
+    w.remote.put_folder("active", "work", "Active", t0());
+    w.remote
+        .put_file("k", "active", "k.txt", "r1", b"k".to_vec(), t0());
+    w.cycle().await;
+    w.fs.seed_package(rel(&["Work", "Doc.pages"]));
+    w.fs.seed_file(rel(&["Work", "Doc.pages", "index.zip"]), b"v1".to_vec());
+    w.cycle().await;
+
+    let out = apply_folder_selection_batch(
+        &w.acct,
+        &FileId("root".into()),
+        &[
+            FolderSelectionChange {
+                folder_id: FileId("work".into()),
+                mode: FolderSelectionChangeMode::Exclude,
+            },
+            FolderSelectionChange {
+                folder_id: FileId("active".into()),
+                mode: FolderSelectionChangeMode::Include,
+            },
+        ],
+        t0(),
+        &w.db,
+        &w.fs,
+    )
+    .unwrap();
+    assert!(
+        matches!(
+            out,
+            ApplySelectionBatchOutcome::Applied {
+                purged_items: 2,
+                held_items: 0,
+                ..
+            }
+        ),
+        "{out:?}"
+    );
+    assert_eq!(
+        w.fs.read_file(&rel(&["Work", "Doc.pages", "index.zip"])),
+        None
+    );
+    assert!(w.fs.read_file(&rel(&["Work", "Active", "k.txt"])).is_some());
+}

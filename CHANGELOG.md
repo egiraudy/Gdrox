@@ -38,6 +38,7 @@
 - A folder-selection Save commits all its rules at once and stays visible if refused (#201, #43). The CLI `select` and `SelectFolder` use the same checked batch path (#159).
 - Selections whose downloads won't fit on disk are refused (#56).
 - Excluded folders: a new local folder merges into a same-named excluded Drive folder, large merges are held, and same-name files are reported (#80, #85). Uploads into a bridged excluded folder still go through the merge guard (#185). Files at the top of My Drive can be excluded (#113).
+- Unchecking a folder while keeping a subfolder checks a package such as `Doc.pages` like a folder, so an unsynced edit inside it blocks the Save instead of going to Holding (#422).
 - Unchecking: a Drive folder is trashed only after a successful pre-trash pull (#131); locally renamed folders are found by `local_file_id` (#327); an uncheck is blocked when an item was moved into a kept folder (#355); the cleanup walk ends on a parent loop (#243); detached tags are cleared on re-include and moved-in items are no longer tracked (#371).
 
 ### Drive client, quota and uploads
