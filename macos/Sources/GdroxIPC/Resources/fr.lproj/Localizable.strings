@@ -279,7 +279,7 @@
 "journal.detail.conflict_edit_edit_local_preserved" = "modifié à la fois en local et à distance ; la version locale est conservée comme copie en conflit";
 "journal.detail.conflict_edit_vs_delete_local_kept" = "modification locale conservée après une suppression à distance";
 "journal.detail.skip_symlink" = "les liens symboliques ne sont jamais suivis";
-"journal.detail.skip_detached_collision" = "non synchronisé car un dossier Google Drive détaché porte ce nom ; renommez le dossier local ou réinclure le dossier Drive pour synchroniser";
+"journal.detail.skip_detached_collision" = "non synchronisé car un dossier Google Drive détaché porte ce nom ; renommez le dossier local ou réincluez le dossier Drive pour synchroniser";
 "journal.detail.detach_moved_item" = "synchronisation arrêtée pour un élément déplacé dans un dossier détaché ; copie Drive conservée";
 "journal.detail.name_held" = "un autre élément synchronisé utilise encore ce nom";
 "journal.detail.trash_denied" = "vous n'êtes pas propriétaire ou n'avez pas l'autorisation de mise à la corbeille ; le fichier sera restauré en local";
