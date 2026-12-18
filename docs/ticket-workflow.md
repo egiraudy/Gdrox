@@ -138,6 +138,8 @@ Two states sit outside the main path: `status:blocked` returns to `status:triage
 
 **Choosing the next ticket:** `sev:P0` first, then `P1`; among equals, a ticket that unblocks others first, then the oldest. Never more than one open PR per data-safety area at a time: those files conflict, and the owner reviews them one by one.
 
+**Bundles:** a PR may close several small tickets; it then takes the strictest `lane:` among them, and every `type:feature` among them must carry `approved`.
+
 **"Fix first" handoff:** when a review says `Verdict: fix … first.`, the issue stays `status:in-review` and the PR goes back to the builder. The daily work run, before it takes a new ticket, picks up at most one of the owner's open PRs whose latest review asks for fixes. It fixes only the findings in the owner's own review comment, on the same branch, and replies with what changed. The push is reviewed again like any other. A desktop session does the same when the owner asks.
 
 **Review handoff:** when a desktop session opens a PR with `work-next`, it starts the review in a fresh session of its own (`review-pr`, brief naming the PR), offered as a card the owner starts with a click, or started at once when the owner asked to automate reviews. The scheduled review run is the fallback for PRs nobody reviewed.
@@ -240,7 +242,7 @@ flowchart TD
 ```
 
 - **`review-gate` status, on every PR into `main`:** the owner's account's latest comment with a `Reviewed: <head commit>` line decides. It's success only when that comment has exactly one `Verdict:` line and it is `Verdict: Ship.`. It's failure otherwise, and pending when no comment names the head. Both lines count only at the start of a line, outside quotes, code blocks (fenced with ``` or ~~~, closed or not) and HTML comments. A new push has no status until it's reviewed again.
-- **Merge, when the repository variable `AUTO_MERGE` is `on`.** Common prerequisites for every auto-merge:
+- **Merge, when the repository variable `AUTO_MERGE` is `on` (it is, at the time of writing).** Common prerequisites for every auto-merge:
   - the PR comes from a branch of this repository, by the owner's account, into `main`, is not a draft, does not conflict with `main`, and does not carry the `hold` label;
   - `review-gate` is success;
   - `check-portable`, `check-macos`, `dependencies` and `pr-gates` are green on the head (and `mutants` is `success` whenever any file under `crates/gdrox-core/src/` is touched);
@@ -270,4 +272,3 @@ flowchart TD
 - Release notes come from merged PR titles, grouped by type (`feat` → New, `fix` → Fixed, `perf` → Faster), plus `breaking` PRs on top.
 - A release is ready when its milestone has no open P0 or P1 and CI on `main` is green.
 - `scripts/release.sh major|minor|patch` opens the release PR: version bump, `CHANGELOG.md` entry, and a `Release vX.Y.Z` issue. After the owner merges it, `scripts/release.sh finish vX.Y.Z` tags the merge commit and creates the GitHub release. See `docs/development.md` §6.
-- Bundles: a PR may close several small tickets; it then takes the strictest `lane:` among them, and every `type:feature` among them must carry `approved`.
