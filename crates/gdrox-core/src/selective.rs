@@ -1239,7 +1239,7 @@ pub fn apply_folder_selection_batch(
                 let agreed = RelPath::new(vec![s.agreed_local_name.clone()]);
                 match local_lookup.find_synced(Some(&agreed), &s.local_file_id)? {
                     FoundLocal::Present(entry) if entry.rel_path.segments().len() == 1 => {
-                        candidate_paths.push((entry.rel_path, entry.kind == EntryKind::Directory));
+                        candidate_paths.push((entry.rel_path, is_dir_like(entry.kind)));
                     }
                     FoundLocal::Present(_) | FoundLocal::Absent => {}
                     FoundLocal::IncompleteScan => {
@@ -1299,7 +1299,7 @@ pub fn apply_folder_selection_batch(
                 continue;
             };
             if !keep_folder_itself {
-                candidate_paths.push((folder_rel.clone(), root_entry.kind == EntryKind::Directory));
+                candidate_paths.push((folder_rel.clone(), is_dir_like(root_entry.kind)));
             } else {
                 let mut stack = vec![folder_rel.clone()];
                 while let Some(dir) = stack.pop() {
@@ -1319,9 +1319,7 @@ pub fn apply_folder_selection_batch(
                         if is_kept_path(&entry.rel_path) {
                             continue;
                         }
-                        if entry.kind == EntryKind::Directory
-                            && has_kept_descendant(&entry.rel_path)
-                        {
+                        if is_dir_like(entry.kind) && has_kept_descendant(&entry.rel_path) {
                             stack.push(entry.rel_path);
                             continue;
                         }
@@ -1334,7 +1332,7 @@ pub fn apply_folder_selection_batch(
                         if classify_ignore(name) == IgnoreKind::DisposableOsMetadata {
                             continue;
                         }
-                        candidate_paths.push((entry.rel_path, entry.kind == EntryKind::Directory));
+                        candidate_paths.push((entry.rel_path, is_dir_like(entry.kind)));
                     }
                 }
             }
@@ -1719,6 +1717,12 @@ fn keep_held_after_change(
         Some(&reason),
     )?;
     Ok(())
+}
+
+/// A package (`Doc.pages`) is checked like a folder: every file inside it must be synced and
+/// unchanged before an uncheck may remove it (#249).
+fn is_dir_like(kind: EntryKind) -> bool {
+    matches!(kind, EntryKind::Directory | EntryKind::Package)
 }
 
 /// Sorts one local entry of a folder being unchecked: synced and unchanged (`synced_ids`),
