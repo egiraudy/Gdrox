@@ -1,3 +1,4 @@
+# No SwiftPM entry: macos/Package.swift has no external packages. Add one (directory: /macos) with the first dependency.
 version: 2
 updates:
   - package-ecosystem: cargo
