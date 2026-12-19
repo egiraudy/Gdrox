@@ -2232,6 +2232,56 @@ mod tests {
     }
 
     #[test]
+    fn blocked_summary_words_each_reason_on_its_own() {
+        let one = |reason| {
+            ApplySelectionBatchOutcome::BlockedDirty {
+                blocked: vec![BlockedFolder {
+                    folder_name: "D".into(),
+                    reason,
+                    dirty_paths: vec![RelPath::new(vec!["P".into(), "D".into()])],
+                }],
+            }
+            .summary()
+        };
+        let dirty = one(BlockReason::Dirty);
+        assert!(
+            dirty.contains("unsynced edits") && dirty.contains("'D': P/D."),
+            "{dirty}"
+        );
+        assert!(
+            !dirty.contains("moved") && !dirty.contains("could not"),
+            "{dirty}"
+        );
+        let moved = one(BlockReason::Moved);
+        assert!(moved.contains("moved on this Mac") && moved.contains("'D': moved to P/D."));
+        assert!(
+            !moved.contains("unsynced edits") && !moved.contains("could not"),
+            "{moved}"
+        );
+        let unreadable = one(BlockReason::Unreadable);
+        assert!(
+            unreadable.contains("could not read the whole sync folder"),
+            "{unreadable}"
+        );
+        assert!(!unreadable.contains("unsynced edits") && !unreadable.contains("moved on"));
+    }
+
+    #[test]
+    fn find_moved_out_results_map_to_matching_outcomes() {
+        let p = RelPath::new(vec!["P".into()]);
+        assert_eq!(
+            blocked_by_find_moved_out((BlockReason::Moved, p.clone())),
+            UncheckOutcome::BlockedMoved {
+                moved_to: p.clone()
+            }
+        );
+        assert_eq!(
+            blocked_by_find_moved_out((BlockReason::Unreadable, p.clone())),
+            UncheckOutcome::BlockedUnreadable { path: p }
+        );
+    }
+
+    #[test]
     fn space_error_shows_gigabytes() {
         let e = SelectiveError::InsufficientSpace {
             needed: 5_000_000_000,
