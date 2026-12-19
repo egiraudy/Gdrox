@@ -17,13 +17,14 @@
 //! (each test here fails under at least one `cargo mutants` mutant of `executor.rs`).
 
 use std::collections::HashMap;
+use std::sync::atomic::AtomicBool;
 
 use gdrox_core::db::SyncedNodeRow;
 use gdrox_core::types::LocalFileId;
 use gdrox_core::{
     AccountId, ExecError, ExecOptions, ExecutionSummary, FeedId, FileId, PlanContext, PlannedOp,
-    ProfileSyncMode, RelPath, SelectionMode, StateDb, SyncController, SyncPlan, TreeState,
-    VolumeRules, compute_pending_by_folder, execute_plan_with_options, hash_bytes, plan,
+    ProfileSyncMode, RelPath, SafetyGate, SelectionMode, StateDb, SyncController, SyncPlan,
+    TreeState, VolumeRules, compute_pending_by_folder, execute_plan_with_options, hash_bytes, plan,
     recover_on_launch, sync_shared_drives_discovery,
 };
 use gdrox_sim::{SimFs, SimRemote, sha256_hex};
@@ -430,4 +431,93 @@ async fn partial_replace_of_a_same_size_file_resumes_on_launch() {
         synced.unwrap().content_sha256,
         Some(sha256_hex(b"new-version"))
     );
+}
+
+// ---- run_journaled_upload_new --------------------------------------------------------------
+
+/// Drive already holds the reserved ID with the same bytes (an earlier attempt landed, its reply
+/// was lost): the 409 is an idempotent retry, so the existing file is adopted, not a mismatch.
+#[tokio::test]
+async fn upload_conflict_on_a_matching_reserved_id_adopts_the_existing_file() {
+    let w = World::new();
+    w.fs.seed_file(rel(&["a.txt"]), b"local".to_vec());
+    let p = w.plan();
+    // The first ID the simulator reserves; nothing else has asked it for one yet.
+    let reserved = "sim-id-1-0";
+    w.remote
+        .put_file(reserved, "root", "a.txt", "r9", b"local".to_vec(), t0());
+    let s = w.exec(&p).await.unwrap();
+    assert_eq!(s.completed_ops, 1, "{s:?}");
+    let synced = w.db.get_synced_node(&w.acct, &World::id(reserved)).unwrap();
+    assert_eq!(synced.unwrap().content_sha256, Some(sha256_hex(b"local")));
+    assert_eq!(w.remote.all_items().len(), 1);
+}
+
+// ---- run_journaled_upload_update -----------------------------------------------------------
+
+/// Drive got a new revision between planning and the upload: the local edit goes up as a
+/// conflicted copy, and the summary counts one finished op and one conflict.
+#[tokio::test]
+async fn drive_change_before_an_edit_upload_counts_one_op_and_one_conflict() {
+    let w = World::new();
+    w.remote
+        .put_file("f-a", "root", "a.txt", "r1", b"v1".to_vec(), t0());
+    w.run().await.unwrap();
+    w.fs.seed_file(rel(&["a.txt"]), b"local edit".to_vec());
+    let p = w.plan();
+    w.remote
+        .put_file("f-a", "root", "a.txt", "r2", b"drive edit".to_vec(), t0());
+    let s = w.exec(&p).await.unwrap();
+    assert_eq!((s.completed_ops, s.conflicts_recorded), (1, 1), "{s:?}");
+    assert_eq!(w.conflict_kinds(), ["pre_upload_edit_conflict"]);
+}
+
+// ---- execute_plan_with_options -------------------------------------------------------------
+
+/// An approved ransomware-guard plan ignores a raised yield signal as it ignores the slice limit
+/// (#175): stopping midway would spend the approval and hold the rest again.
+#[tokio::test]
+async fn approved_upload_guard_runs_through_a_raised_yield_signal() {
+    let w = World::new();
+    w.remote.put_folder("dir-work", "root", "Work", t0());
+    for i in 0..25u32 {
+        w.remote.put_file(
+            &format!("f-{i}"),
+            "dir-work",
+            &format!("doc-{i:02}.txt"),
+            "r1",
+            format!("content {i}").into_bytes(),
+            t0(),
+        );
+    }
+    w.run().await.unwrap();
+    for i in 0..25u32 {
+        w.fs.user_rename(
+            &rel(&["Work", &format!("doc-{i:02}.txt")]),
+            &rel(&["Work", &format!("doc-{i:02}.locked")]),
+        );
+    }
+    w.run().await.unwrap();
+    let holds = w.db.list_safety_holds(&w.acct, Some("pending")).unwrap();
+    assert_eq!(holds.len(), 1, "the renames are held");
+    let hold_id = holds[0].id;
+    SafetyGate::approve_hold(&w.db, &w.acct, hold_id, t0()).unwrap();
+
+    let raised = AtomicBool::new(true);
+    let opts = ExecOptions {
+        yield_signal: Some(&raised),
+        ..ExecOptions::default()
+    };
+    let p = w.plan();
+    let s = execute_plan_with_options(&w.ctx, &w.acct, &p, &w.db, &w.fs, &w.remote, &w.ctrl, &opts)
+        .await
+        .unwrap();
+    assert!(!s.yielded_for_refresh, "{s:?}");
+    assert_eq!(
+        w.db.get_safety_hold(hold_id).unwrap().unwrap().status,
+        "executed"
+    );
+    let locked = w.remote.all_items();
+    let locked = locked.iter().filter(|r| r.name.ends_with(".locked"));
+    assert_eq!(locked.count(), 25, "every approved rename reached Drive");
 }
