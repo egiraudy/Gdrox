@@ -95,7 +95,7 @@
 
 ### Tests
 - A seeded random-sequence simulator test checks that no file is lost, no purge bypasses the Safety Gate, Drive file IDs survive renames and sync settles, and replays any failure from its seed (#424, #452).
-- Simulator tests cover a new-file upload that finds its reserved Drive ID already created with the same bytes, and the counts reported when Drive changes a file just before its edit uploads (#PR).
+- Simulator tests cover a new-file upload that finds its reserved Drive ID already created with the same bytes, and the counts reported when Drive changes a file just before its edit uploads (#467).
 
 ### Documentation
 - Documented the core's two direct `std::fs` exceptions (`db.rs` state database files and `timezone.rs` TZif lookups) in `specs/Gdrox architecture.md` (#453).
