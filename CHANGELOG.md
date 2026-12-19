@@ -7,7 +7,7 @@
 - Repeated deletions fold into the pending Safety Gate hold (#59). An approved hold or upload guard is used up only once its deletes or uploads actually run (#161, #181). Restore ends the hold for every hold type (#137).
 - The ransomware guard catches in-place encryption, renamed copies, mixed bursts, and rewrites that arrive together with renames or new files (#199, #243, #402).
 - Temp, backup and symlink items are held instead of blocking a folder uncheck (#44, #48). A held folder records its content size (#54). The Holding area can be emptied and shows its real on-disk size (#52).
-- A stuck Holding item no longer stops the expiry purge or fails the cycle (#178). An item edited in Holding after a Drive delete comes back (#308). Recovery keeps the old version when moving it to Holding fails after a swap (#312).
+- A stuck Holding item no longer stops the expiry purge or fails the cycle (#178). An item edited in Holding after a Drive delete comes back (#308). Recovery keeps the old version when moving it to Holding fails after a swap (#312). An item edited in Holding still gets its conflict and Journal entry when reading it back fails (#PR).
 - The purge permit is taken before files are held on uncheck, and the held folder is re-checked before purging (#132, #135).
 - A revoked Shared Drive is explained in its Safety Gate hold (#214).
 - Leftover `.gdrox-cycle-*` names are finished, never pushed or uploaded (#179).

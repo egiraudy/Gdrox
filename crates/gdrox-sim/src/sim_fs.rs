@@ -86,6 +86,8 @@ struct Inner {
     fail_hold_after_swap_on_replace: Option<RelPath>,
     /// Optional fault: `purge` of this held path fails with `PermissionDenied`.
     fail_purge: Option<PathBuf>,
+    /// Optional fault: `stat` of this path fails with an I/O error once a file exists there.
+    fail_stat_when_present: Option<RelPath>,
     /// Optional fault: `scan` returns `complete: false` (e.g. an unreadable directory).
     incomplete_scans: bool,
     /// How many `purge` calls removed something from Holding or staging.
@@ -128,6 +130,7 @@ impl SimFs {
                 crash_after_swap_on_replace: None,
                 fail_hold_after_swap_on_replace: None,
                 fail_purge: None,
+                fail_stat_when_present: None,
                 incomplete_scans: false,
                 purge_count: 0,
             }),
@@ -227,6 +230,12 @@ impl SimFs {
         if let Some(d_held) = g.durable_held.get_mut(held_path) {
             d_held.1 = bytes;
         }
+    }
+
+    /// `stat` of `path` fails with an I/O error whenever something exists there (a read that
+    /// fails right after a restore); while the path is free it still answers `None`.
+    pub fn inject_stat_failure_when_present(&self, path: RelPath) {
+        self.inner.lock().unwrap().fail_stat_when_present = Some(path);
     }
 
     pub fn inject_purge_failure(&self, held_path: PathBuf) {
@@ -531,6 +540,12 @@ impl LocalFs for SimFs {
         let g = self.inner.lock().unwrap();
         g.ensure_mounted()?;
         let key = norm_key(path, &g.rules);
+        if let Some(p) = &g.fail_stat_when_present
+            && norm_key(p, &g.rules) == key
+            && g.entries.contains_key(&key)
+        {
+            return Err(FsError::Io("injected stat failure".into()));
+        }
         Ok(g.entries.get(&key).map(|e| Entry {
             rel_path: e.rel_path.clone(),
             kind: e.kind,

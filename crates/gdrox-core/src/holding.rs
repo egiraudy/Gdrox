@@ -347,7 +347,14 @@ fn return_edited(
     dirs.push(DurableItem::HoldingDir);
     fs.make_durable(&dirs)?;
     db.delete_held_item(row.id)?;
-    let local_id = fs.stat(&dest)?.map(|e| e.fingerprint.local_file_id);
+    // The item is back whatever this read does: record the conflict either way (without a local
+    // id if the read failed), then report the failure (#310).
+    let stat = fs.stat(&dest);
+    let local_id = stat
+        .as_ref()
+        .ok()
+        .and_then(|e| e.as_ref())
+        .map(|e| e.fingerprint.local_file_id.clone());
     if let Some(file_id) = &row.file_id {
         db.record_conflict_full(
             account_id,
@@ -380,6 +387,7 @@ fn return_edited(
         Some(RETURNED_DETAIL),
         Some(&LocalizedMessage::new(JOURNAL_HOLDING_RETURNED_EDIT)),
     )?;
+    stat?;
     Ok(())
 }
 
