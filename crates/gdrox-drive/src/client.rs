@@ -395,8 +395,11 @@ impl DriveClient {
             .get(format!("{DRIVE_API_BASE}/changes"))
             .bearer_auth(token)
             .query(&query);
-        let resp = self.send_logged("changes.list", req).await?;
-        parse_json_response(resp).await
+        let resp = self
+            .send_logged("changes.list", req)
+            .await
+            .map_err(changes_list_error)?;
+        parse_json_response(resp).await.map_err(changes_list_error)
     }
 
     pub async fn generate_ids(&self, count: u32) -> Result<Vec<String>, RemoteError> {
@@ -866,6 +869,16 @@ fn parse_retry_after(value: &str, now: Timestamp) -> Option<u64> {
     Some(at.duration_since(now).as_secs().max(0) as u64)
 }
 
+/// `changes.list` answers an expired or invalid page token with 410 Gone, so only there is a
+/// 410 an [`RemoteError::InvalidChangeToken`] that rebuilds the change feed (#254). A 410 from
+/// any other endpoint, such as an expired resumable upload session, stays a rejected request.
+fn changes_list_error(e: RemoteError) -> RemoteError {
+    match e {
+        RemoteError::Rejected { status: 410, .. } => RemoteError::InvalidChangeToken,
+        other => other,
+    }
+}
+
 /// Maps a Drive error answer to what the retry and sync logic act on.
 fn classify_drive_error(
     status: u16,
@@ -877,7 +890,6 @@ fn classify_drive_error(
         401 => RemoteError::AuthRevoked,
         404 => RemoteError::NotFound(message),
         409 => RemoteError::Conflict(message),
-        410 => RemoteError::InvalidChangeToken,
         429 => RemoteError::RateLimited {
             retry_after_secs,
             message,
@@ -985,7 +997,32 @@ pub(crate) mod tests {
             );
         }
         assert!(matches!(c(404, ""), RemoteError::NotFound(_)));
-        assert!(matches!(c(410, ""), RemoteError::InvalidChangeToken));
+        // #254: a 410 from an upload session or any other endpoint is not an expired change
+        // token; only `changes.list` turns it into one.
+        assert!(matches!(
+            c(410, ""),
+            RemoteError::Rejected { status: 410, .. }
+        ));
+    }
+
+    /// #254: `changes.list` answers an expired page token with 410, and only there does it mean
+    /// the change feed must be rebuilt. Other errors pass through unchanged.
+    #[test]
+    fn only_a_changes_list_410_is_an_invalid_change_token() {
+        let gone = classify_drive_error(410, "", "m".into(), None);
+        assert!(matches!(
+            changes_list_error(gone),
+            RemoteError::InvalidChangeToken
+        ));
+        let rejected = classify_drive_error(400, "badRequest", "m".into(), None);
+        assert!(matches!(
+            changes_list_error(rejected),
+            RemoteError::Rejected { status: 400, .. }
+        ));
+        assert!(matches!(
+            changes_list_error(RemoteError::NotFound("m".into())),
+            RemoteError::NotFound(_)
+        ));
     }
 
     #[test]

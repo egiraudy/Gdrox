@@ -951,7 +951,8 @@ mod tests {
     }
 
     /// #150: a chunk 429 holds every lane for its back-off, and a 410 on the offset query that
-    /// follows ends the upload with an error instead of retrying.
+    /// follows ends the upload with an error instead of retrying. #254: that error is a
+    /// rejected request, not an expired change token, so it never triggers a feed rebuild.
     #[tokio::test]
     async fn chunk_throttle_holds_other_lanes_and_a_gone_session_ends_the_upload() {
         let (url, seen) =
@@ -980,7 +981,7 @@ mod tests {
 
         let result = upload.await.unwrap();
         assert!(
-            matches!(result, Err(RemoteError::InvalidChangeToken)),
+            matches!(result, Err(RemoteError::Rejected { status: 410, .. })),
             "{result:?}"
         );
         let seen = seen.lock().unwrap();
