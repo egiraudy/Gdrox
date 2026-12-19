@@ -1076,3 +1076,22 @@ async fn files_swapping_names_into_a_folder_that_takes_the_old_name_land_in_one_
     assert_eq!(w.fs.read_file(&rel(&["P", "b.txt"])).unwrap(), b"A");
     assert_eq!(w.fs.read_file(&rel(&["P", "a.txt"])).unwrap(), b"B");
 }
+
+/// #298: on this Mac folder `E` becomes `F`, then `D` becomes `E`; on Drive only `D` becomes `E`.
+/// The folder keeps the name `E` on both sides, with no disambiguation suffix.
+#[tokio::test]
+async fn folder_half_alike_chain_keeps_its_name() {
+    let mut w = World::new();
+    w.remote.put_folder("fd", "root", "D", t0());
+    w.remote.put_folder("fe", "root", "E", t0());
+    w.remote
+        .put_file("fx", "fd", "x.txt", "r1", b"X".to_vec(), t0());
+    w.remote
+        .put_file("fy", "fe", "y.txt", "r1", b"Y".to_vec(), t0());
+    w.converge().await;
+    w.fs.user_rename_tree(&rel(&["E"]), &rel(&["F"]));
+    w.fs.user_rename_tree(&rel(&["D"]), &rel(&["E"]));
+    w.remote.put_folder("fd", "root", "E", t0());
+    w.converge().await;
+    assert_eq!(w.paths(), ["E", "E/x.txt", "F", "F/y.txt"]);
+}
