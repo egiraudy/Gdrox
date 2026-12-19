@@ -38,6 +38,14 @@ jobs:
         run: cargo test -p gdrox-core -p gdrox-drive -p gdrox-ipc -p gdrox-sim
       - name: Clippy (portable crates)
         run: cargo clippy -p gdrox-core -p gdrox-drive -p gdrox-ipc -p gdrox-sim --all-targets -- -D warnings
+      - name: Test the loopback Drive override (test-endpoints feature, #473)
+        run: cargo test -p gdrox-drive --features test-endpoints
+      - name: Release agent must not enable test-endpoints (#473)
+        run: |
+          if cargo tree -p gdrox-agent -e features -i gdrox-drive | grep -q 'test-endpoints'; then
+            echo "gdrox-agent's release build enables the test-endpoints feature" >&2
+            exit 1
+          fi
 
   check-macos:
     runs-on: macos-15

@@ -33,8 +33,6 @@ use serde::Deserialize;
 use crate::client::{DriveClient, FILE_FIELDS, RawFile, ResumableChunkOutcome};
 use crate::quota::{PriorityLane, QuotaGovernor};
 
-const DRIVE_API_BASE: &str = "https://www.googleapis.com/drive/v3";
-
 /// Resumable upload chunk granularity (8 * 256 KiB = 2 MiB; Google Drive requires multiples of 256 KiB).
 const RESUMABLE_CHUNK_BYTES: usize = 8 * 256 * 1024;
 
@@ -473,13 +471,16 @@ impl RemoteProvider for DriveProvider {
         // Verified in Phase 0: `revisions.get?alt=media` supports HTTP 206 Range downloads!
         let url = if rev.0 == "head" {
             format!(
-                "{DRIVE_API_BASE}/files/{}?alt=media&supportsAllDrives=true",
+                "{}/files/{}?alt=media&supportsAllDrives=true",
+                crate::endpoints::drive_api_base(),
                 id.0
             )
         } else {
             format!(
-                "{DRIVE_API_BASE}/files/{}/revisions/{}?alt=media&supportsAllDrives=true",
-                id.0, rev.0
+                "{}/files/{}/revisions/{}?alt=media&supportsAllDrives=true",
+                crate::endpoints::drive_api_base(),
+                id.0,
+                rev.0
             )
         };
 
@@ -738,7 +739,8 @@ impl RemoteProvider for DriveProvider {
         let _slot = self.governor.acquire_transfer_slot().await;
 
         let url = format!(
-            "{DRIVE_API_BASE}/files/{}/export?mimeType={}",
+            "{}/files/{}/export?mimeType={}",
+            crate::endpoints::drive_api_base(),
             id.0,
             url::form_urlencoded::byte_serialize(mime.as_bytes()).collect::<String>()
         );

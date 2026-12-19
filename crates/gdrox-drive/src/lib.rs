@@ -16,6 +16,7 @@
 //! Google Drive v3 client, OAuth 2.0 PKCE & Service Account auth.
 
 pub mod client;
+mod endpoints;
 pub mod oauth;
 pub mod provider;
 pub mod quota;
@@ -31,3 +32,6 @@ pub use oauth::{
 pub use provider::DriveProvider;
 pub use quota::{PriorityLane, QuotaConfig, QuotaGovernor};
 pub use tls::http_client_builder;
+
+#[cfg(feature = "test-endpoints")]
+pub use endpoints::OVERRIDE_ENV as TEST_BASE_URL_ENV;
