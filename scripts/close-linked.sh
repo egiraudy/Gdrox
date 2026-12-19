@@ -8,9 +8,15 @@ pr="${1:?usage: close-linked.sh <PR> <issue>...}"; shift
 for n in "$@"; do
   [[ "$n" =~ ^[0-9]+$ ]] || { echo "not an issue number: $n" >&2; exit 1; }
 done
+# Try every issue even when one fails, then exit non-zero so the gate warns.
+failed=0
 for n in "$@"; do
-  state="$(gh api "repos/$GH_REPO/issues/$n" --jq .state)"
+  if ! state="$(gh api "repos/$GH_REPO/issues/$n" --jq .state)"; then echo "#$n: could not read it" >&2; failed=1; continue; fi
   if [ "$state" != open ]; then echo "#$n: already $state"; continue; fi
-  gh issue close "$n" --reason completed --comment "Fixed by #$pr (merged by the merge gate, which GitHub does not close issues for)."
-  echo "#$n: closed"
+  if gh issue close "$n" --reason completed --comment "Fixed by #$pr (merged by the merge gate, which GitHub does not close issues for)."; then
+    echo "#$n: closed"
+  else
+    echo "#$n: could not close it" >&2; failed=1
+  fi
 done
+exit "$failed"

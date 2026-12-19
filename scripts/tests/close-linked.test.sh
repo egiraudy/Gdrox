@@ -12,7 +12,7 @@ cat > "$work/bin/gh" <<'STUBEOF'
 #!/usr/bin/env bash
 case "$1 $2" in
   "api repos/o/r/issues/"*) cat "$STUB/${2##*/}/state" ;;
-  "issue close") echo closed > "$STUB/$3/state"; echo "CLOSE $* " >> "$LOG" ;;
+  "issue close") [ "$3" = 4 ] && exit 1; echo closed > "$STUB/$3/state"; echo "CLOSE $* " >> "$LOG" ;;
   *) echo "unexpected gh $*" >&2; exit 1 ;;
 esac
 STUBEOF
@@ -21,6 +21,7 @@ chmod +x "$work/bin/gh"
 # The shape of #342 and #351: a merged PR, one linked issue that is still open.
 mkdir -p "$STUB/1" "$STUB/2" "$STUB/3"
 echo open > "$STUB/1/state"; echo closed > "$STUB/2/state"; echo open > "$STUB/3/state"
+mkdir -p "$STUB/4" "$STUB/5"; echo open > "$STUB/4/state"; echo open > "$STUB/5/state"
 
 PATH="$work/bin:$PATH" GH_REPO=o/r bash "$here/../close-linked.sh" 450 1 2 3 > "$work/out" 2>&1 \
   || { echo "FAIL close-linked.sh exited non-zero"; cat "$work/out"; exit 1; }
@@ -33,6 +34,8 @@ grep -q "CLOSE issue close 1 --reason completed --comment .*#450" "$LOG"; want "
 [ "$(grep -c '^CLOSE' "$LOG")" -eq 2 ]; want "an issue that is already closed is left alone" $?
 
 PATH="$work/bin:$PATH" GH_REPO=o/r bash "$here/../close-linked.sh" 450 > "$work/out" 2>&1; want "a PR that closes nothing is a no-op" $?
+PATH="$work/bin:$PATH" GH_REPO=o/r bash "$here/../close-linked.sh" 450 4 5 > "$work/out" 2>&1; rc=$?
+[ "$rc" -ne 0 ] && [ "$(cat "$STUB/5/state")" = closed ]; want "a failed close does not stop the later issues, and exits non-zero" $?
 PATH="$work/bin:$PATH" GH_REPO=o/r bash "$here/../close-linked.sh" 450 abc > "$work/out" 2>&1; [ $? -ne 0 ]; want "a non-numeric issue is refused" $?
 
 [ "$fails" -eq 0 ] && echo "all passed" || { echo "$fails failed"; cat "$work/out" "$LOG"; exit 1; }
