@@ -1,6 +1,6 @@
 # Ticket workflow
 
-How a Gdrox issue goes from "reported" to "merged", written so that a person or any AI agent can follow it. **Labels are the single source of truth** for a ticket's state, so every tool (the `gh` CLI, GitHub Actions, any agent) reads and changes the same thing. GitHub's [native issue status](#native-status) is a copy of them.
+How a Gdrox issue goes from "reported" to "merged", written so that a person or any AI agent can follow it (see [`CONTRIBUTING.md`](../CONTRIBUTING.md) for the short contributor guide). **Labels are the single source of truth** for a ticket's state, so every tool (the `gh` CLI, GitHub Actions, any agent) reads and changes the same thing. GitHub's [native issue status](#native-status) is a copy of them.
 
 ## The flow at a glance
 
