@@ -588,6 +588,16 @@ async fn missed_revision_check_interrupted_stops_recovery_and_keeps_the_row() {
 }
 
 #[tokio::test]
+async fn missed_revision_download_offline_still_commits_the_update() {
+    let w = dropped_update_with_missed_revision().await;
+    w.remote
+        .inject_next_download_error(RemoteErrorKind::Transport("offline".into()));
+    assert_eq!(w.recover().await.unwrap(), 1);
+    assert_eq!(w.synced_sha(&f_a()), Some(sha256_hex(EDITED)));
+    assert!(!w.logged("conflict_revision_race"));
+}
+
+#[tokio::test]
 async fn missed_revision_check_offline_still_commits_the_update() {
     let w = dropped_update_with_missed_revision().await;
     w.remote
