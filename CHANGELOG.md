@@ -17,7 +17,7 @@
 - Journal entries for resolved conflicts, Holding (restore, delete, edit brought back) and folder selection (uncheck, detach, save) now show their detail in the active macOS app language, and so do the two Holding reasons written when a folder is unchecked; older entries and the CLI keep the English text (#437).
 - Journal entries about sync mode, saved settings and configuration, renames that settle a name clash, offline-copy exports and automatic pauses now show their detail in the active macOS app language, whether the agent or the CLI wrote them; older entries and CLI output keep the English text (#438).
 - Hygiene bundle from #226: record replaced stubs in Holding, write migration backups via a temp file before replacing the old backup, avoid re-logging already-trashed Shared Drive revocations, create agent logs `0600` append-only, loop on extended 429 rate-limit deadlines, drop unused `download_file_range`, and fix `--yes`, `delete-again`, and upload-session docs/help (#448).
-- Approving a large merge into an excluded Drive folder now covers only the files it listed: a file added afterwards asks again, and Review list shows every file (#252).
+- Approving a large merge into an excluded Drive folder now covers only the files it listed: a file added afterwards asks again, and Review list shows every file (#252, #458).
 
 ### Sync engine: planner, renames and conflicts
 - A file edited on this Mac and renamed on Drive in the same sync no longer leaves sync planning a no-op rename on every cycle (#449, #454).
