@@ -65,6 +65,7 @@
 - Early audit batches fixed selective sync batch atomicity, HTTP 401 refresh, Shared Drive feeds, flaky-network recovery and quota pacing (#21, #22, #24).
 - A 410 from an expired upload session, or from any Drive call but the change list, is no longer reported as an expired change token; the upload fails as rejected and the next attempt starts a fresh session (#463).
 - A broken OAuth client or service-account key now pauses sync and asks to sign in again instead of retrying forever (#466).
+- The folder list in `gdrox folders` and profile setup now reads every page from Drive, so a My Drive with more than 1000 top-level folders shows all of them (#259, #478).
 
 ### Performance
 - Upload workers stay busy on large backlogs (~9x faster) and quota state is shown (#36). Workers raised to 8 download / 6 upload (#28).
