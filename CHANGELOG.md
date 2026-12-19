@@ -85,6 +85,9 @@
 - The Phase 0 spike, a hand-written MD5, dead code, the unused `files.copy` path and unbuilt spec items (#29, #66, #26).
 - The `fix-gdrox-issues` skill, keeping its safety invariants (#369).
 
+### Tests
+- A seeded random-sequence simulator test checks that no file is lost, no purge bypasses the Safety Gate, Drive file IDs survive renames and sync settles, and replays any failure from its seed (#424, #452).
+
 ### Documentation
 - A contributor guide (`CONTRIBUTING.md`) links new contributors to the ticket workflow, local gates, PR requirements, safety limits and security policy, with links back from `AGENTS.md` and `docs/ticket-workflow.md` (#451).
 - Corrected the `ProfileConfig` doc comment to note that upload session URIs are stored in `op_journal`, not the OS secret store (#447).
