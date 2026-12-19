@@ -14,7 +14,7 @@
 // limitations under the License.
 
 //! #257: in Read Only, a file edited here and deleted on Drive is recorded as one open
-//! edit-vs-delete conflict, not a new one every cycle.
+//! edit-vs-delete conflict per file, not a new one every cycle.
 
 use gdrox_core::{
     AccountId, FeedId, FileId, PlanContext, ProfileSyncMode, RelPath, StateDb, SyncController,
@@ -39,6 +39,7 @@ async fn read_only_edit_vs_delete_is_recorded_once() {
     let remote = SimRemote::new();
     let ctrl = SyncController::new();
     remote.put_file("f", "root", "a.txt", "r1", b"base".to_vec(), ctx.now);
+    remote.put_file("g", "root", "b.txt", "r1", b"base".to_vec(), ctx.now);
 
     macro_rules! cycle {
         ($ctx:expr) => {{
@@ -66,12 +67,18 @@ async fn read_only_edit_vs_delete_is_recorded_once() {
     cycle!(&mut ctx);
     ctx.sync_mode = ProfileSyncMode::ReadOnly;
     fs.edit_file_in_place(&RelPath::new(vec!["a.txt".into()]), b"local edit".to_vec());
+    fs.edit_file_in_place(&RelPath::new(vec!["b.txt".into()]), b"local edit".to_vec());
     remote.mark_trashed_remotely("f");
+    remote.mark_trashed_remotely("g");
     for _ in 0..3 {
         cycle!(&mut ctx);
     }
 
     let open = db.list_conflicts(&acct, Some("open")).unwrap();
-    assert_eq!(open.len(), 1, "{open:?}");
-    assert_eq!(open[0].kind, "edit_vs_delete");
+    // One per file: an open conflict on one file must not hide another file's.
+    assert_eq!(open.len(), 2, "{open:?}");
+    assert!(open.iter().all(|c| c.kind == "edit_vs_delete"));
+    let mut files: Vec<_> = open.iter().map(|c| c.file_id.0.as_str()).collect();
+    files.sort();
+    assert_eq!(files, ["f", "g"]);
 }
