@@ -2527,26 +2527,42 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                     displaced_path: None,
                     conflict_side: true,
                 };
+                // `Some(None)`: paused; `Some(Some(e))`: fail the cycle with `e`.
+                let mut stop_after_record: Option<Option<ExecError>> = None;
+                // A failed download still records the conflict below: the edit is already
+                // moved aside, and the next cycle finishes the work as an ordinary download and
+                // upload with nothing linking the copy to `file_id` (#278).
                 let completed = match run_journaled_download(
                     ctx, account_id, pre, db, fs, remote, opts,
                 )
                 .await
                 {
-                    Ok(c) => c,
-                    Err(ExecError::Remote(RemoteError::Interrupted)) => stop_paused!(),
-                    Err(e) => fail_op!(e),
+                    Ok(c) => {
+                        queue.active_transfers = 0;
+                        clear_active_worker(
+                            &mut queue.active_workers,
+                            WorkerDirection::Download,
+                            1,
+                        );
+                        queue.queued_downloads = queue.queued_downloads.saturating_sub(1);
+                        queue.queued_download_bytes =
+                            queue.queued_download_bytes.saturating_sub(*remote_size);
+                        c
+                    }
+                    Err(ExecError::Remote(RemoteError::Interrupted)) => {
+                        stop_after_record = Some(None);
+                        0
+                    }
+                    Err(e) => {
+                        stop_after_record = Some(Some(e));
+                        0
+                    }
                 };
-                queue.active_transfers = 0;
-                clear_active_worker(&mut queue.active_workers, WorkerDirection::Download, 1);
-                queue.queued_downloads = queue.queued_downloads.saturating_sub(1);
-                queue.queued_download_bytes =
-                    queue.queued_download_bytes.saturating_sub(*remote_size);
 
                 // 3. In ReadWrite mode, upload the local conflicted copy as a new Drive file.
                 let mut conflict_remote_id = None;
-                // `Some(None)`: paused; `Some(Some(e))`: fail the cycle with `e`.
-                let mut stop_after_record: Option<Option<ExecError>> = None;
-                if ctx.sync_mode == ProfileSyncMode::ReadWrite
+                if stop_after_record.is_none()
+                    && ctx.sync_mode == ProfileSyncMode::ReadWrite
                     && let Some(conflict_name) = conflict_path.segments().last().cloned()
                 {
                     let parent_id = parent_file_id
@@ -4293,7 +4309,7 @@ async fn run_journaled_upload_update<R: RemoteProvider>(
             .cloned()
             .unwrap_or_else(|| ctx.root_folder_id.clone());
         let conflict_nk = name_key(&conflict_name, &ctx.volume_rules);
-        let uploaded = run_journaled_upload_new(
+        let upload = run_journaled_upload_new(
             ctx,
             account_id,
             parent_id,
@@ -4306,14 +4322,22 @@ async fn run_journaled_upload_update<R: RemoteProvider>(
             remote,
             opts,
         )
-        .await?;
-        let uploaded_id = uploaded.as_ref().map(|u| &u.id);
-        let feed_id = db.resolve_remote_feed_id(
-            account_id,
-            Some(&remote_meta.id),
-            remote_meta.parent_id.as_ref().or(parent_file_id),
-        )?;
-        db.upsert_remote_node(account_id, &feed_id, &remote_meta, None)?;
+        .await;
+        // A failed upload still records the conflict, then returns its error: the edit is
+        // already moved aside, and the next cycle uploads the copy as an ordinary new file
+        // with nothing linking it to `file_id` (#278).
+        let uploaded_id = match &upload {
+            Ok(uploaded) => {
+                let feed_id = db.resolve_remote_feed_id(
+                    account_id,
+                    Some(&remote_meta.id),
+                    remote_meta.parent_id.as_ref().or(parent_file_id),
+                )?;
+                db.upsert_remote_node(account_id, &feed_id, &remote_meta, None)?;
+                uploaded.as_ref().map(|u| &u.id)
+            }
+            Err(_) => None,
+        };
         db.record_conflict_full(
             account_id,
             file_id,
@@ -4336,6 +4360,7 @@ async fn run_journaled_upload_update<R: RemoteProvider>(
             Some("remote changed before upload; local edit saved as conflicted copy"),
             Some(&JD_CONFLICT_REMOTE_CHANGED_BEFORE_UPLOAD.message()),
         )?;
+        upload?;
         return Ok(ExecutionSummary {
             completed_ops: 1,
             conflicts_recorded: 1,

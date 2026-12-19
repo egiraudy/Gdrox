@@ -271,3 +271,128 @@ async fn revoked_sign_in_during_conflicted_copy_upload_fails_the_cycle() {
     );
     assert_eq!(open_edit_conflicts(&w), 1, "the conflict is still shown");
 }
+
+/// #278: the open conflicts of `kind` recorded for Drive file `f`.
+fn open_conflicts_for_f(w: &World, kind: &str) -> Vec<gdrox_core::ConflictRow> {
+    w.db.list_conflicts(&w.acct, Some("open"))
+        .unwrap()
+        .into_iter()
+        .filter(|c| c.file_id.0 == "f" && c.kind == kind)
+        .collect()
+}
+
+/// #278: exactly one open conflict of `kind` exists for `f`, its copy id points at the
+/// conflicted copy on disk, and **Open both** finds the copy and Drive's `a.txt`.
+fn assert_one_conflict_pointing_at_the_copy(w: &World, kind: &str) {
+    let conflicts = open_conflicts_for_f(w, kind);
+    assert_eq!(conflicts.len(), 1, "one open {kind} for f: {conflicts:?}");
+    let copy = conflict_copy(w);
+    let copy_id = gdrox_core::LocalFs::stat(&w.fs, &rel(&[&copy]))
+        .unwrap()
+        .expect("the copy is on disk")
+        .fingerprint
+        .local_file_id;
+    assert_eq!(
+        conflicts[0].conflicted_copy_local_id.as_ref(),
+        Some(&copy_id),
+        "the conflict points at the copy"
+    );
+    let paths = gdrox_core::resolve_conflict_paths(&w.acct, &conflicts[0], &w.db, &w.fs).unwrap();
+    assert_eq!(paths.conflicted_copy_path, Some(rel(&[&copy])));
+    assert_eq!(paths.original_path, Some(rel(&["a.txt"])));
+}
+
+#[tokio::test]
+async fn edit_conflict_whose_download_fails_is_still_recorded() {
+    let mut w = World::new();
+    w.remote
+        .put_file("f", "root", "a.txt", "r1", b"base".to_vec(), t0());
+    w.converge().await;
+    w.fs.edit_file_in_place(&rel(&["a.txt"]), b"local edit".to_vec());
+    w.remote
+        .put_file("f", "root", "a.txt", "r2", b"drive edit".to_vec(), t0());
+    w.remote.set_disconnect_after_bytes(Some(2));
+    assert!(w.cycle().await.is_err(), "the download is cut off");
+    w.converge().await;
+
+    assert_one_conflict_pointing_at_the_copy(&w, "edit_edit_conflict");
+}
+
+#[tokio::test]
+async fn edit_conflict_happy_path_records_one_conflict() {
+    let mut w = World::new();
+    w.remote
+        .put_file("f", "root", "a.txt", "r1", b"base".to_vec(), t0());
+    w.converge().await;
+    w.fs.edit_file_in_place(&rel(&["a.txt"]), b"local edit".to_vec());
+    w.remote
+        .put_file("f", "root", "a.txt", "r2", b"drive edit".to_vec(), t0());
+    w.converge().await;
+
+    assert_one_conflict_pointing_at_the_copy(&w, "edit_edit_conflict");
+}
+
+#[tokio::test]
+async fn drive_change_before_upload_whose_copy_upload_fails_is_still_recorded() {
+    let mut w = World::new();
+    w.remote
+        .put_file("f", "root", "a.txt", "r1", b"base".to_vec(), t0());
+    w.converge().await;
+
+    w.fs.edit_file_in_place(&rel(&["a.txt"]), b"local edit".to_vec());
+    w.ctx.now += SignedDuration::from_secs(60);
+    let p = w.plan();
+    // Drive changes the file after the plan; then the conflicted copy's upload fails.
+    w.remote
+        .put_file("f", "root", "a.txt", "r2", b"drive edit".to_vec(), t0());
+    w.remote
+        .inject_next_upload_error(gdrox_sim::RemoteErrorKind::Transport("reset".into()));
+    assert!(w.execute(&p).await.is_err(), "the copy's upload fails");
+    w.converge().await;
+
+    assert_one_conflict_pointing_at_the_copy(&w, "pre_upload_edit_conflict");
+    assert_eq!(w.fs.read_file(&rel(&["a.txt"])).unwrap(), b"drive edit");
+}
+
+#[tokio::test]
+async fn drive_change_before_upload_records_one_conflict() {
+    let mut w = World::new();
+    w.remote
+        .put_file("f", "root", "a.txt", "r1", b"base".to_vec(), t0());
+    w.converge().await;
+
+    w.fs.edit_file_in_place(&rel(&["a.txt"]), b"local edit".to_vec());
+    w.ctx.now += SignedDuration::from_secs(60);
+    let p = w.plan();
+    w.remote
+        .put_file("f", "root", "a.txt", "r2", b"drive edit".to_vec(), t0());
+    w.execute(&p).await.unwrap();
+    w.converge().await;
+
+    assert_one_conflict_pointing_at_the_copy(&w, "pre_upload_edit_conflict");
+}
+
+#[tokio::test]
+async fn paused_during_edit_conflict_download_stops_and_records_the_conflict() {
+    let mut w = World::new();
+    w.remote
+        .put_file("f", "root", "a.txt", "r1", b"base".to_vec(), t0());
+    w.converge().await;
+    w.fs.edit_file_in_place(&rel(&["a.txt"]), b"local edit".to_vec());
+    w.remote
+        .put_file("f", "root", "a.txt", "r2", b"drive edit".to_vec(), t0());
+    w.ctx.now += SignedDuration::from_secs(60);
+    let p = w.plan();
+    // The next Drive call is the conflict's download.
+    w.remote
+        .inject_next_error(gdrox_sim::RemoteErrorKind::Interrupted);
+    let summary = w.execute(&p).await.expect("a pause is not an error");
+    assert!(
+        summary.stopped_because_paused,
+        "the cycle stops for the pause"
+    );
+    assert_eq!(summary.conflicts_recorded, 1);
+    w.converge().await;
+
+    assert_one_conflict_pointing_at_the_copy(&w, "edit_edit_conflict");
+}
