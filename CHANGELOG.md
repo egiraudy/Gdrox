@@ -51,6 +51,7 @@
 - A revoked sign-in during launch recovery pauses sync and keeps unfinished uploads, downloads, Drive trashes and folder creates for after sign-in, instead of dropping them (#250, #470).
 
 ### Selective sync and folder rules
+- A blocked uncheck now says why: a folder moved on this Mac asks you to sync the move first, and an unreadable sync folder says so, instead of the unsynced-edits text (#341, #484).
 - A folder-selection Save commits all its rules at once and stays visible if refused (#201, #43). The CLI `select` and `SelectFolder` use the same checked batch path (#159).
 - Selections whose downloads won't fit on disk are refused (#56).
 - Excluded folders: a new local folder merges into a same-named excluded Drive folder, large merges are held, and same-name files are reported (#80, #85). Uploads into a bridged excluded folder still go through the merge guard (#185). Files at the top of My Drive can be excluded (#113).
