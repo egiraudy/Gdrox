@@ -983,6 +983,10 @@ final class GdroxViewModel: ObservableObject {
         onboardingLog = l10n.format("vm.onboarding.sa_authenticating", pid)
         lastError = nil
         Task.detached { [pid, trimmedKeyPath, trimmedSubject] in
+            // The CLI needs the agent lock to save the key (#152): stop the agent, then start
+            // it again and resume it if the old sign-in had been revoked. A failed sign-in
+            // starts it again too, so the account that was syncing keeps syncing (#260).
+            let wasRunning = GdroxIPCClient(profileID: pid).ping()
             do {
                 var args = [
                     "auth", "login",
@@ -992,9 +996,6 @@ final class GdroxViewModel: ObservableObject {
                 if !trimmedSubject.isEmpty {
                     args.append(contentsOf: ["--subject", trimmedSubject])
                 }
-                // The CLI needs the agent lock to save the key (#152): stop the agent, then start
-                // it again and resume it if the old sign-in had been revoked.
-                let wasRunning = GdroxIPCClient(profileID: pid).ping()
                 let output = try await Self.runGdroxCLIWithAgentStopped(profileID: pid, args: args)
                 if wasRunning {
                     await MainActor.run { self.startAgentIfNotRunning(profileID: pid, showFeedback: false) }
@@ -1011,6 +1012,9 @@ final class GdroxViewModel: ObservableObject {
                     self.selectedProfileID = pid
                 }
             } catch {
+                if wasRunning {
+                    await MainActor.run { self.startAgentIfNotRunning(profileID: pid, showFeedback: false) }
+                }
                 await MainActor.run {
                     self.onboardingBusy = false
                     self.onboardingLog = self.l10n.format("vm.onboarding.sa_failed", self.l10n.errorDescription(error))

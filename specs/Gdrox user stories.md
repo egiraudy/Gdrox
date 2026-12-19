@@ -4,6 +4,7 @@
 - As a user, I want to choose between signing in via one-click browser OAuth 2.0 (system browser + PKCE loopback) or connecting headlessly with a Google Cloud Service Account JSON key (optional domain-wide delegation `subject`).
   - Clicking "Sign in with Google" (or running `gdrox auth login`) opens the browser directly to Google's consent screen and automatically completes sign-in.
   - Selecting **Service Account Key (JSON)** in the Add Account sheet (or running `gdrox auth login --service-account-key <path> [--subject <email>]`) validates the RSA key, mints an RS256 JWT Bearer token, and connects without a browser flow.
+  - Signing in with a service account key stops the account's agent while the key is saved. If the sign-in fails (a bad key, for example), the agent is started again, so an account that was syncing keeps syncing (#260).
   - Credentials (OAuth refresh tokens or Service Account JSON keys) are stored in the OS secret store (Keychain on macOS) scoped per profile, and switching a profile's auth method cleanly replaces the previous credential.
   - Supports multiple isolated profiles/accounts side by side.
   - I can remove an account (Settings → **Remove Account…**, or `gdrox profile remove`): its agent stops and its settings, sync database and Keychain credentials are deleted; files in its sync folder and on Google Drive are kept.
@@ -17,6 +18,7 @@
   - Folders with pending or actively-syncing changes (directly or in any descendant subfolder) display a **live pending-changes indicator** (teal `Syncing (N)` with spinner while transferring, or orange `N pending` while queued) propagated up the folder hierarchy so I can see live activity even when parent folders are collapsed.
   - The local directory can be non-empty (existing matching files are adopted; differences are surfaced without deleting anything).
   - Saving the sync folder during setup is fast and does not scan Drive. The account starts **paused** and in dry-run review.
+  - A relative folder given to `gdrox config --root` is resolved against the directory I ran it from and saved as an absolute path, so the overlap check and the agent use the folder I meant (#260).
   - I generate the dry-run report afterwards from the Status tab (**Generate Dry-Run Report**, or `gdrox config` without `--skip-report`), since indexing a large Drive can take long. It lists the diffs and planned synchronization actions (downloads, uploads, adoptions, disambiguations, conflicts, item counts, and byte volumes; the app also lists each planned action, up to 1,000, under **Planned actions**) and keeps the folders picked in the Folders tab. Approval is refused until Drive was indexed.
   - I can change an account's sync folder later (Settings → **Change Folder…**). What was synced is forgotten so the new folder is adopted like a first setup (nothing missing there is taken as a deletion), and the account returns to paused dry-run review.
   - The Folders tab has **Select All** and **Unselect All**, staged like single checkbox edits until **Save**.

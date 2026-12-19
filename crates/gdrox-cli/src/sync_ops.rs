@@ -13,7 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -265,6 +265,11 @@ pub async fn poll_remote_changes(
     Ok(applied)
 }
 
+/// The sync folder as an absolute path: a relative one is joined to the current directory.
+pub fn absolute_sync_root(root: &Path) -> Result<PathBuf> {
+    std::path::absolute(root).with_context(|| format!("resolving sync folder {}", root.display()))
+}
+
 /// Configures a profile's local directory (may be non-empty) and Drive folder selection,
 /// forces `DryRunPendingReview` mode with sync paused, and, when `index_drive` is set, indexes
 /// Drive and returns the initial diff report without writing. Without it only the folder is
@@ -284,6 +289,9 @@ pub async fn configure_profile(
         .context("profile has no verified account_id; re-run `gdrox auth login`")?;
     let email = cfg.account_email.clone().unwrap_or_default();
 
+    // A relative `--root` is resolved against the current directory here, before the overlap
+    // check and before it is saved: the agent runs from another directory (#260).
+    let root_path: &Path = &absolute_sync_root(root_path)?;
     if let Some((other, their_root)) = profiles.overlapping_root(&cfg.profile_id, root_path)? {
         anyhow::bail!(
             "{} overlaps the sync folder of account '{}' ({}); choose a folder outside it",
@@ -1114,4 +1122,22 @@ pub fn print_activity_log(
 
 pub fn format_ts(ts: Timestamp, timezone: Option<&str>) -> String {
     resolve_timezone(timezone).format_timestamp(ts)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// #260: `gdrox config --root rel/dir` saves an absolute path, so the overlap check and the
+    /// agent (which runs from another directory) see the folder the user meant.
+    #[test]
+    fn relative_sync_root_is_made_absolute_against_the_current_directory() {
+        let cwd = std::env::current_dir().unwrap();
+        let resolved = absolute_sync_root(Path::new("rel/dir")).unwrap();
+        assert!(resolved.is_absolute(), "{}", resolved.display());
+        assert_eq!(resolved, cwd.join("rel/dir"));
+
+        let already = cwd.join("Drive");
+        assert_eq!(absolute_sync_root(&already).unwrap(), already);
+    }
 }
