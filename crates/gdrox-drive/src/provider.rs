@@ -245,20 +245,24 @@ impl DriveProvider {
     pub async fn list_top_level_folders(&self) -> Result<Vec<RemoteItem>, RemoteError> {
         let query =
             format!("'root' in parents and mimeType = '{FOLDER_MIME_TYPE}' and trashed = false");
-        let resp: RawFileListResponse = self
-            .governor
-            .run_with_retry(
-                self.governor.config.cost_list_or_changes,
-                PriorityLane::UserInitiated,
-                5,
-                || self.client.list_files_raw(&query, None, FILE_FIELDS),
-            )
-            .await?;
-        Ok(resp
-            .files
-            .into_iter()
-            .map(raw_file_to_remote_item)
-            .collect())
+        let files = read_all_file_pages(|pt| {
+            let query = &query;
+            async move {
+                self.governor
+                    .run_with_retry(
+                        self.governor.config.cost_list_or_changes,
+                        PriorityLane::UserInitiated,
+                        5,
+                        || {
+                            self.client
+                                .list_files_raw(query, pt.as_deref(), FILE_FIELDS)
+                        },
+                    )
+                    .await
+            }
+        })
+        .await?;
+        Ok(files.into_iter().map(raw_file_to_remote_item).collect())
     }
 }
 
@@ -818,6 +822,24 @@ where
     }
 }
 
+/// Reads every page of a `files.list` query (#259: one page holds at most 1000 files).
+async fn read_all_file_pages<F, Fut>(mut fetch: F) -> Result<Vec<RawFile>, RemoteError>
+where
+    F: FnMut(Option<String>) -> Fut,
+    Fut: std::future::Future<Output = Result<RawFileListResponse, RemoteError>>,
+{
+    let mut all = Vec::new();
+    let mut page_token = None;
+    loop {
+        let page = fetch(page_token).await?;
+        all.extend(page.files);
+        match page.next_page_token {
+            Some(next) => page_token = Some(next),
+            None => return Ok(all),
+        }
+    }
+}
+
 fn is_retryable(err: &RemoteError) -> bool {
     matches!(
         err,
@@ -868,6 +890,27 @@ mod tests {
         .unwrap();
         let ids: Vec<_> = revs.iter().map(|r| r.id.as_str()).collect();
         assert_eq!(ids, ["r1", "r2", "r3-newest"]);
+        assert_eq!(seen, [None, Some("p2".to_string())]);
+    }
+
+    /// #259: a My Drive with more than one page of top-level folders keeps the folders on the
+    /// second page, and the second request carries the first page's token.
+    #[tokio::test]
+    async fn top_level_folders_read_every_page() {
+        let pages = [
+            r#"{"files":[{"id":"f1","name":"A"},{"id":"f2","name":"B"}],"nextPageToken":"p2"}"#,
+            r#"{"files":[{"id":"f1001","name":"Past the first page"}]}"#,
+        ];
+        let mut seen = Vec::new();
+        let files = super::read_all_file_pages(|pt| {
+            seen.push(pt.clone());
+            let body = pages[seen.len() - 1];
+            async move { Ok(serde_json::from_str(body).unwrap()) }
+        })
+        .await
+        .unwrap();
+        let ids: Vec<_> = files.iter().map(|f| f.id.as_str()).collect();
+        assert_eq!(ids, ["f1", "f2", "f1001"]);
         assert_eq!(seen, [None, Some("p2".to_string())]);
     }
 
