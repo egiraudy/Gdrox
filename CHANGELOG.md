@@ -89,6 +89,7 @@
 - A seeded random-sequence simulator test checks that no file is lost, no purge bypasses the Safety Gate, Drive file IDs survive renames and sync settles, and replays any failure from its seed (#424, #452).
 
 ### Documentation
+- Clarified in the architecture spec that unchecking blocks whenever an item's local parent path differs from the path Drive agreed on, including a locally renamed parent folder or an unsynced Drive move (#450).
 - A contributor guide (`CONTRIBUTING.md`) links new contributors to the ticket workflow, local gates, PR requirements, safety limits and security policy, with links back from `AGENTS.md` and `docs/ticket-workflow.md` (#451).
 - Corrected the `ProfileConfig` doc comment to note that upload session URIs are stored in `op_journal`, not the OS secret store (#447).
 - `AGENTS.md` and the `review-pr` skill now say that a posted review must carry a `Reviewed: <head sha>` line and one `Verdict:` line, which `/ponytail-review` output lacks (#445).
