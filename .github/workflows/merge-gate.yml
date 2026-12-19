@@ -38,7 +38,7 @@ jobs:
     permissions:
       contents: write # merge
       pull-requests: write # post 24-hour veto window notice
-      issues: read
+      issues: write # close the issues a merged PR fixes (#455)
       statuses: write # review-gate
       checks: read
       actions: write # dispatch CI and the Tickets sweep on main after a merge
@@ -414,6 +414,11 @@ jobs:
             fi
             rm -f "$err_file"
             echo "#$PR: merged at $sha ($mode)"
+            # GitHub does not close the linked issues for a merge made with GITHUB_TOKEN (#455): do it here,
+            # before the Tickets sweep below drops the status: label from the now-closed issues.
+            # shellcheck disable=SC2046
+            GH_REPO="$R" scripts/close-linked.sh "$PR" $(printf '%s' "$closing" | jq -r '.nodes[].number') \
+              || echo "::warning::#$PR: could not close its linked issues; close them by hand"
             # A GITHUB_TOKEN merge starts no workflows: run CI on main and the status sweep by hand.
             gh workflow run ci.yml --repo "$R" --ref main
             gh workflow run tickets.yml --repo "$R" --ref main
