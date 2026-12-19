@@ -428,16 +428,38 @@ async fn update_that_reached_drive_is_committed_without_resending() {
 }
 
 #[tokio::test]
-async fn update_trashed_on_drive_is_sent_again() {
+async fn update_trashed_on_drive_becomes_an_edit_vs_delete_conflict() {
     let w = dropped_update().await;
     w.remote
         .put_file("f-a", "root", "a.txt", "r2", EDITED.to_vec(), t0());
     w.remote.mark_trashed_remotely("f-a");
+    let writes = w.remote.write_calls();
     w.recover().await.unwrap();
     assert!(
-        w.logged("upload_update_resumed"),
-        "a trashed file is not taken as the finished update"
+        !w.logged("upload_update_resumed"),
+        "a trashed file is not written into"
     );
+    assert_eq!(w.remote.write_calls(), writes, "nothing is sent");
+    assert!(w.rows().is_empty());
+    assert!(
+        w.synced_sha(&f_a()).is_some(),
+        "the synced row stays so the planner sees an edit against a delete"
+    );
+    w.run(None).await.unwrap();
+    assert_eq!(w.db.list_conflicts(&w.acct, Some("open")).unwrap().len(), 1);
+    assert!(w.db.list_held_items(&w.acct).unwrap().is_empty());
+    assert!(w.fs.all_paths().contains(&rel("a.txt")), "local edit kept");
+}
+
+#[tokio::test]
+async fn update_deleted_on_drive_drops_the_row_without_resending() {
+    let w = dropped_update().await;
+    w.remote.inject_next_error(RemoteErrorKind::NotFound);
+    let writes = w.remote.write_calls();
+    w.recover().await.unwrap();
+    assert!(!w.logged("upload_update_resumed"));
+    assert_eq!(w.remote.write_calls(), writes);
+    assert!(w.rows().is_empty());
 }
 
 #[tokio::test]
@@ -458,7 +480,7 @@ async fn update_check_offline_keeps_the_row() {
 }
 
 #[tokio::test]
-async fn update_check_not_found_goes_on_to_resume() {
+async fn update_check_not_found_drops_the_row() {
     let w = dropped_update().await;
     w.remote.inject_next_error(RemoteErrorKind::NotFound);
     assert_eq!(w.recover().await.unwrap(), 1);

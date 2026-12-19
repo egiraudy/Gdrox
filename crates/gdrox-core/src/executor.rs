@@ -5746,6 +5746,20 @@ pub async fn recover_on_launch<R: RemoteProvider>(
                             mtime_nanos: pre.snapshot_mtime_nanos,
                         })?;
                     }
+                    Ok(item) if item.trashed => {
+                        // Trashed on Drive since the drop: never write into it. Record the trash and
+                        // leave the synced row, so the planner raises edit-vs-delete (#251). The
+                        // snapshot and journal row go below.
+                        let feed = db.resolve_remote_feed_id(
+                            account_id,
+                            Some(&item.id),
+                            pre.parent_file_id.as_ref().or(item.parent_id.as_ref()),
+                        )?;
+                        db.upsert_remote_node(account_id, &feed, &item, None)?;
+                    }
+                    Err(RemoteError::NotFound(_)) => {
+                        // Gone from Drive: nothing to resume into. The synced row stays for the planner.
+                    }
                     Err(e) if recovery_must_stop(&e) => {
                         return Err(ExecError::Remote(e));
                     }
