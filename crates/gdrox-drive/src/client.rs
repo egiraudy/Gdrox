@@ -791,9 +791,23 @@ fn redact_upload_id_in_text(text: &str) -> String {
     out
 }
 
+/// Maps a failed token refresh. Errors that fail the same way however often they are retried (a
+/// 4xx from the token endpoint such as `invalid_client`, or a broken service-account key) become
+/// `AuthRevoked`, so the agent pauses and asks to sign in again instead of retrying forever (#255).
+/// Network errors, 408, 429 and 5xx answers stay `Transport` and are retried.
 fn map_oauth_error(err: OAuthError) -> RemoteError {
     match err {
         OAuthError::Revoked => RemoteError::AuthRevoked,
+        OAuthError::TokenEndpoint { status, .. }
+            if (400..500).contains(&status) && status != 408 && status != 429 =>
+        {
+            tracing::warn!(error = %err, "token refresh rejected; sign in again");
+            RemoteError::AuthRevoked
+        }
+        OAuthError::InvalidServiceAccountKey(_) => {
+            tracing::warn!(error = %err, "service-account key is invalid; sign in again");
+            RemoteError::AuthRevoked
+        }
         other => RemoteError::Transport(other.to_string()),
     }
 }
@@ -957,6 +971,35 @@ fn resumable_upload_request(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// #255: permanent token-refresh failures pause with "sign in again"; transient ones retry.
+    #[test]
+    fn permanent_oauth_errors_ask_to_sign_in_again() {
+        let endpoint = |status: u16, error: &str| OAuthError::TokenEndpoint {
+            status,
+            error: error.into(),
+            description: String::new(),
+        };
+        let revoked = |e: OAuthError| matches!(map_oauth_error(e), RemoteError::AuthRevoked);
+        let retried = |e: OAuthError| matches!(map_oauth_error(e), RemoteError::Transport(_));
+
+        assert!(revoked(OAuthError::Revoked));
+        assert!(revoked(endpoint(400, "unauthorized_client")));
+        assert!(revoked(endpoint(401, "invalid_client")));
+        assert!(revoked(endpoint(403, "access_denied")));
+        assert!(revoked(endpoint(499, "unparseable_error")));
+        assert!(revoked(OAuthError::InvalidServiceAccountKey(
+            "bad key".into()
+        )));
+
+        assert!(retried(endpoint(399, "unknown_error")));
+        assert!(retried(endpoint(408, "timeout")));
+        assert!(retried(endpoint(429, "rate_limit_exceeded")));
+        assert!(retried(endpoint(500, "internal_failure")));
+        assert!(retried(endpoint(503, "unparseable_error")));
+        assert!(retried(OAuthError::Http("connection reset".into())));
+        assert!(retried(OAuthError::SecretStore("keychain locked".into())));
+    }
 
     /// #176: which Drive answers are retried, and how long to wait.
     #[test]
