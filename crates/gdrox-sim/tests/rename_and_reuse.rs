@@ -1015,3 +1015,35 @@ async fn read_only_new_download_waits_for_a_name_a_held_record_keeps() {
     assert_eq!(w.fs.read_file(&rel(&["E", "a.txt"])).unwrap(), b"A");
     assert_eq!(w.fs.read_file(&rel(&["E", "b.txt"])).unwrap(), b"B");
 }
+
+/// #449: a file uploaded from this Mac, edited here, then renamed twice on Drive before the next
+/// cycle must reach an empty plan. Seed 29 of the randomized test found it.
+#[tokio::test]
+async fn a_file_edited_here_and_renamed_twice_on_drive_settles() {
+    let mut w = World::new();
+    w.remote.put_folder("dA", "root", "DirA", t0());
+    w.remote.put_folder("dB", "root", "DirB", t0());
+    w.converge().await;
+    w.fs.seed_file(rel(&["l1.txt"]), b"first".to_vec());
+    w.converge().await;
+    let item = w
+        .remote
+        .all_items()
+        .into_iter()
+        .find(|i| i.name == "l1.txt")
+        .expect("the local file reached Drive");
+    let id = item.id.0.clone();
+    let rev = item.head_revision_id.clone().unwrap().0;
+
+    w.fs.edit_file_in_place(&rel(&["l1.txt"]), b"edited here".to_vec());
+    w.remote
+        .put_file(&id, "dB", "n17.txt", &rev, b"first".to_vec(), t0());
+    w.remote
+        .put_file(&id, "dA", "n18.txt", &rev, b"first".to_vec(), t0());
+    w.converge().await;
+
+    let synced = w.db.list_synced_nodes(&w.acct).unwrap();
+    let row = synced.iter().find(|s| s.file_id.0 == id).unwrap();
+    assert_eq!(row.agreed_local_name, "n18.txt");
+    assert!(w.fs.read_file(&rel(&["DirA", "n18.txt"])).is_some());
+}
