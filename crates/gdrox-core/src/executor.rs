@@ -2625,6 +2625,7 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
             } => {
                 // Edit vs Delete: edit wins! Never delete local copy.
                 let mut uploaded_new_id = None;
+                let mut already_open = false;
                 if ctx.sync_mode == ProfileSyncMode::ReadWrite {
                     let parent_id = resolve_parent_id(
                         parent_file_id.as_ref(),
@@ -2665,31 +2666,38 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                     summary.completed_ops += 1;
                 } else {
                     summary.deferred_ops += 1;
+                    // Nothing was uploaded, so the next cycle plans this again: record it once.
+                    already_open = db
+                        .list_conflicts(account_id, Some("open"))?
+                        .iter()
+                        .any(|c| c.file_id == *original_file_id && c.kind == "edit_vs_delete");
                 }
-                db.record_conflict_full(
-                    account_id,
-                    original_file_id,
-                    uploaded_new_id.as_ref(),
-                    Some(local_file_id),
-                    "edit_vs_delete",
-                    None,
-                    None,
-                    None,
-                    ctx.now,
-                )?;
-                db.record_activity_localized(
-                    account_id,
-                    ctx.now,
-                    "conflict_edit_vs_delete",
-                    Some(original_file_id),
-                    Some(rel_path),
-                    Some(*local_size),
-                    "conflict",
-                    Some("local edit preserved after remote delete"),
-                    Some(&JD_CONFLICT_EDIT_VS_DELETE_LOCAL_KEPT.message()),
-                )?;
+                if !already_open {
+                    db.record_conflict_full(
+                        account_id,
+                        original_file_id,
+                        uploaded_new_id.as_ref(),
+                        Some(local_file_id),
+                        "edit_vs_delete",
+                        None,
+                        None,
+                        None,
+                        ctx.now,
+                    )?;
+                    db.record_activity_localized(
+                        account_id,
+                        ctx.now,
+                        "conflict_edit_vs_delete",
+                        Some(original_file_id),
+                        Some(rel_path),
+                        Some(*local_size),
+                        "conflict",
+                        Some("local edit preserved after remote delete"),
+                        Some(&JD_CONFLICT_EDIT_VS_DELETE_LOCAL_KEPT.message()),
+                    )?;
+                    summary.conflicts_recorded += 1;
+                }
                 controller.set_snapshot(queue.clone());
-                summary.conflicts_recorded += 1;
             }
             PlannedOp::SkipSymlink { rel_path } if controller.first_symlink_report(rel_path) => {
                 db.record_activity_localized(
