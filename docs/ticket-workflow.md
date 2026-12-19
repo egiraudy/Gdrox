@@ -256,7 +256,7 @@ flowchart TD
      - **Clock reset:** pushing a new commit requires a fresh `Verdict: Ship.` and green checks, then opens a fresh 24-hour notice for the new head commit.
      - **Never eligible:** `sev:P0`/`P1`, `type:feature`, issues without `sev:P2`/`P3`, `lane:human`, and hard-stop files always require a person to merge.
 
-  All merges use the reviewed head commit (`sha`) and write `Merge pull request #N` / `Merged by the merge gate.` as the merge commit message (which the tripwire and digest workflows key on), then dispatch CI and the Tickets sweep on `main`.
+  All merges use the reviewed head commit (`sha`) and write `Merge pull request #N` / `Merged by the merge gate.` as the merge commit message (which the tripwire and digest workflows key on), then close the issues the PR fixes (GitHub doesn't close them for a merge made with the workflow token; `scripts/close-linked.sh`, #455), then dispatch CI and the Tickets sweep on `main`, which drops their `status:` label.
 - **Owner settings:**
   - the ruleset on `main` ("Main protection") requires a PR and the five checks above, and blocks force-pushes and deleting `main`, with no bypass, not even for the owner. `review-gate` is pinned to the GitHub Actions app as its source, so a status posted with the owner's token doesn't count;
   - `AUTO_MERGE` is the switch: unset it to stop all automatic merges.
