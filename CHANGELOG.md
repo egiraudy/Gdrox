@@ -86,7 +86,7 @@
 - The `fix-gdrox-issues` skill, keeping its safety invariants (#369).
 
 ### Tests
-- A seeded random-sequence simulator test checks that no file is lost, no purge bypasses the Safety Gate, Drive file IDs survive renames and sync settles, and replays any failure from its seed (#424).
+- A seeded random-sequence simulator test checks that no file is lost, no purge bypasses the Safety Gate, Drive file IDs survive renames and sync settles, and replays any failure from its seed (#424, #452).
 
 ### Documentation
 - Corrected the `ProfileConfig` doc comment to note that upload session URIs are stored in `op_journal`, not the OS secret store (#447).
