@@ -504,27 +504,22 @@ impl SafetyGate {
             return Ok((Vec::new(), ops.to_vec()));
         }
         // A folder the user already keeps inside a merged folder (an `Include`d child) is not part
-        // of the merge: its parent is a Drive folder other than the merged one (#252).
-        let under_merge = |path: &[String]| merges.iter().any(|(m, _, _)| path.starts_with(m));
+        // of the merge: an item whose parent is an existing Drive folder deeper than the merged
+        // folder sits in one, and so does everything below it (#252). Direct children of the
+        // merged folder have the folder itself as parent, which `in_merge` never treats as deeper.
         let kept_dirs: Vec<&[String]> = ops
             .iter()
             .filter_map(|op| match op {
                 PlannedOp::UploadNew {
-                    rel_path,
-                    parent_file_id: Some(pid),
+                    parent_file_id: Some(_),
                     parent_rel_path,
                     ..
                 }
                 | PlannedOp::CreateRemoteDir {
-                    rel_path,
-                    parent_file_id: Some(pid),
+                    parent_file_id: Some(_),
                     parent_rel_path,
                     ..
-                } if under_merge(rel_path.segments())
-                    && !merges.iter().any(|(_, id, _)| *id == pid.0) =>
-                {
-                    Some(parent_rel_path.segments())
-                }
+                } => Some(parent_rel_path.segments()),
                 _ => None,
             })
             .collect();
@@ -2038,6 +2033,11 @@ mod tests {
         let approved = gate.evaluate_plan(&db, &acct, now, ready(), &ops).unwrap();
         assert_eq!(approved.hold_reason, None);
         assert_eq!(approved.allowed_ops.len(), ops.len());
+        assert_eq!(approved.approved_uploads.len(), 1);
+        assert!(
+            ops.iter().all(|op| approved.approved_uploads[0].covers(op)),
+            "the approval covers every item it listed"
+        );
 
         ops.push(upload(&["Archive", "later"], 1));
         let again = gate.evaluate_plan(&db, &acct, now, ready(), &ops).unwrap();
