@@ -1204,3 +1204,59 @@ async fn large_upload_into_a_bridged_excluded_folder_still_waits() {
             .is_empty()
     );
 }
+
+/// #252: approving a merge into an excluded folder covers exactly the files it listed. A file
+/// added after the approval asks again and uploads nothing until that is approved too.
+#[tokio::test]
+async fn approved_merge_does_not_cover_a_file_added_later() {
+    let acct = AccountId("acct-1".into());
+    let db = StateDb::open_in_memory().unwrap();
+    let fs = SimFs::new(VolumeRules::macos_apfs_default());
+    let remote = SimRemote::new();
+    let ctrl = SyncController::new();
+    let ctx = make_ctx(ProfileSyncMode::ReadWrite);
+    let cycle = || async {
+        let p = plan(&ctx, &build_state(&db, &acct, &fs));
+        execute_plan(&ctx, &acct, &p, &db, &fs, &remote, &ctrl, None)
+            .await
+            .unwrap();
+    };
+
+    remote.put_folder("dir-archive", "root", "Archive", base_time());
+    sync_remote_into_db(&db, &acct, &remote);
+    db.set_selection_rule(&acct, &FileId("root".into()), SelectionMode::Exclude, None)
+        .unwrap();
+
+    fs.seed_dir(RelPath::new(vec!["Archive".into()]));
+    for i in 0..101u32 {
+        fs.seed_file(
+            RelPath::new(vec!["Archive".into(), format!("new-{i:03}.txt")]),
+            b"x".to_vec(),
+        );
+    }
+    cycle().await;
+    let holds = db.list_safety_holds(&acct, Some("pending")).unwrap();
+    assert_eq!(holds.len(), 1, "{holds:?}");
+    assert_eq!(holds[0].item_count, 101);
+    SafetyGate::approve_hold(&db, &acct, holds[0].id, base_time()).unwrap();
+
+    // One more file lands before the approved uploads run.
+    fs.seed_file(
+        RelPath::new(vec!["Archive".into(), "late.txt".into()]),
+        b"late".to_vec(),
+    );
+    let writes_before = remote.write_calls();
+    cycle().await;
+    assert_eq!(
+        remote.write_calls(),
+        writes_before,
+        "the changed set uploads nothing until approved again"
+    );
+    let holds = db.list_safety_holds(&acct, Some("pending")).unwrap();
+    assert_eq!(holds.len(), 1, "a new prompt appears: {holds:?}");
+    assert_eq!(holds[0].item_count, 102);
+
+    SafetyGate::approve_hold(&db, &acct, holds[0].id, base_time()).unwrap();
+    cycle().await;
+    assert!(remote.all_items().iter().any(|i| i.name == "late.txt"));
+}
