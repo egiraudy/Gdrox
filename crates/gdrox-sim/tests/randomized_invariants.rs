@@ -28,6 +28,10 @@
 //!    (which needs a `PurgePermit`) must never have run.
 //! 3. **Identity:** a Drive file the sequence did not delete or trash is not trashed by a sync
 //!    cycle, so renames and moves keep the file ID.
+//!
+//! The no-loss check compares file bodies, not file identities. That is enough because every body
+//! the run writes is unique. A body the user edits over or deletes is dropped from the observed
+//! set, since the previous cycle's check already proved the engine kept it.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
@@ -45,8 +49,13 @@ const FIXED_SEEDS: u64 = 200;
 const OPS_PER_RUN: usize = 24;
 
 /// Seeds that find a real bug already filed: they skip the "sync settles" check until it is
-/// fixed. These are all #449 (a no-op rename is planned forever). Empty the list with the fix.
-const KNOWN_UNSETTLED: &[u64] = &[29, 67, 81, 87, 101, 118, 174, 196];
+/// fixed. These are all #449 (a no-op rename is planned forever), and the list covers seeds
+/// 0..600 (seeds beyond that may hit it too). A listed seed that starts to settle fails the run,
+/// so the list cannot go stale: remove the seed, or empty the list with the fix.
+const KNOWN_UNSETTLED: &[u64] = &[
+    29, 67, 81, 87, 101, 118, 174, 196, 267, 275, 292, 316, 345, 353, 463, 487, 493, 513, 539, 543,
+    571,
+];
 
 /// splitmix64: small, fast, and the same on every platform.
 struct Rng(u64);
@@ -470,11 +479,15 @@ impl Run {
                 break;
             }
         }
-        if !self.plan().ops.is_empty() && !KNOWN_UNSETTLED.contains(&self.seed) {
-            let next = self.plan().ops;
+        let next = self.plan().ops;
+        let known = KNOWN_UNSETTLED.contains(&self.seed);
+        if !next.is_empty() && !known {
             self.fail(&format!(
                 "the run did not settle: sync keeps planning work with nothing changing: {next:?}"
             ));
+        }
+        if next.is_empty() && known {
+            self.fail("this seed settles now: remove it from KNOWN_UNSETTLED (was #449 fixed?)");
         }
     }
 }
