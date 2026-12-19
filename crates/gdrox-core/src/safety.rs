@@ -507,6 +507,10 @@ impl SafetyGate {
         // of the merge: an item whose parent is an existing Drive folder deeper than the merged
         // folder sits in one, and so does everything below it (#252). Direct children of the
         // merged folder have the folder itself as parent, which `in_merge` never treats as deeper.
+        // "Kept" folders: the user already syncs them (an `Include`d child, or a subfolder an
+        // earlier merge created, which the executor gave an Include rule), so items inside are
+        // normal syncing, not part of the merge. This is a heuristic: it reads no selection
+        // rules, so any existing Drive folder deeper than the merged one counts as kept.
         let kept_dirs: Vec<&[String]> = ops
             .iter()
             .filter_map(|op| match op {
