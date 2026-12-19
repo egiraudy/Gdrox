@@ -100,7 +100,7 @@
 - The `fix-gdrox-issues` skill, keeping its safety invariants (#369).
 
 ### Tests
-- A test-only build feature, `test-endpoints`, can point the Drive client, downloads and token refresh at a local fake server on `127.0.0.1` or `localhost`; a release build ignores it, and CI checks that the agent's release build does not turn it on (#425, #473).
+- A test-only build feature, `test-endpoints`, can point the Drive client, downloads and token refresh at a local fake server on `127.0.0.1` or `localhost`; a release build ignores it, and CI checks that the agent's release build does not turn it on (#425, #473, #482).
 - A seeded random-sequence simulator test checks that no file is lost, no purge bypasses the Safety Gate, Drive file IDs survive renames and sync settles, and replays any failure from its seed (#424, #452).
 - Simulator tests cover a new-file upload that finds its reserved Drive ID already created with the same bytes, and the counts reported when Drive changes a file just before its edit uploads (#467).
 - Simulator tests cover the concurrent download and upload pools: a failed transfer stops new launches, the pools yield for a refresh only after a transfer and with work left, a package transfers whole before a yield, deferred uploads are counted, and the app sees the running upload's worker (#479).
