@@ -85,6 +85,9 @@
 - The Phase 0 spike, a hand-written MD5, dead code, the unused `files.copy` path and unbuilt spec items (#29, #66, #26).
 - The `fix-gdrox-issues` skill, keeping its safety invariants (#369).
 
+### Tests
+- A seeded random-sequence simulator test checks that no file is lost, no purge bypasses the Safety Gate, Drive file IDs survive renames and sync settles, and replays any failure from its seed (#424).
+
 ### Documentation
 - Corrected the `ProfileConfig` doc comment to note that upload session URIs are stored in `op_journal`, not the OS secret store (#447).
 - `AGENTS.md` and the `review-pr` skill now say that a posted review must carry a `Reviewed: <head sha>` line and one `Verdict:` line, which `/ponytail-review` output lacks (#445).

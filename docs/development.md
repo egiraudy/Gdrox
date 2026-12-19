@@ -186,6 +186,20 @@ TMPDIR=/tmp CLANG_MODULE_CACHE_PATH=/tmp/swift-module-cache \
   swift test --package-path macos --disable-sandbox --scratch-path /tmp/gdrox-swift-build
 ```
 
+### Randomized invariant test
+
+`crates/gdrox-sim/tests/randomized_invariants.rs` builds a random sequence from a seed (local create, edit, rename and delete; Drive create, edit, rename and trash; sync cycles; crashes at the named crash points, with restarts and power cuts) and checks three invariants after every cycle: no file body is lost, no purge runs without the Safety Gate, and a sync never trashes a Drive file the sequence did not delete. `cargo test --workspace` runs seeds 0 to 199 in a few seconds. A failure prints its seed, the operation trace and the replay command. To go further:
+
+```zsh
+# Replay one seed and print its trace
+GDROX_SIM_SEED=29 cargo test -p gdrox-sim --test randomized_invariants -- --nocapture
+
+# Run seeds 0..5000 for a longer local hunt
+GDROX_SIM_SEEDS=5000 cargo test -p gdrox-sim --test randomized_invariants --release
+```
+
+A seed that finds a real bug gets its own `type:bug` ticket. Until it is fixed, list the seed in `KNOWN_UNSETTLED` (for a sync that never settles) with the ticket number; do not weaken a check.
+
 ### Dependency and test-quality checks
 
 Install once with `cargo install --locked cargo-deny cargo-mutants`.

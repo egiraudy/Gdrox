@@ -88,6 +88,8 @@ struct Inner {
     fail_purge: Option<PathBuf>,
     /// Optional fault: `scan` returns `complete: false` (e.g. an unreadable directory).
     incomplete_scans: bool,
+    /// How many `purge` calls removed something from Holding or staging.
+    purge_count: usize,
 }
 
 pub struct SimFs {
@@ -127,6 +129,7 @@ impl SimFs {
                 fail_hold_after_swap_on_replace: None,
                 fail_purge: None,
                 incomplete_scans: false,
+                purge_count: 0,
             }),
         }
     }
@@ -371,6 +374,28 @@ impl SimFs {
         let mut out: Vec<RelPath> = g.entries.values().map(|e| e.rel_path.clone()).collect();
         out.sort();
         out
+    }
+
+    /// Every file body still on this disk in a place the user can get it back from: the sync
+    /// root, Holding (including files inside held folders) and staging.
+    pub fn all_recoverable_contents(&self) -> Vec<Vec<u8>> {
+        let g = self.inner.lock().unwrap();
+        let live = g.entries.values().map(|e| e.bytes.clone());
+        let held = g.held.values().map(|(_, b)| b.clone());
+        let held_inside = g
+            .held_entries
+            .values()
+            .flatten()
+            .filter(|e| e.kind == EntryKind::File)
+            .map(|e| e.bytes.clone());
+        let staged = g.staged.values().cloned();
+        live.chain(held).chain(held_inside).chain(staged).collect()
+    }
+
+    /// How many times `purge` removed a held or staged item. Only a `PurgePermit` from the
+    /// Safety Gate allows it, so a run that never asks for a purge must see zero.
+    pub fn purge_count(&self) -> usize {
+        self.inner.lock().unwrap().purge_count
     }
 
     pub fn held_count(&self) -> usize {
@@ -972,6 +997,7 @@ impl LocalFs for SimFs {
         if g.fail_purge.as_ref() == Some(&held.path) {
             return Err(FsError::PermissionDenied);
         }
+        g.purge_count += 1;
         g.held.remove(&held.path);
         g.held_entries.remove(&held.path);
         g.staged.remove(&held.path);

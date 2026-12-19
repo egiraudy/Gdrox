@@ -363,6 +363,16 @@ impl SimRemote {
         item
     }
 
+    /// Every stored revision body of every file, trashed files and superseded revisions
+    /// included (what Drive's Trash and version history still hold).
+    pub fn all_revision_contents(&self) -> Vec<Vec<u8>> {
+        let g = self.inner.lock().unwrap();
+        g.files
+            .values()
+            .flat_map(|r| r.revisions.values().cloned())
+            .collect()
+    }
+
     pub fn all_items(&self) -> Vec<RemoteItem> {
         self.inner
             .lock()
