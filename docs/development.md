@@ -186,6 +186,10 @@ TMPDIR=/tmp CLANG_MODULE_CACHE_PATH=/tmp/swift-module-cache \
   swift test --package-path macos --disable-sandbox --scratch-path /tmp/gdrox-swift-build
 ```
 
+### Fake Drive override (tests only)
+
+Building with `--features test-endpoints` (`gdrox-drive`, or `gdrox-agent` which forwards it) sends all Drive, upload and token requests to the loopback URL in `GDROX_TEST_DRIVE_BASE_URL`, for example `http://127.0.0.1:8099`. Only `127.0.0.1` and `localhost` over plain `http` are accepted. Without the feature the variable is never read. `cargo test -p gdrox-drive --features test-endpoints` runs the check against a local listener.
+
 ### Randomized invariant test
 
 `crates/gdrox-sim/tests/randomized_invariants.rs` builds a random sequence from a seed (local create, edit, rename and delete; Drive create, edit, rename and trash; sync cycles; crashes at the named crash points, with restarts and power cuts) and checks three invariants after every cycle: no file body is lost, no purge runs without the Safety Gate, and a sync never trashes a Drive file the sequence did not delete. `cargo test --workspace` runs seeds 0 to 199 in a few seconds. A failure prints its seed, the operation trace and the replay command. To go further:

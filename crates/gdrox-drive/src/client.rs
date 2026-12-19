@@ -26,8 +26,6 @@ use tracing::debug;
 
 use crate::oauth::{DriveCredentials, OAuthError, refresh_credentials};
 
-const DRIVE_API_BASE: &str = "https://www.googleapis.com/drive/v3";
-
 /// The file fields every read and write endpoint asks for, so a created, uploaded, moved or
 /// trashed item is stored with its ownership, capabilities, resource key and shortcut target
 /// (#128).
@@ -37,7 +35,6 @@ macro_rules! file_fields {
     };
 }
 pub const FILE_FIELDS: &str = file_fields!();
-const DRIVE_UPLOAD_BASE: &str = "https://www.googleapis.com/upload/drive/v3";
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -321,7 +318,7 @@ impl DriveClient {
         let token = self.bearer_token().await?;
         let req = self
             .http
-            .get(format!("{DRIVE_API_BASE}/about"))
+            .get(format!("{}/about", crate::endpoints::drive_api_base()))
             .bearer_auth(token)
             .query(&[(
                 "fields",
@@ -348,7 +345,7 @@ impl DriveClient {
         }
         let req = self
             .http
-            .get(format!("{DRIVE_API_BASE}/drives"))
+            .get(format!("{}/drives", crate::endpoints::drive_api_base()))
             .bearer_auth(token)
             .query(&query);
         let resp = self.send_logged("drives.list", req).await?;
@@ -371,7 +368,10 @@ impl DriveClient {
         }
         let req = self
             .http
-            .get(format!("{DRIVE_API_BASE}/changes/startPageToken"))
+            .get(format!(
+                "{}/changes/startPageToken",
+                crate::endpoints::drive_api_base()
+            ))
             .bearer_auth(token)
             .query(&query);
         let resp = self.send_logged("changes.getStartPageToken", req).await?;
@@ -392,7 +392,7 @@ impl DriveClient {
         let query = build_changes_list_query(page_token, drive_id);
         let req = self
             .http
-            .get(format!("{DRIVE_API_BASE}/changes"))
+            .get(format!("{}/changes", crate::endpoints::drive_api_base()))
             .bearer_auth(token)
             .query(&query);
         let resp = self
@@ -406,7 +406,10 @@ impl DriveClient {
         let token = self.bearer_token().await?;
         let req = self
             .http
-            .get(format!("{DRIVE_API_BASE}/files/generateIds"))
+            .get(format!(
+                "{}/files/generateIds",
+                crate::endpoints::drive_api_base()
+            ))
             .bearer_auth(token)
             .query(&[("count", count.to_string()), ("space", "drive".into())]);
         let resp = self.send_logged("files.generateIds", req).await?;
@@ -434,7 +437,7 @@ impl DriveClient {
 
         let req = self
             .http
-            .post(format!("{DRIVE_API_BASE}/files"))
+            .post(format!("{}/files", crate::endpoints::drive_api_base()))
             .bearer_auth(token)
             .query(&[("supportsAllDrives", "true"), ("fields", FILE_FIELDS)])
             .json(&body);
@@ -446,7 +449,10 @@ impl DriveClient {
         let token = self.bearer_token().await?;
         let req = self
             .http
-            .get(format!("{DRIVE_API_BASE}/files/{file_id}"))
+            .get(format!(
+                "{}/files/{file_id}",
+                crate::endpoints::drive_api_base()
+            ))
             .bearer_auth(token)
             .query(&[("supportsAllDrives", "true"), ("fields", FILE_FIELDS)]);
         let resp = self.send_logged("files.get(metadata)", req).await?;
@@ -473,7 +479,10 @@ impl DriveClient {
         }
         let req = self
             .http
-            .get(format!("{DRIVE_API_BASE}/files/{file_id}/revisions"))
+            .get(format!(
+                "{}/files/{file_id}/revisions",
+                crate::endpoints::drive_api_base()
+            ))
             .bearer_auth(token)
             .query(&query);
         let resp = self.send_logged("revisions.list", req).await?;
@@ -491,7 +500,8 @@ impl DriveClient {
         let req = self
             .http
             .get(format!(
-                "{DRIVE_API_BASE}/files/{file_id}/revisions/{revision_id}"
+                "{}/files/{file_id}/revisions/{revision_id}",
+                crate::endpoints::drive_api_base()
             ))
             .bearer_auth(token)
             .query(&[("alt", "media")])
@@ -612,7 +622,10 @@ impl DriveClient {
         };
         let req = self
             .http
-            .patch(format!("{DRIVE_API_BASE}/files/{file_id}"))
+            .patch(format!(
+                "{}/files/{file_id}",
+                crate::endpoints::drive_api_base()
+            ))
             .bearer_auth(token)
             .query(&query)
             .json(&body);
@@ -625,7 +638,10 @@ impl DriveClient {
         let token = self.bearer_token().await?;
         let req = self
             .http
-            .patch(format!("{DRIVE_API_BASE}/files/{file_id}"))
+            .patch(format!(
+                "{}/files/{file_id}",
+                crate::endpoints::drive_api_base()
+            ))
             .bearer_auth(token)
             .query(&[("supportsAllDrives", "true"), ("fields", FILE_FIELDS)])
             .json(&json!({ "trashed": trashed }));
@@ -669,7 +685,7 @@ impl DriveClient {
         }
         let req = self
             .http
-            .get(format!("{DRIVE_API_BASE}/files"))
+            .get(format!("{}/files", crate::endpoints::drive_api_base()))
             .bearer_auth(token)
             .query(&params);
         let resp = self.send_logged("files.list", req).await?;
@@ -949,9 +965,12 @@ fn resumable_upload_request(
         ("fields", FILE_FIELDS),
     ];
     let builder = match update_file_id {
-        Some(fid) => http.patch(format!("{DRIVE_UPLOAD_BASE}/files/{fid}")),
+        Some(fid) => http.patch(format!(
+            "{}/files/{fid}",
+            crate::endpoints::drive_upload_base()
+        )),
         None => http
-            .post(format!("{DRIVE_UPLOAD_BASE}/files"))
+            .post(format!("{}/files", crate::endpoints::drive_upload_base()))
             .json(&create_meta.unwrap_or_else(|| json!({}))),
     };
     let mime_type = match update_file_id {

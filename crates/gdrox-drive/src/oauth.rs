@@ -374,6 +374,11 @@ fn validate_google_token_uri(raw: &str) -> Result<(), OAuthError> {
         .map_err(|e| OAuthError::InvalidServiceAccountKey(format!("invalid token_uri: {e}")))?;
     // The parsed form lowercases the host and drops a default :443, but keeps any userinfo,
     // other port, path, query or fragment, so an exact match rejects all of them.
+    // A `test-endpoints` build also accepts the loopback token URL it was pointed at (#473).
+    #[cfg(feature = "test-endpoints")]
+    if parsed.as_str() == crate::endpoints::token_url() {
+        return Ok(());
+    }
     if !ALLOWED_TOKEN_URIS.contains(&parsed.as_str()) {
         return Err(OAuthError::InvalidServiceAccountKey(format!(
             "token_uri '{raw}' is not a Google OAuth token endpoint"
@@ -830,7 +835,7 @@ async fn post_token_form(
     grant_type: &str,
     form: &[(&str, &str)],
 ) -> Result<reqwest::Response, OAuthError> {
-    post_token_form_to(http, GOOGLE_TOKEN_URL, grant_type, form).await
+    post_token_form_to(http, &crate::endpoints::token_url(), grant_type, form).await
 }
 
 async fn post_token_form_to(

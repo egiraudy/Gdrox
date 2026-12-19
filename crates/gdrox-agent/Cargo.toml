@@ -10,6 +10,10 @@ publish.workspace = true
 name = "gdrox-agent"
 path = "src/main.rs"
 
+[features]
+# For tests only: forwards to gdrox-drive's loopback base-URL override (#473).
+test-endpoints = ["gdrox-drive/test-endpoints"]
+
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
