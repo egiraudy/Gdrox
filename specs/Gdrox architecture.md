@@ -452,7 +452,7 @@ Each scenario is a release blocker for the build step that introduces the behavi
 | Upload succeeds but the reply is lost | No duplicate file |
 | Disk fills during download | Existing file intact; pause with `disk_full_paused` and report. A full disk while writing downloaded bytes is a typed `RemoteError::DiskFull`, never retried as a network error (#122) |
 | API returns 429 or a rate-limit 403 | Back off with no busy loop |
-| OAuth access revoked | Pause with `auth_revoked_paused`; local data intact; no deletes. Detected at any layer of any sync step (root resolution, My Drive and Shared Drive polling, transfers) (#122) |
+| OAuth access revoked | Pause with `auth_revoked_paused`; local data intact; no deletes. Detected at any layer of any sync step (root resolution, My Drive and Shared Drive polling, transfers) (#122). A token refresh that fails the same way however often it is retried counts as revoked too: a 4xx from the token endpoint other than 408 and 429 (such as `invalid_client` or `unauthorized_client`) or an invalid service-account key; network errors, 408, 429 and 5xx answers are retried (#255) |
 | Change token rejected | Rebuild the index with no inferred deletes |
 | Sync root disappears or volume unmounts | Pause; no remote deletes |
 | 5,000 files disappear locally | Safety gate holds every remote trash |
