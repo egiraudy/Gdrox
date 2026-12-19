@@ -86,7 +86,7 @@
 - The `fix-gdrox-issues` skill, keeping its safety invariants (#369).
 
 ### Documentation
-- Clarified in the architecture spec that unchecking blocks whenever an item's local parent path differs from the path Drive agreed on, including a locally renamed parent folder or an unsynced Drive move.
+- Clarified in the architecture spec that unchecking blocks whenever an item's local parent path differs from the path Drive agreed on, including a locally renamed parent folder or an unsynced Drive move (#450).
 - Corrected the `ProfileConfig` doc comment to note that upload session URIs are stored in `op_journal`, not the OS secret store (#447).
 - `AGENTS.md` and the `review-pr` skill now say that a posted review must carry a `Reviewed: <head sha>` line and one `Verdict:` line, which `/ponytail-review` output lacks (#445).
 - User guide refreshed for the current app, with screenshots retaken in one style, plus a new menu bar popover screenshot (#71, #72, #220). README leads with selective sync (#84); README claims, CLI example, spec placeholders and signing notes corrected (#219).
