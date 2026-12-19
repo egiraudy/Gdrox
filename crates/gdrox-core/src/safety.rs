@@ -190,26 +190,26 @@ pub struct GateDecision {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApprovedUploads {
     hold_id: i64,
-    /// `None`: every upload or remote rename (ransomware guard). `Some`: only uploads and folder
-    /// creations under these merge markers (merge guard).
-    merge_prefixes: Option<Vec<Vec<String>>>,
+    /// `None`: every upload or remote rename (ransomware guard). `Some`: only these exact
+    /// uploads, folder creations and merge markers (merge guard, #252): a file added after the
+    /// approval is not covered.
+    merge_paths: Option<HashSet<Vec<String>>>,
 }
 
 impl ApprovedUploads {
     pub fn covers(&self, op: &PlannedOp) -> bool {
-        match &self.merge_prefixes {
+        match &self.merge_paths {
             None => matches!(
                 op,
                 PlannedOp::UploadNew { .. }
                     | PlannedOp::UploadUpdate { .. }
                     | PlannedOp::MoveOrRenameRemote { .. }
             ),
-            Some(prefixes) => match op {
+            Some(paths) => match op {
                 PlannedOp::UploadNew { rel_path, .. }
                 | PlannedOp::CreateRemoteDir { rel_path, .. }
                 | PlannedOp::MergeIntoExcluded { rel_path, .. } => {
-                    let path = rel_path.segments();
-                    prefixes.iter().any(|m| path.starts_with(m))
+                    paths.contains(rel_path.segments())
                 }
                 _ => false,
             },
@@ -388,7 +388,7 @@ impl SafetyGate {
             if let Some(approved_id) = find_approved_manifest(db, account_id, dir, &manifest)? {
                 approved_uploads.push(ApprovedUploads {
                     hold_id: approved_id,
-                    merge_prefixes: None,
+                    merge_paths: None,
                 });
                 allowed.extend(upload_ops);
             } else if find_manifest_with_status(db, account_id, dir, &manifest, "restored")?
@@ -503,6 +503,30 @@ impl SafetyGate {
         if merges.is_empty() {
             return Ok((Vec::new(), ops.to_vec()));
         }
+        // A folder the user already keeps inside a merged folder (an `Include`d child) is not part
+        // of the merge: an item whose parent is an existing Drive folder deeper than the merged
+        // folder sits in one, and so does everything below it (#252). Direct children of the
+        // merged folder have the folder itself as parent, which `in_merge` never treats as deeper.
+        // "Kept" folders: the user already syncs them (an `Include`d child, or a subfolder an
+        // earlier merge created, which the executor gave an Include rule), so items inside are
+        // normal syncing, not part of the merge. This is a heuristic: it reads no selection
+        // rules, so any existing Drive folder deeper than the merged one counts as kept.
+        let kept_dirs: Vec<&[String]> = ops
+            .iter()
+            .filter_map(|op| match op {
+                PlannedOp::UploadNew {
+                    parent_file_id: Some(_),
+                    parent_rel_path,
+                    ..
+                }
+                | PlannedOp::CreateRemoteDir {
+                    parent_file_id: Some(_),
+                    parent_rel_path,
+                    ..
+                } => Some(parent_rel_path.segments()),
+                _ => None,
+            })
+            .collect();
         // The marker itself is held too, so a held merge logs nothing until it is approved.
         let in_merge = |op: &PlannedOp| {
             let path = match op {
@@ -511,16 +535,26 @@ impl SafetyGate {
                 | PlannedOp::MergeIntoExcluded { rel_path, .. } => rel_path.segments(),
                 _ => return false,
             };
-            merges.iter().any(|(m, _, _)| path.starts_with(m))
+            merges.iter().any(|(m, _, _)| {
+                path.starts_with(m)
+                    && !kept_dirs
+                        .iter()
+                        .any(|k| k.len() > m.len() && k.starts_with(m) && path.starts_with(k))
+            })
         };
         let (mut items, mut bytes) = (0u64, 0u64);
+        let mut item_paths = Vec::new();
         for op in ops.iter().filter(|op| in_merge(op)) {
             match op {
-                PlannedOp::UploadNew { size, .. } => {
+                PlannedOp::UploadNew { size, rel_path, .. } => {
                     items += 1;
                     bytes += size;
+                    item_paths.push(rel_path.to_string());
                 }
-                PlannedOp::CreateRemoteDir { .. } => items += 1,
+                PlannedOp::CreateRemoteDir { rel_path, .. } => {
+                    items += 1;
+                    item_paths.push(rel_path.to_string());
+                }
                 _ => {}
             }
         }
@@ -528,15 +562,34 @@ impl SafetyGate {
         if items <= t.window_10m_max_items && bytes <= t.window_10m_max_bytes {
             return Ok((Vec::new(), ops.to_vec()));
         }
+        // The folders and every item going into them: approving this set covers exactly these
+        // items, so a file added later changes the set and asks again (#252).
+        let folder_paths: Vec<String> = merges.iter().map(|(_, _, p)| p.clone()).collect();
         let manifest = SafetyHoldManifest {
-            file_ids: merges.iter().map(|(_, id, _)| id.clone()).collect(),
-            sample_paths: merges.iter().map(|(_, _, p)| p.clone()).collect(),
+            file_ids: merges
+                .iter()
+                .map(|(_, id, _)| id.clone())
+                .chain(item_paths.iter().map(|p| format!("item:{p}")))
+                .collect(),
+            sample_paths: folder_paths.iter().cloned().chain(item_paths).collect(),
         };
         let dir = "upload_merge_guard";
         if let Some(approved_id) = find_approved_manifest(db, account_id, dir, &manifest)? {
             approved_uploads.push(ApprovedUploads {
                 hold_id: approved_id,
-                merge_prefixes: Some(merges.iter().map(|(m, _, _)| m.to_vec()).collect()),
+                merge_paths: Some(
+                    ops.iter()
+                        .filter(|op| in_merge(op))
+                        .filter_map(|op| match op {
+                            PlannedOp::UploadNew { rel_path, .. }
+                            | PlannedOp::CreateRemoteDir { rel_path, .. }
+                            | PlannedOp::MergeIntoExcluded { rel_path, .. } => {
+                                Some(rel_path.segments().to_vec())
+                            }
+                            _ => None,
+                        })
+                        .collect(),
+                ),
             });
             return Ok((Vec::new(), ops.to_vec()));
         }
@@ -544,8 +597,7 @@ impl SafetyGate {
             // The user chose "Keep Paused" for exactly these folders: stay paused quietly (#125).
             return Ok(ops.iter().cloned().partition(|op| in_merge(op)));
         }
-        let folders =
-            manifest.sample_paths[..manifest.sample_paths.len().min(SAMPLE_PATHS)].join(", ");
+        let folders = folder_paths[..folder_paths.len().min(SAMPLE_PATHS)].join(", ");
         let mut reason = format!(
             "uploading {items} item(s) ({bytes} B) into excluded Drive folder(s): {folders}"
         );
@@ -1509,7 +1561,7 @@ mod tests {
 
         let ransomware = ApprovedUploads {
             hold_id: 1,
-            merge_prefixes: None,
+            merge_paths: None,
         };
         assert!(ransomware.covers(&upload_new(&["a.txt"])));
         assert!(ransomware.covers(&upload_update));
@@ -1521,11 +1573,23 @@ mod tests {
 
         let merged = ApprovedUploads {
             hold_id: 2,
-            merge_prefixes: Some(vec![vec!["Merged".into()]]),
+            merge_paths: Some(
+                [
+                    vec!["Merged".to_string()],
+                    vec!["Merged".into(), "a.txt".into()],
+                    vec!["Merged".into(), "Sub".into()],
+                ]
+                .into_iter()
+                .collect(),
+            ),
         };
         assert!(merged.covers(&upload_new(&["Merged", "a.txt"])));
         assert!(merged.covers(&create_dir(&["Merged", "Sub"])));
         assert!(merged.covers(&merge(&["Merged"])));
+        assert!(
+            !merged.covers(&upload_new(&["Merged", "later.txt"])),
+            "a file added after the approval is not covered"
+        );
         assert!(!merged.covers(&upload_new(&["Elsewhere", "a.txt"])));
         assert!(!merged.covers(&create_dir(&["Elsewhere"])));
         assert!(
@@ -1920,6 +1984,79 @@ mod tests {
         uploads.extend((0..6).map(|i| upload(&["Archive", &format!("f{i}")], 1)));
         let reason = evaluate(small_limits(), &uploads).hold_reason.unwrap();
         assert!(reason.contains("2 file(s) share a name"), "{reason}");
+    }
+
+    /// #252: items under a folder the user already keeps inside the merged folder are not part
+    /// of the merge, so they neither count toward the guard nor go in its manifest.
+    #[test]
+    fn merge_ignores_items_under_a_kept_child() {
+        let under_kept = |path: &[&str], parent: Option<&str>| {
+            let mut op = upload(path, 1);
+            if let PlannedOp::UploadNew {
+                parent_file_id,
+                parent_rel_path,
+                ..
+            } = &mut op
+            {
+                *parent_file_id = parent.map(|p| FileId(p.into()));
+                *parent_rel_path = rel(&["Archive", "Kept"]);
+            }
+            op
+        };
+        let mut ops = vec![merge(0)];
+        ops.extend((0..5).map(|i| upload(&["Archive", &format!("f{i}")], 1)));
+        // Ten more under `Archive/Kept` (a kept folder), one of them in a new subfolder.
+        ops.extend(
+            (0..9).map(|i| under_kept(&["Archive", "Kept", &format!("k{i}")], Some("kept"))),
+        );
+        ops.push(under_kept(&["Archive", "Kept", "New", "deep"], None));
+        let decision = evaluate(small_limits(), &ops);
+        assert_eq!(
+            decision.hold_reason, None,
+            "only 5 items belong to the merge"
+        );
+        ops.push(upload(&["Archive", "f5"], 1));
+        let reason = evaluate(small_limits(), &ops).hold_reason.unwrap();
+        assert!(reason.contains("6 item(s)"), "{reason}");
+    }
+
+    /// #252: an approved merge covers exactly the items it listed. A file added afterwards
+    /// changes the set, so the guard asks again and nothing uploads meanwhile.
+    #[test]
+    fn approved_merge_does_not_cover_a_later_file() {
+        let db = StateDb::open_in_memory().unwrap();
+        let acct = AccountId("acct-1".into());
+        let now = Timestamp::from_second(1_796_400_000).unwrap();
+        let gate = SafetyGate::new(small_limits());
+        let mut ops = vec![merge(0)];
+        ops.extend((0..6).map(|i| upload(&["Archive", &format!("f{i}")], 1)));
+
+        let held = gate.evaluate_plan(&db, &acct, now, ready(), &ops).unwrap();
+        let hold_id = held.hold_id.unwrap();
+        SafetyGate::approve_hold(&db, &acct, hold_id, now).unwrap();
+        let approved = gate.evaluate_plan(&db, &acct, now, ready(), &ops).unwrap();
+        assert_eq!(approved.hold_reason, None);
+        assert_eq!(approved.allowed_ops.len(), ops.len());
+        assert_eq!(approved.approved_uploads.len(), 1);
+        assert!(
+            ops.iter().all(|op| approved.approved_uploads[0].covers(op)),
+            "the approval covers every item it listed"
+        );
+
+        ops.push(upload(&["Archive", "later"], 1));
+        let again = gate.evaluate_plan(&db, &acct, now, ready(), &ops).unwrap();
+        assert!(again.hold_reason.is_some(), "the new file asks again");
+        assert!(
+            again
+                .allowed_ops
+                .iter()
+                .all(|op| !matches!(op, PlannedOp::UploadNew { .. })),
+            "nothing uploads before the new approval"
+        );
+        assert_eq!(
+            db.list_safety_holds(&acct, Some("pending")).unwrap().len(),
+            1
+        );
     }
 
     /// A burst limit of 0 turns the ransomware check off, whatever is renamed.
