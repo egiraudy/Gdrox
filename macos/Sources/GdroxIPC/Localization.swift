@@ -158,6 +158,8 @@ public struct GdroxL10n: Equatable, Sendable {
         "selection_no_changes",
         "selection_applied",
         "selection_blocked_dirty",
+        "selection_blocked_moved",
+        "selection_blocked_unreadable",
         "selection_detached_kept",
         "selection_detached_no_local",
         "holding_restored",
@@ -936,6 +938,10 @@ public struct GdroxL10n: Equatable, Sendable {
             let folders = strArg("folders")
             let suffix = string("agent.msg.selection_blocked_dirty_suffix")
             return "\(prefix) \(folders). \(suffix)"
+        case "selection_blocked_moved":
+            return format("agent.msg.selection_blocked_moved", strArg("folders"))
+        case "selection_blocked_unreadable":
+            return format("agent.msg.selection_blocked_unreadable", strArg("folders"))
         case "selection_detached_kept":
             return format("agent.msg.selection_detached_kept", strArg("name"))
         case "selection_detached_no_local":

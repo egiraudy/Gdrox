@@ -224,41 +224,90 @@ impl ApplySelectionBatchOutcome {
                 msg
             }
             Self::BlockedDirty { blocked } => {
-                let folders = blocked
-                    .iter()
-                    .map(|b| {
-                        let sample = b
-                            .dirty_paths
-                            .iter()
-                            .take(3)
-                            .map(|p| p.to_string())
-                            .collect::<Vec<_>>()
-                            .join(", ");
-                        let more = b.dirty_paths.len().saturating_sub(3);
-                        let more = if more > 0 {
-                            format!(" (+{more} more)")
-                        } else {
-                            String::new()
-                        };
-                        format!("'{}': {}{more}", b.folder_name, sample)
-                    })
-                    .collect::<Vec<_>>()
-                    .join("; ");
-                format!(
-                    "Nothing was saved: {} folder(s) hold local items that are not on Google Drive \
-                     (unsynced edits or open documents), so unchecking them would lose them. \
-                     {folders}. Wait for them to upload, close the apps, or keep those folders selected.",
-                    blocked.len(),
-                )
+                let group = |reason: BlockReason| {
+                    let items: Vec<_> = blocked.iter().filter(|b| b.reason == reason).collect();
+                    let folders = items
+                        .iter()
+                        .map(|b| b.describe())
+                        .collect::<Vec<_>>()
+                        .join("; ");
+                    (items.len(), folders)
+                };
+                let mut parts = Vec::new();
+                let (n, folders) = group(BlockReason::Dirty);
+                if n > 0 {
+                    parts.push(format!(
+                        "{n} folder(s) hold local items that are not on Google Drive \
+                         (unsynced edits or open documents), so unchecking them would lose them. \
+                         {folders}. Wait for them to upload, close the apps, or keep those folders selected."
+                    ));
+                }
+                let (n, folders) = group(BlockReason::Moved);
+                if n > 0 {
+                    parts.push(format!(
+                        "{n} folder(s) were moved on this Mac and the move has not synced yet, so \
+                         unchecking them would lose them. {folders}. Wait for the move to sync, \
+                         or keep those folders selected."
+                    ));
+                }
+                let (n, folders) = group(BlockReason::Unreadable);
+                if n > 0 {
+                    parts.push(format!(
+                        "{n} folder(s) could not be checked because the whole sync folder could not \
+                         be read. {folders}. Try again in a moment."
+                    ));
+                }
+                format!("Nothing was saved: {}", parts.join(" "))
             }
         }
     }
 }
 
+/// Why an uncheck was refused, so the app can say the right thing (#341).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlockReason {
+    /// Unsynced edits, open documents or user-ignored files; `dirty_paths` lists them.
+    Dirty,
+    /// The folder, or an item in it, was moved on this Mac and the move hasn't synced;
+    /// `dirty_paths` lists where it is now.
+    Moved,
+    /// The local scan couldn't read the whole sync folder, so the folder couldn't be checked;
+    /// `dirty_paths` lists where the folder was expected.
+    Unreadable,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BlockedFolder {
     pub folder_name: String,
+    pub reason: BlockReason,
     pub dirty_paths: Vec<RelPath>,
+}
+
+impl BlockedFolder {
+    /// `'name': what blocks it`, worded for the block's reason.
+    pub fn describe(&self) -> String {
+        let sample = self
+            .dirty_paths
+            .iter()
+            .take(3)
+            .map(|p| p.to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let more = self.dirty_paths.len().saturating_sub(3);
+        let more = if more > 0 {
+            format!(" (+{more} more)")
+        } else {
+            String::new()
+        };
+        match self.reason {
+            BlockReason::Dirty => format!("'{}': {sample}{more}", self.folder_name),
+            BlockReason::Moved => format!("'{}': moved to {sample}{more}", self.folder_name),
+            BlockReason::Unreadable => format!(
+                "'{}': could not read the whole sync folder (expected at {sample}{more})",
+                self.folder_name
+            ),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -296,6 +345,12 @@ pub enum UncheckOutcome {
     /// Uncheck refused because dirty, unsynced, or user-ignored files exist locally;
     /// local data untouched and paths reported to the user.
     BlockedDirty { dirty_paths: Vec<RelPath> },
+    /// Uncheck refused because the folder, or an item in it, was moved on this Mac and the
+    /// move hasn't synced; `moved_to` is where it is now. Local data untouched.
+    BlockedMoved { moved_to: RelPath },
+    /// Uncheck refused because the local scan couldn't read the whole sync folder, so the
+    /// folder couldn't be checked; `path` is where it was expected. Local data untouched.
+    BlockedUnreadable { path: RelPath },
     /// Folder excluded, but something in it changed between the safety check and the move to
     /// Holding, so the whole folder stays in Holding (restorable) instead of being purged.
     ExcludedAndKeptInHolding { changed_paths: Vec<RelPath> },
@@ -648,15 +703,15 @@ pub fn uncheck_folder(
             FoundLocal::Present(entry)
                 if moved_to_other_parent(folder_rel_path, &entry.rel_path) =>
             {
-                return Ok(UncheckOutcome::BlockedDirty {
-                    dirty_paths: vec![entry.rel_path],
+                return Ok(UncheckOutcome::BlockedMoved {
+                    moved_to: entry.rel_path,
                 });
             }
             FoundLocal::Present(entry) => Some(entry),
             FoundLocal::Absent => None,
             FoundLocal::IncompleteScan => {
-                return Ok(UncheckOutcome::BlockedDirty {
-                    dirty_paths: vec![folder_rel_path.clone()],
+                return Ok(UncheckOutcome::BlockedUnreadable {
+                    path: folder_rel_path.clone(),
                 });
             }
         }
@@ -672,9 +727,7 @@ pub fn uncheck_folder(
             &synced_rows,
             &mut local_lookup,
         )? {
-            return Ok(UncheckOutcome::BlockedDirty {
-                dirty_paths: vec![moved],
-            });
+            return Ok(blocked_by_find_moved_out(moved));
         }
         db.set_selection_rule(account_id, folder_id, SelectionMode::Exclude, None)?;
         remove_subtree_synced_rows(account_id, folder_id, db, fs)?;
@@ -696,8 +749,8 @@ pub fn uncheck_folder(
     // 1. Verify every local descendant is clean & synced (ignoring disposable OS metadata).
     let scan = fs.scan(folder_rel_path, Depth::Infinite)?;
     if !scan.complete {
-        return Ok(UncheckOutcome::BlockedDirty {
-            dirty_paths: vec![folder_rel_path.clone()],
+        return Ok(UncheckOutcome::BlockedUnreadable {
+            path: folder_rel_path.clone(),
         });
     }
 
@@ -740,9 +793,7 @@ pub fn uncheck_folder(
         &synced_rows,
         &mut local_lookup,
     )? {
-        return Ok(UncheckOutcome::BlockedDirty {
-            dirty_paths: vec![moved],
-        });
+        return Ok(blocked_by_find_moved_out(moved));
     }
 
     // 2. Commit Exclusion to SQLite FIRST (invariant: crash afterwards can never emit remote delete).
@@ -957,6 +1008,13 @@ pub fn recheck_folder_preview(
 /// found now was moved out before the move synced; dropping its row would upload it again as a
 /// new file, so the caller blocks at the returned path until the move syncs (#339). An
 /// incomplete scan blocks at `folder_path`.
+fn blocked_by_find_moved_out((reason, path): (BlockReason, RelPath)) -> UncheckOutcome {
+    match reason {
+        BlockReason::Unreadable => UncheckOutcome::BlockedUnreadable { path },
+        _ => UncheckOutcome::BlockedMoved { moved_to: path },
+    }
+}
+
 fn find_moved_out(
     remote: &[RemoteItem],
     folder_id: &FileId,
@@ -964,16 +1022,18 @@ fn find_moved_out(
     in_place: &[FileId],
     synced_rows: &[crate::db::SyncedNodeRow],
     lookup: &mut LocalLookup<'_>,
-) -> Result<Option<RelPath>, SelectiveError> {
+) -> Result<Option<(BlockReason, RelPath)>, SelectiveError> {
     let subtree = remote_subtree_ids(remote, folder_id);
     let in_place: HashSet<&FileId> = in_place.iter().collect();
     for s in synced_rows.iter().filter(|s| {
         s.file_id != *folder_id && subtree.contains(&s.file_id) && !in_place.contains(&s.file_id)
     }) {
         match lookup.find_synced(None, &s.local_file_id)? {
-            FoundLocal::Present(entry) => return Ok(Some(entry.rel_path)),
+            FoundLocal::Present(entry) => return Ok(Some((BlockReason::Moved, entry.rel_path))),
             FoundLocal::Absent => {}
-            FoundLocal::IncompleteScan => return Ok(Some(folder_path.clone())),
+            FoundLocal::IncompleteScan => {
+                return Ok(Some((BlockReason::Unreadable, folder_path.clone())));
+            }
         }
     }
     Ok(None)
@@ -1307,6 +1367,7 @@ pub fn apply_folder_selection_batch(
                     FoundLocal::IncompleteScan => {
                         blocked.push(BlockedFolder {
                             folder_name: ROOT_FILES_ROW_NAME.to_string(),
+                            reason: BlockReason::Unreadable,
                             dirty_paths: vec![agreed],
                         });
                         continue 'folders;
@@ -1322,6 +1383,7 @@ pub fn apply_folder_selection_batch(
             if kept_scan_blocked.contains(fid) {
                 blocked.push(BlockedFolder {
                     folder_name: item.name.clone(),
+                    reason: BlockReason::Unreadable,
                     dirty_paths: vec![agreed_rel],
                 });
                 continue 'folders;
@@ -1333,6 +1395,7 @@ pub fn apply_folder_selection_batch(
                     {
                         blocked.push(BlockedFolder {
                             folder_name: item.name.clone(),
+                            reason: BlockReason::Moved,
                             dirty_paths: vec![entry.rel_path],
                         });
                         continue 'folders;
@@ -1342,6 +1405,7 @@ pub fn apply_folder_selection_batch(
                     FoundLocal::IncompleteScan => {
                         blocked.push(BlockedFolder {
                             folder_name: item.name.clone(),
+                            reason: BlockReason::Unreadable,
                             dirty_paths: vec![agreed_rel],
                         });
                         continue 'folders;
@@ -1370,6 +1434,7 @@ pub fn apply_folder_selection_batch(
                         checked_paths.push(dir.clone());
                         blocked.push(BlockedFolder {
                             folder_name: item.name.clone(),
+                            reason: BlockReason::Unreadable,
                             dirty_paths: vec![dir],
                         });
                         continue 'folders;
@@ -1459,6 +1524,7 @@ pub fn apply_folder_selection_batch(
             record_blocked_dirty(account_id, fid, &folder_rel, &dirty_paths, now, db);
             blocked.push(BlockedFolder {
                 folder_name: item_name.clone(),
+                reason: BlockReason::Dirty,
                 dirty_paths,
             });
         }
@@ -1486,10 +1552,15 @@ pub fn apply_folder_selection_batch(
             continue;
         };
         let agreed = paths.resolve(root_folder_id, id);
-        let at = match local_lookup.find_synced(agreed.as_ref(), &s.local_file_id)? {
-            FoundLocal::Present(entry) if stays_on_disk(&entry.rel_path) => entry.rel_path,
+        let (reason, at) = match local_lookup.find_synced(agreed.as_ref(), &s.local_file_id)? {
+            FoundLocal::Present(entry) if stays_on_disk(&entry.rel_path) => {
+                (BlockReason::Moved, entry.rel_path)
+            }
             FoundLocal::Present(_) | FoundLocal::Absent => continue,
-            FoundLocal::IncompleteScan => agreed.unwrap_or_else(RelPath::root),
+            FoundLocal::IncompleteScan => (
+                BlockReason::Unreadable,
+                agreed.unwrap_or_else(RelPath::root),
+            ),
         };
         let owner = if top_transitioning_set.contains(id) {
             Some(id)
@@ -1497,10 +1568,14 @@ pub fn apply_folder_selection_batch(
             find_ancestor_in(&remote_by_id, id, &top_transitioning_set)
         };
         let folder_name = owner.map_or(ROOT_FILES_ROW_NAME, |o| remote_by_id[o].name.as_str());
-        match blocked.iter_mut().find(|b| b.folder_name == folder_name) {
+        match blocked
+            .iter_mut()
+            .find(|b| b.folder_name == folder_name && b.reason == reason)
+        {
             Some(b) => b.dirty_paths.push(at),
             None => blocked.push(BlockedFolder {
                 folder_name: folder_name.to_string(),
+                reason,
                 dirty_paths: vec![at],
             }),
         }
@@ -2144,6 +2219,7 @@ mod tests {
             ApplySelectionBatchOutcome::BlockedDirty {
                 blocked: vec![BlockedFolder {
                     folder_name: "Work".into(),
+                    reason: BlockReason::Dirty,
                     dirty_paths: (0..n)
                         .map(|i| RelPath::new(vec![format!("f{i}")]))
                         .collect(),

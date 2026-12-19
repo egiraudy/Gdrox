@@ -36,6 +36,8 @@ pub const AGENT_MESSAGE_CODES: &[&str] = &[
     "selection_no_changes",
     "selection_applied",
     "selection_blocked_dirty",
+    "selection_blocked_moved",
+    "selection_blocked_unreadable",
     "selection_detached_kept",
     "selection_detached_no_local",
     "holding_restored",

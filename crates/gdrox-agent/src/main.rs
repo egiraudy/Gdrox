@@ -876,24 +876,23 @@ impl std::error::Error for AgentLocalizedError {}
 fn format_blocked_folders(blocked: &[gdrox_core::BlockedFolder]) -> String {
     blocked
         .iter()
-        .map(|b| {
-            let sample = b
-                .dirty_paths
-                .iter()
-                .take(3)
-                .map(|p| p.to_string())
-                .collect::<Vec<_>>()
-                .join(", ");
-            let more = b.dirty_paths.len().saturating_sub(3);
-            let more = if more > 0 {
-                format!(" (+{more})")
-            } else {
-                String::new()
-            };
-            format!("'{}': {sample}{more}", b.folder_name)
-        })
+        .map(|b| b.describe())
         .collect::<Vec<_>>()
         .join("; ")
+}
+
+/// The app text for a blocked save: the dirty-files wording whenever any folder is dirty,
+/// else the moved wording, else the unreadable one (#341). Each folder names its own reason.
+fn blocked_selection_code(blocked: &[gdrox_core::BlockedFolder]) -> &'static str {
+    use gdrox_core::BlockReason;
+    let has = |r: BlockReason| blocked.iter().any(|b| b.reason == r);
+    if has(BlockReason::Dirty) {
+        "selection_blocked_dirty"
+    } else if has(BlockReason::Moved) {
+        "selection_blocked_moved"
+    } else {
+        "selection_blocked_unreadable"
+    }
 }
 
 /// A saved selection is a message; a blocked one is an error, so the app shows it as one.
@@ -915,7 +914,7 @@ fn selection_outcome_response(
         gdrox_core::ApplySelectionBatchOutcome::BlockedDirty { blocked } => {
             Err(AgentLocalizedError {
                 text: outcome.summary(),
-                localized: LocalizedMessage::new("selection_blocked_dirty")
+                localized: LocalizedMessage::new(blocked_selection_code(blocked))
                     .with_arg("count", blocked.len())
                     .with_arg("folders", format_blocked_folders(blocked)),
             }

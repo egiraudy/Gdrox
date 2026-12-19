@@ -998,10 +998,14 @@ async fn incomplete_fallback_scan_blocks_uncheck_and_detach_when_item_not_found(
     w.fs.set_incomplete_scans(true);
 
     let out = w.exclude_change("d", FolderSelectionChangeMode::Exclude);
-    assert!(matches!(
-        out,
-        ApplySelectionBatchOutcome::BlockedDirty { .. }
-    ));
+    let ApplySelectionBatchOutcome::BlockedDirty { blocked } = &out else {
+        panic!("expected BlockedDirty, got {out:?}");
+    };
+    assert_eq!(blocked[0].reason, gdrox_core::BlockReason::Unreadable);
+    assert!(
+        out.summary()
+            .contains("could not read the whole sync folder")
+    );
     assert!(w.db.list_selection_rules(&w.acct).unwrap().is_empty());
 
     // 2. Single-folder `uncheck_folder` -> BlockedDirty.
@@ -1017,7 +1021,7 @@ async fn incomplete_fallback_scan_blocks_uncheck_and_detach_when_item_not_found(
     .unwrap();
     assert!(matches!(
         out,
-        gdrox_core::UncheckOutcome::BlockedDirty { .. }
+        gdrox_core::UncheckOutcome::BlockedUnreadable { .. }
     ));
 
     // 3. `detach_folder` -> FsError instead of silently detaching without tagging.
@@ -1123,6 +1127,11 @@ async fn uncheck_of_folder_moved_into_another_folder_blocks_instead_of_purging()
             panic!("moved into {into}: expected BlockedDirty, got {out:?}");
         };
         assert_eq!(blocked[0].dirty_paths, vec![rel(&[into, "D"])]);
+        assert_eq!(blocked[0].reason, gdrox_core::BlockReason::Moved);
+        assert!(
+            out_summary_says_moved(&blocked),
+            "moved into {into}: {blocked:?}"
+        );
         assert_eq!(w.db.list_selection_rules(&w.acct).unwrap(), rules_before);
 
         let out = gdrox_core::uncheck_folder(
@@ -1137,14 +1146,23 @@ async fn uncheck_of_folder_moved_into_another_folder_blocks_instead_of_purging()
         .unwrap();
         assert_eq!(
             out,
-            gdrox_core::UncheckOutcome::BlockedDirty {
-                dirty_paths: vec![rel(&[into, "D"])]
+            gdrox_core::UncheckOutcome::BlockedMoved {
+                moved_to: rel(&[into, "D"])
             },
             "moved into {into}"
         );
         assert_eq!(w.db.list_selection_rules(&w.acct).unwrap(), rules_before);
         assert_eq!(w.fs.read_file(&rel(&[into, "D", "y.txt"])).unwrap(), b"y");
     }
+}
+
+/// The batch summary tells the user to sync the move, not to close apps (#341).
+fn out_summary_says_moved(blocked: &[gdrox_core::BlockedFolder]) -> bool {
+    let msg = ApplySelectionBatchOutcome::BlockedDirty {
+        blocked: blocked.to_vec(),
+    }
+    .summary();
+    msg.contains("moved on this Mac") && !msg.contains("open documents")
 }
 
 /// Drive items that aren't trashed, as `(parent id, name)` pairs.
