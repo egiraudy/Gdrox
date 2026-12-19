@@ -46,6 +46,7 @@
 - The database is rebuilt only when it is corrupt (#130).
 - Sync-root moves are reported and persisted; periodic jobs stay on schedule (#133).
 - Upload session URIs are journaled in the state DB, not the keychain (#83).
+- An update upload cut short and then trashed on Drive is no longer resumed into the trashed file on launch: the next sync records an edit-vs-delete conflict and keeps your edit (#251, #476).
 - A revoked sign-in during launch recovery pauses sync and keeps unfinished uploads, downloads, Drive trashes and folder creates for after sign-in, instead of dropping them (#250, #470).
 
 ### Selective sync and folder rules
