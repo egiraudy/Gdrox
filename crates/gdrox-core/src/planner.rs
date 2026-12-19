@@ -2323,7 +2323,26 @@ fn rebase_nested_renames(mut ops: Vec<PlannedOp>, rules: &VolumeRules) -> Vec<Pl
     };
     // shortcut: O(n^2) in local renames per plan; fine for the few a cycle carries, revisit if
     // a plan ever holds tens of thousands of them.
+    // A cycle temp path an earlier rename in this plan moves its item to is already in the
+    // folder's new name, so an earlier rename of the old folder at that name must not move it
+    // (#283).
+    let made_here: Vec<bool> = (0..ops.len())
+        .map(|j| {
+            let Some((from, _)) = paths(&mut ops[j]) else {
+                return false;
+            };
+            let from = normalized_path_key(from, rules);
+            from.last()
+                .is_some_and(|s| s.starts_with(CYCLE_TEMP_PREFIX))
+                && (0..j).any(|i| {
+                    paths(&mut ops[i]).is_some_and(|(_, to)| normalized_path_key(to, rules) == from)
+                })
+        })
+        .collect();
     for j in 0..ops.len() {
+        if made_here[j] {
+            continue;
+        }
         for i in 0..j {
             let Some((ifrom, ito)) = paths(&mut ops[i]).map(|(f, t)| (f.clone(), t.clone())) else {
                 continue;
@@ -3077,6 +3096,44 @@ mod tests {
                 ("Q".into(), "P2".into()),
             ]
         );
+    }
+
+    #[test]
+    fn rebase_nested_renames_moves_a_leftover_temp_with_its_folder_but_not_one_made_in_the_plan() {
+        let mk = |id: &str, from: &[&str], to: &[&str]| PlannedOp::RenameLocal {
+            file_id: FileId(id.into()),
+            parent_file_id: None,
+            from: RelPath::new(from.iter().map(|s| s.to_string()).collect()),
+            to: RelPath::new(to.iter().map(|s| s.to_string()).collect()),
+            drive_name: String::new(),
+            local_name: String::new(),
+            name_key: String::new(),
+            was_disambiguated: false,
+        };
+        let rules = VolumeRules::macos_apfs_default();
+        let tmp = format!("{CYCLE_TEMP_PREFIX}1-f");
+        // A temp left in the old `P` by an earlier cycle follows `P -> Q` (#283).
+        let got = rebase_nested_renames(
+            vec![mk("p", &["P"], &["Q"]), mk("f", &["P", &tmp], &["Q", "a"])],
+            &rules,
+        );
+        let PlannedOp::RenameLocal { from, .. } = &got[1] else {
+            unreachable!()
+        };
+        assert_eq!(from.to_string(), format!("Q/{tmp}"));
+        // A temp this plan moves a file to in the new `P` does not.
+        let got = rebase_nested_renames(
+            vec![
+                mk("p", &["P"], &["Q"]),
+                mk("f", &["R", "b"], &["P", &tmp]),
+                mk("f", &["P", &tmp], &["P", "a"]),
+            ],
+            &rules,
+        );
+        let PlannedOp::RenameLocal { from, .. } = &got[2] else {
+            unreachable!()
+        };
+        assert_eq!(from.to_string(), format!("P/{tmp}"));
     }
 
     #[test]

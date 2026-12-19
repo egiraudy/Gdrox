@@ -1047,3 +1047,32 @@ async fn a_file_edited_here_and_renamed_twice_on_drive_settles() {
     assert_eq!(row.agreed_local_name, "n18.txt");
     assert!(w.fs.read_file(&rel(&["DirA", "n18.txt"])).is_some());
 }
+
+/// #283: folder `P` is renamed to `Q`, folder `R` takes the name `P`, and two files swap names
+/// inside it. A temp path under the new `P` must not follow the earlier `P -> Q`, or the files
+/// keep their temp names for a cycle.
+#[tokio::test]
+async fn files_swapping_names_into_a_folder_that_takes_the_old_name_land_in_one_cycle() {
+    let mut w = World::new();
+    w.remote.put_folder("fp", "root", "P", t0());
+    w.remote.put_folder("fr", "root", "R", t0());
+    w.remote
+        .put_file("fa", "fp", "a.txt", "r1", b"A".to_vec(), t0());
+    w.remote
+        .put_file("fb", "fp", "b.txt", "r1", b"B".to_vec(), t0());
+    w.remote
+        .put_file("fk", "fp", "keep.txt", "r1", b"K".to_vec(), t0());
+    w.converge().await;
+
+    w.remote.put_folder("fp", "root", "Q", t0());
+    w.remote.put_folder("fr", "root", "P", t0());
+    w.remote
+        .put_file("fa", "fr", "b.txt", "r1", b"A".to_vec(), t0());
+    w.remote
+        .put_file("fb", "fr", "a.txt", "r1", b"B".to_vec(), t0());
+
+    w.cycle().await.unwrap();
+    assert_eq!(w.paths(), ["P", "P/a.txt", "P/b.txt", "Q", "Q/keep.txt"]);
+    assert_eq!(w.fs.read_file(&rel(&["P", "b.txt"])).unwrap(), b"A");
+    assert_eq!(w.fs.read_file(&rel(&["P", "a.txt"])).unwrap(), b"B");
+}
