@@ -69,7 +69,7 @@ cargo run -p gdrox-cli -- select inherit <FOLDER> --profile personal
 # 30-day Local Holding area (restore or confirmation-gated permanent delete)
 cargo run -p gdrox-cli -- holding list --profile personal
 cargo run -p gdrox-cli -- holding restore <ID> --profile personal
-cargo run -p gdrox-cli -- holding delete <ID> --profile personal
+cargo run -p gdrox-cli -- holding delete <ID> --profile personal --yes
 
 # Bidirectional Safety Gate (Mac -> Drive Trash, Drive -> Local Holding, Ransomware Guard)
 cargo run -p gdrox-cli -- safety list --profile personal

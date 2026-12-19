@@ -81,11 +81,8 @@ public enum GdroxAgentFiles {
     public static func openAgentLog(profileID: String) -> FileHandle? {
         let logFile = agentLogURL(profileID: profileID)
         try? FileManager.default.createDirectory(at: logFile.deletingLastPathComponent(), withIntermediateDirectories: true)
-        if !FileManager.default.fileExists(atPath: logFile.path) {
-            FileManager.default.createFile(atPath: logFile.path, contents: nil)
-        }
-        guard let fh = try? FileHandle(forWritingTo: logFile) else { return nil }
-        _ = try? fh.seekToEnd()
-        return fh
+        let fd = open(logFile.path, O_WRONLY | O_CREAT | O_APPEND, S_IRUSR | S_IWUSR)
+        guard fd >= 0 else { return nil }
+        return FileHandle(fileDescriptor: fd, closeOnDealloc: true)
     }
 }

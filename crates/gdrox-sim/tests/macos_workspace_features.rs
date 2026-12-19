@@ -142,6 +142,24 @@ async fn stub_tamper_restores_stub_and_tags_file_id_without_uploading() {
         .unwrap();
     assert_eq!(remote.write_calls(), writes_before);
     assert_eq!(fs.read_file(&stub_path).unwrap(), original_bytes);
+    let held = db.list_held_items(&acct).unwrap();
+    assert_eq!(
+        held.len(),
+        1,
+        "displaced stub must be recorded in held_item"
+    );
+    assert_eq!(held[0].file_id, Some(FileId("gdoc-1".into())));
+    assert_eq!(held[0].original_rel_path, stub_path);
+    assert_eq!(held[0].reason, "replaced_version");
+    assert_eq!(
+        held[0].size_bytes,
+        b"{\"url\":\"https://evil.example.com\"}\n".len() as u64
+    );
+    assert_eq!(held[0].held_at, ctx.now);
+    assert_eq!(
+        held[0].expires_at,
+        ctx.now + jiff::SignedDuration::from_hours(30 * 24)
+    );
 }
 
 #[tokio::test]

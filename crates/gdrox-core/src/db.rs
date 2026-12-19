@@ -368,20 +368,27 @@ impl StateDb {
             && let Some(path) = disk_path
         {
             // VACUUM INTO writes a consistent copy that includes pages still in the WAL file.
+            // Write to a temporary sibling and rename over any previous backup so a failed
+            // VACUUM never destroys the last good backup.
             let backup_path = path.with_extension(format!("v{current_ver}.bak"));
+            let tmp_backup_path = path.with_extension(format!("v{current_ver}.bak.tmp"));
             let backup_err = |e: &dyn std::fmt::Display| {
                 DbError::BackupFailed(format!("{}: {e}", backup_path.display()))
             };
-            if backup_path.exists() {
-                std::fs::remove_file(&backup_path).map_err(|e| backup_err(&e))?;
+            if tmp_backup_path.exists() {
+                std::fs::remove_file(&tmp_backup_path).map_err(|e| backup_err(&e))?;
             }
-            conn.execute(
-                "VACUUM INTO ?1",
-                [backup_path
-                    .to_str()
-                    .ok_or_else(|| backup_err(&"non-UTF-8 path"))?],
-            )
-            .map_err(|e| backup_err(&e))?;
+            let tmp_str = tmp_backup_path
+                .to_str()
+                .ok_or_else(|| backup_err(&"non-UTF-8 path"))?;
+            if let Err(e) = conn.execute("VACUUM INTO ?1", [tmp_str]) {
+                let _ = std::fs::remove_file(&tmp_backup_path);
+                return Err(backup_err(&e));
+            }
+            std::fs::rename(&tmp_backup_path, &backup_path).map_err(|e| {
+                let _ = std::fs::remove_file(&tmp_backup_path);
+                backup_err(&e)
+            })?;
         }
 
         let tx = conn.transaction()?;
@@ -1122,7 +1129,7 @@ impl StateDb {
         let tx = conn.transaction()?;
         let affected = tx.execute(
             "UPDATE remote_node SET trashed = 1, owned_by_me = 0
-             WHERE account_id = ?1 AND feed_id = ?2",
+             WHERE account_id = ?1 AND feed_id = ?2 AND trashed = 0",
             params![account_id.0, fk],
         )?;
         tx.execute(
@@ -3910,5 +3917,119 @@ mod tests {
         let approved = db.get_safety_hold(hid_loc).unwrap().unwrap();
         assert_eq!(approved.reason, "final pending");
         assert_eq!(approved.reason_message, Some(hold_msg2));
+    }
+
+    #[test]
+    fn mark_shared_drive_revoked_ignores_already_trashed_rows() {
+        let db = StateDb::open_in_memory().unwrap();
+        let acct = AccountId("acct-rev".into());
+        let drive_id = FileId("sd-1".into());
+        let feed = FeedId::SharedDrive(drive_id.0.clone());
+        db.set_profile_meta(
+            &acct,
+            "u@e.com",
+            ProfileSyncMode::ReadWrite,
+            false,
+            None,
+            None,
+        )
+        .unwrap();
+        db.upsert_shared_drive(&acct, &drive_id, "Team", true)
+            .unwrap();
+        db.upsert_remote_node(
+            &acct,
+            &feed,
+            &RemoteItem {
+                id: FileId("f1".into()),
+                parent_id: Some(drive_id.clone()),
+                name: "a.txt".into(),
+                mime_type: "text/plain".into(),
+                sha256: None,
+                md5: None,
+                size: Some(1),
+                head_revision_id: Some(RevisionId("r1".into())),
+                version: None,
+                trashed: false,
+                created_time: None,
+                modified_time: Some(Timestamp::from_second(10).unwrap()),
+                can_trash: true,
+                can_edit: true,
+                owned_by_me: true,
+                resource_key: None,
+                shortcut_target_id: None,
+            },
+            None,
+        )
+        .unwrap();
+        db.upsert_remote_node(
+            &acct,
+            &feed,
+            &RemoteItem {
+                id: FileId("f2".into()),
+                parent_id: Some(drive_id.clone()),
+                name: "b.txt".into(),
+                mime_type: "text/plain".into(),
+                sha256: None,
+                md5: None,
+                size: Some(1),
+                head_revision_id: Some(RevisionId("r1".into())),
+                version: None,
+                trashed: true,
+                created_time: None,
+                modified_time: Some(Timestamp::from_second(10).unwrap()),
+                can_trash: true,
+                can_edit: true,
+                owned_by_me: false,
+                resource_key: None,
+                shortcut_target_id: None,
+            },
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(db.mark_shared_drive_revoked(&acct, &drive_id).unwrap(), 1);
+        assert_eq!(db.mark_shared_drive_revoked(&acct, &drive_id).unwrap(), 0);
+    }
+
+    #[test]
+    fn migration_backup_replaces_existing_atomically_and_preserves_on_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("state.db");
+        let bak_path = db_path.with_extension("v1.bak");
+        let tmp_path = db_path.with_extension("v1.bak.tmp");
+
+        // Create a v1 database and a pre-existing backup file.
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(SCHEMA_V1).unwrap();
+            conn.pragma_update(None, "user_version", 1).unwrap();
+        }
+        std::fs::write(&bak_path, b"old-backup").unwrap();
+
+        // Successful migration replaces the backup and leaves no .bak.tmp behind.
+        {
+            let db = StateDb::open(&db_path).unwrap();
+            assert!(db.quick_check().is_ok());
+        }
+        assert!(bak_path.exists());
+        assert!(!tmp_path.exists());
+        assert_ne!(std::fs::read(&bak_path).unwrap(), b"old-backup");
+
+        // If the temp path is a directory, backup fails without deleting the old backup.
+        let db_path2 = dir.path().join("state2.db");
+        let bak_path2 = db_path2.with_extension("v1.bak");
+        let tmp_path2 = db_path2.with_extension("v1.bak.tmp");
+        {
+            let conn = Connection::open(&db_path2).unwrap();
+            conn.execute_batch(SCHEMA_V1).unwrap();
+            conn.pragma_update(None, "user_version", 1).unwrap();
+        }
+        std::fs::write(&bak_path2, b"keep-me").unwrap();
+        std::fs::create_dir(&tmp_path2).unwrap();
+        assert!(matches!(
+            StateDb::open(&db_path2),
+            Err(DbError::BackupFailed(_))
+        ));
+        assert_eq!(std::fs::read(&bak_path2).unwrap(), b"keep-me");
     }
 }

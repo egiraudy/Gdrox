@@ -166,7 +166,7 @@ enum Commands {
         #[arg(long)]
         upload_limit_kbps: Option<u64>,
     },
-    /// Inspect and resolve sync conflicts (keep-both, keep-remote, keep-local)
+    /// Inspect and resolve sync conflicts (keep-both, keep-remote, keep-local, delete-again)
     Conflicts {
         #[command(subcommand)]
         action: ConflictCommands,
@@ -439,7 +439,7 @@ enum ConflictCommands {
     /// Resolve an open conflict by ID
     Resolve {
         id: i64,
-        /// Resolution strategy: keep-both, keep-remote, or keep-local
+        /// Resolution strategy: keep-both, keep-remote, keep-local, or delete-again
         #[arg(long)]
         resolution: String,
         #[arg(long, default_value = "default")]
