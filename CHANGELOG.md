@@ -22,6 +22,7 @@
 - An old version kept at the staging path when moving it into Holding fails can now be deleted, emptied and expired like any held item (#317, #457).
 
 ### Sync engine: planner, renames and conflicts
+- In Read Only, a file edited here and deleted on Drive is recorded as one conflict, not a new one every cycle (#257, PRNUM).
 - A file edited on this Mac and renamed on Drive in the same sync no longer leaves sync planning a no-op rename on every cycle (#449, #454).
 - Local and remote discovery are decoupled from transfers, with bounded concurrent workers (#25).
 - A planned Drive rename never overwrites a newer Drive move; Drive names are kept on moves, and the post-move location is recorded on edits (#183, #140).
