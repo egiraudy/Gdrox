@@ -229,3 +229,22 @@ async fn an_unchanged_held_file_stays_held_and_expires() {
     assert!(w.held_paths().is_empty());
     assert!(w.open_conflict_kinds().is_empty());
 }
+
+/// #310: reading the restored item for its local id fails. The item is back, so the conflict and
+/// the entries are recorded anyway (with no local id), and the error is still returned.
+#[tokio::test]
+async fn a_failed_read_after_the_restore_still_records_the_conflict() {
+    let w = World::held_a(ProfileSyncMode::ReadWrite).await;
+    w.fs.edit_held_file(&w.held_paths()[0], b"A edited".to_vec());
+    w.fs.inject_stat_failure_when_present(rel(&["a.txt"]));
+
+    let r = return_edited_held_items(&w.acct, false, w.ctx.now, 255, &w.db, &w.fs);
+    assert!(r.is_err(), "the failed read is still reported");
+    assert!(w.held_paths().is_empty());
+    assert_eq!(w.open_conflict_kinds(), ["edit_vs_delete"]);
+    let latest =
+        w.db.latest_activity_for_file(&w.acct, &FileId("fa".into()))
+            .unwrap()
+            .expect("an activity entry");
+    assert_eq!(latest.0, "conflict_edit_vs_delete");
+}
