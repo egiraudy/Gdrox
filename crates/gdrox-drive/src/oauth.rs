@@ -212,8 +212,8 @@ impl ServiceAccountCredentials {
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .unwrap_or(GOOGLE_TOKEN_URL)
-            .to_string();
+            .map(str::to_string)
+            .unwrap_or_else(crate::endpoints::token_url);
         validate_google_token_uri(&token_uri)?;
 
         // Validate that the private key parses into a usable RSA signing key up front.
