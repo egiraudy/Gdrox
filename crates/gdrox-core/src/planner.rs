@@ -3099,6 +3099,44 @@ mod tests {
     }
 
     #[test]
+    fn rebase_nested_renames_moves_a_leftover_temp_with_its_folder_but_not_one_made_in_the_plan() {
+        let mk = |id: &str, from: &[&str], to: &[&str]| PlannedOp::RenameLocal {
+            file_id: FileId(id.into()),
+            parent_file_id: None,
+            from: RelPath::new(from.iter().map(|s| s.to_string()).collect()),
+            to: RelPath::new(to.iter().map(|s| s.to_string()).collect()),
+            drive_name: String::new(),
+            local_name: String::new(),
+            name_key: String::new(),
+            was_disambiguated: false,
+        };
+        let rules = VolumeRules::macos_apfs_default();
+        let tmp = format!("{CYCLE_TEMP_PREFIX}1-f");
+        // A temp left in the old `P` by an earlier cycle follows `P -> Q` (#283).
+        let got = rebase_nested_renames(
+            vec![mk("p", &["P"], &["Q"]), mk("f", &["P", &tmp], &["Q", "a"])],
+            &rules,
+        );
+        let PlannedOp::RenameLocal { from, .. } = &got[1] else {
+            unreachable!()
+        };
+        assert_eq!(from.to_string(), format!("Q/{tmp}"));
+        // A temp this plan moves a file to in the new `P` does not.
+        let got = rebase_nested_renames(
+            vec![
+                mk("p", &["P"], &["Q"]),
+                mk("f", &["R", "b"], &["P", &tmp]),
+                mk("f", &["P", &tmp], &["P", "a"]),
+            ],
+            &rules,
+        );
+        let PlannedOp::RenameLocal { from, .. } = &got[2] else {
+            unreachable!()
+        };
+        assert_eq!(from.to_string(), format!("P/{tmp}"));
+    }
+
+    #[test]
     fn project_remote_tree_bridges_multi_level_excludes_and_caps_ancestor_depth() {
         // Multi-level bridge (`root -> Outer -> Inner -> Leaf`) projects Leaf; an included folder
         // is not marked as a bridge (no MergeIntoExcluded for new local files inside it).
