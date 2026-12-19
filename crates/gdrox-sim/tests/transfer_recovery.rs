@@ -20,8 +20,8 @@
 use gdrox_core::db::OpJournalRow;
 use gdrox_core::{
     AccountId, CrashPoint, ExecError, ExecOptions, FeedId, FileId, HeldItemRow, LocalFs, OpId,
-    PlanContext, ProfileSyncMode, RelPath, RevisionId, Staged, StateDb, SyncController, TreeState,
-    VolumeRules, execute_plan_with_options, plan, recover_on_launch,
+    PlanContext, ProfileSyncMode, RelPath, RemoteError, RevisionId, Staged, StateDb,
+    SyncController, TreeState, VolumeRules, execute_plan_with_options, plan, recover_on_launch,
 };
 use gdrox_sim::{RemoteErrorKind, SimFs, SimRemote, sha256_hex};
 use jiff::{SignedDuration, Timestamp};
@@ -331,10 +331,44 @@ async fn resumed_upload_still_offline_keeps_the_row() {
 #[tokio::test]
 async fn resumed_upload_refused_drops_the_row() {
     let (w, reserved) = dropped_upload().await;
-    w.remote
-        .inject_next_upload_error(RemoteErrorKind::AuthRevoked);
+    w.remote.inject_next_upload_error(RemoteErrorKind::NotFound);
     assert_eq!(w.recover().await.unwrap(), 1);
     assert!(w.rows().is_empty());
+    assert_eq!(w.synced_sha(&reserved), None);
+}
+
+/// #250: a revoked sign-in stops recovery (the agent then pauses the profile) and keeps the
+/// row, its resumable session and its snapshot for the launch after the user signs in again.
+fn assert_stopped_by_auth_revoked(result: Result<u64, ExecError>) {
+    let err = result.unwrap_err();
+    assert!(
+        matches!(err, ExecError::Remote(RemoteError::AuthRevoked)),
+        "{err:?}"
+    );
+}
+
+#[tokio::test]
+async fn upload_check_auth_revoked_stops_recovery_and_keeps_the_row() {
+    let (w, _) = dropped_upload().await;
+    let before = w.rows().remove(0);
+    w.remote.inject_next_error(RemoteErrorKind::AuthRevoked);
+    assert_stopped_by_auth_revoked(w.recover().await);
+    let after = w.rows().remove(0);
+    assert_eq!(after.upload_session_uri, before.upload_session_uri);
+    assert_eq!(after.staging_path, before.staging_path);
+    assert!(after.staging_path.is_some());
+}
+
+#[tokio::test]
+async fn resumed_upload_auth_revoked_stops_recovery_and_keeps_the_row() {
+    let (w, reserved) = dropped_upload().await;
+    let before = w.rows().remove(0);
+    w.remote
+        .inject_next_upload_error(RemoteErrorKind::AuthRevoked);
+    assert_stopped_by_auth_revoked(w.recover().await);
+    let after = w.rows().remove(0);
+    assert_eq!(after.upload_session_uri, before.upload_session_uri);
+    assert_eq!(after.staging_path, before.staging_path);
     assert_eq!(w.synced_sha(&reserved), None);
 }
 
@@ -443,10 +477,34 @@ async fn resumed_update_still_offline_keeps_the_row() {
 #[tokio::test]
 async fn resumed_update_refused_drops_the_row() {
     let w = dropped_update().await;
-    w.remote
-        .inject_next_upload_error(RemoteErrorKind::AuthRevoked);
+    w.remote.inject_next_upload_error(RemoteErrorKind::NotFound);
     assert_eq!(w.recover().await.unwrap(), 1);
     assert!(w.rows().is_empty());
+    assert_eq!(w.synced_sha(&f_a()), Some(sha256_hex(b"drive")));
+}
+
+#[tokio::test]
+async fn update_check_auth_revoked_stops_recovery_and_keeps_the_row() {
+    let w = dropped_update().await;
+    let before = w.rows().remove(0);
+    w.remote.inject_next_error(RemoteErrorKind::AuthRevoked);
+    assert_stopped_by_auth_revoked(w.recover().await);
+    let after = w.rows().remove(0);
+    assert_eq!(after.upload_session_uri, before.upload_session_uri);
+    assert_eq!(after.staging_path, before.staging_path);
+    assert!(after.staging_path.is_some());
+}
+
+#[tokio::test]
+async fn resumed_update_auth_revoked_stops_recovery_and_keeps_the_row() {
+    let w = dropped_update().await;
+    let before = w.rows().remove(0);
+    w.remote
+        .inject_next_upload_error(RemoteErrorKind::AuthRevoked);
+    assert_stopped_by_auth_revoked(w.recover().await);
+    let after = w.rows().remove(0);
+    assert_eq!(after.upload_session_uri, before.upload_session_uri);
+    assert_eq!(after.staging_path, before.staging_path);
     assert_eq!(w.synced_sha(&f_a()), Some(sha256_hex(b"drive")));
 }
 
@@ -469,6 +527,15 @@ async fn staging_check_offline_keeps_the_staged_bytes() {
     w.remote
         .inject_next_error(RemoteErrorKind::Transport("offline".into()));
     w.recover().await.unwrap();
+    assert_eq!(w.rows().len(), 1);
+    assert_eq!(w.fs.staged_count(), 1);
+}
+
+#[tokio::test]
+async fn staging_check_auth_revoked_stops_recovery_and_keeps_the_staged_bytes() {
+    let w = staged_download().await;
+    w.remote.inject_next_error(RemoteErrorKind::AuthRevoked);
+    assert_stopped_by_auth_revoked(w.recover().await);
     assert_eq!(w.rows().len(), 1);
     assert_eq!(w.fs.staged_count(), 1);
 }

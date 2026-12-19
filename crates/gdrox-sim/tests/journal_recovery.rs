@@ -196,6 +196,23 @@ async fn interrupted_trash_recovery_keeps_its_journal_row() {
 }
 
 #[tokio::test]
+async fn trash_recovery_with_auth_revoked_stops_and_keeps_its_journal_row() {
+    let w = trash_world();
+    w.remote.inject_next_error(RemoteErrorKind::AuthRevoked);
+    let err = recover(&w).await.unwrap_err();
+    assert!(
+        matches!(err, ExecError::Remote(RemoteError::AuthRevoked)),
+        "{err:?}"
+    );
+    assert!(has_synced(&w, "d1"));
+    assert_eq!(
+        pending(&w),
+        1,
+        "retried after the user signs in again (#250)"
+    );
+}
+
+#[tokio::test]
 async fn trash_recovery_after_another_error_drops_the_row_and_keeps_the_item() {
     let w = trash_world();
     w.remote
@@ -293,4 +310,22 @@ async fn interrupted_folder_create_recovery_keeps_its_journal_row() {
     );
     assert!(!has_synced(&w, "n1"));
     assert_eq!(pending(&w), 1);
+}
+
+#[tokio::test]
+async fn folder_create_recovery_with_auth_revoked_stops_and_keeps_its_journal_row() {
+    let w = create_world();
+    w.remote.put_folder("n1", "root", "New", t0());
+    w.remote.inject_next_error(RemoteErrorKind::AuthRevoked);
+    let err = recover(&w).await.unwrap_err();
+    assert!(
+        matches!(err, ExecError::Remote(RemoteError::AuthRevoked)),
+        "{err:?}"
+    );
+    assert!(!has_synced(&w, "n1"));
+    assert_eq!(
+        pending(&w),
+        1,
+        "retried after the user signs in again (#250)"
+    );
 }
