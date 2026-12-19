@@ -5345,6 +5345,13 @@ fn commit_download_synced(
     Ok(())
 }
 
+/// Errors that end launch recovery and leave every remaining journal row, resumable session,
+/// snapshot and staged file for the next launch: a pause or preemption (`Interrupted`), and a
+/// revoked sign-in (`AuthRevoked`), which the agent turns into `auth_revoked_paused` (#250).
+fn recovery_must_stop(err: &RemoteError) -> bool {
+    matches!(err, RemoteError::Interrupted | RemoteError::AuthRevoked)
+}
+
 /// Crash-recovery routine run on agent launch before planning any new work.
 ///
 /// Inspects every unfinished `op_journal` row against real filesystem state:
@@ -5441,8 +5448,8 @@ pub async fn recover_on_launch<R: RemoteProvider>(
                         db.delete_synced_node(account_id, &pre.file_id)?;
                         let _ = db.delete_selection_rule(account_id, &pre.file_id);
                     }
-                    Err(RemoteError::Interrupted) => {
-                        return Err(ExecError::Remote(RemoteError::Interrupted));
+                    Err(e) if recovery_must_stop(&e) => {
+                        return Err(ExecError::Remote(e));
                     }
                     _ => {}
                 }
@@ -5492,8 +5499,8 @@ pub async fn recover_on_launch<R: RemoteProvider>(
                             )?;
                         }
                     }
-                    Err(RemoteError::Interrupted) => {
-                        return Err(ExecError::Remote(RemoteError::Interrupted));
+                    Err(e) if recovery_must_stop(&e) => {
+                        return Err(ExecError::Remote(e));
                     }
                     _ => {}
                 }
@@ -5557,8 +5564,8 @@ pub async fn recover_on_launch<R: RemoteProvider>(
                             Some(&JD_UPLOAD_NEW_RECOVERED.message()),
                         )?;
                     }
-                    Err(RemoteError::Interrupted) => {
-                        return Err(ExecError::Remote(RemoteError::Interrupted));
+                    Err(e) if recovery_must_stop(&e) => {
+                        return Err(ExecError::Remote(e));
                     }
                     Err(e) if is_retryable_remote_err(&e) => {
                         // Offline or transient blip on launch: keep session URI, snapshot, and journal row!
@@ -5661,8 +5668,8 @@ pub async fn recover_on_launch<R: RemoteProvider>(
                                         Some(&JD_UPLOAD_NEW_RESUMED.message()),
                                     )?;
                                 }
-                                Err(RemoteError::Interrupted) => {
-                                    return Err(ExecError::Remote(RemoteError::Interrupted));
+                                Err(e) if recovery_must_stop(&e) => {
+                                    return Err(ExecError::Remote(e));
                                 }
                                 Err(e) if is_retryable_remote_err(&e) => {
                                     // Still offline / transient error: preserve session URI, snapshot, and journal row!
@@ -5739,8 +5746,8 @@ pub async fn recover_on_launch<R: RemoteProvider>(
                             mtime_nanos: pre.snapshot_mtime_nanos,
                         })?;
                     }
-                    Err(RemoteError::Interrupted) => {
-                        return Err(ExecError::Remote(RemoteError::Interrupted));
+                    Err(e) if recovery_must_stop(&e) => {
+                        return Err(ExecError::Remote(e));
                     }
                     Err(e) if is_retryable_remote_err(&e) => {
                         // Offline or transient blip on launch: keep session URI, snapshot, and journal row!
@@ -5826,8 +5833,8 @@ pub async fn recover_on_launch<R: RemoteProvider>(
                                         Some(&JD_UPLOAD_UPDATE_RESUMED.message()),
                                     )?;
                                 }
-                                Err(RemoteError::Interrupted) => {
-                                    return Err(ExecError::Remote(RemoteError::Interrupted));
+                                Err(e) if recovery_must_stop(&e) => {
+                                    return Err(ExecError::Remote(e));
                                 }
                                 Err(e) if is_retryable_remote_err(&e) => {
                                     // Still offline / transient error: preserve session URI, snapshot, and journal row!
@@ -5878,8 +5885,8 @@ pub async fn recover_on_launch<R: RemoteProvider>(
                 // Check if remote revision still matches; keep partial staging if offline/transient.
                 let rev_still_matches = match remote.metadata(&pre.file_id).await {
                     Ok(meta) => meta.head_revision_id.as_ref() == Some(&pre.revision_id),
-                    Err(RemoteError::Interrupted) => {
-                        return Err(ExecError::Remote(RemoteError::Interrupted));
+                    Err(e) if recovery_must_stop(&e) => {
+                        return Err(ExecError::Remote(e));
                     }
                     Err(e) if is_retryable_remote_err(&e) => continue,
                     Err(_) => false,

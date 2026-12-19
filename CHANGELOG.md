@@ -45,6 +45,7 @@
 - The database is rebuilt only when it is corrupt (#130).
 - Sync-root moves are reported and persisted; periodic jobs stay on schedule (#133).
 - Upload session URIs are journaled in the state DB, not the keychain (#83).
+- A revoked sign-in during launch recovery pauses sync and keeps unfinished uploads, downloads, Drive trashes and folder creates for after sign-in, instead of dropping them (#250, #PRNUM).
 
 ### Selective sync and folder rules
 - A folder-selection Save commits all its rules at once and stays visible if refused (#201, #43). The CLI `select` and `SelectFolder` use the same checked batch path (#159).
