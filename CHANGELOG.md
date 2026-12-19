@@ -19,7 +19,7 @@
 - Hygiene bundle from #226: record replaced stubs in Holding, write migration backups via a temp file before replacing the old backup, avoid re-logging already-trashed Shared Drive revocations, create agent logs `0600` append-only, loop on extended 429 rate-limit deadlines, drop unused `download_file_range`, and fix `--yes`, `delete-again`, and upload-session docs/help (#448).
 
 ### Sync engine: planner, renames and conflicts
-- A file edited on this Mac and renamed on Drive in the same sync no longer leaves sync planning a no-op rename on every cycle (#449).
+- A file edited on this Mac and renamed on Drive in the same sync no longer leaves sync planning a no-op rename on every cycle (#449, #454).
 - Local and remote discovery are decoupled from transfers, with bounded concurrent workers (#25).
 - A planned Drive rename never overwrites a newer Drive move; Drive names are kept on moves, and the post-move location is recorded on edits (#183, #140).
 - Rename handling: chains into a freed name, folders swapping names, adopted items that trade names, an adoption waiting for the op that frees its name, and renaming a folder then recreating its old name all converge (#282, #293, #295, #297, #198). A file moved out of a trashed folder into a freed name lands (#292). Downloads and local moves wait for a name another synced item holds (#307).
