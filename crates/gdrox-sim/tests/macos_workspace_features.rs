@@ -155,6 +155,11 @@ async fn stub_tamper_restores_stub_and_tags_file_id_without_uploading() {
         held[0].size_bytes,
         b"{\"url\":\"https://evil.example.com\"}\n".len() as u64
     );
+    assert_eq!(held[0].held_at, ctx.now);
+    assert_eq!(
+        held[0].expires_at,
+        ctx.now + jiff::SignedDuration::from_hours(30 * 24)
+    );
 }
 
 #[tokio::test]
