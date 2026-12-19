@@ -1,6 +1,6 @@
 # Working on Gdrox (for AI agents and people)
 
-Gdrox is a two-way Google Drive sync engine for macOS: a Rust core (`crates/gdrox-core`), a Drive client (`gdrox-drive`), an agent daemon and CLI, a simulator (`gdrox-sim`) and a SwiftUI app (`macos/`). The product is described in `specs/Gdrox user stories.md` and the design in `specs/Gdrox architecture.md`; `docs/development.md` covers building and testing.
+Gdrox is a two-way Google Drive sync engine for macOS: a Rust core (`crates/gdrox-core`), a Drive client (`gdrox-drive`), an agent daemon and CLI, a simulator (`gdrox-sim`) and a SwiftUI app (`macos/`). The product is described in `specs/Gdrox user stories.md` and the design in `specs/Gdrox architecture.md`; `docs/development.md` covers building and testing, and [`CONTRIBUTING.md`](CONTRIBUTING.md) is the quick entry point for contributors.
 
 ## How work flows
 Tickets follow [the ticket workflow](docs/ticket-workflow.md): labels (`type:`, `sev:`, `area:`, `status:`, `lane:`) say what a ticket is, where it stands, and how much an agent may do alone. Three skills in `.agents/skills/` (linked from `.claude/skills/` for Claude Code) run it:
