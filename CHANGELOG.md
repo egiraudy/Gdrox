@@ -116,7 +116,7 @@
 - Tests for the sync controller's pause, shutdown and preemption flags and the per-folder pending and active counts the app shows (#423).
 - `cargo-deny` and `cargo-mutants` are set up (#229).
 - Tests for how Drive names become local names (control and Windows-reserved characters, dot names, byte-limit cuts that keep the extension and whole characters) and for Google Workspace stub kinds, links and extensions (#464).
-- Tests for Shared Drive feed ids, the root path, the macOS slash mapping in older saved volume rules, malformed version numbers, and what a platform gets from the filesystem and host defaults it does not override (#PRNUM).
+- Tests for Shared Drive feed ids, the root path, the macOS slash mapping in older saved volume rules, malformed version numbers, and what a platform gets from the filesystem and host defaults it does not override (#471).
 
 ### Dependencies
 - `rusqlite` and `serde` updated (#233), then `rusqlite` 0.44 (#389); `reqwest` 0.13 keeping the bundled TLS roots (#390); `sha2` and `md-5` 0.11 (#387); `base64` 0.23 and `rand` 0.10 (#386).
