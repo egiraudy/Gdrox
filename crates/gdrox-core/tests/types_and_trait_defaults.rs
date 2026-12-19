@@ -36,9 +36,9 @@ fn volume_rules_saved_before_slash_mapping_existed_keep_the_macos_slash_mapping(
 }
 
 #[test]
-fn version_numbers_with_a_plus_sign_are_refused() {
-    // `u64::from_str` takes a leading `+`, so the digit check is what refuses it.
-    for raw in ["1.+2.3", "+1.2.3", "1.2.+3"] {
+fn malformed_version_numbers_are_refused() {
+    // A `+` starts build metadata, so a signed part leaves too few core parts.
+    for raw in ["1.+2.3", "+1.2.3", "1.2.+3", "1..3", "1.2.x", "1.02.3"] {
         assert!(SemVer::parse(raw).is_err(), "{raw}");
     }
     let v = SemVer::parse("1.2.3").unwrap();
