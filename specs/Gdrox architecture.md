@@ -77,11 +77,16 @@ This is the trait in `crates/gdrox-core/src/traits.rs`, without doc comments (#1
 
 ## Portable core and platform interfaces
 
-The Rust core holds everything with a decision in it: planner, safety gate, executor, journal, database, Drive client, quota governor, naming policy, conflict rules and the simulator. It never calls an OS API. It sees the platform only through three interfaces, written as guarantees rather than as macOS primitives, so a platform that cannot meet a guarantee says so through `probe` and the core refuses that root.
+The Rust core holds everything with a decision in it: planner, safety gate, executor, journal, database, Drive client, quota governor, naming policy, conflict rules and the simulator. It sees the platform through three interfaces, written as guarantees rather than as macOS primitives, so a platform that cannot meet a guarantee says so through `probe` and the core refuses that root.
 
 - `LocalFs`: scan, stat, stage, snapshot, create (never clobbers), replace (returns the displaced version), rename, hold and restore, durability, item tags.
 - `Watcher`: dirty paths plus an explicit `Lost` event, so overflow always means rescan.
 - `Host`: secret store, power and network conditions, opening URLs, data directory.
+
+The core calls `std::fs` directly in only two places, neither of which touches user files:
+
+- **State database files (`crates/gdrox-core/src/db.rs`):** `StateDb::open` creates the database's parent folder, `move_db_aside` renames a corrupt database and its `-wal`/`-shm` sidecars aside, and `migrate_if_needed` manages pre-migration backups (removing stale or failed `.v<ver>.bak.tmp` files and renaming the finished backup over `.v<ver>.bak`). These are portable `std::fs` calls inside Gdrox's own data folder, and SQLite opens the same path itself.
+- **Time zone lookups (`crates/gdrox-core/src/timezone.rs`):** reading system TZif files from zoneinfo directories and `/etc/localtime` stays in the core until a port without zoneinfo files needs them behind `Host` (see **Platform matrix** below).
 
 An excerpt of `LocalFs` (the full trait in `traits.rs` adds staging, hashing and snapshot-reading helpers, `create_dir`, `remove_empty_dir` and `available_bytes`):
 
