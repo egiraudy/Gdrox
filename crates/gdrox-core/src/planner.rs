@@ -2323,7 +2323,26 @@ fn rebase_nested_renames(mut ops: Vec<PlannedOp>, rules: &VolumeRules) -> Vec<Pl
     };
     // shortcut: O(n^2) in local renames per plan; fine for the few a cycle carries, revisit if
     // a plan ever holds tens of thousands of them.
+    // A cycle temp path an earlier rename in this plan moves its item to is already in the
+    // folder's new name, so an earlier rename of the old folder at that name must not move it
+    // (#283).
+    let made_here: Vec<bool> = (0..ops.len())
+        .map(|j| {
+            let Some((from, _)) = paths(&mut ops[j]) else {
+                return false;
+            };
+            let from = normalized_path_key(from, rules);
+            from.last()
+                .is_some_and(|s| s.starts_with(CYCLE_TEMP_PREFIX))
+                && (0..j).any(|i| {
+                    paths(&mut ops[i]).is_some_and(|(_, to)| normalized_path_key(to, rules) == from)
+                })
+        })
+        .collect();
     for j in 0..ops.len() {
+        if made_here[j] {
+            continue;
+        }
         for i in 0..j {
             let Some((ifrom, ito)) = paths(&mut ops[i]).map(|(f, t)| (f.clone(), t.clone())) else {
                 continue;

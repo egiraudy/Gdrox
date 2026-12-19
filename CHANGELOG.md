@@ -25,6 +25,7 @@
 - Local and remote discovery are decoupled from transfers, with bounded concurrent workers (#25).
 - A planned Drive rename never overwrites a newer Drive move; Drive names are kept on moves, and the post-move location is recorded on edits (#183, #140).
 - Rename handling: chains into a freed name, folders swapping names, adopted items that trade names, an adoption waiting for the op that frees its name, and renaming a folder then recreating its old name all converge (#282, #293, #295, #297, #198). A file moved out of a trashed folder into a freed name lands (#292). Downloads and local moves wait for a name another synced item holds (#307).
+- Files swapping names inside a folder that takes a renamed folder's old name now land in one cycle instead of keeping their temporary names for a cycle (#283).
 - A new Drive item never takes over a renamed item's local entry, and a conflicted copy never takes over the original's row (#271, #277).
 - A file moved under a new inode stays the same Drive file; move detection ignores ignored names such as `report.pdf~` (#204, #305).
 - Dependent planner ops are ordered, and both sides of new/new clashes are kept (#165).
