@@ -43,6 +43,10 @@ struct Inner {
     /// Error returned by the next `changes()` call only, whatever calls come before it.
     next_changes_error: Option<RemoteErrorKind>,
     next_upload_error: Option<RemoteErrorKind>,
+    /// Error returned by the next `revisions()` call only, whatever calls come before it.
+    next_revisions_error: Option<RemoteErrorKind>,
+    /// Error returned by the next `download()` call only, whatever calls come before it.
+    next_download_error: Option<RemoteErrorKind>,
     /// Optional partial download limit (bytes per download call before returning a transient error).
     max_chunk_before_disconnect: Option<usize>,
     download_calls: u64,
@@ -70,6 +74,8 @@ impl Default for Inner {
             next_error: None,
             next_changes_error: None,
             next_upload_error: None,
+            next_revisions_error: None,
+            next_download_error: None,
             max_chunk_before_disconnect: None,
             download_calls: 0,
             write_calls: 0,
@@ -114,6 +120,14 @@ impl SimRemote {
 
     pub fn inject_next_upload_error(&self, err: RemoteErrorKind) {
         self.inner.lock().unwrap().next_upload_error = Some(err);
+    }
+
+    pub fn inject_next_revisions_error(&self, err: RemoteErrorKind) {
+        self.inner.lock().unwrap().next_revisions_error = Some(err);
+    }
+
+    pub fn inject_next_download_error(&self, err: RemoteErrorKind) {
+        self.inner.lock().unwrap().next_download_error = Some(err);
     }
 
     pub fn set_disconnect_after_bytes(&self, limit: Option<usize>) {
@@ -553,6 +567,9 @@ impl RemoteProvider for SimRemote {
     async fn revisions(&self, id: &FileId) -> Result<Vec<Revision>, RemoteError> {
         let mut g = self.inner.lock().unwrap();
         Self::take_injected_error(&mut g)?;
+        if let Some(kind) = g.next_revisions_error.take() {
+            return Err(Self::injected(kind));
+        }
         let rec = g
             .files
             .get(id)
@@ -641,6 +658,9 @@ impl RemoteProvider for SimRemote {
         let (slice, disconnect_after) = {
             let mut g = self.inner.lock().unwrap();
             Self::take_injected_error(&mut g)?;
+            if let Some(kind) = g.next_download_error.take() {
+                return Err(Self::injected(kind));
+            }
             g.download_calls += 1;
             let rec = g
                 .files

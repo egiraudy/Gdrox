@@ -24,6 +24,7 @@
 ### Sync engine: planner, renames and conflicts
 - In Read Only, a file edited here and deleted on Drive is recorded as one conflict, not a new one every cycle (#257, #462).
 - A pause, a revoked sign-in or a full disk while uploading the conflicted copy of an edit conflict now stops or fails the sync instead of being ignored; the conflict is still recorded (#258, #475).
+- A pause or revoked sign-in while checking for a Drive edit that landed during an upload now stops the sync and keeps the journal entry, instead of being ignored and losing that edit's conflicted copy (#472).
 - A conflicted copy whose download or upload fails right after the local edit is moved aside now still appears in the Conflicts list (#278, #483).
 - A file edited on this Mac and renamed on Drive in the same sync no longer leaves sync planning a no-op rename on every cycle (#449, #454).
 - Local and remote discovery are decoupled from transfers, with bounded concurrent workers (#25).

@@ -4814,8 +4814,18 @@ pub(crate) async fn recover_missed_revisions<R: RemoteProvider>(
     remote: &R,
 ) -> Result<u64, ExecError> {
     let mut conflicts_recorded = 0u64;
+    let revs = match (base_revision_id, new_revision_id) {
+        (Some(_), Some(_)) => match remote.revisions(file_id).await {
+            Ok(revs) => revs,
+            // A pause or a revoked sign-in must reach the caller: carrying on would record the
+            // update as synced and lose the chance to save the missed revision (#472).
+            Err(e) if recovery_must_stop(&e) => return Err(e.into()),
+            // Any other failure keeps the old best-effort behavior (Drive history keeps it).
+            Err(_) => Vec::new(),
+        },
+        _ => Vec::new(),
+    };
     if let (Some(base_rev), Some(new_rev)) = (base_revision_id, new_revision_id)
-        && let Ok(revs) = remote.revisions(file_id).await
         && let Some(base_idx) = revs.iter().position(|r| &r.id == base_rev)
         && let Some(new_idx) = revs.iter().position(|r| &r.id == new_rev)
         && new_idx > base_idx + 1
@@ -4825,11 +4835,15 @@ pub(crate) async fn recover_missed_revisions<R: RemoteProvider>(
             let race_path = free_conflicted_copy_path(fs, rel_path, "remote", now, max_name_bytes)?;
             let race_op = OpId(db.next_op_id()? as u64);
             if let Ok(staged) = fs.open_staging(race_op) {
-                if remote
-                    .download(file_id, &missed.id, 0, fs, &staged)
-                    .await
-                    .is_ok()
-                {
+                let downloaded = remote.download(file_id, &missed.id, 0, fs, &staged).await;
+                let downloaded = match downloaded {
+                    Err(e) if recovery_must_stop(&e) => {
+                        let _ = fs.discard_staged(&staged);
+                        return Err(e.into());
+                    }
+                    other => other,
+                };
+                if downloaded.is_ok() {
                     let _ = fs.make_durable(&[DurableItem::Staged(staged.path.clone())]);
                     if let Ok(inst) = fs.create(&staged, &race_path)
                         && fs
