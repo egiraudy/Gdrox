@@ -198,7 +198,7 @@ GDROX_SIM_SEED=29 cargo test -p gdrox-sim --test randomized_invariants -- --noca
 GDROX_SIM_SEEDS=5000 cargo test -p gdrox-sim --test randomized_invariants --release
 ```
 
-Until #449 (sync never settles after a Drive rename plus a local edit) is fixed, seeds listed in `KNOWN_UNSETTLED` skip the settle check; seeds 0 to 599 are covered, so a longer run may still report a "did not settle" failure beyond that, which is the same bug. A seed that finds a real bug gets its own `type:bug` ticket. Until it is fixed, list the seed in `KNOWN_UNSETTLED` (for a sync that never settles) with the ticket number; do not weaken a check.
+A seed that finds a real bug gets its own `type:bug` ticket, and stays failing until the fix lands; do not weaken a check or skip a seed.
 
 ### Dependency and test-quality checks
 
