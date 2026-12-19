@@ -1251,8 +1251,8 @@ async fn uncheck_after_moving_items_out_into_kept_folder_blocks_until_the_move_s
     .unwrap();
     assert_eq!(
         out,
-        gdrox_core::UncheckOutcome::BlockedDirty {
-            dirty_paths: vec![rel(&["Keep", "y.txt"])]
+        gdrox_core::UncheckOutcome::BlockedMoved {
+            moved_to: rel(&["Keep", "y.txt"])
         }
     );
     assert_eq!(w.db.list_selection_rules(&w.acct).unwrap(), rules_before);
@@ -1350,8 +1350,8 @@ async fn uncheck_blocks_on_items_moved_into_a_kept_subfolder_or_out_of_an_absent
     .unwrap();
     assert_eq!(
         out,
-        gdrox_core::UncheckOutcome::BlockedDirty {
-            dirty_paths: vec![rel(&["z.txt"])]
+        gdrox_core::UncheckOutcome::BlockedMoved {
+            moved_to: rel(&["z.txt"])
         }
     );
     assert_eq!(w.db.list_selection_rules(&w.acct).unwrap(), rules_before);
