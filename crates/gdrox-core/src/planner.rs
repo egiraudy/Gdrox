@@ -1852,6 +1852,13 @@ fn project_remote_tree(
         .copied()
         .unwrap_or(SelectionMode::Include);
 
+    let local_disk_name_by_id: HashMap<&LocalFileId, &str> = state
+        .local
+        .iter()
+        .filter(|l| l.disappeared_at.is_none())
+        .map(|l| (&l.local_file_id, l.disk_name.as_str()))
+        .collect();
+
     let mut projected = Vec::new();
     let mut detached_bridges: Vec<DetachedBridge> = Vec::new();
     let mut visited_folders: HashSet<FileId> = HashSet::new();
@@ -1900,6 +1907,12 @@ fn project_remote_tree(
                     .map(|s| s.agreed_local_name.clone())
                     .filter(|n| !n.starts_with(CYCLE_TEMP_PREFIX)),
                 existing_drive_name: existing.map(|s| s.agreed_drive_name.clone()),
+                renamed_locally: existing.is_some_and(|s| {
+                    child.name == s.agreed_drive_name
+                        && local_disk_name_by_id
+                            .get(&s.local_file_id)
+                            .is_some_and(|n| *n != s.agreed_local_name)
+                }),
             });
             active_children.push((child, effective_mode));
         }

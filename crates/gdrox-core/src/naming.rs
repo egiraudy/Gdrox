@@ -214,6 +214,9 @@ pub struct SiblingCandidate {
     /// Existing local name from `synced_node`, kept stable if the Drive name has not changed.
     pub existing_local_name: Option<String>,
     pub existing_drive_name: Option<String>,
+    /// Renamed away on this Mac while Drive kept its name: the rename is about to be pushed, so
+    /// the name is as good as free for a sibling that Drive renamed into it (#298).
+    pub renamed_locally: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -241,7 +244,8 @@ pub fn resolve_sibling_names(
     let mut pinned: Vec<&SiblingCandidate> = candidates
         .iter()
         .filter(|c| {
-            c.existing_local_name.is_some()
+            !c.renamed_locally
+                && c.existing_local_name.is_some()
                 && c.existing_drive_name.as_deref() == Some(c.drive_name.as_str())
         })
         .collect();
@@ -273,11 +277,16 @@ pub fn resolve_sibling_names(
     }
 
     // Pass 2: sort remaining deterministically: oldest created_time first, then file_id.
-    remaining.sort_by(|a, b| match (a.created_time, b.created_time) {
-        (Some(ta), Some(tb)) => ta.cmp(&tb).then_with(|| a.file_id.cmp(&b.file_id)),
-        (Some(_), None) => std::cmp::Ordering::Less,
-        (None, Some(_)) => std::cmp::Ordering::Greater,
-        (None, None) => a.file_id.cmp(&b.file_id),
+    // A sibling renamed away on this Mac yields the base name to the others.
+    remaining.sort_by(|a, b| {
+        a.renamed_locally.cmp(&b.renamed_locally).then_with(|| {
+            match (a.created_time, b.created_time) {
+                (Some(ta), Some(tb)) => ta.cmp(&tb).then_with(|| a.file_id.cmp(&b.file_id)),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => a.file_id.cmp(&b.file_id),
+            }
+        })
     });
 
     for c in remaining {
@@ -386,6 +395,7 @@ mod tests {
                 created_time: Some(ts(200)),
                 existing_local_name: None,
                 existing_drive_name: None,
+                renamed_locally: false,
             },
             SiblingCandidate {
                 file_id: FileId("id-older".into()),
@@ -394,6 +404,7 @@ mod tests {
                 created_time: Some(ts(100)),
                 existing_local_name: None,
                 existing_drive_name: None,
+                renamed_locally: false,
             },
             // NFC "Cafe\u{00e9}" vs NFD "Cafe\u{0301}"
             SiblingCandidate {
@@ -403,6 +414,7 @@ mod tests {
                 created_time: Some(ts(100)),
                 existing_local_name: None,
                 existing_drive_name: None,
+                renamed_locally: false,
             },
             SiblingCandidate {
                 file_id: FileId("id-nfd".into()),
@@ -411,6 +423,7 @@ mod tests {
                 created_time: Some(ts(200)),
                 existing_local_name: None,
                 existing_drive_name: None,
+                renamed_locally: false,
             },
         ];
 
@@ -446,6 +459,7 @@ mod tests {
             created_time: Some(ts(200)),
             existing_local_name: Some("Budget (a3f9).pdf".into()),
             existing_drive_name: Some("Budget.pdf".into()),
+            renamed_locally: false,
         }];
         let assigned = resolve_sibling_names(&candidates, &rules);
         assert_eq!(
@@ -510,6 +524,7 @@ mod tests {
                 created_time: Some(ts(100)),
                 existing_local_name: None,
                 existing_drive_name: None,
+                renamed_locally: false,
             },
             SiblingCandidate {
                 file_id: FileId("google-doc".into()),
@@ -518,6 +533,7 @@ mod tests {
                 created_time: Some(ts(200)),
                 existing_local_name: None,
                 existing_drive_name: None,
+                renamed_locally: false,
             },
         ];
         let assigned = resolve_sibling_names(&candidates, &rules);
