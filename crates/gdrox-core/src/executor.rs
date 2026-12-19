@@ -2544,6 +2544,8 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
 
                 // 3. In ReadWrite mode, upload the local conflicted copy as a new Drive file.
                 let mut conflict_remote_id = None;
+                // `Some(None)`: paused; `Some(Some(e))`: fail the cycle with `e`.
+                let mut stop_after_record: Option<Option<ExecError>> = None;
                 if ctx.sync_mode == ProfileSyncMode::ReadWrite
                     && let Some(conflict_name) = conflict_path.segments().last().cloned()
                 {
@@ -2562,7 +2564,7 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                         },
                     );
                     controller.set_snapshot(queue.clone());
-                    if let Ok(Some(uploaded)) = run_journaled_upload_new(
+                    match run_journaled_upload_new(
                         ctx,
                         account_id,
                         parent_id,
@@ -2577,7 +2579,21 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                     )
                     .await
                     {
-                        conflict_remote_id = Some(uploaded.id);
+                        Ok(uploaded) => conflict_remote_id = uploaded.map(|u| u.id),
+                        // A pause, a revoked sign-in or a full disk must reach the agent
+                        // (#258). The conflict is still recorded below, so the user sees it;
+                        // the copy stays on disk and a later cycle uploads it.
+                        Err(ExecError::Remote(RemoteError::Interrupted)) => {
+                            stop_after_record = Some(None);
+                        }
+                        Err(
+                            e @ (ExecError::Remote(
+                                RemoteError::AuthRevoked | RemoteError::DiskFull,
+                            )
+                            | ExecError::Fs(FsError::DiskFull)),
+                        ) => stop_after_record = Some(Some(e)),
+                        // Any other failure: a later cycle uploads the copy.
+                        Err(_) => {}
                     }
                     queue.active_transfers = 0;
                     clear_active_worker(&mut queue.active_workers, WorkerDirection::Upload, 1);
@@ -2608,9 +2624,13 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                     Some("both local and remote edited; local preserved as conflicted copy"),
                     Some(&JD_CONFLICT_EDIT_EDIT_LOCAL_PRESERVED.message()),
                 )?;
-                controller.set_snapshot(queue.clone());
                 summary.completed_ops += completed;
                 summary.conflicts_recorded += 1;
+                match stop_after_record {
+                    Some(None) => stop_paused!(),
+                    Some(Some(e)) => fail_op!(e),
+                    None => controller.set_snapshot(queue.clone()),
+                }
             }
             PlannedOp::ResolveEditVsDelete {
                 original_file_id,

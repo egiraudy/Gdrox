@@ -215,3 +215,59 @@ async fn edit_conflict_whose_download_fails_keeps_the_original_drive_name() {
     assert_eq!(w.fs.read_file(&rel(&["a.txt"])).unwrap(), b"drive edit");
     assert_eq!(w.fs.read_file(&rel(&[&copy])).unwrap(), b"local edit");
 }
+
+/// Both sides edited `a.txt`; the next upload (the conflicted copy) is made to fail.
+async fn conflict_with_failing_copy_upload(
+    err: gdrox_sim::RemoteErrorKind,
+) -> (World, Result<(SyncPlan, ExecutionSummary), ExecError>) {
+    let mut w = World::new();
+    w.remote
+        .put_file("f", "root", "a.txt", "r1", b"base".to_vec(), t0());
+    w.converge().await;
+    w.fs.edit_file_in_place(&rel(&["a.txt"]), b"local edit".to_vec());
+    w.remote
+        .put_file("f", "root", "a.txt", "r2", b"drive edit".to_vec(), t0());
+    w.remote.inject_next_upload_error(err);
+    let r = w.cycle_with_summary().await;
+    (w, r)
+}
+
+fn open_edit_conflicts(w: &World) -> usize {
+    w.db.list_conflicts(&w.acct, Some("open"))
+        .unwrap()
+        .iter()
+        .filter(|c| c.kind == "edit_edit_conflict")
+        .count()
+}
+
+#[tokio::test]
+async fn paused_during_conflicted_copy_upload_stops_and_keeps_the_conflict() {
+    let (mut w, r) =
+        conflict_with_failing_copy_upload(gdrox_sim::RemoteErrorKind::Interrupted).await;
+    let (_, summary) = r.expect("a pause is not an error");
+    assert!(
+        summary.stopped_because_paused,
+        "the cycle stops for the pause"
+    );
+    assert_eq!(open_edit_conflicts(&w), 1, "the conflict is still shown");
+    // The next cycle uploads the copy.
+    w.converge().await;
+    let copy = conflict_copy(&w);
+    assert!(
+        drive_names(&w).contains(&(copy, false)),
+        "the copy reaches Drive"
+    );
+}
+
+#[tokio::test]
+async fn revoked_sign_in_during_conflicted_copy_upload_fails_the_cycle() {
+    let (w, r) = conflict_with_failing_copy_upload(gdrox_sim::RemoteErrorKind::AuthRevoked).await;
+    assert!(
+        matches!(
+            r,
+            Err(ExecError::Remote(gdrox_core::RemoteError::AuthRevoked))
+        ),
+        "got {r:?}"
+    );
+    assert_eq!(open_edit_conflicts(&w), 1, "the conflict is still shown");
+}
