@@ -1129,9 +1129,12 @@ impl LocalFs for MacOsLocalFs {
     }
 
     fn purge(&self, held: &Held, _permit: PurgePermit) -> Result<(), FsError> {
-        // Only ever delete inside Holding, whatever path a held row carries (#195).
+        // Only ever delete inside Holding or staging, whatever path a held row carries (#195).
+        // Staging counts because a failed move into Holding leaves the old version there (#317).
         let inside = held.path != self.holding_dir
-            && held.path.starts_with(&self.holding_dir)
+            && held.path != self.staging_dir
+            && (held.path.starts_with(&self.holding_dir)
+                || held.path.starts_with(&self.staging_dir))
             && !held
                 .path
                 .components()
@@ -1669,6 +1672,53 @@ mod tests {
         let id = db.list_held_items(&acct).unwrap()[0].id;
         gdrox_core::delete_held_item(&acct, id, now, &db, &fs).unwrap();
         assert!(!held.path.exists());
+    }
+
+    /// #317: an old version left at the staging path is a held item that can be deleted.
+    #[test]
+    fn purge_accepts_staging_paths_but_not_the_folders() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fs = MacOsLocalFs::with_internal_dirs(tmp.path().to_path_buf()).unwrap();
+        let db = gdrox_core::StateDb::open_in_memory().unwrap();
+        let acct = gdrox_core::AccountId("a".into());
+        let now = jiff::Timestamp::now();
+        let row = |held_path: String| gdrox_core::db::HeldItemRow {
+            id: 0,
+            account_id: acct.clone(),
+            file_id: None,
+            original_rel_path: RelPath::new(vec!["x.txt".into()]),
+            held_path,
+            reason: "test".into(),
+            reason_message: None,
+            size_bytes: 1,
+            held_at: now,
+            expires_at: now,
+            content_stamp: None,
+        };
+        let stale = fs.staging_dir.join("op-9.stage");
+        std::fs::write(&stale, b"old").unwrap();
+        db.record_held_item(&row(stale.display().to_string()))
+            .unwrap();
+        let id = db.list_held_items(&acct).unwrap()[0].id;
+        gdrox_core::delete_held_item(&acct, id, now, &db, &fs).unwrap();
+        assert!(!stale.exists());
+
+        // The folders themselves and `..` escapes out of staging stay refused.
+        let victim = tmp.path().join("keep.txt");
+        std::fs::write(&victim, b"keep").unwrap();
+        for p in [
+            fs.staging_dir.clone(),
+            fs.holding_dir.clone(),
+            fs.staging_dir.join("..").join("keep.txt"),
+        ] {
+            db.record_held_item(&row(p.display().to_string())).unwrap();
+        }
+        for item in db.list_held_items(&acct).unwrap() {
+            let res = gdrox_core::delete_held_item(&acct, item.id, now, &db, &fs);
+            assert!(res.is_err(), "{} was purged", item.held_path);
+        }
+        assert!(victim.exists());
+        assert!(fs.staging_dir.exists() && fs.holding_dir.exists());
     }
 
     /// #195: a modification time before 1970 is written and read back exactly.

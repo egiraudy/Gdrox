@@ -18,6 +18,8 @@
 - Journal entries about sync mode, saved settings and configuration, renames that settle a name clash, offline-copy exports and automatic pauses now show their detail in the active macOS app language, whether the agent or the CLI wrote them; older entries and CLI output keep the English text (#438).
 - Hygiene bundle from #226: record replaced stubs in Holding, write migration backups via a temp file before replacing the old backup, avoid re-logging already-trashed Shared Drive revocations, create agent logs `0600` append-only, loop on extended 429 rate-limit deadlines, drop unused `download_file_range`, and fix `--yes`, `delete-again`, and upload-session docs/help (#448).
 
+- An old version kept at the staging path when moving it into Holding fails can now be deleted, emptied and expired like any held item (#317).
+
 ### Sync engine: planner, renames and conflicts
 - A file edited on this Mac and renamed on Drive in the same sync no longer leaves sync planning a no-op rename on every cycle (#449, #454).
 - Local and remote discovery are decoupled from transfers, with bounded concurrent workers (#25).
