@@ -113,6 +113,7 @@
 - Simulator tests cover a new-file upload that finds its reserved Drive ID already created with the same bytes, and the counts reported when Drive changes a file just before its edit uploads (#467).
 - Simulator tests cover the concurrent download and upload pools: a failed transfer stops new launches, the pools yield for a refresh only after a transfer and with work left, a package transfers whole before a yield, deferred uploads are counted, and the app sees the running upload's worker (#479).
 - The simulator can inject a full Drive disk (`RemoteErrorKind::DiskFull`), and a simulator test checks that a full disk during the conflicted-copy upload fails the cycle and still records the conflict (#477, #499).
+- Tests check that the profile record and clean-shutdown flag are written to the database, and that activity search finds paths with a backslash or control character, and matches on path, detail or action alone (#239, #500).
 - A test opens version 1 and version 2 databases and checks they upgrade to the current schema and keep their Holding rows (#309, #488).
 - Wire fixtures: JSON for every request and response is generated from the `gdrox-ipc` types and decoded by the Swift tests, so a protocol change that the app cannot read fails a test (#426, #492).
 
