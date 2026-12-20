@@ -4137,4 +4137,68 @@ mod tests {
         ));
         assert_eq!(std::fs::read(&bak_path2).unwrap(), b"keep-me");
     }
+    #[test]
+    fn profile_meta_and_clean_shutdown_are_stored() {
+        let db = StateDb::open_in_memory().unwrap();
+        let acct = AccountId("acct-meta".into());
+        let read = |db: &StateDb| -> (String, String, i64, i64) {
+            db.lock_conn()
+                .query_row(
+                    "SELECT account_id, email, paused, clean_shutdown FROM profile_meta WHERE id = 1",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .unwrap()
+        };
+        db.set_profile_meta(
+            &acct,
+            "u@e.com",
+            ProfileSyncMode::ReadWrite,
+            true,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(read(&db), ("acct-meta".into(), "u@e.com".into(), 1, 0));
+        db.set_clean_shutdown(true).unwrap();
+        assert_eq!(read(&db).3, 1, "a clean shutdown is recorded");
+        db.set_clean_shutdown(false).unwrap();
+        assert_eq!(read(&db).3, 0, "and cleared again");
+    }
+
+    #[test]
+    fn query_activity_search_finds_json_escaped_paths_and_each_text_field() {
+        let db = StateDb::open_in_memory().unwrap();
+        let acct = AccountId("acct-search".into());
+        let at = Timestamp::from_second(1_000_000).unwrap();
+        let rec = |action: &str, path: Option<&[&str]>, detail: Option<&str>| {
+            let p = path.map(|p| RelPath::new(p.iter().map(|s| s.to_string()).collect()));
+            db.record_activity(&acct, at, action, None, p.as_ref(), None, "ok", detail)
+                .unwrap();
+        };
+        let count = |q: &str| {
+            db.query_activity(&acct, None, None, Some(q), 50)
+                .unwrap()
+                .len()
+        };
+
+        // The path is stored as JSON, which escapes each of these on its own.
+        rec("download", Some(&["N", "a\\b.txt"]), None);
+        rec("download", Some(&["N", "tab\there.txt"]), None);
+        assert_eq!(count("a\\b"), 1, "a backslash alone still finds the row");
+        assert_eq!(
+            count("tab\there"),
+            1,
+            "a control character alone still finds the row"
+        );
+
+        // Each of path, detail and action matches on its own, and a miss matches nothing.
+        rec("plain", Some(&["Docs", "pathonly.txt"]), None);
+        rec("plain", None, Some("detailonly reason"));
+        rec("actiononly", None, None);
+        assert_eq!(count("pathonly"), 1);
+        assert_eq!(count("detailonly"), 1);
+        assert_eq!(count("actiononly"), 1);
+        assert_eq!(count("nowhere-to-be-found"), 0);
+    }
 }

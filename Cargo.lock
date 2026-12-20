@@ -372,9 +372,12 @@ dependencies = [
  "jiff",
  "reqwest",
  "serde_json",
+ "sha2",
+ "tempfile",
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "url",
 ]
 
 [[package]]

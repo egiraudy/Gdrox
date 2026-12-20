@@ -114,6 +114,24 @@ impl FakeDrive {
         s.files.get(id)?.revisions.last().map(|r| r.data.clone())
     }
 
+    /// Every item the fake holds, trashed ones included, with all its revisions (oldest first).
+    #[allow(dead_code)] // used by the agent kill test (#425), not by every test binary
+    pub fn snapshot(&self) -> Vec<FakeItem> {
+        let s = self.state.lock().unwrap();
+        s.files
+            .iter()
+            .filter(|(id, _)| id.as_str() != ROOT_ID)
+            .map(|(id, f)| FakeItem {
+                id: id.clone(),
+                name: f.name.clone(),
+                parent: f.parents.first().cloned().unwrap_or_default(),
+                is_folder: f.mime == FOLDER,
+                trashed: f.trashed,
+                revisions: f.revisions.iter().map(|r| r.data.clone()).collect(),
+            })
+            .collect()
+    }
+
     /// Request lines (`METHOD /path`) in arrival order, without query strings.
     pub fn requests(&self) -> Vec<String> {
         self.state.lock().unwrap().requests.clone()
@@ -132,6 +150,18 @@ impl Drop for FakeDrive {
             panic!("Gdrox must never call files.delete or emptyTrash, but called: {forbidden:?}");
         }
     }
+}
+
+/// One item of the fake, as `FakeDrive::snapshot` reports it.
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub struct FakeItem {
+    pub id: String,
+    pub name: String,
+    pub parent: String,
+    pub is_folder: bool,
+    pub trashed: bool,
+    pub revisions: Vec<Vec<u8>>,
 }
 
 struct Revision {
