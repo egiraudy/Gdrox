@@ -59,10 +59,12 @@ run 105; rc=$?; [ "$rc" -eq 0 ] && [ ! -s "$LOG" ]; want "a ticket that is alrea
 
 issue 15 OPEN status:in-review
 pr 106 true 'Part of #15'
-echo '[{"number":107,"body":"Part of #15"},{"number":106,"body":"Part of #15"}]' > "$work/open.json"
+echo '[{"number":107,"body":"Part of #15","head":{"repo":{"full_name":"o/r"}}},{"number":106,"body":"Part of #15","head":{"repo":{"full_name":"o/r"}}}]' > "$work/open.json"
 run 106; rc=$?; [ "$rc" -eq 0 ] && [ ! -s "$LOG" ]; want "another open PR naming the ticket keeps it in review" $?
-echo '[{"number":108,"body":"Part of #99"}]' > "$work/open.json"
+echo '[{"number":108,"body":"Part of #99","head":{"repo":{"full_name":"o/r"}}}]' > "$work/open.json"
 run 106; rc=$?; [ "$rc" -eq 0 ] && wrote "issue edit 15"; want "an open PR for another ticket does not" $?
+echo '[{"number":111,"body":"Part of #15","head":{"repo":{"full_name":"stranger/r"}}}]' > "$work/open.json"
+run 106; rc=$?; [ "$rc" -eq 0 ] && wrote "issue edit 15"; want "an open fork PR naming the ticket does not keep it" $?
 echo '[]' > "$work/open.json"
 
 pr 109 true $'Mentions `Part of #10` in code and\n\n```\nPart of #11\n```\n> Part of #12'
