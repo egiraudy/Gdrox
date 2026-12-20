@@ -502,6 +502,13 @@ async fn scenario_conflict_delete_again_and_stale_modification_guard() {
         .unwrap()
         .trashed;
     assert!(trashed, "DeleteAgain must trash re-uploaded Drive copy");
+    // The index must not keep offering the trashed copy before `changes.list` reports it (#253).
+    if let Some(row) = db.get_remote_node(&acct, &reuploaded_id).unwrap() {
+        assert!(
+            row.trashed,
+            "remote_node must record the discarded copy as trashed"
+        );
+    }
     // Journal op cleaned up cleanly.
     assert!(db.list_pending_journal_ops(&acct).unwrap().is_empty());
 

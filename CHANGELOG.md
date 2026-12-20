@@ -40,6 +40,7 @@
 - Only the owner may trash a My Drive item, in the planner and the Drive client (#213, #281).
 - Special files (named pipes and similar) are skipped; macOS packages are case-insensitive and a time slice never ends inside one (#158, #205).
 - A blocked new download is not fetched again every cycle (#275).
+- Discarding a conflict copy on Drive marks it trashed in the local index right away, so it can't be downloaded again before Drive reports the trash (#486).
 
 ### Crash recovery and durability
 - Crash-recovered downloads are verified and installed like a normal download, with a race check on resume and no duplicate on a 409 resume (#139, #143).
