@@ -178,21 +178,111 @@ pub fn device_name() -> String {
     if name.is_empty() { "Mac".into() } else { name }
 }
 
+/// Files instead of the Keychain, for the agent kill test (#425): a Keychain lookup follows
+/// `HOME` and prompts for access, so a test agent with a throwaway `HOME` cannot use it. Compiled
+/// only with the `test-endpoints` feature, and used only when `GDROX_TEST_SECRET_DIR` names an
+/// absolute directory; without the variable the Keychain is used as always.
+#[cfg(feature = "test-endpoints")]
+mod test_secrets {
+    use gdrox_core::HostError;
+    use std::fs;
+    use std::path::PathBuf;
+
+    pub const DIR_ENV: &str = "GDROX_TEST_SECRET_DIR";
+
+    fn io(e: std::io::Error) -> HostError {
+        HostError::Other(format!("test secret store: {e}"))
+    }
+
+    /// The directory for `service`, or `None` when the test store is off.
+    pub fn dir(service: &str) -> Result<Option<PathBuf>, HostError> {
+        let Some(base) = std::env::var_os(DIR_ENV) else {
+            return Ok(None);
+        };
+        let base = PathBuf::from(base);
+        if !base.is_absolute() {
+            return Err(HostError::Other(format!(
+                "{DIR_ENV} must be an absolute path"
+            )));
+        }
+        Ok(Some(base.join(service)))
+    }
+
+    fn entry(dir: &std::path::Path, key: &str) -> Result<PathBuf, HostError> {
+        if key.is_empty() || key.contains('/') || key.starts_with('.') {
+            return Err(HostError::Other(format!("bad test secret key {key:?}")));
+        }
+        Ok(dir.join(key))
+    }
+
+    pub fn get(dir: &std::path::Path, key: &str) -> Result<Option<String>, HostError> {
+        match fs::read_to_string(entry(dir, key)?) {
+            Ok(v) => Ok(Some(v)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(io(e)),
+        }
+    }
+
+    pub fn set(dir: &std::path::Path, key: &str, value: &str) -> Result<(), HostError> {
+        fs::create_dir_all(dir).map_err(io)?;
+        fs::write(entry(dir, key)?, value).map_err(io)
+    }
+
+    pub fn delete(dir: &std::path::Path, key: &str) -> Result<(), HostError> {
+        match fs::remove_file(entry(dir, key)?) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(io(e)),
+        }
+    }
+
+    pub fn list(dir: &std::path::Path) -> Result<Vec<String>, HostError> {
+        match fs::read_dir(dir) {
+            Ok(rd) => Ok(rd
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(e) => Err(io(e)),
+        }
+    }
+}
+
 impl Host for MacOsHost {
     fn get_secret(&self, profile: &ProfileId, key: &str) -> Result<Option<String>, HostError> {
-        keychain::get(&Self::keychain_service(profile), key)
+        let service = Self::keychain_service(profile);
+        #[cfg(feature = "test-endpoints")]
+        if let Some(dir) = test_secrets::dir(&service)? {
+            return test_secrets::get(&dir, key);
+        }
+        keychain::get(&service, key)
     }
 
     fn set_secret(&self, profile: &ProfileId, key: &str, value: &str) -> Result<(), HostError> {
-        keychain::set(&Self::keychain_service(profile), key, value)
+        let service = Self::keychain_service(profile);
+        #[cfg(feature = "test-endpoints")]
+        if let Some(dir) = test_secrets::dir(&service)? {
+            return test_secrets::set(&dir, key, value);
+        }
+        keychain::set(&service, key, value)
     }
 
     fn delete_secret(&self, profile: &ProfileId, key: &str) -> Result<(), HostError> {
-        keychain::delete(&Self::keychain_service(profile), key)
+        let service = Self::keychain_service(profile);
+        #[cfg(feature = "test-endpoints")]
+        if let Some(dir) = test_secrets::dir(&service)? {
+            return test_secrets::delete(&dir, key);
+        }
+        keychain::delete(&service, key)
     }
 
     fn list_secret_keys(&self, profile: &ProfileId) -> Result<Vec<String>, HostError> {
-        keychain::list_accounts(&Self::keychain_service(profile))
+        let service = Self::keychain_service(profile);
+        #[cfg(feature = "test-endpoints")]
+        if let Some(dir) = test_secrets::dir(&service)? {
+            return test_secrets::list(&dir);
+        }
+        keychain::list_accounts(&service)
     }
 
     fn data_dir(&self) -> Result<PathBuf, HostError> {
@@ -273,6 +363,20 @@ mod tests {
         let id = ProfileId::new("personal").unwrap();
         let path = host.socket_path(&id).unwrap();
         assert!(path.as_os_str().len() <= MACOS_SUN_PATH_MAX);
+    }
+
+    /// With the test store on, a secret round-trips through a file and never reaches the Keychain.
+    #[cfg(feature = "test-endpoints")]
+    #[test]
+    fn test_secret_store_round_trips_through_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let svc = dir.path().join("svc");
+        test_secrets::set(&svc, "k", "v").unwrap();
+        assert_eq!(test_secrets::get(&svc, "k").unwrap().as_deref(), Some("v"));
+        assert_eq!(test_secrets::list(&svc).unwrap(), vec!["k".to_string()]);
+        test_secrets::delete(&svc, "k").unwrap();
+        assert_eq!(test_secrets::get(&svc, "k").unwrap(), None);
+        assert!(test_secrets::set(&svc, "../x", "v").is_err());
     }
 
     #[test]
