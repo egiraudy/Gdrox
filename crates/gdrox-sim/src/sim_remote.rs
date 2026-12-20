@@ -95,6 +95,8 @@ pub enum RemoteErrorKind {
     InvalidChangeToken,
     Transport(String),
     NotFound,
+    /// Drive reports the account's storage is full.
+    DiskFull,
     /// The call was cut short by a pause or preemption.
     Interrupted,
 }
@@ -476,6 +478,7 @@ impl SimRemote {
             RemoteErrorKind::InvalidChangeToken => RemoteError::InvalidChangeToken,
             RemoteErrorKind::Transport(msg) => RemoteError::Transport(msg),
             RemoteErrorKind::NotFound => RemoteError::NotFound("injected".into()),
+            RemoteErrorKind::DiskFull => RemoteError::DiskFull,
             RemoteErrorKind::Interrupted => RemoteError::Interrupted,
         }
     }
