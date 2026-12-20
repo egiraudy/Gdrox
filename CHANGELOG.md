@@ -112,6 +112,7 @@
 - The local fake Drive also creates, renames, moves and trashes files and takes resumable uploads (new files and updates, chunks, progress query), so the real Drive client can be tested end to end, including an interrupted upload that resumes; a delete or empty-trash call still fails the test (#425, #474, #498).
 - Simulator tests cover a new-file upload that finds its reserved Drive ID already created with the same bytes, and the counts reported when Drive changes a file just before its edit uploads (#467).
 - Simulator tests cover the concurrent download and upload pools: a failed transfer stops new launches, the pools yield for a refresh only after a transfer and with work left, a package transfers whole before a yield, deferred uploads are counted, and the app sees the running upload's worker (#479).
+- The simulator can inject a full Drive disk (`RemoteErrorKind::DiskFull`), and a simulator test checks that a full disk during the conflicted-copy upload fails the cycle and still records the conflict (#477, #499).
 - A test opens version 1 and version 2 databases and checks they upgrade to the current schema and keep their Holding rows (#309, #488).
 - Wire fixtures: JSON for every request and response is generated from the `gdrox-ipc` types and decoded by the Swift tests, so a protocol change that the app cannot read fails a test (#426, #492).
 
