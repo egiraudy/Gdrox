@@ -35,7 +35,7 @@ issues="$(printf '%s' "$body" | refs part)"
 [ -n "$issues" ] || exit 0
 
 open_prs="$(gh api --paginate "repos/$GH_REPO/pulls?state=open&per_page=100" \
-  --jq '.[] | [.number, (.body // "")] | @json')"
+  --jq '.[] | select((.head.repo.full_name // "") == "'"$GH_REPO"'") | [.number, (.body // "")] | @json')"
 
 for n in $issues; do
   if printf '%s\n' "$fixes" | grep -qxF "$n"; then echo "#$n: also fixed by #$pr, left to GitHub"; continue; fi
