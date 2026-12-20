@@ -113,6 +113,7 @@
 - Simulator tests cover a new-file upload that finds its reserved Drive ID already created with the same bytes, and the counts reported when Drive changes a file just before its edit uploads (#467).
 - Simulator tests cover the concurrent download and upload pools: a failed transfer stops new launches, the pools yield for a refresh only after a transfer and with work left, a package transfers whole before a yield, deferred uploads are counted, and the app sees the running upload's worker (#479).
 - A test opens version 1 and version 2 databases and checks they upgrade to the current schema and keep their Holding rows (#309, #488).
+- A macOS test starts the real `gdrox-agent` on a throwaway home and profile against the local fake Drive, kills it with `SIGKILL` at random moments over 24 rounds of new files, renames, edits and Drive-side files, restarts it each time, and checks that nothing is lost or deleted, renamed files keep their Drive ID, and both sides end up identical; a failure prints its seed. A test-only secret store (`GDROX_TEST_SECRET_DIR`, only in `test-endpoints` builds) stands in for the Keychain (#425, #499).
 - Wire fixtures: JSON for every request and response is generated from the `gdrox-ipc` types and decoded by the Swift tests, so a protocol change that the app cannot read fails a test (#426, #492).
 
 ### Documentation

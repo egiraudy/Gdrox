@@ -201,6 +201,17 @@ A new `Request` or `Response` variant needs an entry in `crates/gdrox-ipc/tests/
 
 Building with `--features test-endpoints` (`gdrox-drive`, or `gdrox-agent` which forwards it) sends all Drive, upload and token requests to the loopback URL in `GDROX_TEST_DRIVE_BASE_URL`, for example `http://127.0.0.1:8099`. Only `127.0.0.1` and `localhost` over plain `http` are accepted. Without the feature the variable is never read. `cargo test -p gdrox-drive --features test-endpoints` runs the check against a local listener.
 
+### Killing the real agent (tests only)
+
+`crates/gdrox-agent/tests/kill_restart.rs` (macOS only) starts the real `gdrox-agent` against the local fake Drive, kills it with `SIGKILL` at random moments, restarts it, and checks that nothing is lost or deleted (#425). It uses a throwaway `HOME` under `/tmp`, a throwaway profile and a fake token kept in a file (`GDROX_TEST_SECRET_DIR`, which the `test-endpoints` build reads instead of the Keychain), so it never touches a real account, profile or the Keychain.
+
+```bash
+cargo test -p gdrox-agent --features test-endpoints --test kill_restart -- --nocapture
+GDROX_KILL_SEED=7 GDROX_KILL_ROUNDS=40 cargo test -p gdrox-agent --features test-endpoints --test kill_restart -- --nocapture
+```
+
+A failure prints the seed, the operation trace and the agent log. The agent runs in real time, so the same seed gives the same workload but not exactly the same kill moments.
+
 ### Randomized invariant test
 
 `crates/gdrox-sim/tests/randomized_invariants.rs` builds a random sequence from a seed (local create, edit, rename and delete; Drive create, edit, rename and trash; sync cycles; crashes at the named crash points, with restarts and power cuts) and checks three invariants after every cycle: no file body is lost, no purge runs without the Safety Gate, and a sync never trashes a Drive file the sequence did not delete. `cargo test --workspace` runs seeds 0 to 199 in a few seconds. A failure prints its seed, the operation trace and the replay command. To go further:
