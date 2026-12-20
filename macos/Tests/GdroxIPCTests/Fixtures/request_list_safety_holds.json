@@ -1,0 +1,6 @@
+{
+  "version": 1,
+  "request": {
+    "op": "list_safety_holds"
+  }
+}

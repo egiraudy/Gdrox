@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "ok": true,
+  "payload": {
+    "kind": "message",
+    "text": "Paused.",
+    "message": {
+      "code": "example_code",
+      "args": {
+        "count": "3"
+      }
+    }
+  }
+}

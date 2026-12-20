@@ -1,0 +1,8 @@
+{
+  "version": 1,
+  "request": {
+    "op": "resolve_conflict",
+    "id": 7,
+    "resolution": "keep_both"
+  }
+}

@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "ok": true,
+  "payload": {
+    "kind": "conflicts",
+    "conflicts": [
+      {
+        "id": 7,
+        "kind": "edit_edit",
+        "file_id": "file1",
+        "original_path": "Docs/a.txt",
+        "conflicted_copy_path": "Docs/a (conflicted copy).txt",
+        "detected_at_pst": "2026-12-01 21:45:00 PST",
+        "status": "open"
+      }
+    ]
+  }
+}

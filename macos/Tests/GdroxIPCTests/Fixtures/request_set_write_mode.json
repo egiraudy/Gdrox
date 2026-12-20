@@ -1,0 +1,7 @@
+{
+  "version": 1,
+  "request": {
+    "op": "set_write_mode",
+    "enabled": true
+  }
+}

@@ -1,0 +1,16 @@
+{
+  "version": 1,
+  "ok": true,
+  "payload": {
+    "kind": "disambiguated",
+    "items": [
+      {
+        "file_id": "file1",
+        "drive_name": "a.txt",
+        "local_name": "a (1).txt",
+        "rel_path": "Docs/a (1).txt",
+        "is_stub": false
+      }
+    ]
+  }
+}

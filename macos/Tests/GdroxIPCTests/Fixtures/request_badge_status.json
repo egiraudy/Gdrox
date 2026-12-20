@@ -1,0 +1,7 @@
+{
+  "version": 1,
+  "request": {
+    "op": "badge_status",
+    "rel_path": "Docs/a.txt"
+  }
+}

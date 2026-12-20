@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "ok": false,
+  "error": "disk is full",
+  "error_message": {
+    "code": "example_code",
+    "args": {
+      "count": "3"
+    }
+  }
+}

@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "request": {
+    "op": "update_settings",
+    "pause_on_metered": true,
+    "max_download_bytes_per_sec": 1000000,
+    "max_upload_bytes_per_sec": null,
+    "timezone": "America/Los_Angeles",
+    "debug_api_logging": false
+  }
+}

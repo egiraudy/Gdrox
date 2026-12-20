@@ -186,6 +186,17 @@ TMPDIR=/tmp CLANG_MODULE_CACHE_PATH=/tmp/swift-module-cache \
   swift test --package-path macos --disable-sandbox --scratch-path /tmp/gdrox-swift-build
 ```
 
+### Wire fixtures (Rust and Swift IPC)
+
+`macos/Tests/GdroxIPCTests/Fixtures/` holds the JSON that `gdrox-ipc` writes for every request and response. `cargo test -p gdrox-ipc` fails when a fixture is missing, stale or has no message behind it, and the Swift tests decode them. After a protocol change, regenerate the fixtures and run the Swift tests:
+
+```zsh
+GDROX_UPDATE_FIXTURES=1 cargo test -p gdrox-ipc --test wire_fixtures
+cd macos && swift test
+```
+
+A new `Request` or `Response` variant needs an entry in `crates/gdrox-ipc/tests/wire_fixtures.rs`; the test does not compile without one.
+
 ### Fake Drive override (tests only)
 
 Building with `--features test-endpoints` (`gdrox-drive`, or `gdrox-agent` which forwards it) sends all Drive, upload and token requests to the loopback URL in `GDROX_TEST_DRIVE_BASE_URL`, for example `http://127.0.0.1:8099`. Only `127.0.0.1` and `localhost` over plain `http` are accepted. Without the feature the variable is never read. `cargo test -p gdrox-drive --features test-endpoints` runs the check against a local listener.

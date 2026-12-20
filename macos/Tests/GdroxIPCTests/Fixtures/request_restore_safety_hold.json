@@ -1,0 +1,7 @@
+{
+  "version": 1,
+  "request": {
+    "op": "restore_safety_hold",
+    "id": 6
+  }
+}

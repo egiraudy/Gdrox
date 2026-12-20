@@ -1,0 +1,7 @@
+{
+  "version": 1,
+  "request": {
+    "op": "safety_hold_paths",
+    "id": 6
+  }
+}

@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "request": {
+    "op": "query_activity_log",
+    "days": 7,
+    "action": "upload",
+    "path_contains": "report",
+    "limit": 50
+  }
+}

@@ -1,0 +1,16 @@
+{
+  "version": 1,
+  "ok": true,
+  "payload": {
+    "kind": "shared_drives",
+    "drives": [
+      {
+        "drive_id": "d1",
+        "name": "Team",
+        "enabled": true,
+        "last_polled_pst": "2026-12-01 21:45:00 PST",
+        "last_activity_pst": null
+      }
+    ]
+  }
+}

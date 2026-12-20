@@ -1,0 +1,49 @@
+{
+  "version": 1,
+  "ok": true,
+  "payload": {
+    "kind": "status",
+    "profile_id": "personal",
+    "account_email": "user@example.com",
+    "sync_root": "/Users/test/Gdrox",
+    "sync_mode": "ReadOnly",
+    "paused": false,
+    "pause_reason": "disk_full_paused",
+    "last_sync_pst": "2026-12-01 21:45:00 PST",
+    "queue": {
+      "paused": false,
+      "queued_downloads": 3,
+      "queued_download_bytes": 4096,
+      "queued_uploads": 1,
+      "queued_upload_bytes": 512,
+      "queued_metadata_ops": 2,
+      "active_transfers": 1,
+      "bytes_per_sec_down": 1000,
+      "bytes_per_sec_up": 200,
+      "max_download_workers": 4,
+      "max_upload_workers": 2,
+      "active_workers": [
+        {
+          "worker_id": 1,
+          "direction": "download",
+          "rel_path": "Docs/a.txt",
+          "size_bytes": 2048
+        }
+      ],
+      "quota_used_percent": 12,
+      "rate_limited_secs": 0
+    },
+    "open_conflicts": 1,
+    "held_count": 2,
+    "pending_safety_holds": 1,
+    "disambiguated_count": 4,
+    "pause_on_metered": true,
+    "network_online": true,
+    "network_metered": false,
+    "on_battery": false,
+    "sync_phase": "Comparing local files with Google Drive…",
+    "sync_phase_code": "comparing",
+    "agent_version": "0.1.0",
+    "agent_build": "139"
+  }
+}

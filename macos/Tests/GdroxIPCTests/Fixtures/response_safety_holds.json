@@ -1,0 +1,28 @@
+{
+  "version": 1,
+  "ok": true,
+  "payload": {
+    "kind": "safety_holds",
+    "holds": [
+      {
+        "id": 6,
+        "status": "pending",
+        "direction": "local_to_remote",
+        "reason": "mass_delete",
+        "reason_message": {
+          "code": "example_code",
+          "args": {
+            "count": "3"
+          }
+        },
+        "item_count": 120,
+        "total_bytes": 9000000,
+        "created_at_pst": "2026-12-01 21:45:00 PST",
+        "sample_paths": [
+          "Docs/a.txt",
+          "Docs/b.txt"
+        ]
+      }
+    ]
+  }
+}
