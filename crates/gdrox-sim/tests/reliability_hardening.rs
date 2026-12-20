@@ -733,6 +733,89 @@ async fn scenario_recovery_keeps_local_edit_when_the_move_into_holding_fails_aft
 }
 
 #[tokio::test]
+async fn recovery_keeps_the_staging_path_on_the_swapped_row_when_it_fails_after_the_swap() {
+    // A download interrupted after staging, whose row lost its staging path, is recovered over
+    // an existing file. The swap works,
+    // then the check of the displaced old version fails. The row is kept as "swapped" and must
+    // still name the staging path that now holds the old version, so the next launch knows the
+    // old version is there and holds it instead of losing track of it.
+    let acct = AccountId("acct-238-swapped".into());
+    let db = StateDb::open_in_memory().unwrap();
+    let fs = SimFs::new(VolumeRules::macos_apfs_default());
+    let remote = SimRemote::new();
+    let ctrl = SyncController::new();
+    let ctx = make_ctx(ProfileSyncMode::ReadWrite);
+    let notes = RelPath::new(vec!["notes.txt".into()]);
+
+    remote.put_file(
+        "f-238s",
+        "root",
+        "notes.txt",
+        "r1",
+        b"v1-base".to_vec(),
+        base_time(),
+    );
+    sync_remote_into_db(&db, &acct, &remote);
+    let p0 = plan(&ctx, &build_state(&db, &acct, &fs));
+    execute_plan(&ctx, &acct, &p0, &db, &fs, &remote, &ctrl, None)
+        .await
+        .unwrap();
+
+    remote.put_file(
+        "f-238s",
+        "root",
+        "notes.txt",
+        "r2",
+        b"v2-remote".to_vec(),
+        base_time(),
+    );
+    sync_remote_into_db(&db, &acct, &remote);
+    let p1 = plan(&ctx, &build_state(&db, &acct, &fs));
+    let crashed = execute_plan(
+        &ctx,
+        &acct,
+        &p1,
+        &db,
+        &fs,
+        &remote,
+        &ctrl,
+        Some(gdrox_core::CrashPoint::AfterDownloadStaged),
+    )
+    .await;
+    assert!(
+        crashed.is_err(),
+        "expected the injected crash after staging"
+    );
+    // The interrupted row has lost its staging path, so recovery opens staging afresh and must
+    // record that path itself on the row it writes after the swap.
+    let mut row = db.list_pending_journal_ops(&acct).unwrap().remove(0);
+    row.staging_path = None;
+    db.insert_journal_op(&row).unwrap();
+
+    fs.inject_hash_held_failure();
+    let first = gdrox_core::recover_on_launch(&ctx, &acct, &db, &fs, &remote).await;
+    assert!(
+        first.is_err(),
+        "the failed check must stop recovery: {first:?}"
+    );
+    assert_eq!(fs.read_file(&notes), Some(b"v2-remote".to_vec()));
+    let rows = db.list_pending_journal_ops(&acct).unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].state, "swapped");
+    assert!(
+        rows[0].staging_path.is_some(),
+        "the swapped row must keep the staging path of the displaced old version"
+    );
+
+    // The next launch finishes the job and the old version is held, not lost.
+    gdrox_core::recover_on_launch(&ctx, &acct, &db, &fs, &remote)
+        .await
+        .unwrap();
+    assert!(db.list_pending_journal_ops(&acct).unwrap().is_empty());
+    assert_eq!(db.list_held_items(&acct).unwrap().len(), 1);
+}
+
+#[tokio::test]
 async fn scenario_download_keeps_old_version_when_the_move_into_holding_fails_after_the_swap() {
     // #311, normal download path: the swap succeeds and the move into Holding fails. The old
     // version is still kept (held where the swap left it), and the download is not redone.
