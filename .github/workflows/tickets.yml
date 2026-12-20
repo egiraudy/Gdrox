@@ -188,6 +188,33 @@ jobs:
             fi
           done
 
+  # A merged "Part of #N" PR does not close its ticket, so return it to status:ready for the next
+  # slice instead of leaving it in-review with no PR (#490). The script comes from the default
+  # branch, never from the PR. A merge made by the merge gate starts no workflow: it calls the
+  # same script itself.
+  part-of-merged:
+    if: github.event_name == 'pull_request' && github.event.action == 'closed' && github.event.pull_request.merged
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    concurrency:
+      group: part-of-merged-${{ github.event.pull_request.number }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          sparse-checkout: scripts
+      - name: Return the ticket a Part of PR stepped on
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: scripts/return-part-of.sh "$PR_NUMBER"
+
   # An issue the owner filed with every label and section already in place goes straight to
   # status:ready instead of waiting up to a day for the triage run (#431). The checks are
   # scripts/check-ready.sh, the mechanical half of the Definition of Ready. This only advances an

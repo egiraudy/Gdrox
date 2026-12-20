@@ -139,6 +139,7 @@
 - `Cargo.lock` refreshed (#109, #376). `actions/checkout` upgraded to v7 (#375).
 
 ### Project tooling and ticket workflow
+- A merged `Part of #N` PR returns its ticket to `status:ready` and unassigns it, so the next slice can be picked up without waiting for the triage run (#490, #490).
 - The merge gate now closes the issues a PR fixes after it merges one, since GitHub leaves them open for a merge made with the workflow token (#455, #456).
 - A ticket whose last blocker closes now goes straight to `status:ready` when it passes the mechanical readiness checks, instead of waiting in triage for the next run, and an umbrella ticket marked by a "Split into" comment closes itself once its sub-issues close, unblocking what waits on it (#441).
 - CI is back on with a faster workflow and `cargo-deny`, installs the `cargo-deny` binary and pins `macos-15` (#263, #382).
