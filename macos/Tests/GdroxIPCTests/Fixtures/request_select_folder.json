@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "request": {
+    "op": "select_folder",
+    "folder": "Projects",
+    "mode": "sync",
+    "apply": false
+  }
+}

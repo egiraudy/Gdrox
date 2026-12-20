@@ -1,0 +1,8 @@
+{
+  "version": 1,
+  "request": {
+    "op": "enable_shared_drive",
+    "drive_id": "d1",
+    "enabled": true
+  }
+}

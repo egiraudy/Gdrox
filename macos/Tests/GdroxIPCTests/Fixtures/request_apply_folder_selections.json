@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "request": {
+    "op": "apply_folder_selections",
+    "changes": [
+      {
+        "folder_id": "f1",
+        "mode": "exclude"
+      }
+    ]
+  }
+}

@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "request": {
+    "op": "export_offline_copy",
+    "rel_path": "Docs/a.gdoc",
+    "format": "pdf",
+    "dest_path": "/Users/test/Desktop/a.pdf"
+  }
+}

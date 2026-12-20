@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "ok": true,
+  "payload": {
+    "kind": "folder_pending",
+    "pending_by_folder": {
+      "f1": 2
+    },
+    "active_folder_id": "f1"
+  }
+}

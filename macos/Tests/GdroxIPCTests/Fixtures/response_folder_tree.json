@@ -1,0 +1,32 @@
+{
+  "version": 1,
+  "ok": true,
+  "payload": {
+    "kind": "folder_tree",
+    "nodes": [
+      {
+        "folder_id": "f1",
+        "name": "Projects",
+        "total_files": 10,
+        "total_bytes": 1000000,
+        "rule": "sync",
+        "has_explicit_rule": true,
+        "pending_changes": 2,
+        "active_syncing": true,
+        "children": [
+          {
+            "folder_id": "f2",
+            "name": "Sub",
+            "total_files": 1,
+            "total_bytes": 10,
+            "rule": "inherit",
+            "has_explicit_rule": false,
+            "pending_changes": 0,
+            "active_syncing": false,
+            "children": []
+          }
+        ]
+      }
+    ]
+  }
+}

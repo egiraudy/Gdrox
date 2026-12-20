@@ -1,0 +1,21 @@
+{
+  "version": 1,
+  "ok": true,
+  "payload": {
+    "kind": "report",
+    "generated_at": "2026-12-01T21:45:00Z",
+    "adopt_count": 1,
+    "download_count": 2,
+    "download_bytes": 3000,
+    "upload_count": 4,
+    "upload_bytes": 5000,
+    "conflict_count": 6,
+    "disambiguation_count": 7,
+    "skipped_count": 8,
+    "action_count": 2,
+    "actions": [
+      "download Docs/a.txt",
+      "upload Docs/b.txt"
+    ]
+  }
+}

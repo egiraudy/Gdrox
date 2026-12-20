@@ -1,0 +1,23 @@
+{
+  "version": 1,
+  "ok": true,
+  "payload": {
+    "kind": "holding_list",
+    "items": [
+      {
+        "id": 5,
+        "original_path": "Docs/old.txt",
+        "reason": "remote_trashed",
+        "reason_message": {
+          "code": "example_code",
+          "args": {
+            "count": "3"
+          }
+        },
+        "size_bytes": 100,
+        "held_at_pst": "2026-12-01 21:45:00 PST",
+        "expires_at_pst": "2026-12-31 21:45:00 PST"
+      }
+    ]
+  }
+}

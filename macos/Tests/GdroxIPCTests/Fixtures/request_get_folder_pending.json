@@ -1,0 +1,6 @@
+{
+  "version": 1,
+  "request": {
+    "op": "get_folder_pending"
+  }
+}

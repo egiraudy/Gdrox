@@ -1,0 +1,8 @@
+{
+  "version": 1,
+  "request": {
+    "op": "rename_disambiguated",
+    "file_id": "file1",
+    "new_name": "New name.txt"
+  }
+}
