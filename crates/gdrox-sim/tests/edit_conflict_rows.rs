@@ -272,6 +272,16 @@ async fn revoked_sign_in_during_conflicted_copy_upload_fails_the_cycle() {
     assert_eq!(open_edit_conflicts(&w), 1, "the conflict is still shown");
 }
 
+#[tokio::test]
+async fn full_disk_during_conflicted_copy_upload_fails_the_cycle() {
+    let (w, r) = conflict_with_failing_copy_upload(gdrox_sim::RemoteErrorKind::DiskFull).await;
+    assert!(
+        matches!(r, Err(ExecError::Remote(gdrox_core::RemoteError::DiskFull))),
+        "got {r:?}"
+    );
+    assert_eq!(open_edit_conflicts(&w), 1, "the conflict is still shown");
+}
+
 /// #278: the open conflicts of `kind` recorded for Drive file `f`.
 fn open_conflicts_for_f(w: &World, kind: &str) -> Vec<gdrox_core::ConflictRow> {
     w.db.list_conflicts(&w.acct, Some("open"))
