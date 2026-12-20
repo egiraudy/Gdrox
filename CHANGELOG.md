@@ -71,7 +71,7 @@
 - The folder list in `gdrox folders` and profile setup now reads every page from Drive, so a My Drive with more than 1000 top-level folders shows all of them (#259, #478).
 
 ### Performance
-- A Read Only profile with a file edited locally and deleted on Drive checks for its open conflict with one lookup instead of loading every open conflict each cycle (#465).
+- A Read Only profile with a file edited locally and deleted on Drive checks for its open conflict with one lookup instead of loading every open conflict each cycle (#487).
 - Upload workers stay busy on large backlogs (~9x faster) and quota state is shown (#36). Workers raised to 8 download / 6 upload (#28).
 - Rescans between full scans cover only watcher-reported paths (#39). New local files are hashed in parallel, and hashing is skipped when no Drive file could match (#62, #63).
 - Folder path lookups are built once per selection Save (#50). Indexes for per-cycle queries and for the deferral check (#206, #300). SQLite batching and lighter IPC polling (#24). Hot UI/CLI paths are cached (#26).
