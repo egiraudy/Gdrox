@@ -517,6 +517,20 @@ impl StateDb {
         Ok(items.len())
     }
 
+    /// Records that we trashed `file_id` on Drive, so the next plan doesn't treat it as live before
+    /// `changes.list` reports the trash.
+    pub fn mark_remote_node_trashed(
+        &self,
+        account_id: &AccountId,
+        file_id: &FileId,
+    ) -> Result<(), DbError> {
+        self.lock_conn().execute(
+            "UPDATE remote_node SET trashed = 1 WHERE account_id = ?1 AND file_id = ?2",
+            params![account_id.0, file_id.0],
+        )?;
+        Ok(())
+    }
+
     pub fn get_remote_node(
         &self,
         account_id: &AccountId,

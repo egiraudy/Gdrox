@@ -320,6 +320,7 @@ async fn trash_remote_copy<R: RemoteProvider>(
         return Ok(());
     }
     remote.set_trashed(file_id, true).await?;
+    db.mark_remote_node_trashed(account_id, file_id)?;
     let _ = db.delete_synced_node(account_id, file_id);
     db.append_audit_log(
         account_id,
