@@ -2703,10 +2703,8 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                 } else {
                     summary.deferred_ops += 1;
                     // Nothing was uploaded, so the next cycle plans this again: record it once.
-                    already_open = db
-                        .list_conflicts(account_id, Some("open"))?
-                        .iter()
-                        .any(|c| c.file_id == *original_file_id && c.kind == "edit_vs_delete");
+                    already_open =
+                        db.has_open_conflict(account_id, original_file_id, "edit_vs_delete")?;
                 }
                 if !already_open {
                     db.record_conflict_full(
