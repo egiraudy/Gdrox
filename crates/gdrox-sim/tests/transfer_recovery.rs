@@ -530,6 +530,82 @@ async fn resumed_update_auth_revoked_stops_recovery_and_keeps_the_row() {
     assert_eq!(w.synced_sha(&f_a()), Some(sha256_hex(b"drive")));
 }
 
+/// A dropped update whose upload did reach Drive, with another device's revision `r-missed`
+/// landing between our base (`r1`) and our head (`r2`).
+async fn dropped_update_with_missed_revision() -> World {
+    let w = dropped_update().await;
+    w.remote.put_file(
+        "f-a",
+        "root",
+        "a.txt",
+        "r-missed",
+        b"other device".to_vec(),
+        t0(),
+    );
+    w.remote
+        .put_file("f-a", "root", "a.txt", "r2", EDITED.to_vec(), t0());
+    w
+}
+
+#[tokio::test]
+async fn missed_revision_is_saved_as_a_conflicted_copy_on_recovery() {
+    let w = dropped_update_with_missed_revision().await;
+    assert_eq!(w.recover().await.unwrap(), 1);
+    assert!(w.logged("conflict_revision_race"));
+}
+
+#[tokio::test]
+async fn missed_revision_check_auth_revoked_stops_recovery_and_keeps_the_row() {
+    let w = dropped_update_with_missed_revision().await;
+    w.remote
+        .inject_next_revisions_error(RemoteErrorKind::AuthRevoked);
+    assert_stopped_by_auth_revoked(w.recover().await);
+    assert_eq!(w.rows().len(), 1, "row kept for the next launch");
+    assert_eq!(w.synced_sha(&f_a()), Some(sha256_hex(b"drive")));
+    assert!(!w.logged("conflict_revision_race"));
+}
+
+#[tokio::test]
+async fn missed_revision_download_auth_revoked_stops_recovery_and_keeps_the_row() {
+    let w = dropped_update_with_missed_revision().await;
+    w.remote
+        .inject_next_download_error(RemoteErrorKind::AuthRevoked);
+    assert_stopped_by_auth_revoked(w.recover().await);
+    assert_eq!(w.rows().len(), 1, "row kept for the next launch");
+    assert_eq!(w.synced_sha(&f_a()), Some(sha256_hex(b"drive")));
+}
+
+#[tokio::test]
+async fn missed_revision_check_interrupted_stops_recovery_and_keeps_the_row() {
+    let w = dropped_update_with_missed_revision().await;
+    w.remote
+        .inject_next_revisions_error(RemoteErrorKind::Interrupted);
+    assert!(matches!(
+        w.recover().await,
+        Err(ExecError::Remote(RemoteError::Interrupted))
+    ));
+    assert_eq!(w.rows().len(), 1, "row kept for the next launch");
+}
+
+#[tokio::test]
+async fn missed_revision_download_offline_still_commits_the_update() {
+    let w = dropped_update_with_missed_revision().await;
+    w.remote
+        .inject_next_download_error(RemoteErrorKind::Transport("offline".into()));
+    assert_eq!(w.recover().await.unwrap(), 1);
+    assert_eq!(w.synced_sha(&f_a()), Some(sha256_hex(EDITED)));
+    assert!(!w.logged("conflict_revision_race"));
+}
+
+#[tokio::test]
+async fn missed_revision_check_offline_still_commits_the_update() {
+    let w = dropped_update_with_missed_revision().await;
+    w.remote
+        .inject_next_revisions_error(RemoteErrorKind::Transport("offline".into()));
+    assert_eq!(w.recover().await.unwrap(), 1);
+    assert_eq!(w.synced_sha(&f_a()), Some(sha256_hex(EDITED)));
+}
+
 // ---- download: staging -------------------------------------------------------------------
 
 const DRIVE: &[u8] = b"drive bytes";
