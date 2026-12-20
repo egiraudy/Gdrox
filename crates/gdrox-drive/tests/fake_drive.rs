@@ -29,10 +29,12 @@ use gdrox_core::{
     Normalization, OpId, PageToken, ProfileId, RemoteError, RemoteProvider, RevisionId,
     VolumeRules,
 };
+use gdrox_drive::client::ResumableChunkOutcome;
 use gdrox_drive::{
     DriveClient, DriveProvider, OAuthTokens, QuotaConfig, QuotaGovernor, TEST_BASE_URL_ENV,
 };
 use jiff::Timestamp;
+use serde_json::json;
 use tokio::sync::{Mutex, MutexGuard};
 
 struct TestHost;
@@ -317,4 +319,210 @@ async fn a_delete_call_fails_the_test_that_made_it() {
     let drive = FakeDrive::start();
     // The caller ignores the 403, but dropping the fake still fails the test.
     raw(&drive, reqwest::Method::DELETE, "/drive/v3/files/x", true).await;
+}
+
+async fn upload_new(t: &Setup, parent: &str, name: &str, data: &[u8]) -> String {
+    let id = t.provider.reserve_ids(1).await.unwrap().remove(0).0;
+    let meta = json!({"id": id, "name": name, "parents": [parent]});
+    let uri = t
+        .client
+        .initiate_resumable_upload(Some(meta), None, data.len() as u64, Some("text/plain"))
+        .await
+        .unwrap();
+    let total = data.len() as u64;
+    match t
+        .client
+        .upload_resumable_chunk(&uri, 0, total, data.to_vec())
+        .await
+    {
+        Ok(ResumableChunkOutcome::Complete(raw)) => assert_eq!(raw.id, id),
+        other => panic!("upload did not complete: {other:?}"),
+    }
+    id
+}
+
+#[tokio::test]
+async fn upload_shows_in_changes_and_downloads_by_range() {
+    let t = setup().await;
+    let feed = FeedId::MyDrive;
+    let start = t.provider.start_token(&feed).await.unwrap();
+    let folder = t.provider.reserve_ids(1).await.unwrap().remove(0);
+    t.provider
+        .create_folder(&folder, &FileId(ROOT_ID.into()), "Docs")
+        .await
+        .unwrap();
+    let file = upload_new(&t, &folder.0, "notes.txt", b"hello, drive").await;
+
+    // Read the feed one change per page until it hands out the next start token.
+    t.drive.set_page_size(1);
+    let (mut token, mut seen) = (start, Vec::new());
+    let end = loop {
+        let page = t.provider.changes(&feed, &token).await.unwrap();
+        seen.extend(page.changes.into_iter().map(|c| c.item.unwrap()));
+        match (page.next_page_token, page.new_start_page_token) {
+            (Some(next), _) => token = next,
+            (None, Some(end)) => break end,
+            (None, None) => panic!("a last page needs a new start token"),
+        }
+    };
+    assert_eq!(
+        seen.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(),
+        ["Docs", "notes.txt"]
+    );
+    assert_eq!(seen[1].size, Some(12));
+    assert!(
+        t.provider
+            .changes(&feed, &end)
+            .await
+            .unwrap()
+            .changes
+            .is_empty()
+    );
+    let gone = t.provider.changes(&feed, &PageToken("999".into())).await;
+    assert!(
+        matches!(gone, Err(RemoteError::InvalidChangeToken)),
+        "{gone:?}"
+    );
+
+    // The head revision by range, then the whole file resumed from byte 7.
+    let head = t
+        .client
+        .get_metadata(&file)
+        .await
+        .unwrap()
+        .head_revision_id
+        .unwrap();
+    let (status, part) = t
+        .client
+        .download_revision_range(&file, &head, 0, 4)
+        .await
+        .unwrap();
+    assert_eq!((status, &part[..]), (206, &b"hello"[..]));
+    let fs = sim_fs();
+    let staged = fs.open_staging(OpId(1)).unwrap();
+    fs.write_staged(&staged, 0, b"hello, ").unwrap();
+    let id = FileId(file.clone());
+    let n = t
+        .provider
+        .download(&id, &RevisionId("head".into()), 7, &fs, &staged)
+        .await
+        .unwrap();
+    assert_eq!(n, 5);
+    let (len, sha256, _) = fs.hash_staged(&staged).unwrap();
+    assert_eq!((len, Some(sha256)), (12, seen[1].sha256.clone()));
+}
+
+#[tokio::test]
+async fn rename_move_trash_and_revisions() {
+    let t = setup().await;
+    let file = upload_new(&t, "root", "draft.txt", b"one").await;
+    let target = t.drive.add_file(
+        ROOT_ID,
+        "Archive",
+        "application/vnd.google-apps.folder",
+        b"",
+    );
+
+    // A new revision through an update session.
+    let uri = t
+        .client
+        .initiate_resumable_upload(None, Some(&file), 3, None)
+        .await
+        .unwrap();
+    t.client
+        .upload_resumable_chunk(&uri, 0, 3, b"two".to_vec())
+        .await
+        .unwrap();
+    let revs = t.provider.revisions(&FileId(file.clone())).await.unwrap();
+    assert_eq!(revs.len(), 2);
+    let (_, old) = t
+        .client
+        .download_revision_range(&file, &revs[0].id.0, 0, 2)
+        .await
+        .unwrap();
+    assert_eq!(&old[..], b"one");
+    assert_eq!(t.drive.content(&file).unwrap(), b"two");
+
+    let moved = t
+        .client
+        .update_file_metadata(&file, Some("final.txt"), Some(&target), Some(ROOT_ID))
+        .await
+        .unwrap();
+    assert_eq!(moved.name.as_deref(), Some("final.txt"));
+    assert_eq!(moved.parents, Some(vec![target.clone()]));
+
+    let trashed = t.client.set_trashed(&file, true).await.unwrap();
+    assert_eq!(trashed.trashed, Some(true));
+    let listed = t.provider.list(&FeedId::MyDrive, None).await.unwrap();
+    assert_eq!(
+        listed
+            .items
+            .iter()
+            .map(|i| i.name.as_str())
+            .collect::<Vec<_>>(),
+        ["Archive"]
+    );
+    assert!(t.drive.take_forbidden_calls().is_empty());
+}
+
+#[tokio::test]
+async fn interrupted_upload_resumes_from_the_committed_offset() {
+    let t = setup().await;
+    let id = t.provider.reserve_ids(1).await.unwrap().remove(0).0;
+    let meta = json!({"id": id, "name": "big.bin", "parents": ["root"]});
+    let uri = t
+        .client
+        .initiate_resumable_upload(Some(meta), None, 10, None)
+        .await
+        .unwrap();
+    let first = t
+        .client
+        .upload_resumable_chunk(&uri, 0, 10, b"0123".to_vec())
+        .await
+        .unwrap();
+    assert!(
+        matches!(first, ResumableChunkOutcome::Incomplete { next_offset: 4 }),
+        "{first:?}"
+    );
+
+    // After the interruption, ask where to go on, then send the rest.
+    let status = t
+        .client
+        .query_resumable_upload_offset(&uri, 10)
+        .await
+        .unwrap();
+    assert!(
+        matches!(status, ResumableChunkOutcome::Incomplete { next_offset: 4 }),
+        "{status:?}"
+    );
+    let rest = t
+        .client
+        .upload_resumable_chunk(&uri, 4, 10, b"456789".to_vec())
+        .await
+        .unwrap();
+    assert!(
+        matches!(rest, ResumableChunkOutcome::Complete(_)),
+        "{rest:?}"
+    );
+    assert_eq!(t.drive.content(&id).unwrap(), b"0123456789");
+    let done = t
+        .client
+        .query_resumable_upload_offset(&uri, 10)
+        .await
+        .unwrap();
+    assert!(matches!(done, ResumableChunkOutcome::Complete(raw) if raw.id == id));
+
+    // An empty file finishes with one empty PUT.
+    let uri = t
+        .client
+        .initiate_resumable_upload(Some(json!({"name": "e"})), None, 0, None)
+        .await;
+    let empty = t
+        .client
+        .upload_resumable_chunk(&uri.unwrap(), 0, 0, vec![])
+        .await
+        .unwrap();
+    assert!(
+        matches!(empty, ResumableChunkOutcome::Complete(raw) if raw.size.as_deref() == Some("0"))
+    );
 }
