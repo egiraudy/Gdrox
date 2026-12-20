@@ -1846,6 +1846,21 @@ impl StateDb {
         Ok(())
     }
 
+    /// True when an open conflict of `kind` exists for `file_id` (one `EXISTS` lookup, no list scan).
+    pub fn has_open_conflict(
+        &self,
+        account_id: &AccountId,
+        file_id: &FileId,
+        kind: &str,
+    ) -> Result<bool, DbError> {
+        Ok(self.lock_conn().query_row(
+            "SELECT EXISTS(SELECT 1 FROM conflict
+             WHERE account_id = ?1 AND file_id = ?2 AND kind = ?3 AND status = 'open')",
+            params![account_id.0, file_id.0, kind],
+            |row| row.get(0),
+        )?)
+    }
+
     pub fn count_open_conflicts(&self, account_id: &AccountId) -> Result<u64, DbError> {
         let count: i64 = self.lock_conn().query_row(
             "SELECT COUNT(*) FROM conflict WHERE account_id = ?1 AND status = 'open'",
@@ -2701,6 +2716,39 @@ ALTER TABLE held_item ADD COLUMN reason_message_json TEXT;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #465: the open-conflict lookup matches account, file, kind and open status only.
+    #[test]
+    fn has_open_conflict_matches_file_kind_and_open_status() {
+        let db = StateDb::open_in_memory().unwrap();
+        let acct = AccountId("a".into());
+        let f1 = FileId("f1".into());
+        let id = db
+            .record_conflict_full(
+                &acct,
+                &f1,
+                None,
+                None,
+                "edit_vs_delete",
+                None,
+                None,
+                None,
+                Timestamp::UNIX_EPOCH,
+            )
+            .unwrap();
+        assert!(db.has_open_conflict(&acct, &f1, "edit_vs_delete").unwrap());
+        assert!(!db.has_open_conflict(&acct, &f1, "edit_vs_edit").unwrap());
+        assert!(
+            !db.has_open_conflict(&acct, &FileId("f2".into()), "edit_vs_delete")
+                .unwrap()
+        );
+        assert!(
+            !db.has_open_conflict(&AccountId("b".into()), &f1, "edit_vs_delete")
+                .unwrap()
+        );
+        db.update_conflict_status(id, "resolved").unwrap();
+        assert!(!db.has_open_conflict(&acct, &f1, "edit_vs_delete").unwrap());
+    }
 
     /// #197: the recovery slot check finds who holds a name under a parent, by key.
     #[test]
