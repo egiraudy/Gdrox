@@ -560,6 +560,8 @@
 /* Agent Structured Messages */
 "agent.msg.selection_no_changes" = "Aucune modification de sélection de dossiers à enregistrer.";
 "agent.msg.selection_blocked_dirty_suffix" = "Attendez leur envoi, fermez les applications ou gardez ces dossiers sélectionnés.";
+"agent.msg.selection_blocked_moved" = "Rien n’a été enregistré : un dossier a été déplacé sur ce Mac et le déplacement n’est pas encore synchronisé, donc le désélectionner le ferait perdre. %@. Attendez la synchronisation du déplacement ou gardez ces dossiers sélectionnés.";
+"agent.msg.selection_blocked_unreadable" = "Rien n’a été enregistré : le dossier de synchronisation n’a pas pu être lu en entier, donc ces dossiers n’ont pas pu être vérifiés. %@. Réessayez dans un instant.";
 "agent.msg.selection_detached_kept" = "« %@ » détaché (copies locales conservées).";
 "agent.msg.selection_detached_no_local" = "« %@ » marqué comme détaché (aucune copie locale sur le disque).";
 "agent.msg.holding_restored" = "Élément #%@ restauré vers %@";

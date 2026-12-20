@@ -67,7 +67,7 @@ pub use safety::{
     SafetyGate, SafetyHoldManifest, SafetyPreconditions, SafetyThresholds, looks_scrambled,
 };
 pub use selective::{
-    ApplySelectionBatchOutcome, BlockedFolder, DetachOutcome, FolderSelectionChange,
+    ApplySelectionBatchOutcome, BlockReason, BlockedFolder, DetachOutcome, FolderSelectionChange,
     FolderSelectionChangeMode, FolderSizeSummary, FolderTreeNode, ROOT_FILES_ROW_NAME,
     ROOT_FILES_RULE_ID, SelectiveCrashPoint, SelectiveError, UncheckOutcome,
     apply_folder_selection_batch, build_folder_tree, check_selection_fits,

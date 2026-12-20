@@ -560,6 +560,8 @@
 /* Agent Structured Messages */
 "agent.msg.selection_no_changes" = "No hay cambios de selección de carpetas que guardar.";
 "agent.msg.selection_blocked_dirty_suffix" = "Espera a que se suban, cierra las aplicaciones o mantén esas carpetas seleccionadas.";
+"agent.msg.selection_blocked_moved" = "No se guardó nada: se movió una carpeta en este Mac y el movimiento aún no se ha sincronizado, así que desmarcarla la perdería. %@. Espera a que se sincronice el movimiento o mantén esas carpetas seleccionadas.";
+"agent.msg.selection_blocked_unreadable" = "No se guardó nada: no se pudo leer toda la carpeta de sincronización, así que no se pudieron comprobar esas carpetas. %@. Inténtalo de nuevo en un momento.";
 "agent.msg.selection_detached_kept" = "«%@» desvinculada (copias locales conservadas).";
 "agent.msg.selection_detached_no_local" = "«%@» marcada como desvinculada (sin copia local en disco).";
 "agent.msg.holding_restored" = "Elemento #%@ restaurado en %@";

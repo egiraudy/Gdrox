@@ -560,6 +560,8 @@
 /* Agent Structured Messages */
 "agent.msg.selection_no_changes" = "No folder selection changes to save.";
 "agent.msg.selection_blocked_dirty_suffix" = "Wait for them to upload, close the apps, or keep those folders selected.";
+"agent.msg.selection_blocked_moved" = "Nothing was saved: a folder was moved on this Mac and the move has not synced yet, so unchecking it would lose it. %@. Wait for the move to sync, or keep those folders selected.";
+"agent.msg.selection_blocked_unreadable" = "Nothing was saved: the whole sync folder could not be read, so those folders could not be checked. %@. Try again in a moment.";
 "agent.msg.selection_detached_kept" = "Detached '%@' (local copies kept).";
 "agent.msg.selection_detached_no_local" = "Marked '%@' detached (no local copy on disk).";
 "agent.msg.holding_restored" = "Restored #%@ to %@";
