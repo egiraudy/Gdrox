@@ -419,6 +419,9 @@ jobs:
             # shellcheck disable=SC2046
             GH_REPO="$R" scripts/close-linked.sh "$PR" $(printf '%s' "$closing" | jq -r '.nodes[].number') \
               || echo "::warning::#$PR: could not close its linked issues; close them by hand"
+            # A "Part of #N" PR closes nothing: return its ticket to status:ready for the next slice (#490).
+            GH_REPO="$R" scripts/return-part-of.sh "$PR" \
+              || echo "::warning::#$PR: could not return its Part of tickets to status:ready; triage will"
             # A GITHUB_TOKEN merge starts no workflows: run CI on main and the status sweep by hand.
             gh workflow run ci.yml --repo "$R" --ref main
             gh workflow run tickets.yml --repo "$R" --ref main

@@ -116,6 +116,7 @@ stateDiagram-v2
     in_progress --> in_review: PR opened with Fixes #N
     in_review --> in_progress: PR converted to draft
     in_review --> ready: PR closed unmerged
+    in_review --> ready: Part of PR merged
     in_progress --> ready: stale, no push for 24 h
     in_review --> ready: stale, no activity for 72 h
     in_review --> [*]: merged, issue closes
@@ -137,6 +138,8 @@ An umbrella ticket is marked by an owner comment that says "Split into …" and 
 | Stale | Triage agent | `in-progress` with no push for 24 h, or `in-review` with no activity for 72 h | Unassigned and back to `ready`, with a comment; or pinged to the owner. |
 
 **Choosing the next ticket:** `sev:P0` first, then `P1`; among equals, a ticket that unblocks others first, then the oldest. Never more than one open PR per data-safety area at a time: those files conflict, and the owner reviews them one by one.
+
+**Sliced tickets:** a long list (the `source:mutants` tickets, for example) is worked in slices, each PR saying `Part of #N` instead of `Fixes #N`. Merging such a PR does not close the ticket, so `scripts/return-part-of.sh` (run by the `part-of-merged` job in `tickets.yml`, and by the merge gate after its own merges, which start no workflow) returns the ticket to `status:ready`, unassigns it and comments, ready for the next slice. It leaves the ticket alone if the PR also says `Fixes #N`, if the ticket is not in review or in progress, or if another open PR still names it. A slice PR for a mutation-gap ticket posts the before and after counts of the mutants still missed in the functions it covers (the ticket's own "How to work it" asks for this), so the remaining count is in the thread; triage closes the ticket when it reaches 0, or only documented equivalent mutants remain.
 
 **Bundles:** a PR may close several small tickets; it then takes the strictest `lane:` among them, and every `type:feature` among them must carry `approved`.
 
