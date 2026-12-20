@@ -84,6 +84,7 @@ struct Inner {
     /// holding area fails (a full disk, or Holding not writable), so it stays at the staged path
     /// (#311).
     fail_hold_after_swap_on_replace: Option<RelPath>,
+    fail_next_hash_held: bool,
     /// Optional fault: `purge` of this held path fails with `PermissionDenied`.
     fail_purge: Option<PathBuf>,
     /// Optional fault: `stat` of this path fails with an I/O error once a file exists there.
@@ -129,6 +130,7 @@ impl SimFs {
                 last_prepared_mtime: None,
                 crash_after_swap_on_replace: None,
                 fail_hold_after_swap_on_replace: None,
+                fail_next_hash_held: false,
                 fail_purge: None,
                 fail_stat_when_present: None,
                 incomplete_scans: false,
@@ -253,6 +255,11 @@ impl SimFs {
     /// The next `replace` of `path` swaps, then fails to move the displaced file into Holding.
     pub fn inject_hold_failure_after_swap(&self, path: RelPath) {
         self.inner.lock().unwrap().fail_hold_after_swap_on_replace = Some(path);
+    }
+
+    /// The next `hash_held` fails once with an I/O error, as a disk fault right after a swap would.
+    pub fn inject_hash_held_failure(&self) {
+        self.inner.lock().unwrap().fail_next_hash_held = true;
     }
 
     /// Pre-populates an existing file on disk (e.g., testing non-empty local directory).
@@ -606,8 +613,11 @@ impl LocalFs for SimFs {
     }
 
     fn hash_held(&self, held: &Held) -> Result<(u64, String, String), FsError> {
-        let g = self.inner.lock().unwrap();
+        let mut g = self.inner.lock().unwrap();
         g.ensure_mounted()?;
+        if std::mem::take(&mut g.fail_next_hash_held) {
+            return Err(FsError::Io("simulated hash_held failure".into()));
+        }
         // Like the real filesystem, a held file may still sit at its staged path.
         let buf = match g.held.get(&held.path) {
             Some((_, buf)) => buf,
