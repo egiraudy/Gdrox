@@ -6620,4 +6620,211 @@ mod tests {
         assert_eq!(opts.max_concurrent_downloads, 8);
         assert_eq!(opts.max_concurrent_uploads, 6);
     }
+
+    fn journal_row(uri: Option<&str>) -> OpJournalRow {
+        OpJournalRow {
+            op_id: 1,
+            account_id: AccountId("a".into()),
+            op_type: "upload_new".into(),
+            file_id: None,
+            state: "started".into(),
+            preconditions_json: "{}".into(),
+            reserved_file_id: None,
+            upload_session_uri: uri.map(str::to_string),
+            staging_path: None,
+            updated_at: Timestamp::from_second(0).unwrap(),
+        }
+    }
+
+    #[test]
+    fn resumable_session_uri_keeps_real_uris_and_drops_legacy_keys() {
+        let uri = "https://upload.example/session/abc";
+        assert_eq!(
+            resumable_session_uri(&journal_row(Some(uri))).as_deref(),
+            Some(uri)
+        );
+        assert_eq!(resumable_session_uri(&journal_row(None)), None);
+        assert_eq!(
+            resumable_session_uri(&journal_row(Some("upload_session_op_7"))),
+            None
+        );
+    }
+
+    fn worker(dir: WorkerDirection, id: usize, path: &str) -> ActiveWorkerInfo {
+        ActiveWorkerInfo {
+            worker_id: id,
+            direction: dir,
+            rel_path: path.into(),
+            size_bytes: 1,
+        }
+    }
+
+    #[test]
+    fn active_workers_are_replaced_per_slot_sorted_and_cleared_precisely() {
+        use WorkerDirection::{Download, Upload};
+        let mut w = Vec::new();
+        set_active_worker(&mut w, worker(Upload, 1, "u1"));
+        set_active_worker(&mut w, worker(Download, 2, "d2"));
+        set_active_worker(&mut w, worker(Download, 1, "d1"));
+        // Downloads sort before uploads, then by slot.
+        let order: Vec<_> = w.iter().map(|x| x.rel_path.as_str()).collect();
+        assert_eq!(order, ["d1", "d2", "u1"]);
+        // Same direction+slot replaces; same slot in the other direction does not.
+        set_active_worker(&mut w, worker(Download, 1, "d1b"));
+        let order: Vec<_> = w.iter().map(|x| x.rel_path.as_str()).collect();
+        assert_eq!(order, ["d1b", "d2", "u1"]);
+        // Clearing removes only the exact (direction, slot).
+        clear_active_worker(&mut w, Download, 1);
+        let order: Vec<_> = w.iter().map(|x| x.rel_path.as_str()).collect();
+        assert_eq!(order, ["d2", "u1"]);
+        clear_active_worker(&mut w, Upload, 2);
+        clear_active_worker(&mut w, Download, 3);
+        assert_eq!(w.len(), 2);
+        clear_active_worker(&mut w, Upload, 1);
+        clear_active_worker(&mut w, Download, 2);
+        assert!(w.is_empty());
+    }
+
+    fn package_op(path: &[&str]) -> PlannedOp {
+        PlannedOp::DownloadNew {
+            file_id: FileId("f".into()),
+            parent_file_id: None,
+            rel_path: RelPath::new(path.iter().map(|s| s.to_string()).collect()),
+            drive_name: "x".into(),
+            local_name: "x".into(),
+            name_key: "x".into(),
+            was_disambiguated: false,
+            revision_id: RevisionId("r".into()),
+            expected_sha256: None,
+            expected_md5: None,
+            size: 1,
+            modified_time: None,
+        }
+    }
+
+    #[test]
+    fn package_tracker_is_open_only_while_started_with_work_left() {
+        let a = package_op(&["Doc.pages", "one"]);
+        let b = package_op(&["Doc.pages", "two"]);
+        let mut t = PackageTracker::new(&[a.clone(), b.clone()]);
+        // Nothing reached yet: not open.
+        assert!(!t.is_open());
+        // Started, one op unreached.
+        t.reach(&a);
+        assert!(t.is_open());
+        // All reached, nothing queued: closed.
+        t.reach(&b);
+        assert!(!t.is_open());
+        // Queued work re-opens it.
+        t.queue(&RelPath::new(vec!["Doc.pages".into(), "one".into()]), 1);
+        assert!(t.is_open());
+        t.queue(&RelPath::new(vec!["Doc.pages".into(), "one".into()]), -1);
+        assert!(!t.is_open());
+    }
+
+    fn pending_new(parent: &str, name: &str) -> PendingUpload {
+        PendingUpload::New {
+            parent_id: FileId(parent.into()),
+            rel_path: RelPath::new(vec![name.into()]),
+            drive_name: name.into(),
+            local_name: name.into(),
+            name_key: name.into(),
+            size: 1,
+            folder_id: Some(FileId(format!("folder-{parent}"))),
+        }
+    }
+
+    fn pending_update(parent: Option<&str>, name: &str) -> PendingUpload {
+        PendingUpload::Update {
+            file_id: FileId(format!("id-{name}")),
+            parent_file_id: parent.map(|p| FileId(p.into())),
+            rel_path: RelPath::new(vec![name.into()]),
+            drive_name: name.into(),
+            local_name: name.into(),
+            name_key: name.into(),
+            was_disambiguated: false,
+            base_revision_id: None,
+            size: 1,
+            folder_id: None,
+        }
+    }
+
+    #[test]
+    fn pending_upload_parent_key_and_folder_id() {
+        let n = pending_new("p", "a");
+        assert_eq!(n.parent_key(), Some(FileId("p".into())));
+        assert_eq!(n.folder_id(), Some(&FileId("folder-p".into())));
+        let u = pending_update(Some("q"), "b");
+        assert_eq!(u.parent_key(), Some(FileId("q".into())));
+        assert_eq!(u.folder_id(), None);
+        assert_eq!(pending_update(None, "c").parent_key(), None);
+    }
+
+    #[test]
+    fn uploads_interleave_across_parents_keeping_per_parent_order() {
+        let tasks = vec![
+            pending_new("p", "p1"),
+            pending_new("p", "p2"),
+            pending_new("q", "q1"),
+            pending_new("q", "q2"),
+            pending_new("r", "r1"),
+        ];
+        let out: Vec<_> = interleave_uploads_by_parent(tasks)
+            .iter()
+            .map(|t| t.rel_path().to_string())
+            .collect();
+        assert_eq!(out, ["p1", "q1", "r1", "p2", "q2"]);
+        // A single task passes through untouched.
+        let one = interleave_uploads_by_parent(vec![pending_new("p", "only")]);
+        assert_eq!(one.len(), 1);
+    }
+
+    #[test]
+    fn shared_drive_polls_on_adaptive_cadence() {
+        let t = |s| Timestamp::from_second(s).unwrap();
+        let row = |enabled, polled, activity| crate::db::SharedDriveRow {
+            account_id: AccountId("a".into()),
+            drive_id: FileId("d".into()),
+            name: "d".into(),
+            enabled,
+            last_polled_at: polled,
+            last_activity_at: activity,
+        };
+        let now = t(10_000);
+        assert!(!should_poll_shared_drive(
+            &row(false, None, None),
+            now,
+            true
+        ));
+        assert!(should_poll_shared_drive(
+            &row(true, Some(now), None),
+            now,
+            true
+        ));
+        assert!(should_poll_shared_drive(&row(true, None, None), now, false));
+        // Active (activity 599 s ago): 30 s interval.
+        let active = Some(t(10_000 - 599));
+        assert!(!should_poll_shared_drive(
+            &row(true, Some(t(10_000 - 29)), active),
+            now,
+            false
+        ));
+        assert!(should_poll_shared_drive(
+            &row(true, Some(t(10_000 - 30)), active),
+            now,
+            false
+        ));
+        // Quiet (activity exactly 600 s ago): 300 s interval.
+        let quiet = Some(t(10_000 - 600));
+        assert!(!should_poll_shared_drive(
+            &row(true, Some(t(10_000 - 299)), quiet),
+            now,
+            false
+        ));
+        assert!(should_poll_shared_drive(
+            &row(true, Some(t(10_000 - 300)), quiet),
+            now,
+            false
+        ));
+    }
 }
