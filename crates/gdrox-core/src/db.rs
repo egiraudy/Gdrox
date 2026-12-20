@@ -3646,6 +3646,49 @@ mod tests {
         assert_eq!(db.list_synced_nodes(&acct).unwrap().len(), 50);
     }
 
+    /// #309: a v1 or v2 database (no `content_stamp`, no `reason_message_json`) upgrades to
+    /// the current schema and keeps its Holding rows; reopening is stable.
+    #[test]
+    fn v1_and_v2_databases_upgrade_and_keep_held_rows() {
+        for from_version in [1_i64, 2] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("state.db");
+            let acct = AccountId("acct-old".into());
+            let ts_iso = format_rfc3339_utc(Timestamp::from_second(1_800_000_000).unwrap());
+            {
+                let conn = Connection::open(&path).unwrap();
+                conn.execute_batch(SCHEMA_V1).unwrap();
+                if from_version >= 2 {
+                    conn.execute_batch(SCHEMA_V2).unwrap();
+                }
+                conn.pragma_update(None, "user_version", from_version)
+                    .unwrap();
+                conn.execute(
+                    "INSERT INTO held_item (account_id, file_id, original_rel_path_json, held_path, reason, size_bytes, held_at, expires_at)
+                     VALUES (?1, 'f1', '[\"Old.txt\"]', '/holding/Old.txt', 'remote_deleted_or_excluded', 512, ?2, ?2)",
+                    params![acct.0, ts_iso],
+                )
+                .unwrap();
+            }
+
+            for _ in 0..2 {
+                let db = StateDb::open(&path).unwrap();
+                db.quick_check().unwrap();
+                let ver: i64 = db
+                    .lock_conn()
+                    .query_row("PRAGMA user_version", [], |r| r.get(0))
+                    .unwrap();
+                assert_eq!(ver, CURRENT_SCHEMA_VERSION, "from v{from_version}");
+                let held = db.list_held_items(&acct).unwrap();
+                assert_eq!(held.len(), 1, "from v{from_version}");
+                assert_eq!(held[0].held_path, "/holding/Old.txt");
+                assert_eq!(held[0].size_bytes, 512);
+                assert_eq!(held[0].content_stamp, None);
+                assert_eq!(held[0].reason_message, None);
+            }
+        }
+    }
+
     #[test]
     fn schema_v3_migrates_to_v4_preserving_existing_rows() {
         let dir = tempfile::tempdir().unwrap();
