@@ -119,6 +119,7 @@
 - A test opens version 1 and version 2 databases and checks they upgrade to the current schema and keep their Holding rows (#309, #488).
 - A macOS test starts the real `gdrox-agent` on a throwaway home and profile against the local fake Drive, kills it with `SIGKILL` at random moments over 24 rounds of new files, renames, edits and Drive-side files, restarts it each time, and checks that nothing is lost or deleted, renamed files keep their Drive ID, and both sides end up identical; a failure prints its seed. A test-only secret store (`GDROX_TEST_SECRET_DIR`, only in `test-endpoints` builds) stands in for the Keychain (#425, #502).
 - Wire fixtures: JSON for every request and response is generated from the `gdrox-ipc` types and decoded by the Swift tests, so a protocol change that the app cannot read fails a test (#426, #492).
+- A simulator test checks that launch recovery records the new staging path on its journal row after a swap, so a second recovery still finds the old version (#507).
 
 ### Documentation
 - The architecture spec now says the kill -9 agent test accepts a duplicate kept as a "conflicted copy" (tracked in #503) and lists what its workload does not generate: deletes, folder renames and a second rename of an unrecorded file (#505, #506).
