@@ -521,3 +521,48 @@ async fn approved_upload_guard_runs_through_a_raised_yield_signal() {
     let locked = locked.iter().filter(|r| r.name.ends_with(".locked"));
     assert_eq!(locked.count(), 25, "every approved rename reached Drive");
 }
+
+// ---- ActiveFolderResetGuard / PendingFolderDecrementGuard ----------------------------------
+
+/// A serial op that fails for good leaves no folder marked active for the app, but keeps the
+/// failed op counted as pending in its folder: it hasn't happened, and the next cycle retries it.
+#[tokio::test]
+async fn failed_serial_op_clears_the_active_folder_but_keeps_it_pending() {
+    use gdrox_sim::RemoteErrorKind;
+
+    let w = World::new();
+    w.remote.put_folder("dir-work", "root", "Work", t0());
+    w.run().await.unwrap();
+    w.fs.seed_dir(rel(&["Work", "New"]));
+    let p = w.plan();
+    assert!(
+        p.ops
+            .iter()
+            .any(|op| matches!(op, PlannedOp::CreateRemoteDir { .. })),
+        "{:?}",
+        p.ops
+    );
+    w.remote.inject_next_error(RemoteErrorKind::AuthRevoked);
+    let err = w.exec(&p).await.unwrap_err();
+    assert!(matches!(err, ExecError::Remote(_)), "{err:?}");
+    let folders = w.ctrl.pending_folders_snapshot();
+    assert_eq!(folders.active_folder_id, None, "{folders:?}");
+    assert_eq!(
+        folders.pending_by_folder.get(&World::id("dir-work")),
+        Some(&1),
+        "{folders:?}"
+    );
+}
+
+/// A serial op that succeeds is no longer counted as pending in its folder.
+#[tokio::test]
+async fn finished_serial_op_is_no_longer_pending_in_its_folder() {
+    let w = World::new();
+    w.remote.put_folder("dir-work", "root", "Work", t0());
+    w.run().await.unwrap();
+    w.fs.seed_dir(rel(&["Work", "New"]));
+    let s = w.run().await.unwrap();
+    assert_eq!(s.completed_ops, 1, "{s:?}");
+    let folders = w.ctrl.pending_folders_snapshot();
+    assert!(folders.pending_by_folder.is_empty(), "{folders:?}");
+}
