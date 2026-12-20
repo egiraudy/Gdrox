@@ -910,6 +910,38 @@ mod tests {
         }
     }
 
+    /// #320: Keep Local calls `ensure_unchanged` with `local_id = None`, so a failed read of the
+    /// synced row must be an error, not "no baseline, nothing changed".
+    #[test]
+    fn ensure_unchanged_refuses_when_synced_row_read_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.db");
+        let db = StateDb::open(&path).unwrap();
+        let acct = AccountId("acct1".into());
+        let entry = Entry {
+            rel_path: RelPath::new(vec!["report.txt".into()]),
+            kind: EntryKind::File,
+            fingerprint: Fingerprint {
+                local_file_id: LocalFileId(vec![10]),
+                size: 12,
+                mtime_nanos: 100,
+            },
+            item_tag: None,
+        };
+        let fid = FileId("f1".into());
+
+        // With a readable (empty) table the same call has no baseline and passes.
+        ensure_unchanged(&acct, Some(&fid), None, &entry, &db).unwrap();
+
+        // Break the table from a second connection so the next read fails.
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute_batch("DROP TABLE synced_node")
+            .unwrap();
+        let err = ensure_unchanged(&acct, Some(&fid), None, &entry, &db).unwrap_err();
+        assert!(matches!(err, ConflictError::Db(_)), "got {err:?}");
+    }
+
     #[test]
     fn resolve_conflict_paths_uses_indexed_db_and_stat_without_full_scan() {
         let db = StateDb::open_in_memory().unwrap();
