@@ -262,7 +262,8 @@ async fn trash_after_drive_change(md5_only: bool, change: impl FnOnce(&SimRemote
     );
     change(&w.remote);
     let writes = w.remote.write_calls();
-    w.exec(&p).await.unwrap();
+    let s = w.exec(&p).await.unwrap();
+    assert_eq!((s.completed_ops, s.deferred_ops), (0, 1), "{s:?}");
     assert_eq!(w.remote.write_calls(), writes, "nothing trashed");
     assert!(w.remote.all_items().iter().all(|r| !r.trashed));
     assert_eq!(w.activity("trash_remote_aborted"), 1);
@@ -565,4 +566,310 @@ async fn finished_serial_op_is_no_longer_pending_in_its_folder() {
     assert_eq!(s.completed_ops, 1, "{s:?}");
     let folders = w.ctrl.pending_folders_snapshot();
     assert!(folders.pending_by_folder.is_empty(), "{folders:?}");
+}
+
+// ---- execute_plan_with_options: what each op adds to the summary ---------------------------
+
+/// One synced file per kind of local or Drive change, then the change itself: `a.txt` edited
+/// here, `b.txt` renamed here, `c.txt` deleted here, `d.txt` edited here and trashed on Drive,
+/// `e.txt` renamed on Drive, `f.txt` trashed on Drive, a new Google Doc, and a new local file.
+async fn one_change_of_each_kind() -> (World, SyncPlan) {
+    let w = World::new();
+    for (id, name) in [
+        ("f-a", "a.txt"),
+        ("f-b", "b.txt"),
+        ("f-c", "c.txt"),
+        ("f-d", "d.txt"),
+        ("f-e", "e.txt"),
+        ("f-f", "f.txt"),
+    ] {
+        w.remote
+            .put_file(id, "root", name, "r1", name.as_bytes().to_vec(), t0());
+    }
+    w.run().await.unwrap();
+
+    w.fs.edit_file_in_place(&rel(&["a.txt"]), b"a, edited".to_vec());
+    w.fs.user_rename(&rel(&["b.txt"]), &rel(&["b2.txt"]));
+    w.fs.user_delete(&rel(&["c.txt"]));
+    w.fs.edit_file_in_place(&rel(&["d.txt"]), b"d, edited".to_vec());
+    w.remote.mark_trashed_remotely("f-d");
+    w.remote
+        .put_file("f-e", "root", "e2.txt", "r1", b"e.txt".to_vec(), t0());
+    w.remote.mark_trashed_remotely("f-f");
+    w.remote.put_stub(
+        "doc-1",
+        "root",
+        "Notes",
+        "application/vnd.google-apps.document",
+        None,
+        t0(),
+    );
+    w.fs.seed_file(rel(&["n.txt"]), b"new".to_vec());
+
+    let p = w.plan();
+    let kinds: Vec<&str> = p
+        .ops
+        .iter()
+        .map(|op| match op {
+            PlannedOp::UploadUpdate { .. } => "upload_update",
+            PlannedOp::MoveOrRenameRemote { .. } => "rename_remote",
+            PlannedOp::TrashRemote { .. } => "trash_remote",
+            PlannedOp::ResolveEditVsDelete { .. } => "edit_vs_delete",
+            PlannedOp::RenameLocal { .. } => "rename_local",
+            PlannedOp::HoldLocal { .. } => "hold_local",
+            PlannedOp::WriteLocalStub { .. } => "stub",
+            PlannedOp::UploadNew { .. } => "upload_new",
+            _ => "other",
+        })
+        .collect();
+    let mut sorted = kinds.clone();
+    sorted.sort_unstable();
+    assert_eq!(
+        sorted,
+        [
+            "edit_vs_delete",
+            "hold_local",
+            "rename_local",
+            "rename_remote",
+            "stub",
+            "trash_remote",
+            "upload_new",
+            "upload_update"
+        ],
+        "{:#?}",
+        p.ops
+    );
+    (w, p)
+}
+
+/// Each finished op counts once in `completed_ops`, whatever kind it is.
+#[tokio::test]
+async fn every_finished_op_counts_once() {
+    let (w, p) = one_change_of_each_kind().await;
+    let s = w.exec(&p).await.unwrap();
+    assert_eq!(s.completed_ops, 8, "{s:?}");
+    assert_eq!(s.deferred_ops, 0, "{s:?}");
+    assert_eq!(s.conflicts_recorded, 1, "{s:?}");
+}
+
+/// A read-only profile writes nothing to Drive: each op that would is deferred and counted
+/// once, and only the ops that change this Mac run.
+#[tokio::test]
+async fn read_only_profile_defers_each_drive_write_once() {
+    let (w, p) = one_change_of_each_kind().await;
+    let writes = w.remote.write_calls();
+    let ctx = PlanContext {
+        sync_mode: ProfileSyncMode::ReadOnly,
+        ..w.ctx.clone()
+    };
+    let s = execute_plan_with_options(
+        &ctx,
+        &w.acct,
+        &p,
+        &w.db,
+        &w.fs,
+        &w.remote,
+        &w.ctrl,
+        &ExecOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(w.remote.write_calls(), writes, "no Drive writes");
+    // Upload update, Drive rename, Drive trash, edit-vs-delete re-upload and new upload.
+    assert_eq!(s.deferred_ops, 5, "{s:?}");
+    // Local rename, hold and shortcut.
+    assert_eq!(s.completed_ops, 3, "{s:?}");
+}
+
+/// Folder `N` with `N/Sub` and `N/n.txt` made here: without the op that makes `N` on Drive,
+/// `N/Sub` and `N/n.txt` have no Drive parent yet, so each is deferred once.
+#[tokio::test]
+async fn items_under_a_folder_not_yet_on_drive_are_deferred() {
+    let w = World::new();
+    w.run().await.unwrap();
+    w.fs.seed_dir(rel(&["N"]));
+    w.fs.seed_dir(rel(&["N", "Sub"]));
+    w.fs.seed_file(rel(&["N", "n.txt"]), b"new".to_vec());
+    let mut p = w.plan();
+    p.ops.retain(
+        |op| !matches!(op, PlannedOp::CreateRemoteDir { rel_path, .. } if *rel_path == rel(&["N"])),
+    );
+    let mut uploads: Vec<bool> = p
+        .ops
+        .iter()
+        .map(|op| matches!(op, PlannedOp::UploadNew { .. }))
+        .collect();
+    uploads.sort_unstable();
+    assert_eq!(uploads, [false, true], "{:#?}", p.ops);
+    let s = w.exec(&p).await.unwrap();
+    assert_eq!((s.completed_ops, s.deferred_ops), (0, 2), "{s:?}");
+    assert!(w.remote.all_items().is_empty(), "no Drive folder made");
+}
+
+/// Renamed here, then gone from Drive or trashed there before the rename ran: the rename waits
+/// for the next cycle, counted once as deferred.
+async fn rename_after_drive_change(change: impl FnOnce(&mut SyncPlan, &SimRemote)) {
+    let w = World::new();
+    w.remote
+        .put_file("f-b", "root", "b.txt", "r1", b"B".to_vec(), t0());
+    w.run().await.unwrap();
+    w.fs.user_rename(&rel(&["b.txt"]), &rel(&["b2.txt"]));
+    let mut p = w.plan();
+    assert!(
+        matches!(p.ops[..], [PlannedOp::MoveOrRenameRemote { .. }]),
+        "{:#?}",
+        p.ops
+    );
+    change(&mut p, &w.remote);
+    let writes = w.remote.write_calls();
+    let s = w.exec(&p).await.unwrap();
+    assert_eq!((s.completed_ops, s.deferred_ops), (0, 1), "{s:?}");
+    assert_eq!(w.remote.write_calls(), writes, "nothing renamed");
+    assert_eq!(drive_name(&w, "f-b"), "b.txt");
+}
+
+fn drive_name(w: &World, id: &str) -> String {
+    let items = w.remote.all_items();
+    items.into_iter().find(|r| r.id.0 == id).unwrap().name
+}
+
+#[tokio::test]
+async fn rename_of_a_file_drive_no_longer_has_is_deferred() {
+    rename_after_drive_change(|p, _| {
+        if let PlannedOp::MoveOrRenameRemote { file_id, .. } = &mut p.ops[0] {
+            *file_id = World::id("f-gone");
+        }
+    })
+    .await;
+}
+
+/// A move into a folder made here that isn't on Drive yet (its op hasn't run).
+#[tokio::test]
+async fn move_into_a_folder_not_yet_on_drive_is_deferred() {
+    rename_after_drive_change(|p, _| {
+        if let PlannedOp::MoveOrRenameRemote {
+            new_parent_file_id,
+            new_parent_rel_path,
+            ..
+        } = &mut p.ops[0]
+        {
+            *new_parent_file_id = None;
+            *new_parent_rel_path = rel(&["N"]);
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn rename_of_a_file_trashed_on_drive_is_deferred() {
+    rename_after_drive_change(|_, r| r.mark_trashed_remotely("f-b")).await;
+}
+
+/// Deletes the Safety Gate holds still count as pending in their folder, where the app shows
+/// them, even when nothing else in that folder is pending.
+#[tokio::test]
+async fn held_deletes_stay_pending_in_their_folder() {
+    let w = World::new();
+    w.remote.put_folder("dir-work", "root", "Work", t0());
+    for i in 0..25u32 {
+        w.remote.put_file(
+            &format!("f-{i}"),
+            "dir-work",
+            &format!("doc-{i:02}.txt"),
+            "r1",
+            format!("content {i}").into_bytes(),
+            t0(),
+        );
+    }
+    w.run().await.unwrap();
+    for i in 0..25u32 {
+        w.fs.user_delete(&rel(&["Work", &format!("doc-{i:02}.txt")]));
+    }
+    let s = w.run().await.unwrap();
+    assert_eq!(s.safety_held_deletes, 25, "{s:?}");
+    let folders = w.ctrl.pending_folders_snapshot();
+    assert_eq!(
+        folders.pending_by_folder.get(&World::id("dir-work")),
+        Some(&25),
+        "{folders:?}"
+    );
+}
+
+/// A file in a new Google Doc's place that starts with the exact shortcut this Mac would write,
+/// but goes on past it, is the user's file, not a leftover of our own write (#188): it is kept
+/// whole as a conflicted copy, not overwritten by the shortcut.
+#[tokio::test]
+async fn file_that_only_starts_with_the_shortcut_is_kept() {
+    let probe = World::new();
+    probe.remote.put_stub(
+        "doc-1",
+        "root",
+        "Notes",
+        "application/vnd.google-apps.document",
+        None,
+        t0(),
+    );
+    probe.run().await.unwrap();
+    let shortcut = probe.fs.read_file(&rel(&["Notes.gdoc"])).unwrap();
+
+    let w = World::new();
+    let mut mine = shortcut.clone();
+    mine.extend_from_slice(b" and my own notes");
+    w.fs.seed_file(rel(&["Notes.gdoc"]), mine.clone());
+    w.remote.put_stub(
+        "doc-1",
+        "root",
+        "Notes",
+        "application/vnd.google-apps.document",
+        None,
+        t0(),
+    );
+    w.run().await.unwrap();
+    let copy = rel(&["Notes (conflicted copy, MacBook, 2026-12-04).gdoc"]);
+    assert_eq!(w.fs.all_paths(), [copy.clone(), rel(&["Notes.gdoc"])]);
+    assert_eq!(
+        w.fs.read_file(&copy),
+        Some(mine),
+        "kept as a conflicted copy"
+    );
+    assert_eq!(w.fs.read_file(&rel(&["Notes.gdoc"])), Some(shortcut));
+}
+
+/// A small local folder merged into a same-named excluded Drive folder, with no name shared with
+/// a file already there: its activity entry claims no shared names.
+#[tokio::test]
+async fn merge_into_an_excluded_folder_without_shared_names_reports_none() {
+    let w = World::new();
+    w.remote.put_folder("dir-archive", "root", "Archive", t0());
+    w.remote.put_file(
+        "f-old",
+        "dir-archive",
+        "old.txt",
+        "r1",
+        b"cloud copy".to_vec(),
+        t0(),
+    );
+    w.db.set_selection_rule(&w.acct, &World::id("root"), SelectionMode::Exclude, None)
+        .unwrap();
+    w.fs.seed_dir(rel(&["Archive"]));
+    w.fs.seed_file(rel(&["Archive", "new.txt"]), b"mac copy".to_vec());
+    let p = w.plan();
+    assert!(
+        p.ops.iter().any(|op| matches!(
+            op,
+            PlannedOp::MergeIntoExcluded {
+                same_name_files: 0,
+                ..
+            }
+        )),
+        "{:#?}",
+        p.ops
+    );
+    w.exec(&p).await.unwrap();
+    let merges =
+        w.db.query_activity(&w.acct, None, Some("selective_merge"), None, 10)
+            .unwrap();
+    assert_eq!(merges.len(), 1, "{merges:?}");
+    let detail = merges[0].detail.as_deref().unwrap_or_default();
+    assert!(!detail.contains("share a name"), "{detail}");
 }
