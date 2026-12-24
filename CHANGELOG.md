@@ -122,6 +122,7 @@
 - A simulator test checks that launch recovery records the new staging path on its journal row after a swap, so a second recovery still finds the old version (#507).
 - Simulator tests check the sync summary counts each finished or deferred op once (Read Only, a missing Drive parent, a file gone or trashed on Drive), that deletes held by the Safety Gate stay counted as pending in their folder, that a file which only starts with a Google Doc shortcut is kept, and that a merge into an excluded folder with no shared names reports none (#238, #509).
 - A simulator test checks that launch recovery resumes a new file's interrupted download, even when the same bytes were put at its path, instead of keeping the partial transfer as an old version of the file (#238, #510).
+- The simulator's hash-check fault hook has a doc comment, and the comment on the launch-recovery staging-path test reads as one paragraph (#508, #PR).
 
 ### Documentation
 - The architecture spec now says the kill -9 agent test accepts a duplicate kept as a "conflicted copy" (tracked in #503) and lists what its workload does not generate: deletes, folder renames and a second rename of an unrecorded file (#505, #506).

@@ -84,6 +84,7 @@ struct Inner {
     /// holding area fails (a full disk, or Holding not writable), so it stays at the staged path
     /// (#311).
     fail_hold_after_swap_on_replace: Option<RelPath>,
+    /// Optional fault: the next `hash_held` fails once with an I/O error.
     fail_next_hash_held: bool,
     /// Optional fault: `purge` of this held path fails with `PermissionDenied`.
     fail_purge: Option<PathBuf>,

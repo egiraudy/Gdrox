@@ -735,10 +735,10 @@ async fn scenario_recovery_keeps_local_edit_when_the_move_into_holding_fails_aft
 #[tokio::test]
 async fn recovery_keeps_the_staging_path_on_the_swapped_row_when_it_fails_after_the_swap() {
     // A download interrupted after staging, whose row lost its staging path, is recovered over
-    // an existing file. The swap works,
-    // then the check of the displaced old version fails. The row is kept as "swapped" and must
-    // still name the staging path that now holds the old version, so the next launch knows the
-    // old version is there and holds it instead of losing track of it.
+    // an existing file. The swap works, then the check of the displaced old version fails. The
+    // row is kept as "swapped" and must still name the staging path that now holds the old
+    // version, so the next launch knows the old version is there and holds it instead of losing
+    // track of it.
     let acct = AccountId("acct-238-swapped".into());
     let db = StateDb::open_in_memory().unwrap();
     let fs = SimFs::new(VolumeRules::macos_apfs_default());
