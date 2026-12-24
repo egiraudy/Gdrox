@@ -434,6 +434,35 @@ async fn partial_replace_of_a_same_size_file_resumes_on_launch() {
     );
 }
 
+/// A new file's download cut off mid-transfer, then the same bytes put at its path before launch
+/// (copied in by hand, say): no swap ever ran for a new file, so the partial staging file is not
+/// taken for a displaced old version. Recovery resumes the transfer, and the four bytes it had
+/// are never kept as a version of the file.
+#[tokio::test]
+async fn partial_new_download_is_not_taken_for_an_interrupted_swap() {
+    let w = World::new();
+    w.remote
+        .put_file("f-a", "root", "a.txt", "r1", b"new-version".to_vec(), t0());
+    w.remote.set_disconnect_after_bytes(Some(4));
+    assert!(w.run().await.is_err());
+    w.remote.set_disconnect_after_bytes(None);
+    assert_eq!(w.fs.read_file(&rel(&["a.txt"])), None);
+    w.fs.seed_file(rel(&["a.txt"]), b"new-version".to_vec());
+
+    recover_on_launch(&w.ctx, &w.acct, &w.db, &w.fs, &w.remote)
+        .await
+        .unwrap();
+    assert_eq!(w.remote.download_calls(), 2, "the transfer resumes");
+    assert_eq!(
+        w.fs.read_file(&rel(&["a.txt"])),
+        Some(b"new-version".to_vec())
+    );
+    assert!(
+        !w.fs.all_recoverable_contents().contains(&b"new-".to_vec()),
+        "the partial transfer is kept as a version of the file"
+    );
+}
+
 // ---- run_journaled_upload_new --------------------------------------------------------------
 
 /// Drive already holds the reserved ID with the same bytes (an earlier attempt landed, its reply
