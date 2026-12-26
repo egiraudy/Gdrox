@@ -334,7 +334,18 @@ main() {
     local DMG_PATH="${DIST_DIR}/Gdrox-${VERSION}-${ARCH}.dmg"
     echo "==> Creating ${DMG_PATH}..."
     rm -f "${DMG_PATH}"
-    hdiutil create -volname "Gdrox ${VERSION}" -srcfolder "${APP_BUNDLE}" -ov -format UDZO "${DMG_PATH}"
+    # hdiutil fails now and then with "Resource busy" while macOS scans the new files, mostly on
+    # GitHub's runners, so try a few times before giving up.
+    local attempt
+    for attempt in 1 2 3 4 5; do
+      hdiutil create -volname "Gdrox ${VERSION}" -srcfolder "${APP_BUNDLE}" -ov -format UDZO "${DMG_PATH}" && break
+      if [[ "${attempt}" == "5" ]]; then
+        echo "error: could not create ${DMG_PATH}" >&2
+        return 1
+      fi
+      echo "==> hdiutil failed (attempt ${attempt} of 5); trying again in 10 s..."
+      sleep 10
+    done
     if [[ -n "${GDROX_CODESIGN_IDENTITY:-}" ]]; then
       codesign --force --timestamp --sign "${GDROX_CODESIGN_IDENTITY}" "${DMG_PATH}"
     fi

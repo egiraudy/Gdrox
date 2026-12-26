@@ -159,9 +159,31 @@ Intel Macs are supported for as long as they can be tested: CI runs the macOS ch
 
 1. From a clean checkout of an up-to-date `main`, run `scripts/release.sh minor` (or `major` or `patch`). It files a `Release vX.Y.Z` issue, makes the branch `release/vX.Y.Z`, and bumps the workspace version in `Cargo.toml` and `Cargo.lock` and `CFBundleShortVersionString` in both `Info.plist` files. It then adds a `CHANGELOG.md` entry and opens the PR `chore: release vX.Y.Z (#N)`. The entry is built from the titles of the PRs merged since the last release was cut (its version-bump commit, so a PR merged while a release PR is open is listed in the next release): `feat` goes under New, `fix` under Fixed, `perf` under Faster, and PRs labeled `breaking` go under Breaking, on top.
 2. The PR goes through CI, a review and the owner's merge like any other. The script never merges.
-3. After the merge, run `scripts/release.sh finish vX.Y.Z`. It tags the merge commit on `origin/main` with `vX.Y.Z`, pushes the tag, and creates the GitHub release with the changelog entry as its notes. A build of that commit gets a plain build number. If it stops halfway, run it again.
+3. After the merge, run `scripts/release.sh finish vX.Y.Z`. It tags the merge commit on `origin/main` with `vX.Y.Z`, pushes the tag, and creates a **draft** GitHub release with the changelog entry as its notes. A build of that commit gets a plain build number. If it stops halfway, run it again.
 
-Releases carry no binaries yet: signing, notarization and uploads are #345.
+4. The tag starts the `Release` workflow (`.github/workflows/release.yml`, #345). Approve its `publish` job in the `release` environment. It builds, signs and notarizes the app, checks the result, and uploads the `.zip`, `.dmg`, `update-manifest.json` and `update-manifest.json.sig` to the draft.
+5. Download the draft's files, test them on a Mac, then publish the draft. Until then nobody is offered the update: the app reads `releases/latest`, which leaves drafts out.
+
+If the workflow fails, fix the cause and rerun it; it replaces files in a draft, never in a published release. It refuses an app that isn't universal, so no release can ship before #513.
+
+A PR that touches the packaging runs the workflow's `package` job instead: the same build, unsigned and without any secret.
+
+**Release environment (owner, once).** The secrets sign what people install, so set up the protection first and add the secrets last:
+
+1. In the repository's **Settings → Environments**, create `release`. Turn on **Required reviewers** with the owner, turn off administrator bypass, and under **Deployment branches and tags** allow only tags matching `v*`.
+2. In **Settings → Rules**, add a tag ruleset for `v*` that blocks updating and deleting tags.
+3. Add these as secrets of the `release` **environment**, never of the repository, where any workflow run could read them:
+
+| Secret | What it is |
+| --- | --- |
+| `DEVELOPER_ID_P12_BASE64` | The Developer ID Application certificate with its private key, exported from Keychain Access as `.p12`, then `base64 -i cert.p12` |
+| `DEVELOPER_ID_P12_PASSWORD` | The password chosen for that export |
+| `NOTARY_KEY_P8` | The text of an App Store Connect **team** API key file (`.p8`); individual keys don't work with `notarytool` |
+| `NOTARY_KEY_ID`, `NOTARY_ISSUER_ID` | That key's ID, and the issuer ID shown above the key list |
+| `UPDATE_SIGNING_KEY_PEM` | The text of `~/.gdrox/update-signing-key.pem` |
+| `GDROX_OAUTH_CLIENT_ID`, `GDROX_OAUTH_CLIENT_SECRET` | The Desktop OAuth client ([OAuth setup](oauth-setup.md)) |
+
+Never paste these values into an issue, a PR or a chat with an agent.
 
 ---
 
