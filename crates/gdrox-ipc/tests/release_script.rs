@@ -277,8 +277,9 @@ fn release_opens_a_pr_and_finish_tags_the_merge_commit() {
         .find(|l| l.starts_with("release create"))
         .unwrap_or_default();
     assert!(
-        release
-            .starts_with("release create v0.1.1 --draft --verify-tag --title v0.1.1 --notes ### Breaking"),
+        release.starts_with(
+            "release create v0.1.1 --draft --verify-tag --title v0.1.1 --notes ### Breaking"
+        ),
         "{log}"
     );
     assert!(log.contains("- quicker (#10)"), "{log}");
