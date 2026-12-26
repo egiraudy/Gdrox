@@ -23,7 +23,8 @@
 #       CHANGELOG.md entry from the PRs merged since the last release was cut, and opens the release PR.
 #   scripts/release.sh [--dry-run] finish vX.Y.Z
 #       After the release PR is merged: tags the commit on origin/main that brought in vX.Y.Z,
-#       pushes the tag, and creates the GitHub release with the changelog entry as notes.
+#       pushes the tag, and creates a draft GitHub release with the changelog entry as notes. The tag
+#       starts .github/workflows/release.yml, which adds the signed files; the owner publishes it (#345).
 #       Safe to run again if it stops halfway.
 #
 # --dry-run prints what would happen and changes nothing (no files, branches, issues or tags).
@@ -193,7 +194,7 @@ finish() {
   [[ "$dry" -eq 0 ]] || { echo "Dry run: nothing changed."; return; }
   [[ "$tagged" -eq 1 ]] || git tag -a "$tag" -m "$tag" "$commit"
   git push -q origin "refs/tags/$tag"
-  gh release create "$tag" --verify-tag --title "$tag" --notes "$notes"
+  gh release create "$tag" --draft --verify-tag --title "$tag" --notes "$notes"
 }
 
 case "$cmd" in

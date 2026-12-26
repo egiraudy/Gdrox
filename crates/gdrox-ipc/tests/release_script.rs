@@ -278,7 +278,7 @@ fn release_opens_a_pr_and_finish_tags_the_merge_commit() {
         .unwrap_or_default();
     assert!(
         release
-            .starts_with("release create v0.1.1 --verify-tag --title v0.1.1 --notes ### Breaking"),
+            .starts_with("release create v0.1.1 --draft --verify-tag --title v0.1.1 --notes ### Breaking"),
         "{log}"
     );
     assert!(log.contains("- quicker (#10)"), "{log}");
@@ -377,7 +377,7 @@ fn the_unreleased_section_becomes_the_release_entry() {
     let notes = log.split("release create").nth(1).unwrap_or_default();
     assert!(
         notes.starts_with(
-            " v0.1.1 --verify-tag --title v0.1.1 --notes ### Fixed\n- hand-kept line (#50)"
+            " v0.1.1 --draft --verify-tag --title v0.1.1 --notes ### Fixed\n- hand-kept line (#50)"
         ),
         "{log}"
     );

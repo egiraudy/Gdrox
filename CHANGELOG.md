@@ -98,6 +98,7 @@
 - Audit batch 1 fixed the Safety Gate, NSFileCoordinator use, symlink snapshots, `upload_id` redaction, the updater and the StateDb mutex (#21); batch 3 added release signing (#24).
 - A threat and security model joins the architecture spec (#322).
 - `scripts/release.sh` creates release PRs and tags (#348).
+- A release tag now builds, signs and notarizes the app in GitHub Actions after the owner approves it, and uploads it to a draft release (#PRNUM).
 - OAuth branding: logo, privacy policy, terms of service and home page (#107). Trademark policy and NOTICE (#111).
 
 ### Removed

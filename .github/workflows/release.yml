@@ -1,0 +1,210 @@
+name: Release
+
+# Builds, signs, notarizes and uploads a release (#345).
+#
+# - A `vX.Y.Z` tag (pushed by `scripts/release.sh finish`) runs `publish`. It waits for the owner's
+#   approval in the `release` environment, which holds the only copies of the signing secrets, then
+#   uploads the files to the draft GitHub release. The owner tests the draft and publishes it.
+# - A PR that changes the packaging, or a manual run, runs `package`: the same build with no secrets,
+#   unsigned, to show that packaging works. It publishes nothing.
+#
+# Setup of the environment and its secrets: docs/development.md, section 6.
+
+on:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+  pull_request:
+    paths:
+      - '.github/workflows/release.yml'
+      - 'scripts/build-macos-app.sh'
+      - 'scripts/build-number.sh'
+      - 'macos/Packaging/**'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  # Never stop a release halfway; a newer push to a PR may cancel its packaging check.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  package:
+    if: github.event_name != 'push'
+    runs-on: macos-15
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0 # scripts/build-number.sh counts main's commits
+          persist-credentials: false
+      - name: Install the pinned Rust (rust-toolchain.toml)
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - name: Build the unsigned app
+        env:
+          GDROX_CREATE_DMG: '1'
+        run: scripts/build-macos-app.sh
+      - name: Check the packaged files
+        run: |
+          set -euo pipefail
+          ls -lh dist
+          ls dist/Gdrox-*.zip dist/Gdrox-*.dmg dist/update-manifest.json
+          python3 -m json.tool dist/update-manifest.json
+          for bin in dist/Gdrox.app/Contents/MacOS/*; do
+            echo "$(basename "$bin"): $(lipo -archs "$bin")"
+          done
+          dist/Gdrox.app/Contents/MacOS/gdrox --version
+
+  publish:
+    if: github.event_name == 'push'
+    runs-on: macos-15
+    timeout-minutes: 90
+    # Must have the owner as required reviewer and accept only `v*` tags (docs/development.md).
+    environment: release
+    permissions:
+      contents: write # upload to the draft release
+    steps:
+      # No build cache here: a cache written by another run must not end up in a signed release.
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check the tag
+        run: |
+          set -euo pipefail
+          version="$(perl -ne 'if (/^\[workspace\.package\]/) { $in = 1 } elsif (/^\[/) { $in = 0 }
+            if ($in && /^version = "([^"]+)"/) { print $1; exit }' Cargo.toml)"
+          if [[ "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match version $version in Cargo.toml."
+            exit 1
+          fi
+          if ! grep -qx "$(git rev-parse HEAD)" <<<"$(git rev-list --first-parent origin/main)"; then
+            echo "::error::Tag $GITHUB_REF_NAME is not on a commit of main."
+            exit 1
+          fi
+
+      - name: Check that every secret is set
+        env:
+          DEVELOPER_ID_P12_BASE64: ${{ secrets.DEVELOPER_ID_P12_BASE64 }}
+          DEVELOPER_ID_P12_PASSWORD: ${{ secrets.DEVELOPER_ID_P12_PASSWORD }}
+          NOTARY_KEY_P8: ${{ secrets.NOTARY_KEY_P8 }}
+          NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
+          NOTARY_ISSUER_ID: ${{ secrets.NOTARY_ISSUER_ID }}
+          UPDATE_SIGNING_KEY_PEM: ${{ secrets.UPDATE_SIGNING_KEY_PEM }}
+          GDROX_OAUTH_CLIENT_ID: ${{ secrets.GDROX_OAUTH_CLIENT_ID }}
+          GDROX_OAUTH_CLIENT_SECRET: ${{ secrets.GDROX_OAUTH_CLIENT_SECRET }}
+        run: |
+          set -euo pipefail
+          missing=0
+          for name in DEVELOPER_ID_P12_BASE64 DEVELOPER_ID_P12_PASSWORD NOTARY_KEY_P8 NOTARY_KEY_ID \
+            NOTARY_ISSUER_ID UPDATE_SIGNING_KEY_PEM GDROX_OAUTH_CLIENT_ID GDROX_OAUTH_CLIENT_SECRET; do
+            if [[ -z "${!name}" ]]; then
+              echo "::error::Secret $name is missing from the release environment."
+              missing=1
+            fi
+          done
+          exit "$missing"
+
+      - name: Install the pinned Rust (rust-toolchain.toml)
+        run: rustup toolchain install
+
+      - name: Load the signing certificate and keys
+        env:
+          DEVELOPER_ID_P12_BASE64: ${{ secrets.DEVELOPER_ID_P12_BASE64 }}
+          DEVELOPER_ID_P12_PASSWORD: ${{ secrets.DEVELOPER_ID_P12_PASSWORD }}
+          NOTARY_KEY_P8: ${{ secrets.NOTARY_KEY_P8 }}
+          NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
+          NOTARY_ISSUER_ID: ${{ secrets.NOTARY_ISSUER_ID }}
+          UPDATE_SIGNING_KEY_PEM: ${{ secrets.UPDATE_SIGNING_KEY_PEM }}
+        run: |
+          set -euo pipefail
+          umask 077
+          keys="$RUNNER_TEMP/release-keys"
+          keychain="$keys/release.keychain-db"
+          mkdir -p "$keys"
+          password="$(openssl rand -hex 24)"
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 7200 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          security list-keychains -d user -s "$keychain" login.keychain-db
+          security default-keychain -s "$keychain"
+
+          printf '%s' "$DEVELOPER_ID_P12_BASE64" | base64 --decode >"$keys/cert.p12"
+          security import "$keys/cert.p12" -k "$keychain" -P "$DEVELOPER_ID_P12_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$keychain" >/dev/null
+          rm -f "$keys/cert.p12"
+
+          identity="$(security find-identity -v -p codesigning "$keychain" |
+            sed -nE 's/.*"(Developer ID Application: .*)"$/\1/p' | head -1)"
+          if [[ -z "$identity" ]]; then
+            echo "::error::The certificate is not a valid Developer ID Application certificate."
+            exit 1
+          fi
+          echo "GDROX_CODESIGN_IDENTITY=$identity" >>"$GITHUB_ENV"
+
+          printf '%s\n' "$NOTARY_KEY_P8" >"$keys/notary.p8"
+          xcrun notarytool store-credentials gdrox-notary \
+            --key "$keys/notary.p8" --key-id "$NOTARY_KEY_ID" --issuer "$NOTARY_ISSUER_ID"
+          rm -f "$keys/notary.p8"
+
+          printf '%s\n' "$UPDATE_SIGNING_KEY_PEM" >"$keys/update-signing-key.pem"
+
+      - name: Build, sign and notarize
+        env:
+          GDROX_OAUTH_CLIENT_ID: ${{ secrets.GDROX_OAUTH_CLIENT_ID }}
+          GDROX_OAUTH_CLIENT_SECRET: ${{ secrets.GDROX_OAUTH_CLIENT_SECRET }}
+          GDROX_NOTARY_PROFILE: gdrox-notary
+          GDROX_UPDATE_SIGNING_KEY: ${{ runner.temp }}/release-keys/update-signing-key.pem
+          GDROX_CREATE_DMG: '1'
+        run: |
+          set -euo pipefail
+          cargo fetch --locked # fail on a stale Cargo.lock instead of picking new versions
+          scripts/build-macos-app.sh
+
+      - name: Remove the keys
+        if: always()
+        run: |
+          security delete-keychain "$RUNNER_TEMP/release-keys/release.keychain-db" || true
+          rm -rf "$RUNNER_TEMP/release-keys"
+
+      - name: Check what will be uploaded
+        run: |
+          set -euo pipefail
+          # The zip as people get it, not the app folder it was made from.
+          mkdir -p "$RUNNER_TEMP/check"
+          ditto -x -k dist/Gdrox-*.zip "$RUNNER_TEMP/check"
+          app="$RUNNER_TEMP/check/Gdrox.app"
+          codesign --verify --deep --strict --verbose=2 "$app"
+          spctl --assess --type execute --verbose "$app"
+          xcrun stapler validate "$app"
+          xcrun stapler validate dist/Gdrox-*.dmg
+          test -s dist/update-manifest.json.sig
+          # Every Mac gets the same download, so it has to run on both chips (#513).
+          for bin in "$app"/Contents/MacOS/*; do
+            archs="$(lipo -archs "$bin")"
+            echo "$(basename "$bin"): $archs"
+            if [[ " $archs " != *" arm64 "* || " $archs " != *" x86_64 "* ]]; then
+              echo "::error::$(basename "$bin") is not universal (has: $archs). See #513."
+              exit 1
+            fi
+          done
+
+      - name: Upload to the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          # `release.sh finish` makes the draft. Files are never replaced in a published release:
+          # installed apps may already be reading its manifest.
+          if [[ "$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft)" != "true" ]]; then
+            echo "::error::Release $GITHUB_REF_NAME is already published; make a new version instead."
+            exit 1
+          fi
+          gh release upload "$GITHUB_REF_NAME" --clobber \
+            dist/Gdrox-*.zip dist/Gdrox-*.dmg dist/update-manifest.json dist/update-manifest.json.sig
+          echo "Uploaded to the draft release $GITHUB_REF_NAME. Test it, then publish it." >>"$GITHUB_STEP_SUMMARY"
