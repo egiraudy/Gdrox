@@ -21,6 +21,7 @@ struct MenuBarPopoverView: View {
     @ObservedObject var vm: GdroxViewModel
     @Environment(\.openWindow) private var openWindow
     private let appIcon = GdroxAppIcon.load()
+    @State private var isVersionHovered = false
 
     /// Opens the Dashboard and closes this menu bar panel: a `.window`-style MenuBarExtra stays
     /// open when another window comes forward, and `dismiss` does not close it.
@@ -45,7 +46,25 @@ struct MenuBarPopoverView: View {
                         .interpolation(.high)
                         .frame(width: 22, height: 22)
                 }
-                Text(l10n.string("common.app_name")).font(.headline)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(l10n.string("common.app_name")).font(.headline)
+                    let version = l10n.buildInfoDisplayText(vm.buildInfo)
+                    // The app's version, the same text as the About tab; a click opens that tab.
+                    Button {
+                        vm.dashboardTab = .about
+                        openDashboard()
+                    } label: {
+                        Text(version)
+                            .font(.caption2)
+                            .underline(isVersionHovered)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                    .buttonStyle(.plain)
+                    .onHover { isVersionHovered = $0 }
+                    .help(l10n.string("menubar.help.about"))
+                    .accessibilityLabel(l10n.format("menubar.accessibility.version", version))
+                }
                 Spacer()
                 if !vm.profiles.isEmpty {
                     Picker(l10n.string("common.profile"), selection: $vm.selectedProfileID) {
