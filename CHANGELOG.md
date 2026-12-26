@@ -84,7 +84,7 @@
 - **Settings and Journal:** Settings scrolls and rejects bad speed limits; search keeps Save (#217). Journal search covers the whole period, not the newest 500 rows (#180).
 - **New:** an About tab with the app and agent versions (#280), a build number raised by every merge to main, and a restart banner for an older agent (#279). The full hold list is shown (#211).
 - **Localization:** English, French and Spanish with a language selector (#338).
-- The menu bar panel shows the app's version and build under "Gdrox"; clicking it opens the Dashboard on the About tab (#515, #PRNUM).
+- The menu bar panel shows the app's version and build under "Gdrox"; clicking it opens the Dashboard on the About tab (#515, #529).
 - **Stability:** repeated keychain prompts at launch stop (#58); IPC waits longer for sync-locked requests and explains timeouts (#51); lifecycle and IPC client hardening (#208); the stub opener trusts the agent and handles symlinked roots (#210); the file layer follows the volume and its own safety rules (#207); bundle versions and helper entitlements fixed (#217).
 
 ### Agent, CLI and IPC
