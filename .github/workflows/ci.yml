@@ -27,6 +27,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Test the ticket scripts
         run: |
+          scripts/tests/build-universal.test.sh
           scripts/tests/check-ready.test.sh
           scripts/tests/close-linked.test.sh
           scripts/tests/return-part-of.test.sh
@@ -57,7 +58,7 @@ jobs:
   check-macos:
     runs-on: macos-15
     timeout-minutes: 45
-    steps:
+    steps: &macos-steps
       - uses: actions/checkout@v7
       - name: Install the pinned Rust (rust-toolchain.toml)
         run: rustup toolchain install
@@ -72,6 +73,17 @@ jobs:
         run: cargo test -p gdrox-agent -p gdrox-platform-macos --features gdrox-agent/test-endpoints
       - name: Build and test macOS Swift shells
         run: cd macos && swift build && swift test
+      - name: Package the app and launch it away from the build folder (#513)
+        run: |
+          BUILD_PROFILE=debug scripts/build-macos-app.sh
+          scripts/tests/launch-packaged-app.sh dist/Gdrox-*.zip
+
+  # The same steps on an Intel Mac (#513). GitHub plans to retire these runners; Intel support ends
+  # when it can no longer be tested (docs/development.md, section 6).
+  check-macos-intel:
+    runs-on: macos-26-intel
+    timeout-minutes: 60
+    steps: *macos-steps
 
   dependencies:
     runs-on: ubuntu-latest

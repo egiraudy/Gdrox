@@ -142,6 +142,10 @@ GDROX_CREATE_DMG=1 \
 ./scripts/build-macos-app.sh
 ```
 
+**Universal app (#513).** Signed builds contain every executable for both Apple silicon and Intel, so one download, and one update manifest, suits every Mac; files are named `Gdrox-<version>-universal`. The script builds once per chip, joins the results with `lipo`, and fails if any executable lacks a chip. Other builds are only for the Mac they run on, which is faster; set `GDROX_UNIVERSAL=1` or `0` to choose.
+
+Intel Macs are supported for as long as they can be tested: CI runs the macOS checks on an Intel runner (`check-macos-intel`), and GitHub plans to retire those runners. Rust also no longer guarantees its own tests on Intel macOS (Tier 2 since 1.90). When Intel support has to end, the release notes will say so at least one release ahead.
+
 **Build numbers (#272).** Every build carries a build number from `scripts/build-number.sh`, the one source for the agent, the CLI and the app:
 
 - **A clean checkout of a commit on `main`:** the count of `main`'s first-parent commits, for example `140`. Every merged PR adds one, and every checkout of the same commit gets the same number.

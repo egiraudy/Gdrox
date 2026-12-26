@@ -35,7 +35,7 @@ When a command asks for your password, type your Mac login password and press Re
 
 You need:
 
-- **macOS 14 (Sonoma) or later.** Check in  menu → **About This Mac**.
+- **A Mac with Apple silicon or an Intel processor**, running **macOS 14 (Sonoma) or later.** Check both in  menu → **About This Mac**.
 - **About 10 GB of free disk space** for the tools and the build, plus room for the files you will sync.
 - **A Google account** whose Drive you want to sync.
 
