@@ -5,6 +5,8 @@ Gdrox is a macOS Google Drive sync client built around **Dropbox-style selective
 > [!CAUTION]
 > **Early-stage software:** Start with a dedicated test folder and Read-Only mode, keep independent backups, and verify behavior thoroughly before enabling Write Mode on critical files.
 
+**You need** a Mac with Apple silicon or an Intel processor, running macOS 14 (Sonoma) or later. The same download works on both.
+
 ---
 
 ## 1. Launching Gdrox

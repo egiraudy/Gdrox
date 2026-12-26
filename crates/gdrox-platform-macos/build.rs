@@ -28,7 +28,15 @@ fn main() {
     let obj_path = out_dir.join("macos_bridge.o");
     let lib_path = out_dir.join("libgdrox_macos_bridge.a");
 
+    // Compile for the target's chip, not this Mac's: a universal app cross-compiles one of them (#513).
+    let arch = match env::var("CARGO_CFG_TARGET_ARCH").as_deref() {
+        Ok("aarch64") => "arm64",
+        Ok("x86_64") => "x86_64",
+        other => panic!("unsupported macOS architecture: {other:?}"),
+    };
+
     let status = Command::new("clang")
+        .args(["-arch", arch])
         .args([
             "-fobjc-arc",
             "-O2",

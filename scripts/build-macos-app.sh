@@ -22,6 +22,8 @@ set -euo pipefail
 #
 # Optional environment variables:
 #   BUILD_PROFILE             - release (default) or debug
+#   GDROX_UNIVERSAL           - 1 builds for Apple silicon and Intel in one app; 0 only for this Mac's
+#                               chip, which is faster (default: 1 with GDROX_CODESIGN_IDENTITY, else 0)
 #   GDROX_VERSION             - semantic version string (default: Cargo workspace version)
 #   GDROX_OAUTH_CLIENT_ID     - build-time OAuth Desktop Client ID
 #   GDROX_OAUTH_CLIENT_SECRET - build-time OAuth Desktop Client Secret (if required)
@@ -83,6 +85,20 @@ bundle_build_version() {
   printf '%s\n' "${v}"
 }
 
+# Fails unless every given executable runs on both Apple silicon and Intel (#513). An Intel Mac
+# can't start an arm64-only binary, and every Mac is offered the same download.
+require_universal() {
+  local bin archs failed=0
+  for bin in "$@"; do
+    archs=" $(lipo -archs "${bin}") "
+    if [[ "${archs}" != *" arm64 "* || "${archs}" != *" x86_64 "* ]]; then
+      echo "error: $(basename "${bin}") is not universal (has:${archs% })" >&2
+      failed=1
+    fi
+  done
+  return "${failed}"
+}
+
 main() {
   local ROOT_DIR DIST_DIR APP_BUNDLE BUILD_PROFILE CARGO_VERSION VERSION ARCH ZIP_NAME ZIP_PATH
   ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -91,7 +107,11 @@ main() {
   BUILD_PROFILE="${BUILD_PROFILE:-release}"
   CARGO_VERSION="$(awk '/^\[workspace\.package\]/{in_ws=1;next} /^\[/{in_ws=0} in_ws && /^version[[:space:]]*=/{gsub(/"/, "", $3); print $3; exit}' "${ROOT_DIR}/Cargo.toml")"
   VERSION="${GDROX_VERSION:-${CARGO_VERSION:-0.1.0}}"
-  ARCH="$(uname -m)"
+  local UNIVERSAL="${GDROX_UNIVERSAL:-}"
+  if [[ -z "${UNIVERSAL}" ]]; then
+    if [[ -n "${GDROX_CODESIGN_IDENTITY:-}" ]]; then UNIVERSAL=1; else UNIVERSAL=0; fi
+  fi
+  if [[ "${UNIVERSAL}" == "1" ]]; then ARCH="universal"; else ARCH="$(uname -m)"; fi
   ZIP_NAME="Gdrox-${VERSION}-${ARCH}.zip"
   ZIP_PATH="${DIST_DIR}/${ZIP_NAME}"
 
@@ -120,22 +140,49 @@ main() {
   BUILD_STRING="$("${ROOT_DIR}/scripts/build-number.sh")"
   echo "==> Build ${BUILD_STRING}"
 
-  echo "==> Building Rust binaries (${BUILD_PROFILE})..."
   local CARGO_FLAGS=()
+  local SWIFT_CONFIG="debug"
   if [[ "${BUILD_PROFILE}" == "release" ]]; then
     CARGO_FLAGS+=(--release)
+    SWIFT_CONFIG="release"
   fi
-  (cd "${ROOT_DIR}" && GDROX_BUILD_NUMBER="${BUILD_STRING}" cargo build "${CARGO_FLAGS[@]}" -p gdrox-agent -p gdrox-cli)
-
-  echo "==> Building Swift macOS targets (${BUILD_PROFILE})..."
-  local SWIFT_CONFIG="release"
-  if [[ "${BUILD_PROFILE}" != "release" ]]; then
-    SWIFT_CONFIG="debug"
-  fi
-  (cd "${ROOT_DIR}/macos" && swift build -c "${SWIFT_CONFIG}")
-
   local RUST_BIN_DIR="${ROOT_DIR}/target/${BUILD_PROFILE}"
   local SWIFT_BIN_DIR="${ROOT_DIR}/macos/.build/${SWIFT_CONFIG}"
+
+  if [[ "${UNIVERSAL}" == "1" ]]; then
+    # One build per chip, joined with lipo. Not `swift build --arch arm64 --arch x86_64`: that
+    # needs the full Xcode, and the build guide only asks for the Command Line Tools.
+    local arch triple swift_bin bin
+    local UNIVERSAL_DIR="${WORK_TMP}/universal"
+    mkdir -p "${UNIVERSAL_DIR}"
+    for arch in arm64 x86_64; do
+      triple="x86_64-apple-darwin"
+      if [[ "${arch}" == "arm64" ]]; then triple="aarch64-apple-darwin"; fi
+      echo "==> Building Rust binaries for ${arch} (${BUILD_PROFILE})..."
+      (cd "${ROOT_DIR}" && rustup target add "${triple}" &&
+        GDROX_BUILD_NUMBER="${BUILD_STRING}" cargo build ${CARGO_FLAGS[@]+"${CARGO_FLAGS[@]}"} --target "${triple}" -p gdrox-agent -p gdrox-cli)
+      echo "==> Building Swift macOS targets for ${arch} (${BUILD_PROFILE})..."
+      (cd "${ROOT_DIR}/macos" && swift build -c "${SWIFT_CONFIG}" --arch "${arch}")
+      swift_bin="$(cd "${ROOT_DIR}/macos" && swift build -c "${SWIFT_CONFIG}" --arch "${arch}" --show-bin-path)"
+      mkdir -p "${WORK_TMP}/${arch}"
+      cp "${ROOT_DIR}/target/${triple}/${BUILD_PROFILE}/gdrox-agent" "${ROOT_DIR}/target/${triple}/${BUILD_PROFILE}/gdrox" \
+        "${swift_bin}/GdroxApp" "${swift_bin}/GdroxSupervisor" "${WORK_TMP}/${arch}/"
+    done
+    for bin in gdrox-agent gdrox GdroxApp GdroxSupervisor; do
+      lipo -create "${WORK_TMP}/arm64/${bin}" "${WORK_TMP}/x86_64/${bin}" -output "${UNIVERSAL_DIR}/${bin}"
+    done
+    # The resource bundles (texts, images) hold no code, so either chip's copy will do.
+    for bin in "${swift_bin}"/GdroxMacOS_*.bundle; do
+      if [[ -d "${bin}" ]]; then cp -R "${bin}" "${UNIVERSAL_DIR}/"; fi
+    done
+    RUST_BIN_DIR="${UNIVERSAL_DIR}"
+    SWIFT_BIN_DIR="${UNIVERSAL_DIR}"
+  else
+    echo "==> Building Rust binaries (${BUILD_PROFILE})..."
+    (cd "${ROOT_DIR}" && GDROX_BUILD_NUMBER="${BUILD_STRING}" cargo build ${CARGO_FLAGS[@]+"${CARGO_FLAGS[@]}"} -p gdrox-agent -p gdrox-cli)
+    echo "==> Building Swift macOS targets (${BUILD_PROFILE})..."
+    (cd "${ROOT_DIR}/macos" && swift build -c "${SWIFT_CONFIG}")
+  fi
 
   echo "==> Assembling ${APP_BUNDLE}..."
   rm -rf "${APP_BUNDLE}"
@@ -170,6 +217,10 @@ main() {
       mkdir -p "${EMBEDDED_APPEX}/Contents/Resources"
       cp -R "${SWIFT_BIN_DIR}/GdroxMacOS_GdroxIPC.bundle" "${EMBEDDED_APPEX}/Contents/Resources/"
     fi
+  fi
+
+  if [[ "${UNIVERSAL}" == "1" ]]; then
+    require_universal "${APP_BUNDLE}/Contents/MacOS"/* ${EMBEDDED_APPEX:+"${EMBEDDED_APPEX}/Contents/MacOS"/*}
   fi
 
   cp "${ROOT_DIR}/macos/Packaging/Info.plist" "${APP_BUNDLE}/Contents/Info.plist"
