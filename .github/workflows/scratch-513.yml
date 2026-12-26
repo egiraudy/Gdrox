@@ -1,0 +1,14 @@
+name: Scratch 513
+on:
+  push:
+    branches: [scratch/513-packaging-check]
+permissions: { contents: read }
+jobs:
+  must-fail-without-fix:
+    runs-on: macos-26-intel
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install
+      - run: BUILD_PROFILE=debug scripts/build-macos-app.sh
+      - run: scripts/tests/launch-packaged-app.sh dist/Gdrox-*.zip
