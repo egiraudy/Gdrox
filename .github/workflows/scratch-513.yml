@@ -1,0 +1,36 @@
+name: Scratch 513
+on:
+  push:
+    branches: [scratch/513-packaging-check]
+permissions:
+  contents: read
+jobs:
+  universal:
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with: { fetch-depth: 0 }
+      - run: rustup toolchain install
+      - env: { GDROX_UNIVERSAL: '1', GDROX_CREATE_DMG: '1' }
+        run: scripts/build-macos-app.sh
+      - run: ls -lh dist; cat dist/update-manifest.json; for b in dist/Gdrox.app/Contents/MacOS/*; do lipo -archs "$b"; done; dist/Gdrox.app/Contents/MacOS/gdrox --version
+      - uses: actions/upload-artifact@v4
+        with: { name: app, path: dist/*.zip }
+  run-on-intel:
+    needs: universal
+    runs-on: macos-26-intel
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { name: app }
+      - run: |
+          set -euxo pipefail
+          uname -m; sw_vers -productVersion
+          ditto -x -k Gdrox-*.zip .
+          codesign --verify --deep --strict Gdrox.app
+          Gdrox.app/Contents/MacOS/gdrox --version
+          Gdrox.app/Contents/MacOS/gdrox-agent --version
+          Gdrox.app/Contents/MacOS/gdrox profile list
+          HOME="$(mktemp -d)" Gdrox.app/Contents/MacOS/GdroxApp >app.log 2>&1 & p=$!
+          sleep 8; kill -0 $p && echo "GdroxApp still running after 8 s"; kill $p || true; cat app.log | head -20
