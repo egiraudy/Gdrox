@@ -22,7 +22,7 @@
 - An old version kept at the staging path when moving it into Holding fails can now be deleted, emptied and expired like any held item (#317, #457).
 
 ### Sync engine: planner, renames and conflicts
-- A file edited or renamed after Gdrox was killed right after downloading it, or right after renaming it on Drive, now syncs as an ordinary change instead of leaving a conflicted copy, a second file or an undone rename (#503).
+- A file edited or renamed after Gdrox was killed right after downloading it, or right after renaming it on Drive, now syncs as an ordinary change instead of leaving a conflicted copy, a second file or an undone rename (#503, #532).
 - In Read Only, a file edited here and deleted on Drive is recorded as one conflict, not a new one every cycle (#257, #462).
 - A pause, a revoked sign-in or a full disk while uploading the conflicted copy of an edit conflict now stops or fails the sync instead of being ignored; the conflict is still recorded (#258, #475).
 - A pause or revoked sign-in while checking for a Drive edit that landed during an upload now stops the sync and keeps the journal entry, instead of being ignored and losing that edit's conflicted copy (#472, #485).
