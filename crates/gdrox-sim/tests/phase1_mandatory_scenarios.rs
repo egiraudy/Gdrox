@@ -609,7 +609,8 @@ async fn scenario_md5_only_legacy_drive_file_and_full_staged_recovery_avoids_416
 }
 
 /// #126: a crash after the swap, then a local edit before relaunch. Recovery must not record the
-/// edited file as the downloaded Drive revision; the next sync keeps both versions.
+/// edited content as the downloaded Drive revision. Since #503 it records the downloaded version as
+/// the base, so the next sync uploads the edit.
 #[tokio::test]
 async fn scenario_local_edit_after_swap_crash_is_never_overwritten() {
     let acct = AccountId("acct1".into());
@@ -685,10 +686,10 @@ async fn scenario_local_edit_after_swap_crash_is_never_overwritten() {
         .get_synced_node(&acct, &FileId("f1".into()))
         .unwrap()
         .unwrap();
-    assert_ne!(
-        synced.revision_id.as_ref().map(|r| r.0.as_str()),
-        Some("r2"),
-        "the edited file must not be recorded as Drive revision r2"
+    assert_eq!(
+        synced.content_sha256.as_deref(),
+        Some(gdrox_sim::sha256_hex(b"remote-v2").as_str()),
+        "the base must be Drive revision r2's content, never the edited file's"
     );
 
     execute_plan(
