@@ -73,6 +73,10 @@ jobs:
         run: cargo test -p gdrox-agent -p gdrox-platform-macos --features gdrox-agent/test-endpoints
       - name: Build and test macOS Swift shells
         run: cd macos && swift build && swift test
+      - name: Package the app and launch it away from the build folder (#513)
+        run: |
+          BUILD_PROFILE=debug scripts/build-macos-app.sh
+          scripts/tests/launch-packaged-app.sh dist/Gdrox-*.zip
 
   # The same steps on an Intel Mac (#513). GitHub plans to retire these runners; Intel support ends
   # when it can no longer be tested (docs/development.md, section 6).
