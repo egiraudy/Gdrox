@@ -203,9 +203,25 @@ async fn unrecorded_drive_rename_overtaken_on_drive_is_not_recorded() {
     w.remote
         .put_file("f-a", "root", "z.txt", "r1", DRIVE.to_vec(), t0());
 
-    w.recover().await.unwrap();
+    assert_eq!(w.recover().await.unwrap(), 1);
     assert_eq!(w.agreed_name("f-a"), "a.txt");
     assert!(w.rows().is_empty());
+}
+
+/// Gone from Drive: nothing to record, and the row goes (it is not kept as if offline).
+#[tokio::test]
+async fn unrecorded_drive_rename_of_an_item_gone_from_drive_drops_the_row() {
+    let w = World::new();
+    w.remote
+        .put_file("f-a", "root", "a.txt", "r1", DRIVE.to_vec(), t0());
+    w.run(None).await.unwrap();
+    w.fs.user_rename(&rel("a.txt"), &rel("b.txt"));
+    w.crash(CrashPoint::AfterRemoteMoveBeforeDbCommit).await;
+
+    w.remote.inject_next_error(RemoteErrorKind::NotFound);
+    assert_eq!(w.recover().await.unwrap(), 1);
+    assert!(w.rows().is_empty());
+    assert_eq!(w.agreed_name("f-a"), "a.txt");
 }
 
 /// Moved to another folder on Drive since: not the agent's move, so nothing is recorded.
@@ -322,6 +338,24 @@ async fn edit_after_an_unrecorded_updated_download_is_uploaded() {
     assert_eq!(w.drive_names(), ["a.txt"]);
     assert_eq!(w.local_names(), ["a.txt"]);
     assert_eq!(w.drive_sha("f-a"), Some(sha256_hex(EDIT)));
+}
+
+/// Renamed away, and a new file then created under the old name: the downloaded file is found by
+/// its local ID, so it is renamed on Drive and the new file is uploaded as a new file.
+#[tokio::test]
+async fn new_file_at_the_path_of_a_renamed_unrecorded_download_is_not_taken_for_it() {
+    let w = World::new();
+    w.remote
+        .put_file("f-a", "root", "a.txt", "r1", DRIVE.to_vec(), t0());
+    w.crash(CrashPoint::AfterSwapBeforeDbCommit).await;
+    w.fs.user_rename(&rel("a.txt"), &rel("b.txt"));
+    w.fs.seed_file(rel("a.txt"), EDIT.to_vec());
+
+    w.restart_and_settle().await;
+    assert_eq!(w.drive_names(), ["a.txt", "b.txt"]);
+    assert_eq!(w.local_names(), ["a.txt", "b.txt"]);
+    assert_eq!(w.agreed_name("f-a"), "b.txt");
+    assert_eq!(w.drive_sha("f-a"), Some(sha256_hex(DRIVE)));
 }
 
 /// An app that saves by replacing the file gives it a new local ID: the same path is accepted
