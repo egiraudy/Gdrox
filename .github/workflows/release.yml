@@ -45,6 +45,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Build the unsigned app
         env:
+          GDROX_UNIVERSAL: '1' # as in a release (#513)
           GDROX_CREATE_DMG: '1'
         run: scripts/build-macos-app.sh
       - name: Check the packaged files
