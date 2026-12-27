@@ -154,6 +154,7 @@
 - `Cargo.lock` refreshed (#109, #376). `actions/checkout` upgraded to v7 (#375).
 
 ### Project tooling and ticket workflow
+- The merge gate also waits for the Intel macOS check, `check-macos-intel` (#516).
 - A fork PR that names a ticket no longer keeps it in review after a `Part of #N` slice merges; only open PRs from this repository count (#493, #494).
 - A merged `Part of #N` PR returns its ticket to `status:ready` and unassigns it, so the next slice can be picked up without waiting for the triage run (#490, #491).
 - The merge gate now closes the issues a PR fixes after it merges one, since GitHub leaves them open for a merge made with the workflow token (#455, #456).

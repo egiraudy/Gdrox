@@ -233,7 +233,7 @@ Triage, building and reviewing run as separate sessions, so triage's exposure to
 flowchart TD
     pr([Open PR into main]) --> rg{"review-gate:<br/>latest 'Reviewed: head' comment<br/>has exactly one Verdict: Ship.?"}
     rg -->|no| wait[Pending or failed:<br/>a new push needs a fresh review]
-    rg -->|yes| pre{"Common prerequisites?<br/>own-repo branch by owner, not draft,<br/>no conflict, no hold, 5 checks green,<br/>no hard-stop file, closing issues<br/>owner-opened, no hold or lane:human"}
+    rg -->|yes| pre{"Common prerequisites?<br/>own-repo branch by owner, not draft,<br/>no conflict, no hold, 6 checks green,<br/>no hard-stop file, closing issues<br/>owner-opened, no hold or lane:human"}
     pre -->|no| person[Owner merges]
     pre -->|yes| lane{Closing issues' lane}
     lane -->|"all lane:auto, files inside allowed paths<br/>(source changes: size:S, simulator test)"| now([Merge immediately])
@@ -248,7 +248,7 @@ flowchart TD
 - **Merge, when the repository variable `AUTO_MERGE` is `on` (it is, at the time of writing).** Common prerequisites for every auto-merge:
   - the PR comes from a branch of this repository, by the owner's account, into `main`, is not a draft, does not conflict with `main`, and does not carry the `hold` label;
   - `review-gate` is success;
-  - `check-portable`, `check-macos`, `dependencies` and `pr-gates` are green on the head (and `mutants` is `success` whenever any file under `crates/gdrox-core/src/` is touched);
+  - `check-portable`, `check-macos`, `check-macos-intel`, `dependencies` and `pr-gates` are green on the head (and `mutants` is `success` whenever any file under `crates/gdrox-core/src/` is touched);
   - **no hard-stop file is touched** (both `filename` and `previous_filename`, across all three hard-stop groups above), even if the linked issue is `lane:auto` or `sev:P2`/`P3`;
   - every issue GitHub will close on merge (`closingIssuesReferences`, so every keyword form and sidebar link counts) is in this repository, open, opened by the owner's account, and carries neither `hold` nor `lane:human`; a PR that closes none doesn't auto-merge, and neither does one whose commit messages close an issue (`Fixes #N` in a commit, which GitHub also acts on) or one with over 250 commits or a files list GitHub cut short.
 
@@ -261,7 +261,7 @@ flowchart TD
 
   All merges use the reviewed head commit (`sha`) and write `Merge pull request #N` / `Merged by the merge gate.` as the merge commit message (which the tripwire and digest workflows key on), then close the issues the PR fixes (GitHub doesn't close them for a merge made with the workflow token; `scripts/close-linked.sh`, #455), then dispatch CI and the Tickets sweep on `main`, which drops their `status:` label.
 - **Owner settings:**
-  - the ruleset on `main` ("Main protection") requires a PR and the five checks above, and blocks force-pushes and deleting `main`, with no bypass, not even for the owner. `review-gate` is pinned to the GitHub Actions app as its source, so a status posted with the owner's token doesn't count;
+  - the ruleset on `main` ("Main protection") requires a PR and the six checks above, and blocks force-pushes and deleting `main`, with no bypass, not even for the owner. `review-gate` is pinned to the GitHub Actions app as its source, so a status posted with the owner's token doesn't count;
   - `AUTO_MERGE` is the switch: unset it to stop all automatic merges.
 
   Agents never change either, never post a `review-gate` status, and never merge by hand.

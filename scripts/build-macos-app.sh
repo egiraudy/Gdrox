@@ -85,6 +85,19 @@ bundle_build_version() {
   printf '%s\n' "${v}"
 }
 
+# Prints 1 for a universal build and 0 for this Mac's chip only, from GDROX_UNIVERSAL and the signing
+# identity. Refuses other values: "true" read as 0 would offer a one-chip release to every Mac (#513).
+choose_universal() {
+  case "$1" in
+    0 | 1) printf '%s\n' "$1" ;;
+    "") if [[ -n "$2" ]]; then echo 1; else echo 0; fi ;;
+    *)
+      echo "error: GDROX_UNIVERSAL must be 1, 0 or unset, not '$1'" >&2
+      return 1
+      ;;
+  esac
+}
+
 # Fails unless every given executable runs on both Apple silicon and Intel (#513). An Intel Mac
 # can't start an arm64-only binary, and every Mac is offered the same download.
 require_universal() {
@@ -107,10 +120,8 @@ main() {
   BUILD_PROFILE="${BUILD_PROFILE:-release}"
   CARGO_VERSION="$(awk '/^\[workspace\.package\]/{in_ws=1;next} /^\[/{in_ws=0} in_ws && /^version[[:space:]]*=/{gsub(/"/, "", $3); print $3; exit}' "${ROOT_DIR}/Cargo.toml")"
   VERSION="${GDROX_VERSION:-${CARGO_VERSION:-0.1.0}}"
-  local UNIVERSAL="${GDROX_UNIVERSAL:-}"
-  if [[ -z "${UNIVERSAL}" ]]; then
-    if [[ -n "${GDROX_CODESIGN_IDENTITY:-}" ]]; then UNIVERSAL=1; else UNIVERSAL=0; fi
-  fi
+  local UNIVERSAL
+  UNIVERSAL="$(choose_universal "${GDROX_UNIVERSAL:-}" "${GDROX_CODESIGN_IDENTITY:-}")" || return 1
   if [[ "${UNIVERSAL}" == "1" ]]; then ARCH="universal"; else ARCH="$(uname -m)"; fi
   ZIP_NAME="Gdrox-${VERSION}-${ARCH}.zip"
   ZIP_PATH="${DIST_DIR}/${ZIP_NAME}"
