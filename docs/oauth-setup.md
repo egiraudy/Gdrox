@@ -28,7 +28,7 @@ Building for yourself? [Build and Run Gdrox on Your Mac](build-from-source.md#4-
   - Home page: `https://gdrox.app/`
   - Privacy policy: `https://gdrox.app/privacy-policy`
   - Terms of service: `https://gdrox.app/terms-of-service`
-- **Hosting:** GitHub Pages serves these pages from `docs/` on `main` (Settings → Pages). Until `gdrox.app` is set there as the custom domain, they are at `https://gdrox-app.github.io/Gdrox/`. Check that the three addresses above open before you submit for verification.
+- **Hosting:** GitHub Pages serves these pages from `docs/` on `main` (Settings → Pages). `docs/CNAME` sets the domain, so keep that file: without it the site goes back to `https://gdrox-app.github.io/Gdrox/`. Check that the three addresses above open before you submit for verification.
 - The privacy policy must keep the Google API Services User Data Policy / Limited Use statement and describe exactly what the app does with Drive data; update it if the app's data handling changes.
 
 ## Notes for Public Release (> 100 Users)
