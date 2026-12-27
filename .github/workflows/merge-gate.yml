@@ -23,9 +23,10 @@ permissions: {}
 jobs:
   gate:
     # A fork PR's workflow_run lists no pull_requests, so forks never get here.
+    # The login is the one in scripts/maintainer: an `if:` can't read a file (maintainer.test.sh compares them).
     if: >-
       (github.event_name == 'issue_comment' && github.event.issue.pull_request &&
-       github.event.comment.user.login == github.repository_owner) ||
+       github.event.comment.user.login == 'egiraudy') ||
       (github.event_name == 'workflow_run' && github.event.workflow_run.event == 'pull_request' &&
        github.event.workflow_run.pull_requests[0] != null) ||
       github.event_name == 'schedule' ||
@@ -51,7 +52,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           R: ${{ github.repository }}
-          OWNER: ${{ github.repository_owner }}
           EVENT_NAME: ${{ github.event_name }}
           PR: ${{ github.event.issue.number || github.event.workflow_run.pull_requests[0].number || '' }}
           AUTO_MERGE: ${{ vars.AUTO_MERGE }}
@@ -73,6 +73,7 @@ jobs:
           DATA_SAFETY_SRC_PATHS: ^crates/(gdrox-core|gdrox-drive|gdrox-platform-macos)/src/.+\.rs$
         run: |
           set -euo pipefail
+          OWNER="$(cat scripts/maintainer)"; export OWNER
           # Drops HTML comments and fenced code blocks (``` or ~~~, closed or not), so quoted examples
           # never count.
           strip() { perl -0pe 's/\r\n?/\n/g; s/<!--.*?-->//gs; s/^(```|~~~).*?(?:^\1[^\n]*$|\z)//gms'; }

@@ -6,9 +6,9 @@ Each command is written to be copied as is; replace only the `<…>` parts and `
 
 ## Read
 
-Owner of the repo (instead of `gh repo view --json owner`):
+The owner's login (`<owner>`), a person even when an organization holds the repo:
 ```bash
-gh api repos/egiraudy/Gdrox --jq .owner.login
+git show origin/main:scripts/maintainer
 ```
 
 Your own login (instead of `@me`):

@@ -227,7 +227,7 @@ Triage, building and reviewing run as separate sessions, so triage's exposure to
 
 ## Merge gate
 
-`.github/workflows/merge-gate.yml` runs when the owner's account adds, edits or deletes a comment on a PR, when `CI`, `Tickets` or `Mutants` finishes on one, and on an hourly sweep (`13 * * * *`, plus `workflow_dispatch`). GitHub always runs that workflow as it is on `main`, so a PR can't change what judges it.
+`.github/workflows/merge-gate.yml` runs when the owner's account adds, edits or deletes a comment on a PR, when `CI`, `Tickets` or `Mutants` finishes on one, and on an hourly sweep (`13 * * * *`, plus `workflow_dispatch`). GitHub always runs that workflow as it is on `main`, so a PR can't change what judges it. **The owner** here, in `tickets.yml`, in the skills and in the scheduled runs is the maintainer's login in `scripts/maintainer`, not the account that holds the repo: an organization can hold it but never comments or opens PRs (#531). `scripts/tests/maintainer.test.sh` keeps them in step.
 
 ```mermaid
 flowchart TD

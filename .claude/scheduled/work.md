@@ -13,7 +13,7 @@ Read `AGENTS.md` and `docs/ticket-workflow.md` first. Their rules and safety lim
    gh api 'repos/egiraudy/Gdrox/pulls?per_page=1' --jq length
    git push --dry-run origin HEAD:refs/heads/scheduled-access-check
    ```
-2. **Note the owner** with `gh api repos/egiraudy/Gdrox --jq .owner.login`. Use this login as `<owner>` in every filter below.
+2. **Note the owner** with `git show origin/main:scripts/maintainer`. Use this login as `<owner>` in every filter below.
 3. **Install missing tools** only from crates.io: `cargo install cargo-mutants cargo-deny --locked`.
 
 ## The cloud container
