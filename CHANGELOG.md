@@ -161,7 +161,7 @@
 - `Cargo.lock` refreshed (#109, #376). `actions/checkout` upgraded to v7 (#375).
 
 ### Project tooling and ticket workflow
-- The maintainer-login test checks each workflow step on its own, so a step that uses the login without reading it from `scripts/maintainer` fails the test even when another step in the same file reads it (#535).
+- The maintainer-login test checks each workflow step on its own, so a step that uses the login without reading it from `scripts/maintainer` fails the test even when another step in the same file reads it (#535, #546).
 - The merge gate also waits for the Intel macOS check, `check-macos-intel` (#516).
 - The merge gate, ticket automation, skills and scheduled runs recognize the owner by the login in `scripts/maintainer` instead of by who holds the repo, so they keep working when Gdrox moves to an organization (#531, #533).
 - A fork PR that names a ticket no longer keeps it in review after a `Part of #N` slice merges; only open PRs from this repository count (#493, #494).
