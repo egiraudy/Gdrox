@@ -80,6 +80,8 @@
 
 ### macOS app
 - **Setup and accounts:** fresh installs are guided to set up instead of showing a connect error; unfinished setup is guided to a sync folder, and setup finishes with the agent running (#87, #90). A revoked profile can sign back in from the app, and sign-in no longer undoes changes made while it waited (#88, #89). Paused setup, dry-run outside setup, remove account, change folder and select all (#96). A sync folder that overlaps another profile's is refused (#155).
+- Gdrox supports Intel Macs as well as Apple silicon: signed builds are one universal app, and CI tests both (#516).
+- A downloaded Gdrox.app no longer crashes at launch: its icon was looked up in the build folder of the Mac that made it (#516).
 - **Dry run:** the report can always be reviewed and approved, with a busy state per account; it says "Waiting for dry-run review" instead of an endless refresh; the detailed report is shown (#98, #101, #211).
 - **Notifications and status:** anything waiting on the user raises a notification (#40). Sync status sits under the app name and confirmations use the header status row, so the header and tabs stop jumping (#67, #70). The menu bar panel closes when it opens the Dashboard (#69). The Dock icon shows only while the Dashboard is open (#86). Live Sync Workers panel on the Dashboard (#28).
 - **Settings and Journal:** Settings scrolls and rejects bad speed limits; search keeps Save (#217). Journal search covers the whole period, not the newest 500 rows (#180).
@@ -156,6 +158,7 @@
 - `Cargo.lock` refreshed (#109, #376). `actions/checkout` upgraded to v7 (#375).
 
 ### Project tooling and ticket workflow
+- The merge gate also waits for the Intel macOS check, `check-macos-intel` (#516).
 - The merge gate, ticket automation, skills and scheduled runs recognize the owner by the login in `scripts/maintainer` instead of by who holds the repo, so they keep working when Gdrox moves to an organization (#531, #533).
 - A fork PR that names a ticket no longer keeps it in review after a `Part of #N` slice merges; only open PRs from this repository count (#493, #494).
 - A merged `Part of #N` PR returns its ticket to `status:ready` and unassigns it, so the next slice can be picked up without waiting for the triage run (#490, #491).

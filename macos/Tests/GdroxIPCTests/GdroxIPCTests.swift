@@ -329,7 +329,7 @@ import Testing
     let goodManifest = """
     {
       "version": "0.2.0",
-      "download_url": "https://github.com/egiraudy/Gdrox/releases/download/v0.2.0/Gdrox-0.2.0-arm64.zip",
+      "download_url": "https://github.com/egiraudy/Gdrox/releases/download/v0.2.0/Gdrox-0.2.0-universal.zip",
       "sha256": "\(sha)"
     }
     """

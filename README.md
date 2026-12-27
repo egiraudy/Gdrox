@@ -19,6 +19,8 @@ Gdrox lives in the macOS menu bar and uploads your local edits once you opt in t
 
 The sync engine is written in Rust and runs as a background agent; the app is native SwiftUI. A Finder Sync extension (badges, copy link, save offline copy) is written but not yet shipped in the app bundle: its Xcode signing target is still pending. macOS first; Linux and Windows are planned. See the [User Guide](docs/user-guide.md) for a tour.
 
+**Works on:** Apple silicon and Intel Macs with macOS 14 (Sonoma) or later.
+
 ## Core Safety Invariants
 
 1. **No byte destroyed without recovery:** Never calls Google Drive `files.delete` or `emptyTrash` (`trashed=true` only); local removals move to a 30-day Holding area and unlinks require an unbypassable `SafetyGate`-minted `PurgePermit`.

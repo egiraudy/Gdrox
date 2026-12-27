@@ -428,7 +428,7 @@ mod tests {
         let manifest = format!(
             r#"{{
               "version": "0.2.0",
-              "download_url": "https://github.com/egiraudy/Gdrox/releases/download/v0.2.0/Gdrox-0.2.0-arm64.zip",
+              "download_url": "https://github.com/egiraudy/Gdrox/releases/download/v0.2.0/Gdrox-0.2.0-universal.zip",
               "sha256": "{good_sha}",
               "release_notes": "Shared Drives & notarized builds"
             }}"#
@@ -570,7 +570,7 @@ mod tests {
         // 3. Official repo path (egiraudy/Gdrox) must be allowed.
         assert!(
             validate_update_url(
-                "https://github.com/egiraudy/Gdrox/releases/download/v0.2.0/Gdrox-0.2.0-arm64.zip",
+                "https://github.com/egiraudy/Gdrox/releases/download/v0.2.0/Gdrox-0.2.0-universal.zip",
                 DEFAULT_ALLOWED_UPDATE_HOSTS
             )
             .is_ok()

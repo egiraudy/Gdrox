@@ -92,7 +92,10 @@ enum GdroxAppIcon {
     }
 
     private static let cachedBase: NSImage? = {
-        guard let url = Bundle.module.url(forResource: "AppIcon", withExtension: "png") else {
+        // Not `Bundle.module`: in a packaged app it only knows the build folder of the Mac that made
+        // it, and crashes at launch on any other (#513).
+        let resources = GdroxL10n.resourceBundle(bundleName: "GdroxMacOS_GdroxApp.bundle")
+        guard let url = resources.url(forResource: "AppIcon", withExtension: "png") else {
             return nil
         }
         return NSImage(contentsOf: url)

@@ -57,7 +57,7 @@ jobs:
           AUTO_MERGE: ${{ vars.AUTO_MERGE }}
           VETO_WINDOW_SECONDS: "86400"
           # Must match the job names in ci.yml and tickets.yml, and the ruleset on main.
-          REQUIRED_CHECKS: check-portable check-macos dependencies pr-gates
+          REQUIRED_CHECKS: check-portable check-macos check-macos-intel dependencies pr-gates
           # Hard-stop files always require a person to merge, even if an issue is labeled lane:auto (#407)
           # or eligible for the 24-hour veto window (#408):
           # 1. Invariant-enforcing files (SafetyGate, Holding, StateDb/migrations, LocalFs::purge, Drive trash path).
