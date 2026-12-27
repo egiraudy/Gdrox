@@ -33,11 +33,11 @@ final class AttentionNotifier: NSObject, UNUserNotificationCenterDelegate {
         center?.delegate = self
     }
 
-    func post(_ items: [AttentionItem], l10n: GdroxL10n) {
+    func post(_ items: [AttentionItem], l10n: GdroxL10n, namesProfile: Bool) {
         guard let center, !items.isEmpty else { return }
         let requests = items.map { item in
             let content = UNMutableNotificationContent()
-            content.title = l10n.format("notification.attention.title", item.profileID)
+            content.title = l10n.profileMessage("notification.attention.title", item.profileID, named: namesProfile)
             content.body = l10n.attentionMessage(for: item)
             content.sound = .default
             content.userInfo = ["profile": item.profileID, "kind": item.kind.rawValue]

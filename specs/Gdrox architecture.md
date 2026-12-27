@@ -393,7 +393,7 @@ The dialog offers **Restore files**, **Delete as shown** and **Review list**, wi
 
 ## Accounts, instances and open source
 
-The unit of isolation is a **profile**: one OS user, one Google account, one sync root, one database, one lock, one secret-store namespace and one agent. Your several accounts are several profiles, not one process juggling accounts, so a failure, pause or safety-gate hold in one cannot touch another. A single user running several instances of the app is the same thing. The command-line shell lists and controls profiles, and the app shows them side by side.
+The unit of isolation is a **profile**: one OS user, one Google account, one sync root, one database, one lock, one secret-store namespace and one agent. Your several accounts are several profiles, not one process juggling accounts, so a failure, pause or safety-gate hold in one cannot touch another. A single user running several instances of the app is the same thing. The command-line shell lists and controls profiles. The app works with one account (#543): `AccountRules` in `GdroxIPC` offers **Add Account** only while no profile is signed in, always signs in an existing profile (a new one is `default`), and shows the switcher and profile names only on an install that already has more than one.
 
 Two profiles may never share a sync root or be nested. Setup refuses a folder that equals, contains or sits inside another profile's folder (comparing resolved paths, case-insensitively, against every saved profile), and the marker check refuses a nested root and a root it can't resolve, because two agents writing one folder would defeat the single-writer rule (#145).
 

@@ -34,7 +34,8 @@ private enum OnboardingAuthMethod: String, CaseIterable, Identifiable {
 struct OnboardingSheet: View {
     @ObservedObject var vm: GdroxViewModel
     @Environment(\.dismiss) private var dismiss
-    @State private var profileName: String = "work"
+    /// Picked on appear and kept while the sheet is open (#543).
+    @State private var profileID = AccountRules.newProfileID
     @State private var authMethod: OnboardingAuthMethod = .oauth
     @State private var serviceAccountKeyPath: String = ""
     @State private var serviceAccountSubject: String = ""
@@ -42,22 +43,15 @@ struct OnboardingSheet: View {
     /// The folder last sent to `gdrox config`, so a failed save is not retried in a loop.
     @State private var attemptedSyncRoot: String?
 
-    private var profileValid: Bool {
-        let trimmed = profileName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !trimmed.isEmpty, trimmed.count <= 16 else { return false }
-        return trimmed.allSatisfy { ($0 >= "a" && $0 <= "z") || ($0 >= "0" && $0 <= "9") || $0 == "-" || $0 == "_" }
-    }
-
     /// Saves the chosen folder once the profile is signed in, so a folder picked before sign-in
     /// or left without clicking Generate is not silently dropped. Returns true if a save started.
     @discardableResult
     private func saveFolderIfReady() -> Bool {
-        let pid = profileName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard profileValid, !syncRootPath.isEmpty, !vm.onboardingBusy, syncRootPath != attemptedSyncRoot,
-              vm.profiles.contains(where: { $0.profile_id == pid && $0.account_email != nil })
+        guard !syncRootPath.isEmpty, !vm.onboardingBusy, syncRootPath != attemptedSyncRoot,
+              vm.profiles.contains(where: { $0.profile_id == profileID && $0.account_email != nil })
         else { return false }
         attemptedSyncRoot = syncRootPath
-        vm.runOnboardingConfigure(profileID: pid, syncRoot: syncRootPath)
+        vm.runOnboardingConfigure(profileID: profileID, syncRoot: syncRootPath)
         return true
     }
 
@@ -65,18 +59,9 @@ struct OnboardingSheet: View {
         let l10n = vm.l10n
         VStack(alignment: .leading, spacing: 14) {
             Text(l10n.string("onboarding.title")).font(.title3).bold()
-            Text(l10n.string("onboarding.subtitle"))
-                .font(.caption)
-                .foregroundStyle(.secondary)
 
             GroupBox(l10n.string("onboarding.step1.title")) {
                 VStack(alignment: .leading, spacing: 10) {
-                    HStack {
-                        Text(l10n.string("onboarding.profile_id")).frame(width: 95, alignment: .leading)
-                        TextField(l10n.string("onboarding.profile_placeholder"), text: $profileName)
-                            .textFieldStyle(.roundedBorder)
-                    }
-
                     Picker(l10n.string("onboarding.auth_method"), selection: $authMethod) {
                         ForEach(OnboardingAuthMethod.allCases) { method in
                             Text(method.label(l10n: l10n)).tag(method)
@@ -88,10 +73,10 @@ struct OnboardingSheet: View {
                     case .oauth:
                         HStack {
                             Button(l10n.string("onboarding.button.sign_in_google")) {
-                                vm.runOnboardingSignIn(profileID: profileName)
+                                vm.runOnboardingSignIn(profileID: profileID)
                             }
                             .buttonStyle(.borderedProminent)
-                            .disabled(!profileValid || vm.onboardingBusy)
+                            .disabled(vm.onboardingBusy)
                             Spacer()
                         }
                         Text(l10n.string("onboarding.oauth_hint"))
@@ -122,13 +107,13 @@ struct OnboardingSheet: View {
                         HStack {
                             Button(l10n.string("onboarding.button.connect_sa")) {
                                 vm.runOnboardingServiceAccountSignIn(
-                                    profileID: profileName,
+                                    profileID: profileID,
                                     keyPath: serviceAccountKeyPath,
                                     subject: serviceAccountSubject
                                 )
                             }
                             .buttonStyle(.borderedProminent)
-                            .disabled(!profileValid || serviceAccountKeyPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || vm.onboardingBusy)
+                            .disabled(serviceAccountKeyPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || vm.onboardingBusy)
                             Spacer()
                         }
                         Text(l10n.string("onboarding.sa_hint"))
@@ -159,9 +144,9 @@ struct OnboardingSheet: View {
                     HStack {
                         Button(l10n.string("onboarding.button.save_folder")) {
                             attemptedSyncRoot = syncRootPath
-                            vm.runOnboardingConfigure(profileID: profileName, syncRoot: syncRootPath)
+                            vm.runOnboardingConfigure(profileID: profileID, syncRoot: syncRootPath)
                         }
-                        .disabled(!profileValid || syncRootPath.isEmpty || vm.onboardingBusy)
+                        .disabled(syncRootPath.isEmpty || vm.onboardingBusy)
                         if vm.onboardingBusy {
                             ProgressView().controlSize(.small)
                         }
@@ -204,10 +189,9 @@ struct OnboardingSheet: View {
             if !busy { saveFolderIfReady() }
         }
         .onAppear {
-            if let pid = vm.onboardingProfileID {
-                profileName = pid
-                vm.onboardingProfileID = nil
-            }
+            profileID = AccountRules.signInProfileID(
+                requested: vm.onboardingProfileID, selected: vm.selectedProfileID, profiles: vm.profiles)
+            vm.onboardingProfileID = nil
         }
     }
 }

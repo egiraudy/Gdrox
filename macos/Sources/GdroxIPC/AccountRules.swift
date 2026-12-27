@@ -1,0 +1,46 @@
+// Copyright 2026 The Gdrox Contributors
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+/// The app works with one Google account (#543). Installs that already have several profiles
+/// keep seeing them until one is left; the app never adds another.
+public enum AccountRules {
+    /// The ID of a new account: the profile `gdrox` uses without `--profile`.
+    public static let newProfileID = "default"
+
+    public static func canAddAccount(_ profiles: [ProfileMetadataFile]) -> Bool {
+        !profiles.contains { $0.account_email != nil }
+    }
+
+    /// Whether to show the profile switcher and name the profile in messages.
+    public static func namesProfiles(_ profiles: [ProfileMetadataFile]) -> Bool {
+        profiles.count > 1
+    }
+
+    /// The profile the sign-in sheet works on: the one asked for, else an existing one, so
+    /// signing in never creates a second profile.
+    public static func signInProfileID(requested: String?, selected: String, profiles: [ProfileMetadataFile]) -> String {
+        if let requested { return requested }
+        if profiles.contains(where: { $0.profile_id == selected }) { return selected }
+        return profiles.first?.profile_id ?? newProfileID
+    }
+
+    /// What the sign-in sheet shows of `gdrox auth login`'s output.
+    public static func signInOutput(_ output: String, profiles: [ProfileMetadataFile]) -> String {
+        if namesProfiles(profiles) { return output }
+        return output.split(separator: "\n", omittingEmptySubsequences: false)
+            .filter { !$0.lowercased().contains("profile") }
+            .joined(separator: "\n")
+    }
+}

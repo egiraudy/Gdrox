@@ -66,7 +66,7 @@ struct MenuBarPopoverView: View {
                     .accessibilityLabel(l10n.format("menubar.accessibility.version", version))
                 }
                 Spacer()
-                if !vm.profiles.isEmpty {
+                if vm.namesProfiles {
                     Picker(l10n.string("common.profile"), selection: $vm.selectedProfileID) {
                         ForEach(vm.profiles) { p in
                             Text(p.profile_id).tag(p.profile_id)
@@ -89,7 +89,7 @@ struct MenuBarPopoverView: View {
             if !vm.attention.isEmpty {
                 VStack(alignment: .leading, spacing: 6) {
                     ForEach(vm.attention) { item in
-                        AttentionRow(item: item, showProfile: vm.profiles.count > 1, l10n: l10n) {
+                        AttentionRow(item: item, showProfile: vm.namesProfiles, l10n: l10n) {
                             vm.review(item)
                             openDashboard()
                         }
@@ -166,14 +166,14 @@ struct MenuBarPopoverView: View {
             } else if vm.isGeneratingReport {
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small)
-                    Text(l10n.format("menubar.working_profile", vm.selectedProfileID))
+                    Text(vm.profileMessage("menubar.working_profile", vm.selectedProfileID))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
             } else if vm.isStartingAgent || vm.isLoading {
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small)
-                    Text(l10n.format("menubar.connecting_profile", vm.selectedProfileID))
+                    Text(vm.profileMessage("menubar.connecting_profile", vm.selectedProfileID))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -184,7 +184,7 @@ struct MenuBarPopoverView: View {
                     }
                 }
             } else if vm.selectedProfileUnfinished {
-                Text(l10n.format("menubar.setup_unfinished_profile", vm.selectedProfileID))
+                Text(vm.profileMessage("menubar.setup_unfinished_profile", vm.selectedProfileID))
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 HStack {
@@ -199,7 +199,7 @@ struct MenuBarPopoverView: View {
                     }
                 }
             } else {
-                Text(l10n.format("menubar.agent_not_running", vm.selectedProfileID))
+                Text(vm.profileMessage("menubar.agent_not_running", vm.selectedProfileID))
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 if let err = vm.lastError {

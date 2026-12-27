@@ -30,7 +30,7 @@ The sync engine is written in Rust and runs as a background agent; the app is na
 ## Key Features
 
 - **Selective sync** down to any subdirectory with tri-state folder checkboxes, staged **Save / Cancel** apply, per-folder file counts and sizes, live upward-propagated pending-change indicators, disk-space checks, and merging of new local folders into excluded Drive folders (`Detach` / `Inherit` also available via CLI)
-- **Isolated multi-account profiles** supporting both one-click browser OAuth 2.0 (PKCE) and headless Google Cloud Service Account JSON keys (stored in macOS Keychain)
+- **One Google account in the Mac app** (the command line can run several isolated profiles), with both one-click browser OAuth 2.0 (PKCE) and headless Google Cloud Service Account JSON keys (stored in macOS Keychain)
 - **Dry-run review & opt-in Write Mode** before any local or remote writes occur
 - **Bidirectional Safety Gate** (mass-delete thresholds, top-level folders, Workspace stubs, ransomware extension-burst guard) & **30-day Holding area** (automatic purge of expired items is suspended while sync is paused or a Safety Gate hold waits for you; restore or confirmation-gated permanent delete)
 - **Google Workspace stubs** (`.gdoc`, `.gsheet`, `.gslides`, `.gdraw`, `.gform`, `.gsite`, `.gmap`, `.gshortcut`, `.glink`) with browser opening, account hints, and on-demand offline export (PDF, DOCX, XLSX, PPTX)
@@ -40,7 +40,7 @@ The sync engine is written in Rust and runs as a background agent; the app is na
 
 > [!CAUTION]
 > **Early-stage software — test thoroughly before relying on it for important data.**
-> Many features (such as multiple accounts/profiles running concurrently, Shared Drives, conflict resolution, macOS document packages, Finder Sync, and notarized updates) have not yet been battle-tested end-to-end against real-world workloads. Start with a dedicated test folder and Read-Only mode, keep independent backups, and verify behavior thoroughly before enabling Write Mode on critical files.
+> Many features (such as several command-line profiles running concurrently, Shared Drives, conflict resolution, macOS document packages, Finder Sync, and notarized updates) have not yet been battle-tested end-to-end against real-world workloads. Start with a dedicated test folder and Read-Only mode, keep independent backups, and verify behavior thoroughly before enabling Write Mode on critical files.
 
 ## Build & Install
 

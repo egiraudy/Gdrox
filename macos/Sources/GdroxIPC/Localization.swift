@@ -492,6 +492,14 @@ public struct GdroxL10n: Equatable, Sendable {
         return String(format: template, locale: locale, arguments: args)
     }
 
+    /// A message about a profile: `key` takes the profile ID first, `key_single` is the same
+    /// message without it, for when there is only one account (#543).
+    public func profileMessage(_ key: String, _ profileID: String, named: Bool, _ rest: [CVarArg] = []) -> String {
+        String(
+            format: string(named ? key : key + "_single"), locale: locale,
+            arguments: named ? [profileID] + rest : rest)
+    }
+
     /// Looks up a pluralized entry from `Localizable.stringsdict` and formats it with `count`.
     public func plural(_ key: String, count: Int64) -> String {
         let template = string(key)

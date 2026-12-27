@@ -122,14 +122,14 @@ struct StatusQueueTab: View {
                 } else if vm.isGeneratingReport {
                     HStack(spacing: 8) {
                         ProgressView().controlSize(.small)
-                        Text(l10n.format("menubar.working_profile", vm.selectedProfileID))
+                        Text(vm.profileMessage("menubar.working_profile", vm.selectedProfileID))
                             .foregroundStyle(.secondary)
                     }
                     .padding(.vertical, 8)
                 } else if vm.isStartingAgent || vm.isLoading {
                     HStack(spacing: 8) {
                         ProgressView().controlSize(.small)
-                        Text(l10n.format("status.starting_agent_profile", vm.selectedProfileID))
+                        Text(vm.profileMessage("status.starting_agent_profile", vm.selectedProfileID))
                             .foregroundStyle(.secondary)
                     }
                     .padding(.vertical, 8)
@@ -143,7 +143,7 @@ struct StatusQueueTab: View {
                     .padding(.vertical, 8)
                 } else {
                     HStack(spacing: 10) {
-                        Text(l10n.format("status.agent_not_running_profile", vm.selectedProfileID))
+                        Text(vm.profileMessage("status.agent_not_running_profile", vm.selectedProfileID))
                             .foregroundStyle(.secondary)
                         Button(l10n.string("menubar.button.start_agent")) { vm.startAgentForSelectedProfile() }
                             .buttonStyle(.borderedProminent)

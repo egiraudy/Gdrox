@@ -24,6 +24,7 @@
 /* Alerts & Notifications */
 "alert.stub_open_failed.title" = "Impossible d’ouvrir le lien Google Workspace";
 "notification.attention.title" = "Gdrox a besoin de vous · %@";
+"notification.attention.title_single" = "Gdrox a besoin de vous";
 "attention.button.sign_in" = "Se connecter";
 "attention.button.review" = "Examiner";
 "attention.safety_hold_waiting" = "%@ en attente de votre validation. La synchronisation de ces éléments est en pause.";
@@ -50,9 +51,13 @@
 "menubar.welcome.body" = "Aucun compte Google n’est encore configuré sur ce Mac. Connectez-vous pour choisir un dossier synchronisé et démarrer.";
 "menubar.button.setup" = "Configurer Gdrox…";
 "menubar.working_profile" = "Traitement de « %@ » (l’analyse de Google Drive peut prendre un moment)…";
+"menubar.working_profile_single" = "Traitement en cours (l’analyse de Google Drive peut prendre un moment)…";
 "menubar.connecting_profile" = "Actualisation de l’état et connexion à l’agent pour « %@ »…";
+"menubar.connecting_profile_single" = "Actualisation de l’état et connexion à l’agent…";
 "menubar.setup_unfinished_profile" = "Configuration incomplète pour « %@ » : choisissez un dossier synchronisé.";
+"menubar.setup_unfinished_profile_single" = "Configuration incomplète : choisissez un dossier synchronisé.";
 "menubar.agent_not_running" = "L’agent n’est pas démarré pour « %@ ».";
+"menubar.agent_not_running_single" = "L’agent n’est pas en cours d’exécution.";
 "menubar.button.start_agent" = "Démarrer l’agent";
 "menubar.subtitle.setup_unfinished" = "Configuration incomplète : choisissez un dossier synchronisé";
 "menubar.subtitle.dry_run_pending" = "En attente de validation de la simulation dans l’onglet État";
@@ -89,7 +94,7 @@
 "sync_phase.starting_agent" = "Démarrage de l’agent et actualisation de l’état…";
 
 /* Status & Queue Tab */
-"status.box.profile_queue" = "Profil et file d’attente";
+"status.box.profile_queue" = "Compte et file d’attente";
 "status.label.account" = "Compte :";
 "status.label.sync_root" = "Dossier synchronisé :";
 "status.label.sync_mode" = "Mode de synchronisation :";
@@ -119,7 +124,9 @@
 "status.welcome.body" = "Aucun compte Google n’est encore configuré sur ce Mac. Ajoutez un compte pour vous connecter à Google, choisir un dossier synchronisé et démarrer.";
 "status.button.add_account_ellipsis" = "Ajouter un compte…";
 "status.starting_agent_profile" = "Démarrage de l’agent et actualisation de l’état pour « %@ »…";
+"status.starting_agent_profile_single" = "Démarrage de l’agent et actualisation de l’état…";
 "status.agent_not_running_profile" = "L’agent n’est pas en cours d’exécution pour « %@ ».";
+"status.agent_not_running_profile_single" = "L’agent n’est pas en cours d’exécution.";
 "status.dry_run.box_title" = "Rapport de simulation (aucune écriture effectuée)";
 "status.dry_run.adopt" = "Fichiers identiques adoptés : %lld";
 "status.dry_run.download" = "Téléchargement : %@ (%@)";
@@ -136,7 +143,7 @@
 "workers.rate_limited" = "Débit limité · reprise dans %lld s";
 "workers.quota_used" = "Quota utilisé : %lld %%";
 "workers.help.rate_limited" = "Google Drive a demandé à Gdrox de ralentir ; les transferts reprendront automatiquement.";
-"workers.help.quota_ok" = "Part du budget API Google Drive par minute utilisée par ce profil. Aucune limitation.";
+"workers.help.quota_ok" = "Part du budget API Google Drive par minute utilisée par ce compte. Aucune limitation.";
 "workers.pill.dl" = "%lld/%lld Tél.";
 "workers.pill.ul" = "%lld/%lld Env.";
 "workers.section.download" = "Tâches de téléchargement";
@@ -337,7 +344,7 @@
 "journal.detail.export_offline_copy" = "exporté au format %@ vers %@";
 "journal.detail.pause_root_moved" = "en pause : le dossier de synchronisation, ou un dossier au-dessus, a été déplacé, renommé, supprimé ou démonté";
 "journal.detail.pause_root_unavailable" = "en pause : le dossier de synchronisation est indisponible (%@)";
-"journal.detail.pause_root_marker" = "en pause : le dossier de synchronisation ne correspond pas à ce profil (%@)";
+"journal.detail.pause_root_marker" = "en pause : le dossier de synchronisation ne correspond pas à ce compte (%@)";
 "journal.detail.pause_db_corrupt" = "en pause : la base de synchronisation a échoué à la vérification d’intégrité (%@)";
 "journal.detail.pause_auth_revoked" = "en pause : la connexion à Google a été révoquée ; reconnectez-vous pour reprendre";
 "journal.detail.pause_disk_full" = "en pause : le disque est plein ; libérez de l’espace, puis reprenez (%@)";
@@ -418,6 +425,7 @@
 "about.box.versions" = "Versions";
 "about.label.app" = "Application";
 "about.label.agent" = "Agent (%@)";
+"about.label.agent_single" = "Agent";
 "about.label.ipc_protocol" = "Protocole IPC";
 "about.label.macos" = "macOS";
 "about.label.architecture" = "Architecture";
@@ -456,6 +464,7 @@
 "settings.account.change_folder_hint" = "Changer de dossier met la synchronisation en pause et demande une nouvelle simulation. Les fichiers restent dans l’ancien dossier.";
 "settings.account.remove_button" = "Supprimer le compte…";
 "settings.account.remove_confirm_title" = "Supprimer le compte « %@ » ?";
+"settings.account.remove_confirm_title_single" = "Supprimer ce compte ?";
 "settings.account.remove_confirm_action" = "Supprimer le compte";
 "settings.account.remove_confirm_message" = "Gdrox arrête la synchronisation et oublie les réglages, l’historique et la connexion. Les fichiers sur votre Mac et sur Google Drive ne sont pas supprimés.";
 "settings.host.box_title" = "État du réseau et de l’alimentation (détection macOS en direct)";
@@ -466,7 +475,7 @@
 "settings.host.power" = "Alimentation :";
 "settings.host.power.battery" = "Sur batterie (fréquence réduite)";
 "settings.host.power.ac" = "Secteur";
-"settings.host.disconnected" = "Connectez-vous à un agent de profil actif pour consulter l’état du système.";
+"settings.host.disconnected" = "Connectez-vous à un agent actif pour consulter l’état du système.";
 "settings.bandwidth.box_title" = "Bande passante, réseau limité et fuseau horaire";
 "settings.bandwidth.pause_metered" = "Mettre en pause automatiquement sur les réseaux limités ou en mode faibles données";
 "settings.bandwidth.limit_dl" = "Limiter le téléchargement (Kio/s) :";
@@ -477,8 +486,9 @@
 "settings.bandwidth.help_system_tz" = "Utiliser le fuseau horaire actuel de ce Mac (%@).";
 "settings.bandwidth.debug_logging" = "Journalisation API de débogage (chaque appel Drive ; jetons masqués)";
 "settings.bandwidth.show_log" = "Afficher le journal de l’agent";
-"settings.bandwidth.help_show_log" = "Ouvre ~/Library/Logs/Gdrox/agent-<profil>.log dans Console.";
+"settings.bandwidth.help_show_log" = "Ouvre le journal de l’agent dans Console.";
 "settings.bandwidth.no_log" = "Aucun journal d’agent pour « %@ » pour l’instant.";
+"settings.bandwidth.no_log_single" = "Aucun journal d’agent pour le moment.";
 "settings.bandwidth.apply" = "Appliquer les réglages";
 "settings.bandwidth.apply_hint" = "Les réglages s’appliquent immédiatement à l’agent sans redémarrage.";
 "settings.bandwidth.invalid_caps" = "Saisissez une limite en nombre entier de Kio/s supérieur à 0, ou désactivez la limite.";
@@ -492,15 +502,12 @@
 
 /* Onboarding Sheet */
 "onboarding.title" = "Ajouter un compte Google Drive";
-"onboarding.subtitle" = "Chaque compte fonctionne dans un profil Gdrox isolé avec sa propre base de données, son verrou, son espace Trousseau et son dossier synchronisé.";
-"onboarding.step1.title" = "1. Nom du profil et méthode d’authentification";
-"onboarding.profile_id" = "ID du profil :";
-"onboarding.profile_placeholder" = "ex. personnel ou pro";
+"onboarding.step1.title" = "1. Connexion";
 "onboarding.auth_method" = "Méthode :";
 "onboarding.auth.oauth" = "Google OAuth (navigateur)";
 "onboarding.auth.service_account" = "Clé de compte de service (JSON)";
 "onboarding.button.sign_in_google" = "Se connecter avec Google";
-"onboarding.oauth_hint" = "1 à 16 lettres minuscules, chiffres, « - » ou « _ ». Ouvre directement votre navigateur pour une connexion OAuth 2.0 PKCE en un clic.";
+"onboarding.oauth_hint" = "Ouvre directement votre navigateur pour une connexion OAuth 2.0 PKCE en un clic.";
 "onboarding.json_key" = "Clé JSON :";
 "onboarding.json_key_placeholder" = "Sélectionnez une clé .json de compte de service Google Cloud…";
 "onboarding.subject" = "Utilisateur :";
@@ -528,14 +535,17 @@
 "vm.banner.sync_resumed" = "Synchronisation reprise.";
 "vm.banner.sync_triggered" = "Cycle de synchronisation lancé.";
 "vm.banner.approved_paused" = "Approuvé : %@. La synchronisation est en pause ; cliquez sur Reprendre la synchro pour démarrer.";
-"vm.banner.approved_mode" = "Mode du profil approuvé : %@.";
+"vm.banner.approved_mode" = "Mode de synchronisation approuvé : %@.";
 "vm.banner.settings_updated" = "Réglages mis à jour.";
 "vm.banner.write_mode_enabled" = "Mode écriture activé (envois locaux, modifications, déplacements et Corbeille Drive protégée actifs).";
 "vm.banner.read_only_enabled" = "Retour au mode lecture seule.";
 "vm.banner.folder_changed" = "Dossier synchronisé modifié. La synchronisation est en pause : générez le rapport de simulation pour continuer.";
 "vm.error.change_folder_failed" = "Échec du changement de dossier synchronisé pour « %@ » : %@";
+"vm.error.change_folder_failed_single" = "Échec du changement de dossier synchronisé : %@";
 "vm.error.dry_run_failed" = "Échec du rapport de simulation pour « %@ » : %@";
+"vm.error.dry_run_failed_single" = "Échec du rapport de simulation : %@";
 "vm.banner.account_removed" = "Compte « %@ » supprimé. Les fichiers de son dossier synchronisé ont été conservés.";
+"vm.banner.account_removed_single" = "Compte supprimé. Les fichiers du dossier synchronisé ont été conservés.";
 "vm.error.remove_account_failed" = "Échec de la suppression du compte : %@";
 "vm.update.no_version" = "Ce build ne contient pas de numéro de version et ne peut pas vérifier les mises à jour.";
 "vm.update.checking" = "Vérification du manifeste de version signé…";
@@ -547,15 +557,20 @@
 "vm.update.downloaded" = "v%@ téléchargée et vérifiée : %@ dans Téléchargements.";
 "vm.update.download_failed" = "Échec du téléchargement de la mise à jour : %@";
 "vm.onboarding.opening_browser" = "Ouverture du navigateur pour la connexion Google (profil « %@ »)…";
+"vm.onboarding.opening_browser_single" = "Ouverture du navigateur pour la connexion Google…";
 "vm.onboarding.signed_in" = "Connecté sous le profil « %@ ».";
+"vm.onboarding.signed_in_single" = "Connecté.";
 "vm.onboarding.sign_in_failed" = "Échec de la connexion : %@";
 "vm.onboarding.sa_authenticating" = "Authentification du profil « %@ » avec la clé JSON de compte de service Google…";
+"vm.onboarding.sa_authenticating_single" = "Authentification avec la clé JSON de compte de service Google…";
 "vm.onboarding.sa_signed_in" = "Connecté sous le profil « %@ » via un compte de service.";
+"vm.onboarding.sa_signed_in_single" = "Connecté via un compte de service.";
 "vm.onboarding.sa_failed" = "Échec de la connexion par compte de service : %@";
 "vm.onboarding.saving_folder" = "Enregistrement du dossier synchronisé…";
 "vm.onboarding.folder_saved" = "Dossier synchronisé enregistré. La synchronisation est en pause : générez le rapport de simulation dans l’onglet État, examinez-le, puis approuvez et reprenez.";
 "vm.onboarding.config_failed" = "Échec de la configuration : %@";
 "vm.error.profile_locked" = "Le profil « %@ » est resté verrouillé par son agent.";
+"vm.error.profile_locked_single" = "Le compte est resté verrouillé par son agent.";
 "vm.error.missing_cli_binary" = "Impossible de localiser le binaire CLI `gdrox`. Compilez avec `cargo build -p gdrox-cli -p gdrox-agent` ou lancez Gdrox.app.";
 "vm.error.cli_exited" = "gdrox s’est terminé avec le code %lld";
 
