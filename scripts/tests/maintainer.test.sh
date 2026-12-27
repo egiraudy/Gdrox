@@ -22,11 +22,17 @@ for f in merge-gate tickets; do
   [ "$names" = "user.login == '$login'" ] || fail "$f.yml names another login than scripts/maintainer ($login): $names"
 done
 
-# Every step that compares with $OWNER must set it from the file.
+# Every step that compares with $OWNER must set it from the file: shell variables don't carry over
+# from one step to the next, so each step is checked on its own.
 for f in .github/workflows/*.yml; do
-  if grep -qE '"\$OWNER"|scripts/(unblock|check-ready)\.sh$' "$f" && ! grep -qF 'OWNER="$(cat scripts/maintainer)"' "$f"; then
-    fail "$f uses OWNER without reading scripts/maintainer"
-  fi
+  bad="$(awk '
+    function check() { if (uses && !sets) print step; uses = sets = 0 }
+    /^      - / { check(); step = $0; sub(/^ *- (name: )?/, "", step) }
+    /"\$OWNER"|scripts\/(unblock|check-ready)\.sh$/ { uses = 1 }
+    index($0, "OWNER=\"$(cat scripts/maintainer)\"") { sets = 1 }
+    END { check() }
+  ' "$f")"
+  [ -z "$bad" ] || fail "$f uses OWNER without reading scripts/maintainer in the step: $bad"
 done
 
 [ "$fails" -eq 0 ] && echo "maintainer.test.sh: all passed"
