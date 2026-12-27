@@ -6,7 +6,7 @@ Gdrox syncs people's real files with Google Drive, so a security problem can mea
 
 **Do not open a public issue, PR or discussion for a vulnerability.**
 
-Use GitHub's private reporting: go to the [Security tab](https://github.com/egiraudy/Gdrox/security) and choose **Report a vulnerability**, or open [the report form](https://github.com/egiraudy/Gdrox/security/advisories/new) directly. Only the maintainer can read it.
+Use GitHub's private reporting: go to the [Security tab](https://github.com/gdrox-app/Gdrox/security) and choose **Report a vulnerability**, or open [the report form](https://github.com/gdrox-app/Gdrox/security/advisories/new) directly. Only the maintainer can read it.
 
 Please include:
 - the Gdrox version (or commit) and macOS version;

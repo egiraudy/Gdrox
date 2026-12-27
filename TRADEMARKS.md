@@ -39,4 +39,4 @@ Gdrox is an independent project. It is not made, endorsed, or sponsored by Googl
 
 ## Questions
 
-To ask for permission or report misuse, open an issue at [github.com/egiraudy/Gdrox/issues](https://github.com/egiraudy/Gdrox/issues).
+To ask for permission or report misuse, open an issue at [github.com/gdrox-app/Gdrox/issues](https://github.com/gdrox-app/Gdrox/issues).

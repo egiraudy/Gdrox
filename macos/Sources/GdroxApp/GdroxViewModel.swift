@@ -841,7 +841,7 @@ final class GdroxViewModel: ObservableObject {
     }
 
     func checkForUpdates(
-        manifestURLString: String = "https://github.com/egiraudy/Gdrox/releases/latest/download/update-manifest.json"
+        manifestURLString: String = "https://github.com/gdrox-app/Gdrox/releases/latest/download/update-manifest.json"
     ) {
         // No made-up version: an unbundled build doesn't know its own, so it can't compare (#235).
         guard let currentVersion = buildInfo.version else {

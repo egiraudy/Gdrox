@@ -623,7 +623,7 @@ public enum UpdateManifestValidator {
     ]
 
     public static let allowedGitHubRepoPrefixes: [String] = [
-        "/egiraudy/gdrox/",
+        "/gdrox-app/gdrox/",
     ]
 
     public struct SemVer: Comparable, Sendable {

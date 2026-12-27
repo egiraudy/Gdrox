@@ -17,7 +17,7 @@ Plan for about an hour the first time. Most of it is waiting for downloads and t
 9. [Troubleshooting](#9-troubleshooting)
 
 > [!NOTE]
-> A build you make yourself is for your own use. The [Trademark Policy](https://github.com/egiraudy/Gdrox/blob/main/TRADEMARKS.md) explains what you may and may not share under the Gdrox name.
+> A build you make yourself is for your own use. The [Trademark Policy](https://github.com/gdrox-app/Gdrox/blob/main/TRADEMARKS.md) explains what you may and may not share under the Gdrox name.
 
 ---
 
@@ -78,7 +78,7 @@ You should see `rustc 1.100` or a higher number. If the number is lower, run `ru
 This downloads the code into a folder named `Gdrox` in your home folder:
 
 ```bash
-git clone https://github.com/egiraudy/Gdrox.git ~/Gdrox
+git clone https://github.com/gdrox-app/Gdrox.git ~/Gdrox
 ```
 
 Then move into that folder. **Run this again every time you open a new Terminal window for the steps below:**
@@ -266,7 +266,7 @@ Your accounts, folder choices and synced files are kept. They live outside the a
 | `command not found: cargo` | Quit and reopen Terminal after installing Rust. If it persists, run `source "$HOME/.cargo/env"`. |
 | Swift errors that mention the SDK or `swift-tools-version` | Update the Command Line Tools in System Settings → General → **Software Update**, then build again. |
 
-Still stuck? [Open an issue](https://github.com/egiraudy/Gdrox/issues) and paste the last 30 lines of the build output. Remove your client ID and secret first.
+Still stuck? [Open an issue](https://github.com/gdrox-app/Gdrox/issues) and paste the last 30 lines of the build output. Remove your client ID and secret first.
 
 ---
 

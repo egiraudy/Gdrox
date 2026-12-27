@@ -329,7 +329,7 @@ import Testing
     let goodManifest = """
     {
       "version": "0.2.0",
-      "download_url": "https://github.com/egiraudy/Gdrox/releases/download/v0.2.0/Gdrox-0.2.0-universal.zip",
+      "download_url": "https://github.com/gdrox-app/Gdrox/releases/download/v0.2.0/Gdrox-0.2.0-universal.zip",
       "sha256": "\(sha)"
     }
     """
@@ -358,7 +358,7 @@ import Testing
     let key = Curve25519.Signing.PrivateKey()
     let publicKey = key.publicKey.rawRepresentation.base64EncodedString()
     let manifest = Data("""
-    {"version":"0.2.0","download_url":"https://github.com/egiraudy/Gdrox/releases/download/v0.2.0/Gdrox.zip","sha256":"\(String(repeating: "a", count: 64))"}
+    {"version":"0.2.0","download_url":"https://github.com/gdrox-app/Gdrox/releases/download/v0.2.0/Gdrox.zip","sha256":"\(String(repeating: "a", count: 64))"}
     """.utf8)
     let signature = Data(try key.signature(for: manifest).base64EncodedString().utf8)
 
@@ -595,18 +595,22 @@ import Testing
     #expect(throws: GdroxIPCError.self) {
         _ = try UpdateManifestValidator.validateDownloadURL("https://github.com/attacker/fake/releases/download/v1.0.0/Gdrox.zip")
     }
-    let ok = try UpdateManifestValidator.validateDownloadURL("https://github.com/egiraudy/Gdrox/releases/download/v0.2.0/Gdrox.zip")
+    // The address from before the move to the organization (#531). No release used it.
+    #expect(throws: GdroxIPCError.self) {
+        _ = try UpdateManifestValidator.validateDownloadURL("https://github.com/egiraudy/Gdrox/releases/download/v0.2.0/Gdrox.zip")
+    }
+    let ok = try UpdateManifestValidator.validateDownloadURL("https://github.com/gdrox-app/Gdrox/releases/download/v0.2.0/Gdrox.zip")
     #expect(ok.host == "github.com")
 
     let sha = String(repeating: "a", count: 64)
     let finalData = Data("""
-    {"version":"0.2.0","download_url":"https://github.com/egiraudy/Gdrox/releases/download/v0.2.0/Gdrox.zip","sha256":"\(sha)"}
+    {"version":"0.2.0","download_url":"https://github.com/gdrox-app/Gdrox/releases/download/v0.2.0/Gdrox.zip","sha256":"\(sha)"}
     """.utf8)
     let rcUpgrade = try UpdateManifestValidator.evaluate(currentVersion: "0.2.0-rc.1", manifestData: finalData)
     #expect(rcUpgrade?.version == "0.2.0")
 
     let alphaData = Data("""
-    {"version":"0.2.0-alpha.1","download_url":"https://github.com/egiraudy/Gdrox/releases/download/v0.2.0-alpha.1/Gdrox.zip","sha256":"\(sha)"}
+    {"version":"0.2.0-alpha.1","download_url":"https://github.com/gdrox-app/Gdrox/releases/download/v0.2.0-alpha.1/Gdrox.zip","sha256":"\(sha)"}
     """.utf8)
     let stableToAlpha = try UpdateManifestValidator.evaluate(currentVersion: "0.1.0", manifestData: alphaData)
     #expect(stableToAlpha == nil)

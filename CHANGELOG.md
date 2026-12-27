@@ -98,7 +98,8 @@
 - Rust IPC hardening and a safe duplicate rename (#215). Portability prep: slash mapping separated from Windows names, `portable_strict_names`, TZif footer (#218).
 
 ### Security, updates and release
-- The update check targets the `egiraudy/Gdrox` repository and the manifest requires an Ed25519 signature (#75, #76). The updater checks redirects, checksums and versions (#209).
+- Gdrox now lives at `gdrox-app/Gdrox`: update checks, links and docs use that address, and the updater refuses downloads from the old one (#531).
+- The update check targets the official Gdrox repository and the manifest requires an Ed25519 signature (#75, #76). The updater checks redirects, checksums and versions (#209).
 - Audit batch 1 fixed the Safety Gate, NSFileCoordinator use, symlink snapshots, `upload_id` redaction, the updater and the StateDb mutex (#21); batch 3 added release signing (#24).
 - A threat and security model joins the architecture spec (#322).
 - `scripts/release.sh` creates release PRs and tags (#348).

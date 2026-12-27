@@ -194,7 +194,7 @@ pub const DEFAULT_ALLOWED_UPDATE_HOSTS: &[&str] = &[
     "releases.gdrox.app",
 ];
 
-const ALLOWED_GITHUB_REPO_PREFIXES: &[&str] = &["/egiraudy/gdrox/"];
+const ALLOWED_GITHUB_REPO_PREFIXES: &[&str] = &["/gdrox-app/gdrox/"];
 
 /// Validates that `url` uses HTTPS on one of the allowed release hosts, has no userinfo (`@`),
 /// uses only the default HTTPS port, and (for `github.com`) points to an official Gdrox repo path.
@@ -428,7 +428,7 @@ mod tests {
         let manifest = format!(
             r#"{{
               "version": "0.2.0",
-              "download_url": "https://github.com/egiraudy/Gdrox/releases/download/v0.2.0/Gdrox-0.2.0-universal.zip",
+              "download_url": "https://github.com/gdrox-app/Gdrox/releases/download/v0.2.0/Gdrox-0.2.0-universal.zip",
               "sha256": "{good_sha}",
               "release_notes": "Shared Drives & notarized builds"
             }}"#
@@ -478,7 +478,7 @@ mod tests {
         let public_key = b64.encode(key.public_key().as_ref());
         let (_, sha, _) = hash_bytes(b"payload");
         let manifest = format!(
-            r#"{{"version":"0.2.0","download_url":"https://github.com/egiraudy/Gdrox/releases/download/v0.2.0/Gdrox.zip","sha256":"{sha}"}}"#
+            r#"{{"version":"0.2.0","download_url":"https://github.com/gdrox-app/Gdrox/releases/download/v0.2.0/Gdrox.zip","sha256":"{sha}"}}"#
         );
         let signature = b64.encode(key.sign(manifest.as_bytes()).as_ref());
 
@@ -567,10 +567,19 @@ mod tests {
             Err(UpdateError::DisallowedUrl(_))
         ));
 
-        // 3. Official repo path (egiraudy/Gdrox) must be allowed.
+        // Neither is the address from before the move to the organization (#531). No release used it.
+        assert!(matches!(
+            validate_update_url(
+                "https://github.com/egiraudy/Gdrox/releases/latest/download/update-manifest.json",
+                DEFAULT_ALLOWED_UPDATE_HOSTS
+            ),
+            Err(UpdateError::DisallowedUrl(_))
+        ));
+
+        // 3. Official repo path (gdrox-app/Gdrox) must be allowed.
         assert!(
             validate_update_url(
-                "https://github.com/egiraudy/Gdrox/releases/download/v0.2.0/Gdrox-0.2.0-universal.zip",
+                "https://github.com/gdrox-app/Gdrox/releases/download/v0.2.0/Gdrox-0.2.0-universal.zip",
                 DEFAULT_ALLOWED_UPDATE_HOSTS
             )
             .is_ok()
@@ -578,7 +587,7 @@ mod tests {
 
         // 4. Prerelease 0.2.0-rc.1 must upgrade to final 0.2.0; stable 0.1.0 must not upgrade to 0.2.0-alpha.1.
         let final_manifest = format!(
-            r#"{{"version":"0.2.0","download_url":"https://github.com/egiraudy/Gdrox/releases/download/v0.2.0/Gdrox.zip","sha256":"{good_sha}"}}"#
+            r#"{{"version":"0.2.0","download_url":"https://github.com/gdrox-app/Gdrox/releases/download/v0.2.0/Gdrox.zip","sha256":"{good_sha}"}}"#
         );
         let rc_to_final = evaluate_release_manifest("0.2.0-rc.1", &final_manifest, None).unwrap();
         assert!(matches!(
@@ -587,7 +596,7 @@ mod tests {
         ));
 
         let alpha_manifest = format!(
-            r#"{{"version":"0.2.0-alpha.1","download_url":"https://github.com/egiraudy/Gdrox/releases/download/v0.2.0-alpha.1/Gdrox.zip","sha256":"{good_sha}"}}"#
+            r#"{{"version":"0.2.0-alpha.1","download_url":"https://github.com/gdrox-app/Gdrox/releases/download/v0.2.0-alpha.1/Gdrox.zip","sha256":"{good_sha}"}}"#
         );
         let stable_to_alpha = evaluate_release_manifest("0.1.0", &alpha_manifest, None).unwrap();
         assert!(matches!(

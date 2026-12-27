@@ -6,11 +6,11 @@ Gdrox is a free, open-source desktop app that syncs the Google Drive folders you
 
 Gdrox runs entirely on your computer: no servers, no analytics, no ads. Your files go only between your computer and Google.
 
-- [Download and source code](https://github.com/egiraudy/Gdrox)
+- [Download and source code](https://github.com/gdrox-app/Gdrox)
 - [User Guide](user-guide.md)
 - [Build and Run Gdrox on Your Mac](build-from-source.md)
 - [Privacy Policy](privacy-policy.md)
 - [Terms of Service](terms-of-service.md)
-- [Trademark Policy](https://github.com/egiraudy/Gdrox/blob/main/TRADEMARKS.md)
+- [Trademark Policy](https://github.com/gdrox-app/Gdrox/blob/main/TRADEMARKS.md)
 
 Gdrox is not affiliated with Google LLC. Google Drive is a trademark of Google LLC.
