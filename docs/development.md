@@ -160,7 +160,7 @@ GDROX_CREATE_DMG=1 \
 4. The tag starts the `Release` workflow (`.github/workflows/release.yml`, #345). Approve its `publish` job in the `release` environment. It builds, signs and notarizes the app, checks the result, and uploads the `.zip`, `.dmg`, `update-manifest.json` and `update-manifest.json.sig` to the draft.
 5. Download the draft's files, test them on a Mac, then publish the draft. Until then nobody is offered the update: the app reads `releases/latest`, which leaves drafts out.
 
-If the workflow fails, fix the cause and rerun it; it replaces files in a draft, never in a published release. It refuses an app that isn't universal, so no release can ship before #513.
+If the workflow fails on a missing secret or setting, or on a runner or Apple outage, fix that and rerun it; it replaces files in a draft, never in a published release. A rerun uses the tagged commit, and the tag cannot move, so a fix to the workflow or the code needs a new patch version. It refuses an app that isn't universal, so no release can ship before #513.
 
 A PR that touches the packaging runs the workflow's `package` job instead: the same build, unsigned and without any secret.
 
