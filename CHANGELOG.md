@@ -162,7 +162,7 @@
 - `Cargo.lock` refreshed (#109, #376). `actions/checkout` upgraded to v7 (#375).
 
 ### Project tooling and ticket workflow
-- A PR that changes only docs or specs no longer waits for builds, tests or CodeQL: the checks report success without running them (#551).
+- A PR that changes only docs or specs no longer waits for builds, tests or CodeQL: the checks report success without running them (#551, #552).
 - The maintainer-login test checks each workflow step on its own, so a step that uses the login without reading it from `scripts/maintainer` fails the test even when another step in the same file reads it (#535, #546).
 - The merge gate also waits for the Intel macOS check, `check-macos-intel` (#516).
 - The merge gate, ticket automation, skills and scheduled runs recognize the owner by the login in `scripts/maintainer` instead of by who holds the repo, so they keep working when Gdrox moves to an organization (#531, #533).
