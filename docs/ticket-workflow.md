@@ -274,4 +274,4 @@ flowchart TD
 - One milestone per version (`v0.2.0`). Triage puts every `sev:P0`/`P1` in the next milestone.
 - Release notes come from merged PR titles, grouped by type (`feat` → New, `fix` → Fixed, `perf` → Faster), plus `breaking` PRs on top.
 - A release is ready when its milestone has no open P0 or P1 and CI on `main` is green.
-- `scripts/release.sh major|minor|patch` opens the release PR: version bump, `CHANGELOG.md` entry, and a `Release vX.Y.Z` issue. After the owner merges it, `scripts/release.sh finish vX.Y.Z` tags the merge commit and creates the GitHub release. See `docs/development.md` §6.
+- `scripts/release.sh major|minor|patch` opens the release PR: version bump, `CHANGELOG.md` entry, and a `Release vX.Y.Z` issue. After the owner merges it, `scripts/release.sh finish vX.Y.Z` tags the merge commit and creates a draft GitHub release; the Release workflow adds the signed files and the owner publishes it. See `docs/development.md` §6.
