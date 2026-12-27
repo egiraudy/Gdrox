@@ -2,11 +2,13 @@
 //! renamed encrypted copies, not only extension renames.
 
 use gdrox_core::{
-    AccountId, FeedId, FileId, PlanContext, ProfileSyncMode, RelPath, StateDb, SyncController,
-    TreeState, VolumeRules, execute_plan, plan,
+    AccountId, Depth, DurableItem, Entry, FeedId, FileId, Fingerprint, FsError, Held, Installed,
+    ItemTag, LocalFs, OpId, PlanContext, ProfileSyncMode, PurgePermit, RelPath, Replaced, RootInfo,
+    Scan, Snapshot, Staged, StateDb, SyncController, TreeState, VolumeRules, execute_plan, plan,
 };
 use gdrox_sim::{SimFs, SimRemote};
 use jiff::{SignedDuration, Timestamp};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 const N: usize = 20; // the guard's default burst
 
@@ -91,6 +93,11 @@ impl World {
     /// One cycle the way the agent runs it: the scan is saved to `local_node`, with vanished
     /// files stamped `disappeared_at`, before planning.
     async fn cycle(&self) -> gdrox_core::ExecutionSummary {
+        self.cycle_on(&self.fs).await
+    }
+
+    /// [`Self::cycle`], with the executor working through `fs` (a wrapper around `self.fs`).
+    async fn cycle_on(&self, fs: &dyn LocalFs) -> gdrox_core::ExecutionSummary {
         for item in self.remote.all_items() {
             self.db
                 .upsert_remote_node(&self.acct, &FeedId::MyDrive, &item, None)
@@ -121,7 +128,7 @@ impl World {
             &self.acct,
             &p,
             &self.db,
-            &self.fs,
+            fs,
             &self.remote,
             &self.ctrl,
             None,
@@ -312,4 +319,171 @@ async fn rewrites_and_renamed_copies_add_up_to_a_burst() {
         writes,
         "nothing uploads before approval"
     );
+}
+
+/// A [`SimFs`] that counts `read_head` calls: the guard reads the head of every rewritten file
+/// once the plan could reach the burst, and only then, since each read opens a file.
+struct CountingReads<'a> {
+    inner: &'a SimFs,
+    reads: AtomicUsize,
+}
+
+impl<'a> CountingReads<'a> {
+    fn new(inner: &'a SimFs) -> Self {
+        Self {
+            inner,
+            reads: AtomicUsize::new(0),
+        }
+    }
+
+    fn reads(&self) -> usize {
+        self.reads.load(Ordering::SeqCst)
+    }
+}
+
+impl LocalFs for CountingReads<'_> {
+    fn probe(&self, root: &std::path::Path) -> Result<RootInfo, FsError> {
+        self.inner.probe(root)
+    }
+    fn available_bytes(&self) -> Result<u64, FsError> {
+        self.inner.available_bytes()
+    }
+    fn scan(&self, dir: &RelPath, depth: Depth) -> Result<Scan, FsError> {
+        self.inner.scan(dir, depth)
+    }
+    fn stat(&self, path: &RelPath) -> Result<Option<Entry>, FsError> {
+        self.inner.stat(path)
+    }
+    fn open_staging(&self, op: OpId) -> Result<Staged, FsError> {
+        self.inner.open_staging(op)
+    }
+    fn write_staged(&self, staged: &Staged, offset: u64, data: &[u8]) -> Result<(), FsError> {
+        self.inner.write_staged(staged, offset, data)
+    }
+    fn staged_len(&self, staged: &Staged) -> Result<u64, FsError> {
+        self.inner.staged_len(staged)
+    }
+    fn hash_staged(&self, staged: &Staged) -> Result<(u64, String, String), FsError> {
+        self.inner.hash_staged(staged)
+    }
+    fn hash_held(&self, held: &Held) -> Result<(u64, String, String), FsError> {
+        self.inner.hash_held(held)
+    }
+    fn scan_held(&self, held: &Held) -> Result<Scan, FsError> {
+        self.inner.scan_held(held)
+    }
+    fn prepare_staged_metadata(
+        &self,
+        staged: &Staged,
+        copy_from: Option<&RelPath>,
+        mtime_nanos: Option<i128>,
+    ) -> Result<(), FsError> {
+        self.inner
+            .prepare_staged_metadata(staged, copy_from, mtime_nanos)
+    }
+    fn discard_staged(&self, staged: &Staged) -> Result<(), FsError> {
+        self.inner.discard_staged(staged)
+    }
+    fn snapshot(&self, path: &RelPath, op: OpId) -> Result<Snapshot, FsError> {
+        self.inner.snapshot(path, op)
+    }
+    fn hash_snapshot(&self, snapshot: &Snapshot) -> Result<(u64, String, String), FsError> {
+        self.inner.hash_snapshot(snapshot)
+    }
+    fn read_snapshot_range(
+        &self,
+        snapshot: &Snapshot,
+        offset: u64,
+        max_len: usize,
+    ) -> Result<Vec<u8>, FsError> {
+        self.inner.read_snapshot_range(snapshot, offset, max_len)
+    }
+    fn read_head(&self, path: &RelPath, max_len: usize) -> Result<Vec<u8>, FsError> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        self.inner.read_head(path, max_len)
+    }
+    fn discard_snapshot(&self, snapshot: &Snapshot) -> Result<(), FsError> {
+        self.inner.discard_snapshot(snapshot)
+    }
+    fn create(&self, staged: &Staged, to: &RelPath) -> Result<Installed, FsError> {
+        self.inner.create(staged, to)
+    }
+    fn create_dir(&self, path: &RelPath) -> Result<Installed, FsError> {
+        self.inner.create_dir(path)
+    }
+    fn remove_empty_dir(&self, path: &RelPath) -> Result<(), FsError> {
+        self.inner.remove_empty_dir(path)
+    }
+    fn replace(
+        &self,
+        staged: &Staged,
+        to: &RelPath,
+        expected: &Fingerprint,
+    ) -> Result<Replaced, FsError> {
+        self.inner.replace(staged, to, expected)
+    }
+    fn rename(&self, from: &RelPath, to: &RelPath, expected: &Fingerprint) -> Result<(), FsError> {
+        self.inner.rename(from, to, expected)
+    }
+    fn hold(&self, path: &RelPath, op: OpId) -> Result<Held, FsError> {
+        self.inner.hold(path, op)
+    }
+    fn restore(&self, held: &Held, to: &RelPath) -> Result<(), FsError> {
+        self.inner.restore(held, to)
+    }
+    fn held_at(&self, op: OpId) -> Option<std::path::PathBuf> {
+        self.inner.held_at(op)
+    }
+    fn purge(&self, held: &Held, permit: PurgePermit) -> Result<(), FsError> {
+        self.inner.purge(held, permit)
+    }
+    fn set_tag(&self, path: &RelPath, tag: &ItemTag) -> Result<(), FsError> {
+        self.inner.set_tag(path, tag)
+    }
+    fn remove_tag(&self, path: &RelPath, key: &str) -> Result<(), FsError> {
+        self.inner.remove_tag(path, key)
+    }
+    fn make_durable(&self, items: &[DurableItem]) -> Result<(), FsError> {
+        self.inner.make_durable(items)
+    }
+}
+
+/// #238: one rewrite is far under the burst, so its head is never read, and it uploads.
+#[tokio::test]
+async fn a_rewrite_under_the_burst_is_not_read() {
+    let w = World::with_synced_files().await;
+    w.fs.edit_file_in_place(&rel("doc0.txt"), noise(0, 4096));
+    let fs = CountingReads::new(&w.fs);
+    w.cycle_on(&fs).await;
+    assert_eq!(fs.reads(), 0, "no file is read under the burst");
+    assert_eq!(w.ransomware_holds(), 0);
+    assert_eq!(w.remote.read_head_bytes("f-0").unwrap(), noise(0, 4096));
+}
+
+/// #238: renames that keep the extension don't count toward the burst, so one rewrite plus
+/// enough plain renames to fill it still reads nothing.
+#[tokio::test]
+async fn renames_that_keep_the_extension_do_not_trigger_reads() {
+    let w = World::with_synced_files().await;
+    w.fs.edit_file_in_place(&rel("doc0.txt"), noise(0, 4096));
+    for i in 1..N {
+        w.fs.user_rename(&rel(&format!("doc{i}.txt")), &rel(&format!("notes{i}.txt")));
+    }
+    let fs = CountingReads::new(&w.fs);
+    w.cycle_on(&fs).await;
+    assert_eq!(fs.reads(), 0, "plain renames add nothing to the burst");
+    assert_eq!(w.ransomware_holds(), 0);
+}
+
+/// The counter itself: at the burst, every rewrite's head is read once.
+#[tokio::test]
+async fn rewrites_at_the_burst_are_each_read_once() {
+    let w = World::with_synced_files().await;
+    for i in 0..N {
+        w.fs.edit_file_in_place(&rel(&format!("doc{i}.txt")), text(i + 100));
+    }
+    let fs = CountingReads::new(&w.fs);
+    w.cycle_on(&fs).await;
+    assert_eq!(fs.reads(), N);
+    assert_eq!(w.ransomware_holds(), 0);
 }

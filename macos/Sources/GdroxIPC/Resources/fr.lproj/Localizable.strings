@@ -35,6 +35,8 @@
 "menubar.accessibility.needs_setup" = "Gdrox doit être configuré";
 "menubar.accessibility.default" = "Gdrox";
 "menubar.accessibility.attention" = "Gdrox requiert votre attention";
+"menubar.accessibility.version" = "Version %@. Ouvre À propos.";
+"menubar.help.about" = "À propos de Gdrox";
 "menubar.mode_state" = "Mode : %@ • %@";
 "menubar.up_to_date" = "À jour";
 "menubar.network_offline" = "Réseau hors ligne — synchronisation mise en pause automatiquement";

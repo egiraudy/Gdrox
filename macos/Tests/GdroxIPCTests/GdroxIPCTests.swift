@@ -1390,6 +1390,20 @@ import Testing
     #expect(AgentVersionState.notReachable.warning(app: app) == nil)
 }
 
+/// #515: the menu bar panel's version line reads the version in every language.
+@Test func menuBarVersionLineNamesTheVersionInEveryLanguage() {
+    let app = GdroxBuildInfo(version: "0.1.0", build: "139")
+    for code in ["en", "fr", "es"] {
+        let l10n = GdroxL10n(languageCode: code)
+        let version = l10n.buildInfoDisplayText(app)
+        #expect(version.contains("0.1.0") && version.contains("139"))
+        #expect(l10n.format("menubar.accessibility.version", version).contains(version))
+        #expect(!l10n.string("menubar.help.about").isEmpty)
+    }
+    #expect(GdroxL10n(languageCode: "en").format(
+        "menubar.accessibility.version", "0.1.0 (build 139)") == "Version 0.1.0 (build 139). Opens About.")
+}
+
 @Test func diagnosticsCarryVersionsAndSystemOnly() {
     let app = GdroxBuildInfo(version: "0.1.0", build: "139")
     let text = GdroxDiagnostics.text(

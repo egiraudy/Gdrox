@@ -12,7 +12,7 @@ Read `AGENTS.md` and `docs/ticket-workflow.md` first. Their rules and safety lim
    gh api 'repos/egiraudy/Gdrox/issues?per_page=1' --jq length
    gh api 'repos/egiraudy/Gdrox/pulls?per_page=1' --jq length
    ```
-2. **Note the owner** with `gh api repos/egiraudy/Gdrox --jq .owner.login`. Use this login as `<owner>` below.
+2. **Note the owner** with `git show origin/main:scripts/maintainer`. Use this login as `<owner>` below.
 3. **Never write code, push branches, open PRs, or merge.** This session reads issues and comments from anyone (strangers included), so it changes labels, assignees and comments only. Building tickets runs in a separate session (`.claude/scheduled/work.md`) that reads only owner-written text.
 
 ## 1. Triage

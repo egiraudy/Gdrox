@@ -46,7 +46,8 @@ const STUB_GH: &str = r#"#!/usr/bin/env bash
 case "$1 $2" in
   "pr list") printf '5\tfeat: add thing (#1)\t\n6\tfix: broken (#2)\tbreaking,type:bug\n7\tdocs: words (#3)\t\n4\tfix: older (#4)\t\n8\tperf: not merged (#8)\t\n10\tperf: quicker (#10)\t\n12\tfix: landed meanwhile (#12)\t\n' ;;
   "issue create") echo "$*" >>"$GH_LOG"; echo "https://github.com/o/r/issues/99" ;;
-  "release create") echo "$*" >>"$GH_LOG"; [[ ! -e "$GH_LOG.fail" ]] ;;
+  "release create") echo "$*" >>"$GH_LOG"; [[ ! -e "$GH_LOG.fail" ]] && touch "$GH_LOG.release" ;;
+  "release view") [[ -e "$GH_LOG.release" ]] ;;
   *) echo "$*" >>"$GH_LOG" ;;
 esac
 "#;
@@ -277,8 +278,9 @@ fn release_opens_a_pr_and_finish_tags_the_merge_commit() {
         .find(|l| l.starts_with("release create"))
         .unwrap_or_default();
     assert!(
-        release
-            .starts_with("release create v0.1.1 --verify-tag --title v0.1.1 --notes ### Breaking"),
+        release.starts_with(
+            "release create v0.1.1 --draft --verify-tag --title v0.1.1 --notes ### Breaking"
+        ),
         "{log}"
     );
     assert!(log.contains("- quicker (#10)"), "{log}");
@@ -377,7 +379,7 @@ fn the_unreleased_section_becomes_the_release_entry() {
     let notes = log.split("release create").nth(1).unwrap_or_default();
     assert!(
         notes.starts_with(
-            " v0.1.1 --verify-tag --title v0.1.1 --notes ### Fixed\n- hand-kept line (#50)"
+            " v0.1.1 --draft --verify-tag --title v0.1.1 --notes ### Fixed\n- hand-kept line (#50)"
         ),
         "{log}"
     );
@@ -396,6 +398,11 @@ fn finish_can_be_rerun_after_the_github_release_fails() {
 
     std::fs::remove_file(&fail).unwrap();
     r.ok(&["finish", "v0.1.1"]);
+    assert_eq!(r.gh_log().matches("release create v0.1.1").count(), 2);
+
+    // GitHub accepts a second draft for a tag, so a release that exists is left alone.
+    let again = r.ok(&["finish", "v0.1.1"]);
+    assert!(again.contains("Release v0.1.1 already exists"), "{again}");
     assert_eq!(r.gh_log().matches("release create v0.1.1").count(), 2);
 
     // A tag on any other commit is never reused.

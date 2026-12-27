@@ -51,6 +51,7 @@ Click the Gdrox icon in the macOS menu bar at any time for a compact view of you
 ![Gdrox Menu Bar Popover](images/menu-bar.png)
 
 - **Red icon:** the menu bar icon turns red when Gdrox needs you, or when an account is not set up yet.
+- **Version line** under "Gdrox" shows the app's version and build, as in the **About** tab. Click it to open the Dashboard on **About**.
 - **Profile switcher** (top-right) lets you jump between multiple accounts.
 - **Live activity line** displays the current sync mode (`ReadOnly` or `ReadWrite`), active sync phase (`Refreshing status…`, `Comparing local files with Google Drive…`, `Syncing changes…`, or `Up to date`), and download/upload queue totals.
 - **Needs-you list** appears whenever something requires your decision: deletions waiting in the Safety Gate, an expired Google sign-in, a missing or unmounted sync folder, a full disk, or open conflicts. Click **Review** (or **Sign In**) on a line to open the Dashboard on the tab that resolves it. The same list shows at the top of the Dashboard. Gdrox also posts a macOS notification titled **Gdrox needs you · ‹profile›** for each new item, and withdraws it once the item is resolved.

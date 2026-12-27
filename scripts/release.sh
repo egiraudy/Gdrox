@@ -23,7 +23,8 @@
 #       CHANGELOG.md entry from the PRs merged since the last release was cut, and opens the release PR.
 #   scripts/release.sh [--dry-run] finish vX.Y.Z
 #       After the release PR is merged: tags the commit on origin/main that brought in vX.Y.Z,
-#       pushes the tag, and creates the GitHub release with the changelog entry as notes.
+#       pushes the tag, and creates a draft GitHub release with the changelog entry as notes. The tag
+#       starts .github/workflows/release.yml, which adds the signed files; the owner publishes it (#345).
 #       Safe to run again if it stops halfway.
 #
 # --dry-run prints what would happen and changes nothing (no files, branches, issues or tags).
@@ -155,7 +156,7 @@ start() {
 - Version $old -> $new in \`Cargo.toml\`, \`Cargo.lock\` and both \`Info.plist\` files.
 - \`CHANGELOG.md\` entry for v$new, from the PRs merged since the last release was cut.
 
-After this merges: \`scripts/release.sh finish v$new\` tags the merge commit and creates the GitHub release.
+After this merges: \`scripts/release.sh finish v$new\` tags the merge commit and creates a draft GitHub release; the Release workflow adds the signed files and the owner publishes it.
 
 **Tests:** n/a (version bump and changelog only)
 
@@ -193,7 +194,12 @@ finish() {
   [[ "$dry" -eq 0 ]] || { echo "Dry run: nothing changed."; return; }
   [[ "$tagged" -eq 1 ]] || git tag -a "$tag" -m "$tag" "$commit"
   git push -q origin "refs/tags/$tag"
-  gh release create "$tag" --verify-tag --title "$tag" --notes "$notes"
+  # GitHub accepts a second draft for a tag, and the built files could land on either one.
+  if gh release view "$tag" >/dev/null 2>&1; then
+    echo "Release $tag already exists."
+    return
+  fi
+  gh release create "$tag" --draft --verify-tag --title "$tag" --notes "$notes"
 }
 
 case "$cmd" in

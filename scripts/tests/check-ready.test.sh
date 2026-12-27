@@ -56,8 +56,8 @@ got="$(BLOCKERS_CLOSED=1 ISSUE_LABELS="$GOOD_LABELS" ISSUE_BODY="$GOOD_BODY"$'\n
 if [ "$rc" -eq 0 ] && grep -qF "ready:" <<< "$got"; then echo "ok   closed blockers are ignored"; else echo "FAIL closed blockers: $rc $got"; fails=$((fails + 1)); fi
 got="$(BLOCKERS_CLOSED=1 ISSUE_LABELS="${GOOD_LABELS/size:S/size:L}" ISSUE_BODY="$GOOD_BODY"$'\nBlocked by #12' ISSUE_AUTHOR=Owner OWNER=owner "$script" 2>&1)"; rc=$?
 if [ "$rc" -eq 1 ] && grep -qF "size:S or size:M" <<< "$got"; then echo "ok   closed blockers do not hide other failures"; else echo "FAIL other failures: $rc $got"; fails=$((fails + 1)); fi
-run "issue by someone else" 1 "not filed by the repository owner" "$GOOD_LABELS" "$GOOD_BODY" "" stranger
-run "no author given" 1 "not filed by the repository owner" "$GOOD_LABELS" "$GOOD_BODY" "" ""
+run "issue by someone else" 1 "not filed by the owner" "$GOOD_LABELS" "$GOOD_BODY" "" stranger
+run "no author given" 1 "not filed by the owner" "$GOOD_LABELS" "$GOOD_BODY" "" ""
 run "author compared ignoring case" 0 "ready:" "$GOOD_LABELS" "$GOOD_BODY" "" OWNER
 run "safety bug saying no repro yet" 1 "needs a repro" $'type:bug\nsev:P1\narea:executor\nlane:agent-pr\nsize:S' "$GOOD_BODY"$'\nNo repro yet.'
 run "several reasons are all listed" 1 "no Done when" "${GOOD_LABELS/size:S/size:L}" $'## Goal\nx\n## Fix\ny'

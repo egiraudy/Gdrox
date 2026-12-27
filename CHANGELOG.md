@@ -22,6 +22,7 @@
 - An old version kept at the staging path when moving it into Holding fails can now be deleted, emptied and expired like any held item (#317, #457).
 
 ### Sync engine: planner, renames and conflicts
+- A file edited or renamed after Gdrox was killed right after downloading it, or right after renaming it on Drive, now syncs as an ordinary change instead of leaving a conflicted copy, a second file or an undone rename (#503, #532).
 - In Read Only, a file edited here and deleted on Drive is recorded as one conflict, not a new one every cycle (#257, #462).
 - A pause, a revoked sign-in or a full disk while uploading the conflicted copy of an edit conflict now stops or fails the sync instead of being ignored; the conflict is still recorded (#258, #475).
 - A pause or revoked sign-in while checking for a Drive edit that landed during an upload now stops the sync and keeps the journal entry, instead of being ignored and losing that edit's conflicted copy (#472, #485).
@@ -86,6 +87,7 @@
 - **Settings and Journal:** Settings scrolls and rejects bad speed limits; search keeps Save (#217). Journal search covers the whole period, not the newest 500 rows (#180).
 - **New:** an About tab with the app and agent versions (#280), a build number raised by every merge to main, and a restart banner for an older agent (#279). The full hold list is shown (#211).
 - **Localization:** English, French and Spanish with a language selector (#338).
+- The menu bar panel shows the app's version and build under "Gdrox"; clicking it opens the Dashboard on the About tab (#515, #529).
 - **Stability:** repeated keychain prompts at launch stop (#58); IPC waits longer for sync-locked requests and explains timeouts (#51); lifecycle and IPC client hardening (#208); the stub opener trusts the agent and handles symlinked roots (#210); the file layer follows the volume and its own safety rules (#207); bundle versions and helper entitlements fixed (#217).
 
 ### Agent, CLI and IPC
@@ -100,6 +102,7 @@
 - Audit batch 1 fixed the Safety Gate, NSFileCoordinator use, symlink snapshots, `upload_id` redaction, the updater and the StateDb mutex (#21); batch 3 added release signing (#24).
 - A threat and security model joins the architecture spec (#322).
 - `scripts/release.sh` creates release PRs and tags (#348).
+- A release tag now builds, signs and notarizes the app in GitHub Actions after the owner approves it, and uploads it to a draft release (#514).
 - OAuth branding: logo, privacy policy, terms of service and home page (#107). Trademark policy and NOTICE (#111).
 
 ### Removed
@@ -124,6 +127,7 @@
 - A simulator test checks that launch recovery records the new staging path on its journal row after a swap, so a second recovery still finds the old version (#507).
 - Simulator tests check the sync summary counts each finished or deferred op once (Read Only, a missing Drive parent, a file gone or trashed on Drive), that deletes held by the Safety Gate stay counted as pending in their folder, that a file which only starts with a Google Doc shortcut is kept, and that a merge into an excluded folder with no shared names reports none (#238, #509).
 - A simulator test checks that launch recovery resumes a new file's interrupted download, even when the same bytes were put at its path, instead of keeping the partial transfer as an old version of the file (#238, #510).
+- Simulator tests check that the ransomware guard reads file contents only when a plan could reach its burst: never for one rewrite, and never for renames that keep the extension (#238, #530).
 - The simulator's hash-check fault hook has a doc comment, and the comment on the launch-recovery staging-path test reads as one paragraph (#508, #511).
 
 ### Documentation
@@ -155,6 +159,7 @@
 
 ### Project tooling and ticket workflow
 - The merge gate also waits for the Intel macOS check, `check-macos-intel` (#516).
+- The merge gate, ticket automation, skills and scheduled runs recognize the owner by the login in `scripts/maintainer` instead of by who holds the repo, so they keep working when Gdrox moves to an organization (#531, #533).
 - A fork PR that names a ticket no longer keeps it in review after a `Part of #N` slice merges; only open PRs from this repository count (#493, #494).
 - A merged `Part of #N` PR returns its ticket to `status:ready` and unassigns it, so the next slice can be picked up without waiting for the triage run (#490, #491).
 - The merge gate now closes the issues a PR fixes after it merges one, since GitHub leaves them open for a merge made with the workflow token (#455, #456).
