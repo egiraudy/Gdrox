@@ -968,8 +968,7 @@ final class GdroxViewModel: ObservableObject {
                 await MainActor.run {
                     self.onboardingBusy = false
                     self.refreshProfiles()
-                    let shown = AccountRules.signInOutput(output, profiles: self.profiles)
-                    self.onboardingLog = shown.isEmpty ? self.profileMessage("vm.onboarding.signed_in", pid) : shown
+                    self.onboardingLog = output.isEmpty ? self.profileMessage("vm.onboarding.signed_in", pid) : output
                     self.selectedProfileID = pid
                 }
             } catch {
@@ -1013,8 +1012,7 @@ final class GdroxViewModel: ObservableObject {
                 await MainActor.run {
                     self.onboardingBusy = false
                     self.refreshProfiles()
-                    let shown = AccountRules.signInOutput(output, profiles: self.profiles)
-                    self.onboardingLog = shown.isEmpty ? self.profileMessage("vm.onboarding.sa_signed_in", pid) : shown
+                    self.onboardingLog = output.isEmpty ? self.profileMessage("vm.onboarding.sa_signed_in", pid) : output
                     self.selectedProfileID = pid
                 }
             } catch {
@@ -1211,7 +1209,10 @@ final class GdroxViewModel: ObservableObject {
         guard let bin = findBinary("gdrox") else {
             throw GdroxIPCError.ioFailed(GdroxL10n.current.string("vm.error.missing_cli_binary"))
         }
-        let (status, text) = try GdroxIPCClient.runCapturingOutput(executableURL: bin, arguments: args)
+        // Read before the command runs: `profile remove` changes the count.
+        let profiles = GdroxIPCClient.discoverProfiles()
+        let (status, raw) = try GdroxIPCClient.runCapturingOutput(executableURL: bin, arguments: args)
+        let text = AccountRules.cliOutput(raw, profiles: profiles)
         if status != 0 {
             throw GdroxIPCError.agentError(
                 text.isEmpty ? GdroxL10n.current.format("vm.error.cli_exited", Int64(status)) : text

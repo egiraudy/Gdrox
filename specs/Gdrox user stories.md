@@ -7,7 +7,7 @@
   - Signing in with a service account key stops the account's agent while the key is saved. If the sign-in fails (a bad key, for example), the agent is started again, so an account that was syncing keeps syncing (#260).
   - Credentials (OAuth refresh tokens or Service Account JSON keys) are stored in the OS secret store (Keychain on macOS) scoped per profile, and switching a profile's auth method cleanly replaces the previous credential.
   - The Mac app works with one Google account (#543). **Add Account** shows only while no account is set up, the sign-in sheet asks for no Profile ID (a new account uses the `default` profile; signing in again reuses the existing one), and with one account there is no profile switcher and no message names a profile. **Finish Setup…** and **Sign In** after an expired sign-in keep working.
-  - An install that already has several profiles keeps the switcher and the profile names until one is left. Each can be removed, each keeps syncing until then, and none can be added.
+  - An install that already has several profiles keeps the switcher and the profile names until one is left. The sign-in sheet names the profile it is signing in. Each can be removed, each keeps syncing until then, and none can be added.
   - The `gdrox` command line still supports several isolated profiles (`--profile`).
   - I can remove an account (Settings → **Remove Account…**, or `gdrox profile remove`): its agent stops and its settings, sync database and Keychain credentials are deleted; files in its sync folder and on Google Drive are kept.
   - *(Advanced / self-build optional)* Power users building from source may still supply their own OAuth Client ID via CLI flags/env vars.

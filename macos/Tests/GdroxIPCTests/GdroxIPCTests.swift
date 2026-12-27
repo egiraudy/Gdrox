@@ -2299,11 +2299,11 @@ private func meta(_ id: String, email: String? = "u@example.com") -> ProfileMeta
           Tokens:  stored in macOS Keychain (service: com.gdrox.profile.default)
           Note:    Share any target Google Drive folders with 'sa@example.com'.
         """
-    let shown = AccountRules.signInOutput(output, profiles: [meta("default")])
+    let shown = AccountRules.cliOutput(output, profiles: [meta("default")])
     #expect(!shown.lowercased().contains("profile"))
     #expect(shown.contains("Account: u@example.com"))
     #expect(shown.contains("sa@example.com"))
-    #expect(AccountRules.signInOutput(output, profiles: [meta("a"), meta("b")]) == output)
+    #expect(AccountRules.cliOutput(output, profiles: [meta("a"), meta("b")]) == output)
 }
 
 @Test func messagesNameTheProfileOnlyWhenAsked() {
@@ -2329,4 +2329,30 @@ private func meta(_ id: String, email: String? = "u@example.com") -> ProfileMeta
             #expect(l10n.profileMessage(key, "zzz-id", named: true, rest).contains("zzz-id"))
         }
     }
+}
+
+@Test func failedSignInWithOneAccountNamesNoProfileAndKeepsTheReason() {
+    let output = """
+        Opening your default browser for Google sign-in (profile 'default')...
+        Error: profile 'default' syncs a@x.com, but you signed in as b@y.com; sign in with a@x.com or add a new profile for this account
+        """
+    let shown = AccountRules.cliOutput(output, profiles: [meta("default")])
+    #expect(!shown.lowercased().contains("profile"), "\(shown)")
+    #expect(shown.contains("this account syncs a@x.com, but you signed in as b@y.com"))
+    #expect(shown.contains("remove this account first"))
+    #expect(AccountRules.cliOutput(output, profiles: [meta("a"), meta("b")]) == output)
+}
+
+@Test func cliOutputKeepsLinesThatOnlyHappenToSayProfile() {
+    let output = """
+        If the browser does not open (or to use a specific browser profile), open:
+          Service: sync@my-profile-tools.iam.gserviceaccount.com
+          Key:     stored in macOS Keychain (service: com.gdrox.profile.default)
+          Note:    Share any target Google Drive folders or Shared Drives with 'sync@my-profile-tools.iam.gserviceaccount.com'.
+        """
+    let shown = AccountRules.cliOutput(output, profiles: [])
+    #expect(!shown.contains("com.gdrox.profile"))
+    #expect(shown.contains("specific browser profile"))
+    #expect(shown.contains("Service: sync@my-profile-tools"))
+    #expect(shown.contains("Note:    Share any target"))
 }

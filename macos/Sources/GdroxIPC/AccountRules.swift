@@ -36,11 +36,18 @@ public enum AccountRules {
         return profiles.first?.profile_id ?? newProfileID
     }
 
-    /// What the sign-in sheet shows of `gdrox auth login`'s output.
-    public static func signInOutput(_ output: String, profiles: [ProfileMetadataFile]) -> String {
+    /// What the app shows of `gdrox`'s output, success or failure: with one account, the lines
+    /// that only name the Gdrox profile go, and a failure keeps its reason without the name.
+    public static func cliOutput(_ output: String, profiles: [ProfileMetadataFile]) -> String {
         if namesProfiles(profiles) { return output }
+        let progress = ["Profile:", "Authenticating profile '", "Opening your default browser for Google sign-in"]
         return output.split(separator: "\n", omittingEmptySubsequences: false)
-            .filter { !$0.lowercased().contains("profile") }
+            .filter { line in
+                let text = line.drop(while: \.isWhitespace)
+                return !progress.contains { text.hasPrefix($0) } && !text.contains("(service: com.gdrox.profile.")
+            }
             .joined(separator: "\n")
+            .replacingOccurrences(of: "add a new profile for this account", with: "remove this account first")
+            .replacingOccurrences(of: "profile '[^']*'", with: "this account", options: .regularExpression)
     }
 }

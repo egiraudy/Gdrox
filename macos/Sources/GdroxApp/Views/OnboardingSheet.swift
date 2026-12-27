@@ -59,6 +59,13 @@ struct OnboardingSheet: View {
         let l10n = vm.l10n
         VStack(alignment: .leading, spacing: 14) {
             Text(l10n.string("onboarding.title")).font(.title3).bold()
+            // With several profiles, say which one this signs in.
+            if vm.namesProfiles {
+                let email = vm.profiles.first { $0.profile_id == profileID }?.account_email
+                Text("\(profileID) • \(email ?? l10n.string("common.not_signed_in"))")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
 
             GroupBox(l10n.string("onboarding.step1.title")) {
                 VStack(alignment: .leading, spacing: 10) {
