@@ -132,6 +132,7 @@
 - The simulator's hash-check fault hook has a doc comment, and the comment on the launch-recovery staging-path test reads as one paragraph (#508, #511).
 
 ### Documentation
+- The OAuth setup guide uses `gdrox.app` for the home page, privacy policy and terms that Google checks (#531, #539).
 - The architecture spec now says the kill -9 agent test accepts a duplicate kept as a "conflicted copy" (tracked in #503) and lists what its workload does not generate: deletes, folder renames and a second rename of an unrecorded file (#505, #506).
 - Documented the core's two direct `std::fs` exceptions (`db.rs` state database files and `timezone.rs` TZif lookups) in `specs/Gdrox architecture.md` (#453).
 - Clarified in the architecture spec that unchecking blocks whenever an item's local parent path differs from the path Drive agreed on, including a locally renamed parent folder or an unsynced Drive move (#450).
