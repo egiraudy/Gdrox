@@ -79,7 +79,7 @@
 - Folder path lookups are built once per selection Save (#50). Indexes for per-cycle queries and for the deferral check (#206, #300). SQLite batching and lighter IPC polling (#24). Hot UI/CLI paths are cached (#26).
 
 ### macOS app
-- The app now works with one Google account: no profile names, Profile ID field or switcher, and Add Account only while no account is set up. Installs that already have several accounts keep the switcher until one is left (#543).
+- The app now works with one Google account: no profile names, Profile ID field or switcher, and Add Account only while no account is set up. Installs that already have several accounts keep the switcher until one is left (#548).
 - **Setup and accounts:** fresh installs are guided to set up instead of showing a connect error; unfinished setup is guided to a sync folder, and setup finishes with the agent running (#87, #90). A revoked profile can sign back in from the app, and sign-in no longer undoes changes made while it waited (#88, #89). Paused setup, dry-run outside setup, remove account, change folder and select all (#96). A sync folder that overlaps another profile's is refused (#155).
 - Gdrox supports Intel Macs as well as Apple silicon: signed builds are one universal app, and CI tests both (#516).
 - A downloaded Gdrox.app no longer crashes at launch: its icon was looked up in the build folder of the Mac that made it (#516).
