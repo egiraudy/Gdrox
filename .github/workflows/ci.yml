@@ -46,6 +46,25 @@ jobs:
         run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
         if: needs.changes.outputs.code != 'false'
+      # Pinned and checksummed, so CI and a local run report the same findings (docs/development.md, section 7).
+      # actionlint runs ShellCheck on every `run:` block.
+      - name: Lint workflows and shell scripts (actionlint, ShellCheck)
+        if: needs.changes.outputs.code != 'false'
+        run: |
+          mkdir "$RUNNER_TEMP/lint"
+          cd "$RUNNER_TEMP/lint"
+          curl -fsSLO https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz
+          curl -fsSLO https://github.com/koalaman/shellcheck/releases/download/v0.12.0/shellcheck-v0.12.0.linux.x86_64.tar.xz
+          sha256sum -c <<'SUMS'
+          8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  actionlint_1.7.12_linux_amd64.tar.gz
+          28827970d4166f58329182a0593f506ea54b40e34f18414ff43392baff9dc754  shellcheck-v0.12.0.linux.x86_64.tar.xz
+          SUMS
+          tar -xzf actionlint_1.7.12_linux_amd64.tar.gz actionlint
+          tar -xJf shellcheck-v0.12.0.linux.x86_64.tar.xz --strip-components=1 shellcheck-v0.12.0/shellcheck
+          cd "$GITHUB_WORKSPACE"
+          export PATH="$RUNNER_TEMP/lint:$PATH"
+          actionlint
+          git ls-files -z 'scripts/*.sh' | xargs -0 shellcheck
       - name: Test the ticket scripts
         if: needs.changes.outputs.code != 'false'
         run: |
@@ -73,14 +92,16 @@ jobs:
       - name: Release agent must not enable test-endpoints (#473)
         if: needs.changes.outputs.code != 'false'
         run: |
-          if cargo tree -p gdrox-agent -e features -i gdrox-drive | grep -q 'test-endpoints'; then
+          tree="$(cargo tree -p gdrox-agent -e features -i gdrox-drive)"
+          if grep -q 'test-endpoints' <<<"$tree"; then
             echo "gdrox-agent's release build enables the test-endpoints feature" >&2
             exit 1
           fi
       - name: Release agent must not enable the test secret store (#425)
         if: needs.changes.outputs.code != 'false'
         run: |
-          if cargo tree -p gdrox-agent -e features -i gdrox-platform-macos | grep -q 'test-endpoints'; then
+          tree="$(cargo tree -p gdrox-agent -e features -i gdrox-platform-macos)"
+          if grep -q 'test-endpoints' <<<"$tree"; then
             echo "gdrox-agent's release build enables gdrox-platform-macos test-endpoints" >&2
             exit 1
           fi

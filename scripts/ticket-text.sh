@@ -24,7 +24,7 @@ blockers() {
 case "$mode" in
   blockers) blockers ;;
   umbrella)
-    printf '%s' "$text" | grep -qiE '^[[:space:]*_#-]*split[[:space:]]+into([^[:alnum:]_]|$)' &&
+    grep -qiE '^[[:space:]*_#-]*split[[:space:]]+into([^[:alnum:]_]|$)' <<<"$text" &&
       [ -n "$(blockers)" ] ;;
   *) echo "usage: ticket-text.sh blockers|umbrella < text" >&2; exit 2 ;;
 esac

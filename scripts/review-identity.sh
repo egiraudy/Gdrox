@@ -29,6 +29,6 @@ case "$mode" in
     [ -n "$(printf '%s' "${2:-}" | grep . || true)" ] || exit 0
     r="$(ids Reviewer)"
     [ "$(printf '%s' "$r" | grep -c .)" -eq 1 ] || exit 1
-    ! printf '%s\n' "${2:-}" | grep -qxF -- "$r" ;;
+    ! grep -qxF -- "$r" <<<"${2:-}" ;;
   *) echo "usage: review-identity.sh builder|reviewer|independent <builder ids> < text" >&2; exit 2 ;;
 esac

@@ -64,7 +64,7 @@ render_entitlements() {
     return 1
   fi
   sed "s/\$(TeamIdentifierPrefix)/${team_id}./g" "${src}" > "${dst}"
-  if grep -q '\$(' "${dst}"; then
+  if grep -qF "\$(" "${dst}"; then
     echo "error: unexpanded Xcode build variable remains in rendered entitlements '${dst}'" >&2
     return 1
   fi
@@ -300,7 +300,7 @@ main() {
       "${APP_BUNDLE}"
     codesign --verify --deep --strict --verbose=2 "${APP_BUNDLE}"
   elif local_id="${GDROX_LOCAL_SIGN_IDENTITY:-Gdrox Local Signing}" &&
-    security find-identity -p codesigning | grep -qF "\"${local_id}\""; then
+    grep -qF "\"${local_id}\"" <<<"$(security find-identity -p codesigning)"; then
     echo "==> Signing ${APP_BUNDLE} inside-out with local identity '${local_id}' (stable across rebuilds)..."
     # Fixed identifiers keep each binary's designated requirement, and so its Keychain access, stable.
     local bin

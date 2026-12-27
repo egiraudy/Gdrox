@@ -17,14 +17,14 @@ problems=0
 
 fail() { echo "::error::$1"; problems=$((problems + 1)); }
 
-if ! printf '%s' "$title" | grep -qE '^(fix|feat|perf|test|docs|chore): [^ ]'; then
+if ! grep -qE '^(fix|feat|perf|test|docs|chore): [^ ]' <<<"$title"; then
   fail "Title must be 'type: summary', with type one of fix, feat, perf, test, docs or chore."
 fi
 
 # Same strip rules (plus inline code) and keywords as the in-review job in
 # .github/workflows/tickets.yml, plus "part of": change both together.
 link_body="$(printf '%s' "$body" | perl -0pe 's/(?<!`)(`+)(?!`)[^\n]*?(?<!`)\1(?!`)//g')"
-if ! printf '%s' "$link_body" | grep -qiE '(^|[^[:alnum:]_])(fix(es|ed)?|close[sd]?|resolve[sd]?|part of) #[0-9]+'; then
+if ! grep -qiE '(^|[^[:alnum:]_])(fix(es|ed)?|close[sd]?|resolve[sd]?|part of) #[0-9]+' <<<"$link_body"; then
   fail "Body must link its issue: 'Fixes #N' (or 'Part of #N' for a step of a bigger ticket)."
 fi
 

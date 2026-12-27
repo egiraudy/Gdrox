@@ -9,7 +9,7 @@ label() { gh label create "$1" --repo "$repo" --color "$2" --description "$3" --
 
 # Old labels renamed in place, so closed issues keep them under the new name.
 rename() {
-  if gh label list --repo "$repo" --limit 200 --json name --jq '.[].name' | grep -qx "$1"; then
+  if grep -qx "$1" <<<"$(gh label list --repo "$repo" --limit 200 --json name --jq '.[].name')"; then
     gh label edit "$1" --repo "$repo" --name "$2" >/dev/null && echo "  renamed $1 -> $2"
   fi
 }

@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# shellcheck disable=SC2015,SC2181,SC2319 # want() takes the status of the test before it, on purpose.
 # Tests for scripts/return-part-of.sh (#490), with a stub `gh` that serves JSON files and logs writes.
 # Run: scripts/tests/return-part-of.test.sh
 set -uo pipefail

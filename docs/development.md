@@ -212,6 +212,17 @@ TMPDIR=/tmp CLANG_MODULE_CACHE_PATH=/tmp/swift-module-cache \
   swift test --package-path macos --disable-sandbox --scratch-path /tmp/gdrox-swift-build
 ```
 
+### Workflow and shell script lint
+
+CI (`check-portable`) runs [actionlint](https://github.com/rhysd/actionlint) on `.github/workflows/` and [ShellCheck](https://www.shellcheck.net/) on `scripts/**/*.sh`. Install the versions pinned in `.github/workflows/ci.yml` (actionlint 1.7.12, ShellCheck 0.12.0) from their GitHub releases, put both on your `PATH`, and run:
+
+```zsh
+actionlint    # also runs ShellCheck on every `run:` block, when shellcheck is on PATH
+git ls-files -z 'scripts/*.sh' | xargs -0 shellcheck
+```
+
+Fix a finding, or disable its rule on the line with a reason: `# shellcheck disable=SC2016 # why`.
+
 ### Wire fixtures (Rust and Swift IPC)
 
 `macos/Tests/GdroxIPCTests/Fixtures/` holds the JSON that `gdrox-ipc` writes for every request and response. `cargo test -p gdrox-ipc` fails when a fixture is missing, stale or has no message behind it, and the Swift tests decode them. After a protocol change, regenerate the fixtures and run the Swift tests:

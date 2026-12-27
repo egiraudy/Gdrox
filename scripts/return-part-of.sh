@@ -38,7 +38,7 @@ open_prs="$(gh api --paginate "repos/$GH_REPO/pulls?state=open&per_page=100" \
   --jq '.[] | select((.head.repo.full_name // "") == "'"$GH_REPO"'") | [.number, (.body // "")] | @json')"
 
 for n in $issues; do
-  if printf '%s\n' "$fixes" | grep -qxF "$n"; then echo "#$n: also fixed by #$pr, left to GitHub"; continue; fi
+  if grep -qxF "$n" <<<"$fixes"; then echo "#$n: also fixed by #$pr, left to GitHub"; continue; fi
   info="$(gh issue view "$n" --json state,labels,assignees 2>/dev/null)" || { echo "#$n: MISSING, left alone"; continue; }
   state="$(printf '%s' "$info" | jq -r '.state')"
   if [ "$state" != OPEN ]; then echo "#$n: $state, left alone"; continue; fi
@@ -51,7 +51,7 @@ for n in $issues; do
     [ -n "$prow" ] || continue
     [ "$(printf '%s' "$prow" | jq -r '.[0]')" != "$pr" ] || continue
     pbody="$(printf '%s' "$prow" | jq -r '.[1]')"
-    if { printf '%s' "$pbody" | refs part; printf '%s' "$pbody" | refs fix; } | grep -qxF "$n"; then
+    if grep -qxF "$n" <<<"$(printf '%s' "$pbody" | refs part; printf '%s' "$pbody" | refs fix)"; then
       other="${other:+$other, }#$(printf '%s' "$prow" | jq -r '.[0]')"
     fi
   done <<< "$open_prs"

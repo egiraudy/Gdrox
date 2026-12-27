@@ -111,7 +111,7 @@ jobs:
                 [ "$pnum" != "$PR_NUMBER" ] || continue
                 pdraft="$(printf '%s' "$prow" | jq -r '.[1]')"
                 pbody="$(printf '%s' "$prow" | jq -r '.[2]')"
-                if printf '%s' "$pbody" | extract_fixes | grep -qxF "$n"; then
+                if grep -qxF "$n" <<<"$(printf '%s' "$pbody" | extract_fixes)"; then
                   if [ "$pdraft" = true ]; then
                     other_draft="${other_draft:+$other_draft, }#$pnum"
                   else
@@ -372,6 +372,7 @@ jobs:
         run: |
           set -euo pipefail
           # An issue with no status label (the pinned tracker, #269), or caught between two, is left alone.
+          # shellcheck disable=SC2016 # $native and $labels are jq variables.
           todo="$(gh api --paginate "repos/$GH_REPO/issues?state=open&per_page=100" --jq '
               {"status:ready": "Todo", "status:in-progress": "In progress", "status:in-review": "In review",
                "status:backlog": "Backlog", "status:triage": "Backlog", "status:needs-info": "Backlog",

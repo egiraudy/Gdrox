@@ -53,7 +53,7 @@ for _ in 1 2 3 4 5; do
         if [ -n "$found" ]; then
           raw="${raw:+$raw$nl}$found"
         fi
-      elif [ "$cauthor" = "github-actions[bot]" ] && printf '%s' "$cbody" | grep -qE '^Unblocked \('; then
+      elif [ "$cauthor" = "github-actions[bot]" ] && grep -qE '^Unblocked \(' <<<"$cbody"; then
         if [ -z "$last_unblock" ] || [[ "$ccreated" > "$last_unblock" ]]; then
           last_unblock="$ccreated"
         fi

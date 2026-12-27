@@ -35,7 +35,7 @@ done <<< "${ISSUE_COMMENTS:-}"
 reasons=0
 
 no() { echo "not ready: $1"; reasons=$((reasons + 1)); }
-has() { printf '%s\n' "$labels" | grep -qxF "$1"; }
+has() { grep -qxF "$1" <<<"$labels"; }
 count() { printf '%s\n' "$labels" | grep -c "^$1" || true; }
 # A heading line ("## Fix", "### Done when", "**Fix**") naming one of the alternatives.
 heading() {
@@ -61,14 +61,14 @@ done
 [ "$(count 'lane:')" -eq 1 ] || no "it needs exactly one lane: label"
 ! has lane:human || no "lane:human is for a person"
 
-printf '%s\n' "$labels" | grep -q '^area:' || no "it needs an area: label"
+grep -q '^area:' <<<"$labels" || no "it needs an area: label"
 
 if has type:bug; then
   [ "$(count 'sev:')" -eq 1 ] || no "a bug needs exactly one sev: label"
 fi
 
 # size: S or M. An L must be split first.
-[ "$(count 'size:')" -eq 1 ] && { has size:S || has size:M; } || no "it needs size:S or size:M"
+{ [ "$(count 'size:')" -eq 1 ] && { has size:S || has size:M; }; } || no "it needs size:S or size:M"
 
 ! has hold || no "it carries the hold label"
 if has type:feature && ! has approved; then no "a feature waits for the owner's approved label"; fi
@@ -78,17 +78,17 @@ heading 'Fix|Proposal|Proposed fix' || no "the body has no Fix or Proposal secti
 heading 'Done when' || no "the body has no Done when section"
 
 # Bugs in data-safety areas need a repro: a simulator test, or exact steps.
-if has type:bug && printf '%s\n' "$labels" |
-  grep -qE '^area:(planner|executor|safety|selective|conflicts|db|fs|drive-api)$'; then
+if has type:bug &&
+  grep -qE '^area:(planner|executor|safety|selective|conflicts|db|fs|drive-api)$' <<<"$labels"; then
   # "no repro yet" and "needs a repro" don't count as one.
-  printf '%s' "$body" | perl -0pe 's/\b(?:no|without|missing|needs?)\s+(?:a\s+)?repro\w*//gi' |
-    grep -qiE 'repro|crates/gdrox-sim/tests|steps to' ||
+  claims="$(printf '%s' "$body" | perl -0pe 's/\b(?:no|without|missing|needs?)\s+(?:a\s+)?repro\w*//gi')"
+  grep -qiE 'repro|crates/gdrox-sim/tests|steps to' <<<"$claims" ||
     no "a data-safety bug needs a repro (a simulator test or exact steps)"
 fi
 
 # Same blocker syntax as extract_blockers in tickets.yml: change them together. The owner's
 # comments count too: a "Blocked by #N" comment keeps the issue out however late a label arrives.
-if [ "${BLOCKERS_CLOSED:-}" != 1 ] && printf '%s\n%s' "$body" "$comments" | grep -qiE '(^|[^[:alnum:]_])blocked[[:space:]]+by[[:space:]]+#[0-9]+'; then
+if [ "${BLOCKERS_CLOSED:-}" != 1 ] && grep -qiE '(^|[^[:alnum:]_])blocked[[:space:]]+by[[:space:]]+#[0-9]+' <<<"$body"$'\n'"$comments"; then
   no "the body or an owner comment names a blocker (Blocked by #N)"
 fi
 

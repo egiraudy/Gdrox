@@ -107,7 +107,7 @@ jobs:
               [ "$clogin" = "$OWNER" ] || continue
               cbody="$(printf '%s' "$row" | jq -r '.[3]')"
               text="$(printf '%s' "$cbody" | strip)"
-              if printf '%s\n' "$text" | grep -qE "^Reviewed: $sha[[:space:]]*$"; then
+              if grep -qE "^Reviewed: ${sha}[[:space:]]*$" <<<"$text"; then
                 if printf '%s' "$text" | scripts/review-identity.sh independent "$builders"; then
                   review="$text"
                 else
@@ -122,7 +122,7 @@ jobs:
                 desc="Waiting for a review by another session than the builder (Reviewer: line) for ${sha:0:7}"
               fi
             elif [ "$(printf '%s\n' "$verdict" | wc -l)" -eq 1 ] \
-                && printf '%s\n' "$verdict" | grep -qE '^Verdict: Ship\.[[:space:]]*$'; then
+                && grep -qE '^Verdict: Ship\.[[:space:]]*$' <<<"$verdict"; then
               state=success; desc="Verdict: Ship. for ${sha:0:7}"
             else
               state=failure; desc="The review of ${sha:0:7} asks for fixes"
@@ -182,6 +182,7 @@ jobs:
             # Every issue GitHub will close on merge, however it was linked (keyword forms, other repos,
             # the sidebar), not only the `Fixes #N` this script could parse.
             local closing total all_lane_auto all_veto_agent_pr mode
+            # shellcheck disable=SC2016 # $owner, $name and $n are GraphQL variables.
             closing="$(gh api graphql -F owner="${R%/*}" -F name="${R#*/}" -F n="$PR" -f query='
               query($owner: String!, $name: String!, $n: Int!) {
                 repository(owner: $owner, name: $name) { pullRequest(number: $n) {
@@ -274,10 +275,10 @@ jobs:
             runs="$(gh api --paginate "repos/$R/commits/$sha/check-runs?per_page=100" --jq '.check_runs' \
               | jq -rs '(add // []) | group_by(.name) | map(max_by(.id)) | .[] | "\(.name) \(.conclusion)"')"
             for c in $REQUIRED_CHECKS; do
-              printf '%s\n' "$runs" | grep -qxF "$c success" || { echo "#$PR: $c is not green yet"; return 0; }
+              grep -qxF "$c success" <<<"$runs" || { echo "#$PR: $c is not green yet"; return 0; }
             done
             if [ -n "$core_ds_files" ]; then
-              printf '%s\n' "$runs" | grep -qxF "mutants success" \
+              grep -qxF "mutants success" <<<"$runs" \
                 || { echo "#$PR: mutants is not green yet (0 new missed mutants required for gdrox-core auto-merge)"; return 0; }
             fi
 
@@ -338,8 +339,8 @@ jobs:
                       stripped="$(printf '%s' "$cbody" | strip)"
                       reviewed_shas="$(printf '%s\n' "$stripped" | perl -ne 'print "$1\n" if /^Reviewed:[ \t]*([0-9a-f]{40})[ \t]*$/')"
                       has_verdict=false
-                      if printf '%s\n' "$stripped" | grep -qE '^Verdict:'; then has_verdict=true; fi
-                      if [ -n "$reviewed_shas" ] && [ "$has_verdict" = true ] && ! printf '%s\n' "$reviewed_shas" | grep -qxF "$nsha"; then
+                      if grep -qE '^Verdict:' <<<"$stripped"; then has_verdict=true; fi
+                      if [ -n "$reviewed_shas" ] && [ "$has_verdict" = true ] && ! grep -qxF "$nsha" <<<"$reviewed_shas"; then
                         continue
                       fi
                       echo "#$PR: vetoed by owner comment ($cid) after earlier notice ($nsha); auto-merge cancelled"
