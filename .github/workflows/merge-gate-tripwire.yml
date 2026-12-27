@@ -68,7 +68,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           PAUSE_TOKEN: ${{ secrets.AUTO_MERGE_PAUSE_TOKEN }}
           R: ${{ github.repository }}
-          OWNER: ${{ github.repository_owner }}
           HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
           PR_NUM: ${{ steps.check.outputs.pr_num }}
           RUN_ID: ${{ github.event.workflow_run.id }}

@@ -45,7 +45,7 @@ heading() {
 # Only the owner's own issues are fast-tracked (the workflow also checks this before calling us).
 author="$(printf '%s' "${ISSUE_AUTHOR:-}" | tr '[:upper:]' '[:lower:]')"
 owner="$(printf '%s' "${OWNER:-}" | tr '[:upper:]' '[:lower:]')"
-{ [ -n "$owner" ] && [ "$author" = "$owner" ]; } || no "the issue was not filed by the repository owner"
+{ [ -n "$owner" ] && [ "$author" = "$owner" ]; } || no "the issue was not filed by the owner"
 
 # Status: only a fresh issue (none yet, or the triage label) is placed here.
 other_status="$(printf '%s\n' "$labels" | grep '^status:' | grep -vxF 'status:triage' || true)"

@@ -25,15 +25,18 @@ jobs:
       issues: write
       actions: read
     steps:
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: scripts
       - name: "Summarize past 7 days and post digest on #269"
         env:
           GH_TOKEN: ${{ github.token }}
           R: ${{ github.repository }}
-          OWNER: ${{ github.repository_owner }}
           CURRENT_AUTO_MERGE: ${{ vars.AUTO_MERGE }}
           TRACKER_ISSUE: "269"
         run: |
           set -euo pipefail
+          OWNER="$(cat scripts/maintainer)"; export OWNER
 
           since_iso="$(date -u -d '7 days ago' +%Y-%m-%dT%H:%M:%SZ)"
           since_date="${since_iso%%T*}"

@@ -222,10 +222,11 @@ jobs:
   # shortcut: no duplicate search here; an issue fast-tracked this way is not seen by the next
   # triage run, which only reads status:triage.
   ready-fast-path:
+    # The login is the one in scripts/maintainer: an `if:` can't read a file (maintainer.test.sh compares them).
     if: >-
       github.event_name == 'issues' &&
       contains(fromJSON('["opened", "labeled"]'), github.event.action) &&
-      github.event.issue.user.login == github.repository_owner &&
+      github.event.issue.user.login == 'egiraudy' &&
       github.event.issue.number != 269
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -246,10 +247,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          OWNER: ${{ github.repository_owner }}
           N: ${{ github.event.issue.number }}
         run: |
           set -euo pipefail
+          OWNER="$(cat scripts/maintainer)"; export OWNER
           issue="$(gh api "repos/$GH_REPO/issues/$N")"
           # The event payload can be older than the labels added right after it: judge the live issue.
           if [ "$(jq -r '.state' <<< "$issue")" != open ] || [ "$(jq -r '.pull_request != null' <<< "$issue")" = true ] \
@@ -343,8 +344,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          OWNER: ${{ github.repository_owner }}
-        run: scripts/unblock.sh
+        run: |
+          set -euo pipefail
+          OWNER="$(cat scripts/maintainer)"; export OWNER
+          scripts/unblock.sh
 
   # Labels are the source of truth; GitHub's native issue status (public preview) is a copy of them
   # (docs/ticket-workflow.md, Native status). Its own job, so a failure here never stops the labels.
