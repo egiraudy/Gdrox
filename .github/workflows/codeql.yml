@@ -17,7 +17,25 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  # A docs-only PR skips the slow steps, not the jobs: the ruleset and the merge gate need each
+  # required check to end in success (#551). If this job fails, everything runs.
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      code: ${{ steps.diff.outputs.code }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+      - id: diff
+        if: github.event_name == 'pull_request'
+        # HEAD is the PR merged into its base, so HEAD^1 is the base. --no-renames lists both ends.
+        run: git diff --name-only --no-renames HEAD^1 HEAD | scripts/code-changed.sh >> "$GITHUB_OUTPUT"
+
   analyze:
+    needs: changes
+    if: ${{ !cancelled() }}
     name: Analyze (${{ matrix.language }})
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -30,12 +48,15 @@ jobs:
         language: [actions, rust]
     steps:
       - uses: actions/checkout@v7
+        if: needs.changes.outputs.code != 'false'
       - name: Initialize CodeQL
+        if: needs.changes.outputs.code != 'false'
         uses: github/codeql-action/init@v4
         with:
           languages: ${{ matrix.language }}
           build-mode: none
       - name: Perform CodeQL Analysis
+        if: needs.changes.outputs.code != 'false'
         uses: github/codeql-action/analyze@v4
         with:
           category: "/language:${{ matrix.language }}"
