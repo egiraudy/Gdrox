@@ -692,41 +692,84 @@ async fn swapped_download_is_committed() {
     assert_eq!(w.synced_rev("f-a"), Some(RevisionId("r1".into())));
 }
 
-/// Same length, other bytes: only the hash tells the edit apart.
+/// Same length, other bytes: only the hash tells the edit apart. The journal shows the agent
+/// installed this file, so the downloaded version becomes its base and the edit is uploaded next
+/// (#503), instead of a conflicted copy.
 #[tokio::test]
-async fn file_edited_after_the_swap_is_not_committed() {
+async fn file_edited_after_the_swap_keeps_the_drive_version_as_base() {
     let w = World::new();
     w.remote
         .put_file("f-a", "root", "a.txt", "r1", DRIVE.to_vec(), t0());
     w.crash(CrashPoint::AfterSwapBeforeDbCommit).await;
     w.fs.edit_file_in_place(&rel("a.txt"), b"DRIVE BYTES".to_vec());
     assert_eq!(w.recover().await.unwrap(), 1);
-    assert_eq!(w.synced_rev("f-a"), None);
-    assert!(w.logged("download_recovery_mismatch"));
+    assert_eq!(w.synced_rev("f-a"), Some(RevisionId("r1".into())));
+    assert_eq!(w.synced_sha(&f_a()), Some(sha256_hex(DRIVE)));
+    assert!(!w.logged("download_recovery_mismatch"));
 }
 
 #[tokio::test]
-async fn md5_only_file_edited_after_the_swap_is_not_committed() {
+async fn md5_only_file_edited_after_the_swap_keeps_the_drive_version_as_base() {
     let w = World::new();
     w.remote
         .put_md5_only_file("f-a", "root", "a.txt", "r1", DRIVE.to_vec(), t0());
     w.crash(CrashPoint::AfterSwapBeforeDbCommit).await;
     w.fs.edit_file_in_place(&rel("a.txt"), b"DRIVE BYTES".to_vec());
     w.recover().await.unwrap();
-    assert_eq!(w.synced_rev("f-a"), None);
+    let synced = w.db.get_synced_node(&w.acct, &f_a()).unwrap().unwrap();
+    assert_eq!(synced.revision_id, Some(RevisionId("r1".into())));
+    assert_eq!(synced.content_sha256, None);
+    let drive_md5 = w.remote.all_items().remove(0).md5;
+    assert!(drive_md5.is_some());
+    assert_eq!(synced.content_md5, drive_md5);
 }
 
-/// With no checksum from Drive, only the size tells an edit after the swap apart.
+/// With no checksum from Drive, the base is the installed size and modification time, so the
+/// resized file reads as a local edit.
 #[tokio::test]
-async fn unhashed_file_resized_after_the_swap_is_not_committed() {
+async fn unhashed_file_resized_after_the_swap_keeps_the_installed_size_as_base() {
     let w = World::new();
     w.remote
         .put_unhashed_file("f-a", "root", "a.txt", "r1", DRIVE.to_vec(), t0());
     w.crash(CrashPoint::AfterSwapBeforeDbCommit).await;
     w.fs.edit_file_in_place(&rel("a.txt"), b"longer local edit".to_vec());
     assert_eq!(w.recover().await.unwrap(), 1);
+    let synced = w.db.get_synced_node(&w.acct, &f_a()).unwrap().unwrap();
+    assert_eq!(synced.revision_id, Some(RevisionId("r1".into())));
+    assert_eq!(synced.size, DRIVE.len() as u64);
+    assert_eq!((synced.content_sha256, synced.content_md5), (None, None));
+}
+
+/// A row journaled before #503 has no installed ID, so nothing proves the changed file is the one
+/// the agent installed: it is not recorded, and the next sync keeps both versions.
+#[tokio::test]
+async fn file_edited_after_a_swap_journaled_without_its_id_is_not_committed() {
+    let w = World::new();
+    w.remote
+        .put_file("f-a", "root", "a.txt", "r1", DRIVE.to_vec(), t0());
+    w.crash(CrashPoint::AfterSwapBeforeDbCommit).await;
+    let mut row = w.rows().remove(0);
+    let mut pre: serde_json::Value = serde_json::from_str(&row.preconditions_json).unwrap();
+    assert!(pre.as_object_mut().unwrap().remove("installed").is_some());
+    row.preconditions_json = pre.to_string();
+    w.db.insert_journal_op(&row).unwrap();
+    w.fs.edit_file_in_place(&rel("a.txt"), b"DRIVE BYTES".to_vec());
+    assert_eq!(w.recover().await.unwrap(), 1);
     assert_eq!(w.synced_rev("f-a"), None);
     assert!(w.logged("download_recovery_mismatch"));
+}
+
+/// A folder where the installed file was is never taken for it.
+#[tokio::test]
+async fn folder_at_the_path_after_the_swap_is_not_committed() {
+    let w = World::new();
+    w.remote
+        .put_file("f-a", "root", "a.txt", "r1", DRIVE.to_vec(), t0());
+    w.crash(CrashPoint::AfterSwapBeforeDbCommit).await;
+    w.fs.user_delete(&rel("a.txt"));
+    w.fs.seed_dir(rel("a.txt"));
+    assert_eq!(w.recover().await.unwrap(), 1);
+    assert_eq!(w.synced_rev("f-a"), None);
 }
 
 #[tokio::test]

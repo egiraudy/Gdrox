@@ -123,8 +123,6 @@ struct Harness {
     /// Drive ID that a renamed file must keep, by its new relative path.
     renamed_ids: BTreeMap<String, String>,
     counter: usize,
-    /// Every body this run has written, to tell a duplicate from a corrupted file.
-    written: BTreeSet<Vec<u8>>,
     /// `None` with `GDROX_KILL_KEEP_HOME` set: the throwaway HOME stays for a post-mortem.
     _tmp: Option<tempfile::TempDir>,
 }
@@ -177,7 +175,6 @@ impl Harness {
             expected: BTreeMap::new(),
             renamed_ids: BTreeMap::new(),
             counter: 0,
-            written: BTreeSet::new(),
             _tmp: tmp,
         }
     }
@@ -190,9 +187,7 @@ impl Harness {
 
     fn body(&mut self) -> Vec<u8> {
         self.counter += 1;
-        let body = format!("body-{}-{}", self.seed, self.counter).into_bytes();
-        self.written.insert(body.clone());
-        body
+        format!("body-{}-{}", self.seed, self.counter).into_bytes()
     }
 
     fn name(&mut self, prefix: &str) -> String {
@@ -431,45 +426,12 @@ impl Harness {
         }
     }
 
-    /// A kill can land between an action and the agent recording it. On restart the agent may
-    /// then see a file it cannot tell from a new one (a download not yet recorded, a rename it
-    /// already pushed) and keep both versions as a "conflicted copy". That is a duplicate, not a
-    /// loss, so it is accepted when the copy holds a body this run wrote: the copy joins the
-    /// expected files, and the original is expected to hold what Drive has when the edit went to
-    /// the copy. The run logs each one so a change in how often it happens is visible.
-    fn accept_conflicted_copies(
-        &mut self,
-        local: &BTreeMap<String, Vec<u8>>,
-        drive: &BTreeMap<String, (String, Option<Vec<u8>>)>,
-    ) {
-        for (copy, body) in local {
-            let Some((stem, rest)) = copy.split_once(" (conflicted copy") else {
-                continue;
-            };
-            if self.expected.contains_key(copy) || !self.written.contains(body) {
-                continue;
-            }
-            let ext = rest.rsplit_once(')').map(|(_, e)| e).unwrap_or("");
-            let base = format!("{stem}{ext}");
-            self.log(format!("duplicate kept as a conflicted copy: {copy}"));
-            self.expected.insert(copy.clone(), body.clone());
-            if self.expected.get(&base) == Some(body)
-                && let (Some(on_disk), Some((_, Some(on_drive)))) =
-                    (local.get(&base), drive.get(&base))
-                && on_disk == on_drive
-            {
-                self.expected.insert(base.clone(), on_disk.clone());
-                self.renamed_ids.remove(&base);
-            }
-        }
-    }
-
     /// Settled: the sync folder and Drive hold exactly the expected files, renamed files kept
-    /// their Drive ID, and nothing else (a conflicted copy, a stray file) turned up.
-    fn settled(&mut self) -> Result<(), String> {
+    /// their Drive ID, and nothing else (a conflicted copy, a stray file) turned up. A kill between
+    /// an action and its record leaves no duplicate: launch recovery records the action (#503).
+    fn settled(&self) -> Result<(), String> {
         let local = self.local_files();
         let drive = self.live_drive();
-        self.accept_conflicted_copies(&local, &drive);
         for (path, body) in &self.expected {
             if local.get(path) != Some(body) {
                 return Err(format!(

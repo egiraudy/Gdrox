@@ -198,6 +198,8 @@ pub enum CrashPoint {
     AfterUploadReplyLost,
     /// Crash right after moving a local item to Holding, before recording it (#188).
     AfterHoldBeforeDbCommit,
+    /// Crash right after Drive accepted a move or rename, before recording it (#503).
+    AfterRemoteMoveBeforeDbCommit,
 }
 
 /// Echo suppressor for agent-initiated local writes and Drive uploads.
@@ -751,6 +753,20 @@ struct DownloadPreconditions {
     /// Drive's side of a conflict whose local side was set aside: never a restore (#173).
     #[serde(default)]
     conflict_side: bool,
+    /// The installed file as `create` or `replace` returned it, journaled with the `swapped`
+    /// state, so launch recovery can find the file again after a rename or edit (#503).
+    #[serde(default)]
+    installed: Option<Fingerprint>,
+}
+
+/// A local move or rename being sent to Drive: recovery records it if Drive shows it (#503).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct MoveRemotePreconditions {
+    file_id: FileId,
+    new_parent_file_id: FileId,
+    new_drive_name: String,
+    new_local_name: String,
+    name_key: String,
 }
 
 /// A hold to Holding in progress: recovery records it if the item got there (#188).
@@ -1469,6 +1485,7 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                         is_replace: false,
                         displaced_path: None,
                         conflict_side: false,
+                        installed: None,
                     },
                     folder_id: op_folder_id.clone(),
                 };
@@ -1535,6 +1552,7 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                         is_replace: true,
                         displaced_path: None,
                         conflict_side: false,
+                        installed: None,
                     },
                     folder_id: op_folder_id.clone(),
                 };
@@ -2047,6 +2065,7 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                     is_replace: false,
                     displaced_path: None,
                     conflict_side: true,
+                    installed: None,
                 };
                 queue.active_transfers = 1;
                 set_active_worker(
@@ -2396,11 +2415,43 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                         None
                     },
                 };
+                // Journal the move first: a crash after Drive applied it but before the record
+                // below would otherwise read as a rename on both sides, and Drive's name would
+                // undo a later local rename (#503).
+                let move_op_id = db.next_op_id()?;
+                db.insert_journal_op(&OpJournalRow {
+                    op_id: move_op_id,
+                    account_id: account_id.clone(),
+                    op_type: "move_remote".into(),
+                    file_id: Some(file_id.clone()),
+                    state: "planned".into(),
+                    preconditions_json: serde_json::to_string(&MoveRemotePreconditions {
+                        file_id: file_id.clone(),
+                        new_parent_file_id: resolved_new_parent.clone(),
+                        new_drive_name: new_drive_name.clone(),
+                        new_local_name: new_local_name.clone(),
+                        name_key: nk.clone(),
+                    })
+                    .unwrap_or_default(),
+                    reserved_file_id: None,
+                    upload_session_uri: None,
+                    staging_path: None,
+                    updated_at: ctx.now,
+                })?;
                 let updated = match remote.update_metadata(file_id, &change).await {
                     Ok(u) => u,
+                    // Maybe applied: recovery checks Drive at the next launch.
                     Err(RemoteError::Interrupted) => stop_paused!(),
-                    Err(e) => fail_op!(e.into()),
+                    Err(e) => {
+                        db.remove_journal_op(move_op_id)?;
+                        fail_op!(e.into())
+                    }
                 };
+                if opts.crash_at == Some(CrashPoint::AfterRemoteMoveBeforeDbCommit) {
+                    return Err(ExecError::InjectedCrash(
+                        CrashPoint::AfterRemoteMoveBeforeDbCommit,
+                    ));
+                }
                 let target_feed = db.resolve_remote_feed_id(
                     account_id,
                     Some(&resolved_new_parent),
@@ -2441,6 +2492,7 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                         existing_synced.as_ref().map(|s| s.mtime_nanos).unwrap_or(0)
                     }),
                 })?;
+                db.remove_journal_op(move_op_id)?;
                 db.record_activity_localized(
                     account_id,
                     ctx.now,
@@ -2526,6 +2578,7 @@ pub async fn execute_plan_with_options<R: RemoteProvider>(
                     is_replace: false,
                     displaced_path: None,
                     conflict_side: true,
+                    installed: None,
                 };
                 // `Some(None)`: paused; `Some(Some(e))`: fail the cycle with `e`.
                 let mut stop_after_record: Option<Option<ExecError>> = None;
@@ -4644,6 +4697,7 @@ async fn stage_and_install_download<R: RemoteProvider>(
             match fs.replace(&staged, &pre.rel_path, &current.fingerprint)? {
                 Replaced::Done { new, displaced } => {
                     pre.displaced_path = Some(displaced.path.clone());
+                    pre.installed = Some(new.clone());
                     journal_row.state = "swapped".into();
                     journal_row.preconditions_json =
                         serde_json::to_string(&pre).unwrap_or_default();
@@ -4687,7 +4741,9 @@ async fn stage_and_install_download<R: RemoteProvider>(
             }
         } else {
             let installed = fs.create(&staged, &pre.rel_path)?;
+            pre.installed = Some(installed.fingerprint.clone());
             journal_row.state = "swapped".into();
+            journal_row.preconditions_json = serde_json::to_string(&pre).unwrap_or_default();
             db.insert_journal_op(&journal_row)?;
             installed.fingerprint
         }
@@ -4703,7 +4759,9 @@ async fn stage_and_install_download<R: RemoteProvider>(
             }
             Err(e) => return Err(e.into()),
         };
+        pre.installed = Some(installed.fingerprint.clone());
         journal_row.state = "swapped".into();
+        journal_row.preconditions_json = serde_json::to_string(&pre).unwrap_or_default();
         db.insert_journal_op(&journal_row)?;
         if crash_at == Some(CrashPoint::AfterSwapBeforeDbCommit) {
             return Err(ExecError::InjectedCrash(
@@ -4949,6 +5007,7 @@ fn recover_install(
         match fs.replace(staged, &pre.rel_path, &cur.fingerprint)? {
             Replaced::Done { new, displaced } => {
                 pre.displaced_path = Some(displaced.path.clone());
+                pre.installed = Some(new.clone());
                 let mut swapped_row = row.clone();
                 swapped_row.state = "swapped".into();
                 swapped_row.preconditions_json = serde_json::to_string(&pre).unwrap_or_default();
@@ -5402,6 +5461,35 @@ fn commit_download_synced(
     Ok(())
 }
 
+/// Finds the file a `swapped` download installed (#503). With its journaled local ID: where that
+/// ID is now (still at its path, or renamed or moved since), else whatever is at the path, which an
+/// app that saves by replacing the file gave a new ID. Without one (an older row): the path.
+fn locate_installed(
+    pre: &DownloadPreconditions,
+    fs: &dyn LocalFs,
+) -> Result<Option<crate::types::Entry>, ExecError> {
+    let at_path = fs.stat(&pre.rel_path)?;
+    let Some(inst) = &pre.installed else {
+        return Ok(at_path);
+    };
+    if at_path
+        .as_ref()
+        .is_some_and(|e| e.fingerprint.local_file_id == inst.local_file_id)
+    {
+        return Ok(at_path);
+    }
+    // shortcut: a full scan, but only after a kill between an install and its record.
+    let moved = fs
+        .scan(&RelPath::root(), Depth::Infinite)
+        .ok()
+        .and_then(|scan| {
+            scan.entries.into_iter().find(|e| {
+                e.kind == EntryKind::File && e.fingerprint.local_file_id == inst.local_file_id
+            })
+        });
+    Ok(moved.or(at_path))
+}
+
 /// Errors that end launch recovery and leave every remaining journal row, resumable session,
 /// snapshot and staged file for the next launch: a pause or preemption (`Interrupted`), and a
 /// revoked sign-in (`AuthRevoked`), which the agent turns into `auth_revoked_paused` (#250).
@@ -5559,6 +5647,48 @@ pub async fn recover_on_launch<R: RemoteProvider>(
                     Err(e) if recovery_must_stop(&e) => {
                         return Err(ExecError::Remote(e));
                     }
+                    _ => {}
+                }
+            }
+            db.remove_journal_op(row.op_id)?;
+            recovered += 1;
+            continue;
+        }
+
+        if row.op_type == "move_remote" {
+            // A move or rename sent to Drive but maybe not recorded: if Drive shows it, record it,
+            // so a later local rename is an ordinary rename and not a rename on both sides (#503).
+            if let Ok(pre) =
+                serde_json::from_str::<MoveRemotePreconditions>(&row.preconditions_json)
+            {
+                match remote.metadata(&pre.file_id).await {
+                    Ok(item)
+                        if !item.trashed
+                            && item.name == pre.new_drive_name
+                            && item
+                                .parent_id
+                                .as_ref()
+                                .is_none_or(|p| *p == pre.new_parent_file_id) =>
+                    {
+                        if let Some(mut synced) = db.get_synced_node(account_id, &pre.file_id)? {
+                            let feed = db.resolve_remote_feed_id(
+                                account_id,
+                                Some(&pre.new_parent_file_id),
+                                Some(&item.id),
+                            )?;
+                            db.upsert_remote_node(account_id, &feed, &item, None)?;
+                            synced.agreed_parent_file_id = Some(pre.new_parent_file_id);
+                            synced.agreed_drive_name = item.name;
+                            synced.agreed_local_name = pre.new_local_name;
+                            synced.name_key = pre.name_key;
+                            synced.was_disambiguated = false;
+                            db.upsert_synced_node(&synced)?;
+                        }
+                    }
+                    Err(e) if recovery_must_stop(&e) => {
+                        return Err(ExecError::Remote(e));
+                    }
+                    Err(e) if is_retryable_remote_err(&e) => continue,
                     _ => {}
                 }
             }
@@ -6037,7 +6167,7 @@ pub async fn recover_on_launch<R: RemoteProvider>(
             }
             "swapped" => {
                 // Destination already replaced on disk before crash; inspect destination + displaced file.
-                if let Some(entry) = fs.stat(&pre.rel_path)? {
+                if let Some(entry) = locate_installed(&pre, fs)? {
                     let mut dirs_synced = false;
                     if let Some(disp_path) = &pre.displaced_path {
                         let held = crate::types::Held {
@@ -6080,13 +6210,13 @@ pub async fn recover_on_launch<R: RemoteProvider>(
                     // only if it is still the downloaded revision (#126). A file edited after the
                     // swap, or one that can't be read, is left for the planner, which sees a
                     // local edit against a Drive change and keeps both.
-                    let hashed =
-                        fs.snapshot(&pre.rel_path, OpId(row.op_id as u64))
-                            .and_then(|snap| {
-                                let hashed = fs.hash_snapshot(&snap);
-                                let _ = fs.discard_snapshot(&snap);
-                                hashed
-                            });
+                    let hashed = fs
+                        .snapshot(&entry.rel_path, OpId(row.op_id as u64))
+                        .and_then(|snap| {
+                            let hashed = fs.hash_snapshot(&snap);
+                            let _ = fs.discard_snapshot(&snap);
+                            hashed
+                        });
                     let verified = hashed.ok().filter(|(sz, sha, md5)| {
                         let no_hash = pre.expected_sha256.is_none() && pre.expected_md5.is_none();
                         (pre.size == 0 || *sz == pre.size)
@@ -6098,7 +6228,26 @@ pub async fn recover_on_launch<R: RemoteProvider>(
                                     pre.expected_md5.as_deref(),
                                 ))
                     });
-                    let Some((actual_size, sha, md5)) = verified else {
+                    // Changed since the install (#503): the journal proves this is the file the
+                    // agent installed, so record the downloaded version as its base and let the
+                    // planner upload the change; never with no proof (an older journal row).
+                    let adopted = match (&pre.installed, verified) {
+                        (_, Some(v)) => Some((entry.fingerprint.clone(), v)),
+                        (Some(inst), None) if entry.kind == EntryKind::File => Some((
+                            Fingerprint {
+                                local_file_id: entry.fingerprint.local_file_id.clone(),
+                                size: inst.size,
+                                mtime_nanos: inst.mtime_nanos,
+                            },
+                            (
+                                inst.size,
+                                pre.expected_sha256.clone().unwrap_or_default(),
+                                pre.expected_md5.clone().unwrap_or_default(),
+                            ),
+                        )),
+                        (_, None) => None,
+                    };
+                    let Some((base_fp, (actual_size, sha, md5))) = adopted else {
                         db.remove_journal_op(row.op_id)?;
                         db.record_activity_localized(
                             account_id,
@@ -6124,7 +6273,7 @@ pub async fn recover_on_launch<R: RemoteProvider>(
                         ctx,
                         account_id,
                         &pre,
-                        entry.fingerprint,
+                        base_fp,
                         actual_size,
                         sha,
                         md5,
