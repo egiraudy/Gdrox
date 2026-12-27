@@ -59,7 +59,7 @@ struct DashboardView: View {
                 }
                 .layoutPriority(1)
                 Spacer()
-                if !vm.profiles.isEmpty {
+                if vm.namesProfiles {
                     Picker(l10n.string("common.profile"), selection: $vm.selectedProfileID) {
                         ForEach(vm.profiles) { p in
                             Text("\(p.profile_id) (\(p.account_email ?? l10n.string("common.unauthenticated")))")
@@ -75,10 +75,12 @@ struct DashboardView: View {
                         }
                     }
                 }
-                Button {
-                    vm.showOnboarding = true
-                } label: {
-                    Label(l10n.string("dashboard.button.add_account"), systemImage: "person.badge.plus")
+                if AccountRules.canAddAccount(vm.profiles) {
+                    Button {
+                        vm.showOnboarding = true
+                    } label: {
+                        Label(l10n.string("dashboard.button.add_account"), systemImage: "person.badge.plus")
+                    }
                 }
                 Button(l10n.string("common.refresh")) { vm.refreshAll() }
             }

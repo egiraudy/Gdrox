@@ -13,24 +13,22 @@ Gdrox is a macOS Google Drive sync client built around **Dropbox-style selective
 
 Open `Gdrox.app` from `/Applications` (or `dist/Gdrox.app` if you [built it yourself](build-from-source.md)).
 
-- Launching `Gdrox.app` automatically starts the bundled background sync agent (`gdrox-agent`) for all configured profiles and opens the **Gdrox Dashboard** alongside the **Menu Bar** icon.
+- Launching `Gdrox.app` automatically starts the bundled background sync agent (`gdrox-agent`) and opens the **Gdrox Dashboard** alongside the **Menu Bar** icon.
 - On startup, Gdrox immediately compares your local folders with Google Drive and displays live refresh progress in both the Menu Bar popover and the Dashboard header, where the current status appears just under the app name. Short confirmations (for example, after saving your folder selection) appear in the same place in green for a few seconds.
 - **First launch:** if no account is set up yet, the menu bar icon turns red. Click it and choose **Set Up Gdrox…**, or click **Add Account…** in the Dashboard.
 - To run Gdrox automatically when you log in to macOS, turn on **Start Gdrox Supervisor at Login** in the **Status & Queue** tab (or **Start Gdrox Supervisor automatically at Login** in **Settings**).
 
 ---
 
-## 2. Adding a Google Drive Account
+## 2. Adding Your Google Drive Account
 
-Click **Add Account** in the top-right corner of the Dashboard to add your first account—or additional accounts side by side. Each account runs in an isolated **profile** with its own sync folder, database, lock, and macOS Keychain credentials.
+Click **Add Account** in the top-right corner of the Dashboard. The app works with one Google account: the button goes away once you're signed in. To use a different account, remove this one first (**Settings → Remove Account…**).
 
-![Add Google Drive Account sheet](images/add-account.png)
+### Step 1: Sign In
 
-### Step 1: Choose Profile ID & Authentication Method
+Choose how you want to authenticate:
 
-1. Enter a short **Profile ID** (1–16 lowercase letters, digits, `-`, or `_`, such as `personal` or `work`).
-2. Choose how you want to authenticate:
-   - **Google OAuth (Browser):** Click **Sign in with Google** to open your browser for one-click OAuth 2.0 (PKCE) sign-in. Refresh tokens are stored per profile in macOS Keychain.
+   - **Google OAuth (Browser):** Click **Sign in with Google** to open your browser for one-click OAuth 2.0 (PKCE) sign-in. Refresh tokens are stored in macOS Keychain.
    - **Service Account Key (JSON):** Select a Google Cloud Service Account `.json` key file for headless authentication (with an optional Google Workspace **Subject** email for domain-wide delegation). Without delegation, share target Drive folders or Shared Drives with the service account email.
 
 ### Step 2: Choose a Local Sync Directory (Dry-Run First)
@@ -42,31 +40,34 @@ Click **Add Account** in the top-right corner of the Dashboard to add your first
 
 Click **Done** to close the sheet. If you close it before choosing a folder, the account stays unfinished: the menu bar and the **Status & Queue** tab show **Finish Setup…** to pick up where you left off.
 
+### If you already have several accounts
+
+Earlier versions let you add more than one. They all keep syncing, and the top-right **Profile** switcher (in the Dashboard and the menu bar) stays until only one is left. Remove the ones you no longer want with **Settings → Remove Account…**; no new one can be added in the app.
+
 ---
 
 ## 3. Menu Bar Popover
 
-Click the Gdrox icon in the macOS menu bar at any time for a compact view of your active profile. Gdrox lives in the menu bar: it appears in the Dock and the ⌘-Tab switcher only while the Dashboard is open. Opening Gdrox again (from Finder, Spotlight or Launchpad) while it's running opens the Dashboard.
+Click the Gdrox icon in the macOS menu bar at any time for a compact view of your account. Gdrox lives in the menu bar: it appears in the Dock and the ⌘-Tab switcher only while the Dashboard is open. Opening Gdrox again (from Finder, Spotlight or Launchpad) while it's running opens the Dashboard.
 
 ![Gdrox Menu Bar Popover](images/menu-bar.png)
 
 - **Red icon:** the menu bar icon turns red when Gdrox needs you, or when an account is not set up yet.
 - **Version line** under "Gdrox" shows the app's version and build, as in the **About** tab. Click it to open the Dashboard on **About**.
-- **Profile switcher** (top-right) lets you jump between multiple accounts.
 - **Live activity line** displays the current sync mode (`ReadOnly` or `ReadWrite`), active sync phase (`Refreshing status…`, `Comparing local files with Google Drive…`, `Syncing changes…`, or `Up to date`), and download/upload queue totals.
-- **Needs-you list** appears whenever something requires your decision: deletions waiting in the Safety Gate, an expired Google sign-in, a missing or unmounted sync folder, a full disk, or open conflicts. Click **Review** (or **Sign In**) on a line to open the Dashboard on the tab that resolves it. The same list shows at the top of the Dashboard. Gdrox also posts a macOS notification titled **Gdrox needs you · ‹profile›** for each new item, and withdraws it once the item is resolved.
+- **Needs-you list** appears whenever something requires your decision: deletions waiting in the Safety Gate, an expired Google sign-in, a missing or unmounted sync folder, a full disk, or open conflicts. Click **Review** (or **Sign In**) on a line to open the Dashboard on the tab that resolves it. The same list shows at the top of the Dashboard. Gdrox also posts a macOS notification titled **Gdrox needs you** for each new item, and withdraws it once the item is resolved.
 - **Quick actions:** **Pause** / **Resume**, **Sync Now**, **Dashboard…** (opens the Dashboard and closes the panel), **Refresh**, and **Quit Gdrox**. An unfinished account shows **Finish Setup…** instead of Pause and Sync Now.
 
 ---
 
 ## 4. Status & Queue
 
-The **Status & Queue** tab provides a complete overview of the selected profile:
+The **Status & Queue** tab provides a complete overview of your account:
 
 ![Status and Queue tab](images/status-queue.png)
 
-- **Sync Mode:** New profiles start in `DryRunPendingReview`; click **Approve Read-Only** to start mirroring Google Drive → Mac only. Click **Enable Write Mode** to also upload local changes to Drive, or **Switch to Read-Only** to stop uploading again.
-- **Profile & Queue:** Shows the account, sync folder, sync mode, current state (for example `Paused` or `Waiting for dry-run review`), last sync time, active transfers, queued downloads/uploads (item count and bytes), open conflicts, 30-day held items, and pending Safety Gate holds.
+- **Sync Mode:** New accounts start in `DryRunPendingReview`; click **Approve Read-Only** to start mirroring Google Drive → Mac only. Click **Enable Write Mode** to also upload local changes to Drive, or **Switch to Read-Only** to stop uploading again.
+- **Account & Queue:** Shows the account, sync folder, sync mode, current state (for example `Paused` or `Waiting for dry-run review`), last sync time, active transfers, queued downloads/uploads (item count and bytes), open conflicts, 30-day held items, and pending Safety Gate holds.
 - **Sync Workers:** One card per download and upload worker showing the file it is transferring (name, folder, and size), plus the current Drive API quota use. If Google asks Gdrox to slow down, it shows `Rate limited · retry in Ns`; transfers resume on their own.
 - **Controls:**
   - **Pause Sync / Resume Sync:** Immediately pauses transfers without discarding partial downloads or resumable upload sessions.
@@ -238,7 +239,7 @@ Every sync operation—downloads, uploads, folder selection updates, conflicts, 
 
 The last tab says what you are running, for a bug report:
 
-- **Versions:** the app's version and build number (for example `0.1.0 (build 140)`), the selected account's agent (or **not running** / **not reachable**), the IPC protocol version, and your macOS version and architecture. A value the app can't know says **unknown**.
+- **Versions:** the app's version and build number (for example `0.1.0 (build 140)`), the account's agent (or **not running** / **not reachable**), the IPC protocol version, and your macOS version and architecture. A value the app can't know says **unknown**.
 - **Another build:** if the agent still running is from another build than the app, for example after an update, it says so. Click **Restart agent** to finish updating. The same message appears above the Dashboard tabs.
 - **Copy diagnostics:** copies those versions as plain text to paste into an issue. It never includes your account email or any file paths.
 - **Links:** the project repository, this user guide, and **Report an issue**.
@@ -254,9 +255,9 @@ The last tab says what you are running, for a bug report:
 - **Disk full / paused:** If the Mac's disk fills up, Gdrox pauses syncing and shows it in the menu bar's needs-you list. Free up space, then click **Resume**.
 - **Sync folder missing / paused:** If the sync folder is moved, deleted, or on an unmounted volume, Gdrox pauses instead of treating its files as deleted. Restore or remount the folder, then click **Resume**.
 - **Large new folders take a while to appear on Drive:** Gdrox scans new local folders before uploading. Scans run in parallel and skip hashing new files that can't match anything already on Drive, but very large trees still take some time.
-- **Sign-in expired / paused (`invalid_grant`):** Gdrox automatically pauses syncing with zero deletions if Google revokes your token. Click **Sign In** on its line in the menu bar (it opens **Add Account** with the same Profile ID), or run `gdrox auth login --profile <name>`, then click **Resume**.
+- **Sign-in expired / paused (`invalid_grant`):** Gdrox automatically pauses syncing with zero deletions if Google revokes your token. Click **Sign In** on its line in the menu bar (it opens the sign-in sheet for your account), or run `gdrox auth login --profile <name>`, then click **Resume**.
 - **"No Folders Cached" in the Folders tab:** Drive has not been indexed yet. Generate the dry-run report on the **Status & Queue** tab, then click **Refresh**.
-- **Multiple profiles overlap error:** Two profiles cannot share or nest inside the same local sync folder. Choose a separate top-level folder per Google account.
+- **Multiple profiles overlap error** (command line, or an older install with several accounts): Two profiles cannot share or nest inside the same local sync folder. Choose a separate top-level folder per Google account.
 
 ---
 

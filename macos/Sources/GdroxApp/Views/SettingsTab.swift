@@ -138,7 +138,7 @@ struct SettingsTab: View {
                             if FileManager.default.fileExists(atPath: log.path) {
                                 NSWorkspace.shared.open(log)
                             } else {
-                                vm.bannerMessage = l10n.format("settings.bandwidth.no_log", vm.selectedProfileID)
+                                vm.bannerMessage = vm.profileMessage("settings.bandwidth.no_log", vm.selectedProfileID)
                             }
                         }
                         .controlSize(.small)
@@ -262,7 +262,8 @@ private struct AccountSettingsBox: View {
         let profile = vm.profiles.first { $0.profile_id == vm.selectedProfileID }
         GroupBox(l10n.string("settings.account.box_title")) {
             VStack(alignment: .leading, spacing: 8) {
-                Text("\(vm.selectedProfileID) • \(profile?.account_email ?? l10n.string("common.not_signed_in"))")
+                let email = profile?.account_email ?? l10n.string("common.not_signed_in")
+                Text(vm.namesProfiles ? "\(vm.selectedProfileID) • \(email)" : email)
                 HStack {
                     Text(l10n.format("settings.account.sync_folder", profile?.sync_root ?? l10n.string("common.not_set")))
                         .foregroundStyle(.secondary)
@@ -293,7 +294,7 @@ private struct AccountSettingsBox: View {
             .padding(6)
         }
         .confirmationDialog(
-            l10n.format("settings.account.remove_confirm_title", vm.selectedProfileID),
+            vm.profileMessage("settings.account.remove_confirm_title", vm.selectedProfileID),
             isPresented: $confirmRemove
         ) {
             Button(l10n.string("settings.account.remove_confirm_action"), role: .destructive) {

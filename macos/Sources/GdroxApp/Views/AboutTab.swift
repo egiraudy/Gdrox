@@ -54,7 +54,7 @@ struct AboutTab: View {
                             Text(l10n.buildInfoDisplayText(vm.buildInfo)).textSelection(.enabled)
                         }
                         GridRow {
-                            Text(l10n.format("about.label.agent", vm.selectedProfileID)).foregroundStyle(.secondary)
+                            Text(vm.profileMessage("about.label.agent", vm.selectedProfileID)).foregroundStyle(.secondary)
                             Text(l10n.agentVersionText(vm.aboutAgent)).textSelection(.enabled)
                         }
                         GridRow {

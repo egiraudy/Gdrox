@@ -2257,3 +2257,102 @@ private func extractFormatSpecifiers(_ s: String) -> [String] {
     // Older entries keep their stored English detail.
     #expect(fr.activityDetail(item("journal_from_the_future")) == "sync_mode=ReadWrite")
 }
+
+// MARK: - One account only (#543)
+
+private func meta(_ id: String, email: String? = "u@example.com") -> ProfileMetadataFile {
+    ProfileMetadataFile(profile_id: id, account_email: email, sync_root: nil, sync_mode: "Unconfigured", paused: false)
+}
+
+@Test func withNoProfileAnAccountCanBeAddedAsDefault() {
+    #expect(AccountRules.canAddAccount([]))
+    #expect(!AccountRules.namesProfiles([]))
+    #expect(AccountRules.signInProfileID(requested: nil, selected: "personal", profiles: []) == "default")
+}
+
+@Test func withOneAccountNothingAddsASecondOrNamesTheProfile() {
+    let one = [meta("Work")]
+    #expect(!AccountRules.canAddAccount(one))
+    #expect(!AccountRules.namesProfiles(one))
+    // Signing in again reuses the profile, spelled as it is on disk.
+    #expect(AccountRules.signInProfileID(requested: "Work", selected: "Work", profiles: one) == "Work")
+    #expect(AccountRules.signInProfileID(requested: nil, selected: "personal", profiles: one) == "Work")
+    // A profile that never signed in is not an account yet: it can be, without making another.
+    let unsigned = [meta("work", email: nil)]
+    #expect(AccountRules.canAddAccount(unsigned))
+    #expect(AccountRules.signInProfileID(requested: nil, selected: "personal", profiles: unsigned) == "work")
+}
+
+@Test func withTwoProfilesBothStayNamedAndNoneCanBeAdded() {
+    let two = [meta("personal"), meta("work")]
+    #expect(!AccountRules.canAddAccount(two))
+    #expect(AccountRules.namesProfiles(two))
+    #expect(AccountRules.signInProfileID(requested: nil, selected: "work", profiles: two) == "work")
+    #expect(AccountRules.signInProfileID(requested: "personal", selected: "work", profiles: two) == "personal")
+}
+
+@Test func signInOutputDropsProfileLinesWithOneAccount() {
+    let output = """
+        Signed in successfully!
+          Profile: default
+          Account: u@example.com
+          Tokens:  stored in macOS Keychain (service: com.gdrox.profile.default)
+          Note:    Share any target Google Drive folders with 'sa@example.com'.
+        """
+    let shown = AccountRules.cliOutput(output, profiles: [meta("default")])
+    #expect(!shown.lowercased().contains("profile"))
+    #expect(shown.contains("Account: u@example.com"))
+    #expect(shown.contains("sa@example.com"))
+    #expect(AccountRules.cliOutput(output, profiles: [meta("a"), meta("b")]) == output)
+}
+
+@Test func messagesNameTheProfileOnlyWhenAsked() {
+    let keys: [(String, Int)] = [
+        ("notification.attention.title", 0), ("menubar.working_profile", 0),
+        ("menubar.connecting_profile", 0), ("menubar.setup_unfinished_profile", 0),
+        ("menubar.agent_not_running", 0), ("status.starting_agent_profile", 0),
+        ("status.agent_not_running_profile", 0), ("about.label.agent", 0),
+        ("settings.account.remove_confirm_title", 0), ("settings.bandwidth.no_log", 0),
+        ("vm.error.change_folder_failed", 1), ("vm.error.dry_run_failed", 1),
+        ("vm.banner.account_removed", 0), ("vm.onboarding.opening_browser", 0),
+        ("vm.onboarding.signed_in", 0), ("vm.onboarding.sa_authenticating", 0),
+        ("vm.onboarding.sa_signed_in", 0), ("vm.error.profile_locked", 0),
+    ]
+    for language in ["en", "fr", "es"] {
+        let l10n = GdroxL10n(languageCode: language)
+        for (key, extra) in keys {
+            let rest = Array(repeating: "boom" as CVarArg, count: extra)
+            let single = l10n.profileMessage(key, "zzz-id", named: false, rest)
+            #expect(single != key + "_single", "\(language) \(key) has no single-account text")
+            #expect(!single.contains("zzz-id") && !single.contains("%"), "\(language) \(key): \(single)")
+            #expect(single.contains("boom") == (extra == 1), "\(language) \(key): \(single)")
+            #expect(l10n.profileMessage(key, "zzz-id", named: true, rest).contains("zzz-id"))
+        }
+    }
+}
+
+@Test func failedSignInWithOneAccountNamesNoProfileAndKeepsTheReason() {
+    let output = """
+        Opening your default browser for Google sign-in (profile 'default')...
+        Error: profile 'default' syncs a@x.com, but you signed in as b@y.com; sign in with a@x.com or add a new profile for this account
+        """
+    let shown = AccountRules.cliOutput(output, profiles: [meta("default")])
+    #expect(!shown.lowercased().contains("profile"), "\(shown)")
+    #expect(shown.contains("this account syncs a@x.com, but you signed in as b@y.com"))
+    #expect(shown.contains("remove this account first"))
+    #expect(AccountRules.cliOutput(output, profiles: [meta("a"), meta("b")]) == output)
+}
+
+@Test func cliOutputKeepsLinesThatOnlyHappenToSayProfile() {
+    let output = """
+        If the browser does not open (or to use a specific browser profile), open:
+          Service: sync@my-profile-tools.iam.gserviceaccount.com
+          Key:     stored in macOS Keychain (service: com.gdrox.profile.default)
+          Note:    Share any target Google Drive folders or Shared Drives with 'sync@my-profile-tools.iam.gserviceaccount.com'.
+        """
+    let shown = AccountRules.cliOutput(output, profiles: [])
+    #expect(!shown.contains("com.gdrox.profile"))
+    #expect(shown.contains("specific browser profile"))
+    #expect(shown.contains("Service: sync@my-profile-tools"))
+    #expect(shown.contains("Note:    Share any target"))
+}

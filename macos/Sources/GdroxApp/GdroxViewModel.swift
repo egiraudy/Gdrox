@@ -37,7 +37,7 @@ final class GdroxViewModel: ObservableObject {
 
     @Published var dashboardTab: DashboardTab = .status
     @Published var showOnboarding = false
-    /// Profile the Add Account sheet opens with, when it is opened to sign a profile back in.
+    /// Profile the sign-in sheet opens with, when it is opened to sign a profile back in.
     var onboardingProfileID: String?
     /// Bumped to ask the menu bar label (which has `openWindow`) to bring the Dashboard forward.
     @Published var dashboardOpenRequest = 0
@@ -45,6 +45,12 @@ final class GdroxViewModel: ObservableObject {
     @Published var attention: [AttentionItem] = []
     private var attentionTracker = AttentionTracker()
     @Published var profiles: [ProfileMetadataFile] = []
+    /// Only installs with several profiles see them named or switched between (#543).
+    var namesProfiles: Bool { AccountRules.namesProfiles(profiles) }
+    /// A message about profile `pid`, naming it only when there are several.
+    func profileMessage(_ key: String, _ pid: String, _ rest: [CVarArg] = []) -> String {
+        l10n.profileMessage(key, pid, named: namesProfiles, rest)
+    }
     /// True on a fresh install: no profile has been created on this Mac yet, so there is
     /// no agent to connect to and the UI should guide the user to sign in instead of erroring.
     var needsSetup: Bool { profiles.isEmpty && status == nil }
@@ -185,7 +191,7 @@ final class GdroxViewModel: ObservableObject {
             next += items
             let (post, withdraw) = attentionTracker.update(profileID: pid, current: items)
             AttentionNotifier.shared.withdraw(ids: withdraw)
-            AttentionNotifier.shared.post(post, l10n: l10n)
+            AttentionNotifier.shared.post(post, l10n: l10n, namesProfile: namesProfiles)
         }
         if next != attention { attention = next }
     }
@@ -946,10 +952,9 @@ final class GdroxViewModel: ObservableObject {
         }
     }
 
-    func runOnboardingSignIn(profileID: String) {
-        let pid = profileID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    func runOnboardingSignIn(profileID pid: String) {
         onboardingBusy = true
-        onboardingLog = l10n.format("vm.onboarding.opening_browser", pid)
+        onboardingLog = profileMessage("vm.onboarding.opening_browser", pid)
         lastError = nil
         Task.detached { [pid] in
             do {
@@ -962,8 +967,8 @@ final class GdroxViewModel: ObservableObject {
                 }
                 await MainActor.run {
                     self.onboardingBusy = false
-                    self.onboardingLog = output.isEmpty ? self.l10n.format("vm.onboarding.signed_in", pid) : output
                     self.refreshProfiles()
+                    self.onboardingLog = output.isEmpty ? self.profileMessage("vm.onboarding.signed_in", pid) : output
                     self.selectedProfileID = pid
                 }
             } catch {
@@ -975,12 +980,11 @@ final class GdroxViewModel: ObservableObject {
         }
     }
 
-    func runOnboardingServiceAccountSignIn(profileID: String, keyPath: String, subject: String) {
-        let pid = profileID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    func runOnboardingServiceAccountSignIn(profileID pid: String, keyPath: String, subject: String) {
         let trimmedKeyPath = keyPath.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedSubject = subject.trimmingCharacters(in: .whitespacesAndNewlines)
         onboardingBusy = true
-        onboardingLog = l10n.format("vm.onboarding.sa_authenticating", pid)
+        onboardingLog = profileMessage("vm.onboarding.sa_authenticating", pid)
         lastError = nil
         Task.detached { [pid, trimmedKeyPath, trimmedSubject] in
             // The CLI needs the agent lock to save the key (#152): stop the agent, then start
@@ -1007,8 +1011,8 @@ final class GdroxViewModel: ObservableObject {
                 }
                 await MainActor.run {
                     self.onboardingBusy = false
-                    self.onboardingLog = output.isEmpty ? self.l10n.format("vm.onboarding.sa_signed_in", pid) : output
                     self.refreshProfiles()
+                    self.onboardingLog = output.isEmpty ? self.profileMessage("vm.onboarding.sa_signed_in", pid) : output
                     self.selectedProfileID = pid
                 }
             } catch {
@@ -1023,7 +1027,7 @@ final class GdroxViewModel: ObservableObject {
         }
     }
 
-    /// Opens the Add Account sheet on the selected profile, to choose its sync folder.
+    /// Opens the sign-in sheet on the selected profile, to choose its sync folder.
     func finishSetup() {
         onboardingProfileID = selectedProfileID
         showOnboarding = true
@@ -1031,8 +1035,7 @@ final class GdroxViewModel: ObservableObject {
 
     /// Saves the sync folder only (fast); the dry-run report is generated later from the dashboard,
     /// since indexing a large Drive can take long. The account starts paused.
-    func runOnboardingConfigure(profileID: String, syncRoot: String) {
-        let pid = profileID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    func runOnboardingConfigure(profileID pid: String, syncRoot: String) {
         onboardingBusy = true
         onboardingLog = l10n.string("vm.onboarding.saving_folder")
         Task.detached { [pid, syncRoot] in
@@ -1079,7 +1082,7 @@ final class GdroxViewModel: ObservableObject {
                 await MainActor.run {
                     self.busyProfiles.remove(pid)
                     self.startAgentIfNotRunning(profileID: pid, showFeedback: false)
-                    self.lastError = self.l10n.format("vm.error.dry_run_failed", pid, self.l10n.errorDescription(error))
+                    self.lastError = self.profileMessage("vm.error.dry_run_failed", pid, [self.l10n.errorDescription(error)])
                 }
             }
         }
@@ -1105,7 +1108,7 @@ final class GdroxViewModel: ObservableObject {
             } catch {
                 await MainActor.run {
                     self.busyProfiles.remove(pid)
-                    self.lastError = self.l10n.format("vm.error.change_folder_failed", pid, self.l10n.errorDescription(error))
+                    self.lastError = self.profileMessage("vm.error.change_folder_failed", pid, [self.l10n.errorDescription(error)])
                     self.startAgentIfNotRunning(profileID: pid, showFeedback: false)
                 }
             }
@@ -1130,8 +1133,9 @@ final class GdroxViewModel: ObservableObject {
                         self.status = nil
                         self.report = nil
                     }
+                    let removed = self.profileMessage("vm.banner.account_removed", pid)
                     self.refreshProfiles()
-                    self.bannerMessage = self.l10n.format("vm.banner.account_removed", pid)
+                    self.bannerMessage = removed
                     self.refreshAll()
                 }
             } catch {
@@ -1161,7 +1165,9 @@ final class GdroxViewModel: ObservableObject {
                 try await Task.sleep(nanoseconds: 250_000_000)
             }
         }
-        throw GdroxIPCError.ioFailed(GdroxL10n.current.format("vm.error.profile_locked", pid))
+        throw GdroxIPCError.ioFailed(GdroxL10n.current.profileMessage(
+            "vm.error.profile_locked", pid,
+            named: AccountRules.namesProfiles(GdroxIPCClient.discoverProfiles())))
     }
 
     /// Agent start can take a while (Keychain access); waits up to a minute for its socket.
@@ -1203,7 +1209,10 @@ final class GdroxViewModel: ObservableObject {
         guard let bin = findBinary("gdrox") else {
             throw GdroxIPCError.ioFailed(GdroxL10n.current.string("vm.error.missing_cli_binary"))
         }
-        let (status, text) = try GdroxIPCClient.runCapturingOutput(executableURL: bin, arguments: args)
+        // Read before the command runs: `profile remove` changes the count.
+        let profiles = GdroxIPCClient.discoverProfiles()
+        let (status, raw) = try GdroxIPCClient.runCapturingOutput(executableURL: bin, arguments: args)
+        let text = AccountRules.cliOutput(raw, profiles: profiles)
         if status != 0 {
             throw GdroxIPCError.agentError(
                 text.isEmpty ? GdroxL10n.current.format("vm.error.cli_exited", Int64(status)) : text
