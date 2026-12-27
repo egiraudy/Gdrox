@@ -17,39 +17,68 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  # A docs-only PR skips the slow steps, not the jobs: the ruleset and the merge gate need each
+  # required check to end in success (#551). If this job fails, everything runs.
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      code: ${{ steps.diff.outputs.code }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+      - id: diff
+        if: github.event_name == 'pull_request'
+        # HEAD is the PR merged into its base, so HEAD^1 is the base. --no-renames lists both ends.
+        run: git diff --name-only --no-renames HEAD^1 HEAD | scripts/code-changed.sh >> "$GITHUB_OUTPUT"
+
   check-portable:
+    needs: changes
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
+        if: needs.changes.outputs.code != 'false'
       - name: Install the pinned Rust (rust-toolchain.toml)
+        if: needs.changes.outputs.code != 'false'
         run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
+        if: needs.changes.outputs.code != 'false'
       - name: Test the ticket scripts
+        if: needs.changes.outputs.code != 'false'
         run: |
           scripts/tests/build-universal.test.sh
           scripts/tests/check-ready.test.sh
           scripts/tests/close-linked.test.sh
+          scripts/tests/code-changed.test.sh
           scripts/tests/maintainer.test.sh
           scripts/tests/return-part-of.test.sh
           scripts/tests/review-identity.test.sh
           scripts/tests/ticket-text.test.sh
           scripts/tests/unblock.test.sh
       - name: Format check
+        if: needs.changes.outputs.code != 'false'
         run: cargo fmt --all -- --check
       - name: Test portable crates
+        if: needs.changes.outputs.code != 'false'
         run: cargo test -p gdrox-core -p gdrox-drive -p gdrox-ipc -p gdrox-sim
       - name: Clippy (portable crates)
+        if: needs.changes.outputs.code != 'false'
         run: cargo clippy -p gdrox-core -p gdrox-drive -p gdrox-ipc -p gdrox-sim --all-targets -- -D warnings
       - name: Test the loopback Drive override (test-endpoints feature, #473)
+        if: needs.changes.outputs.code != 'false'
         run: cargo test -p gdrox-drive --features test-endpoints
       - name: Release agent must not enable test-endpoints (#473)
+        if: needs.changes.outputs.code != 'false'
         run: |
           if cargo tree -p gdrox-agent -e features -i gdrox-drive | grep -q 'test-endpoints'; then
             echo "gdrox-agent's release build enables the test-endpoints feature" >&2
             exit 1
           fi
       - name: Release agent must not enable the test secret store (#425)
+        if: needs.changes.outputs.code != 'false'
         run: |
           if cargo tree -p gdrox-agent -e features -i gdrox-platform-macos | grep -q 'test-endpoints'; then
             echo "gdrox-agent's release build enables gdrox-platform-macos test-endpoints" >&2
@@ -57,24 +86,35 @@ jobs:
           fi
 
   check-macos:
+    needs: changes
+    if: ${{ !cancelled() }}
     runs-on: macos-15
     timeout-minutes: 45
     steps: &macos-steps
       - uses: actions/checkout@v7
+        if: needs.changes.outputs.code != 'false'
       - name: Install the pinned Rust (rust-toolchain.toml)
+        if: needs.changes.outputs.code != 'false'
         run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
+        if: needs.changes.outputs.code != 'false'
       - name: Build and test macOS workspace
+        if: needs.changes.outputs.code != 'false'
         run: cargo test --workspace
       - name: Clippy (macOS workspace)
+        if: needs.changes.outputs.code != 'false'
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Clippy (agent and platform with test-endpoints, #425)
+        if: needs.changes.outputs.code != 'false'
         run: cargo clippy -p gdrox-agent -p gdrox-platform-macos --features gdrox-agent/test-endpoints --all-targets -- -D warnings
       - name: Kill -9 the real agent on a fake Drive (#425)
+        if: needs.changes.outputs.code != 'false'
         run: cargo test -p gdrox-agent -p gdrox-platform-macos --features gdrox-agent/test-endpoints
       - name: Build and test macOS Swift shells
+        if: needs.changes.outputs.code != 'false'
         run: cd macos && swift build && swift test
       - name: Package the app and launch it away from the build folder (#513)
+        if: needs.changes.outputs.code != 'false'
         run: |
           BUILD_PROFILE=debug scripts/build-macos-app.sh
           scripts/tests/launch-packaged-app.sh dist/Gdrox-*.zip
@@ -82,19 +122,27 @@ jobs:
   # The same steps on an Intel Mac (#513). GitHub plans to retire these runners; Intel support ends
   # when it can no longer be tested (docs/development.md, section 6).
   check-macos-intel:
+    needs: changes
+    if: ${{ !cancelled() }}
     runs-on: macos-26-intel
     timeout-minutes: 60
     steps: *macos-steps
 
   dependencies:
+    needs: changes
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
+        if: needs.changes.outputs.code != 'false'
       - name: Install the pinned Rust (rust-toolchain.toml)
+        if: needs.changes.outputs.code != 'false'
         run: rustup toolchain install
       - uses: taiki-e/install-action@v2
+        if: needs.changes.outputs.code != 'false'
         with:
           tool: cargo-deny
       - name: Check dependencies (cargo-deny)
+        if: needs.changes.outputs.code != 'false'
         run: cargo deny check
