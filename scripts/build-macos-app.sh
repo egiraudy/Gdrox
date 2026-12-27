@@ -371,7 +371,7 @@ main() {
 
   local SHA256 RELEASE_BASE PUBLISHED_AT
   SHA256="$(shasum -a 256 "${ZIP_PATH}" | awk '{print $1}')"
-  RELEASE_BASE="${GDROX_RELEASE_BASE_URL:-https://github.com/egiraudy/Gdrox/releases/download/v${VERSION}}"
+  RELEASE_BASE="${GDROX_RELEASE_BASE_URL:-https://github.com/gdrox-app/Gdrox/releases/download/v${VERSION}}"
   PUBLISHED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   cat > "${DIST_DIR}/update-manifest.json" <<EOF
 {

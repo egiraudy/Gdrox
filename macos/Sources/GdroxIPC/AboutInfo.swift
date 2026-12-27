@@ -99,11 +99,11 @@ public enum GdroxDiagnostics {
 
 /// Links and legal text for the About tab (#235).
 public enum GdroxAbout {
-    public static let repositoryURL = URL(string: "https://github.com/egiraudy/Gdrox")!
-    public static let userGuideURL = URL(string: "https://github.com/egiraudy/Gdrox/blob/main/docs/user-guide.md")!
-    public static let reportIssueURL = URL(string: "https://github.com/egiraudy/Gdrox/issues/new/choose")!
-    public static let licenseURL = URL(string: "https://github.com/egiraudy/Gdrox/blob/main/LICENSE")!
-    public static let thirdPartyPolicyURL = URL(string: "https://github.com/egiraudy/Gdrox/blob/main/deny.toml")!
+    public static let repositoryURL = URL(string: "https://github.com/gdrox-app/Gdrox")!
+    public static let userGuideURL = URL(string: "https://github.com/gdrox-app/Gdrox/blob/main/docs/user-guide.md")!
+    public static let reportIssueURL = URL(string: "https://github.com/gdrox-app/Gdrox/issues/new/choose")!
+    public static let licenseURL = URL(string: "https://github.com/gdrox-app/Gdrox/blob/main/LICENSE")!
+    public static let thirdPartyPolicyURL = URL(string: "https://github.com/gdrox-app/Gdrox/blob/main/deny.toml")!
 
     /// `NOTICE` or `TRADEMARKS.md`, which `scripts/build-macos-app.sh` copies into the app's
     /// Resources; nil outside a built app bundle.

@@ -285,7 +285,7 @@ enum UpdateCommands {
         /// HTTPS URL of the release manifest JSON
         #[arg(
             long,
-            default_value = "https://github.com/egiraudy/Gdrox/releases/latest/download/update-manifest.json"
+            default_value = "https://github.com/gdrox-app/Gdrox/releases/latest/download/update-manifest.json"
         )]
         manifest_url: String,
     },
