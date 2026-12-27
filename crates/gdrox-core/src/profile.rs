@@ -45,6 +45,10 @@ pub struct ProfileConfig {
     pub account_id: Option<AccountId>,
     pub account_email: Option<String>,
     pub oauth_client_id: Option<String>,
+    /// Set by `gdrox auth logout` and cleared by the next sign-in; the app and the Supervisor
+    /// start no agent while it is set (#544).
+    #[serde(default)]
+    pub signed_out: bool,
     pub sync_root: Option<PathBuf>,
     pub sync_mode: ProfileSyncMode,
     pub paused: bool,
@@ -93,6 +97,7 @@ impl ProfileConfig {
             account_id: None,
             account_email: None,
             oauth_client_id: None,
+            signed_out: false,
             sync_root: None,
             sync_mode: ProfileSyncMode::Unconfigured,
             paused: false,

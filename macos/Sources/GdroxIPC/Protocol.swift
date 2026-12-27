@@ -710,6 +710,13 @@ public struct ProfileMetadataFile: Codable, Sendable, Identifiable {
     public let sync_root: String?
     public let sync_mode: String
     public let paused: Bool
+    /// Written by `gdrox auth logout`; absent in profiles saved before #544.
+    public var signed_out: Bool?
+
+    public var isSignedOut: Bool { signed_out == true }
+
+    /// Whether the app and the Supervisor keep an agent running for this profile.
+    public var runsAgent: Bool { account_email != nil && sync_root != nil && !isSignedOut }
 }
 
 public struct FolderPendingDTO: Codable, Equatable, Sendable {

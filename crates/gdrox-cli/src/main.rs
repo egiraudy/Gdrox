@@ -28,8 +28,8 @@ use gdrox_core::{
 };
 use gdrox_drive::oauth::{delete_credentials, load_credentials};
 use gdrox_drive::{
-    DriveClient, DriveCredentials, OAuthClientConfig, PendingOAuthLogin, ServiceAccountCredentials,
-    authenticate_service_account,
+    DriveClient, DriveCredentials, OAuthClientConfig, OAuthTokens, PendingOAuthLogin,
+    ServiceAccountCredentials, authenticate_service_account,
 };
 use gdrox_platform_macos::{MacOsHost, MacOsLocalFs, ProfileLock, ProfileStore};
 use jiff::Timestamp;
@@ -707,19 +707,17 @@ async fn main() -> Result<()> {
                     .context("verifying Drive identity via about.get")?;
                 // Reload: a running agent may have saved the profile (Write Mode, pause, settings)
                 // while the browser step ran, and saving the copy from the start would undo that.
-                let mut cfg = profiles
+                let cfg = profiles
                     .load(&profile_id)?
                     .unwrap_or_else(|| ProfileConfig::new(profile_id.clone()));
-                let signed_in_account = about.user.permission_id.clone().map(AccountId);
-                check_same_account(&cfg, signed_in_account.as_ref(), &about.user.email_address)?;
-                gdrox_drive::save_tokens(host.as_ref(), &profile_id, &tokens)
-                    .context("storing OAuth tokens in the Keychain")?;
-
-                cfg.oauth_client_id = Some(resolved_client_id);
-                cfg.account_email = Some(about.user.email_address.clone());
-                cfg.account_id = about.user.permission_id.clone().map(AccountId);
-                cfg.updated_at = Timestamp::now();
-                profiles.save(&cfg)?;
+                save_browser_sign_in(
+                    host.as_ref(),
+                    &profiles,
+                    cfg,
+                    &tokens,
+                    resolved_client_id,
+                    &about.user,
+                )?;
 
                 println!("Signed in successfully!");
                 println!("  Profile: {}", profile_id);
@@ -776,7 +774,7 @@ async fn main() -> Result<()> {
             AuthCommands::Logout { profile } => {
                 let profile_id = ProfileId::new(profile)?;
                 let _lock = acquire_cli_lock(&profiles, &profile_id)?;
-                delete_credentials(host.as_ref(), &profile_id)?;
+                sign_out(host.as_ref(), &profiles, &profile_id)?;
                 println!(
                     "Removed Keychain Google Drive credentials for profile '{}'.",
                     profile_id
@@ -2188,8 +2186,52 @@ fn save_service_account_sign_in(
     cfg.oauth_client_id = None;
     cfg.account_email = Some(user.email_address.clone());
     cfg.account_id = signed_in;
+    cfg.signed_out = false;
     cfg.updated_at = Timestamp::now();
     profiles.save(&cfg)?;
+    Ok(())
+}
+
+/// The browser sign-in's counterpart of [`save_service_account_sign_in`].
+fn save_browser_sign_in(
+    host: &dyn Host,
+    profiles: &ProfileStore,
+    mut cfg: ProfileConfig,
+    tokens: &OAuthTokens,
+    client_id: String,
+    user: &gdrox_drive::client::AboutUser,
+) -> Result<()> {
+    let signed_in = user.permission_id.clone().map(AccountId);
+    check_same_account(&cfg, signed_in.as_ref(), &user.email_address)?;
+    gdrox_drive::save_tokens(host, &cfg.profile_id, tokens)
+        .context("storing OAuth tokens in the Keychain")?;
+    cfg.oauth_client_id = Some(client_id);
+    cfg.account_email = Some(user.email_address.clone());
+    cfg.account_id = signed_in;
+    cfg.signed_out = false;
+    cfg.updated_at = Timestamp::now();
+    profiles.save(&cfg)?;
+    Ok(())
+}
+
+/// Deletes the profile's Keychain credentials and keeps everything else (#544). The profile is
+/// marked first, so no agent is started once the credentials are gone; the mark is taken back if
+/// they could not be removed, and the account keeps syncing.
+fn sign_out(host: &dyn Host, profiles: &ProfileStore, profile_id: &ProfileId) -> Result<()> {
+    let saved = profiles.load(profile_id)?;
+    if let Some(mut cfg) = saved.clone() {
+        cfg.signed_out = true;
+        cfg.updated_at = Timestamp::now();
+        profiles.save(&cfg)?;
+    }
+    if let Err(err) = delete_credentials(host, profile_id) {
+        if let Some(cfg) = saved
+            && !matches!(load_credentials(host, profile_id), Ok(None))
+        {
+            profiles.save(&cfg)?;
+        }
+        return Err(err).context("removing the Keychain credentials");
+    }
     Ok(())
 }
 
@@ -2376,6 +2418,9 @@ mod tests {
                 Ok(())
             }
             fn delete_secret(&self, _: &ProfileId, key: &str) -> Result<(), HostError> {
+                if self.0.lock().unwrap().contains_key("locked") {
+                    return Err(HostError::Other("keychain is locked".into()));
+                }
                 self.0.lock().unwrap().remove(key);
                 Ok(())
             }
@@ -2448,6 +2493,50 @@ mod tests {
         )
         .unwrap();
         assert!(!host.0.lock().unwrap().is_empty());
+
+        // #544: a sign-out that can't remove the key leaves the account as it was.
+        let mut cfg = profiles.load(&pid).unwrap().unwrap();
+        cfg.sync_mode = ProfileSyncMode::ReadWrite;
+        cfg.sync_root = Some("/tmp/Drive".into());
+        profiles.save(&cfg).unwrap();
+        host.set_secret(&pid, "locked", "").unwrap();
+        sign_out(&host, &profiles, &pid).unwrap_err();
+        assert!(!profiles.load(&pid).unwrap().unwrap().signed_out);
+        assert!(load_credentials(&host, &pid).unwrap().is_some());
+        host.0.lock().unwrap().remove("locked");
+
+        // Signing out removes the credentials and keeps the setup.
+        sign_out(&host, &profiles, &pid).unwrap();
+        let out = profiles.load(&pid).unwrap().unwrap();
+        assert!(out.signed_out);
+        assert_eq!(out.sync_mode, ProfileSyncMode::ReadWrite);
+        assert_eq!(out.sync_root, cfg.sync_root);
+        assert_eq!(out.account_id, cfg.account_id);
+        assert!(load_credentials(&host, &pid).unwrap().is_none());
+
+        // Only the same account signs back in, by key or in the browser.
+        let tokens = OAuthTokens {
+            access_token: "a".into(),
+            refresh_token: "r".into(),
+            expires_at: Timestamp::now(),
+            client_id: "cid".into(),
+            client_secret: None,
+            scope: None,
+        };
+        let other = user("perm-b", "b@example.com");
+        save_browser_sign_in(&host, &profiles, out.clone(), &tokens, "cid".into(), &other)
+            .unwrap_err();
+        assert!(profiles.load(&pid).unwrap().unwrap().signed_out);
+        let same = user("perm-a", "a@example.com");
+        save_browser_sign_in(&host, &profiles, out.clone(), &tokens, "cid".into(), &same).unwrap();
+        let back = profiles.load(&pid).unwrap().unwrap();
+        assert!(!back.signed_out);
+        assert_eq!(back.sync_mode, ProfileSyncMode::ReadWrite);
+        assert!(load_credentials(&host, &pid).unwrap().is_some());
+
+        sign_out(&host, &profiles, &pid).unwrap();
+        save_service_account_sign_in(&host, &profiles, out, &creds, &same).unwrap();
+        assert!(!profiles.load(&pid).unwrap().unwrap().signed_out);
     }
 
     #[test]

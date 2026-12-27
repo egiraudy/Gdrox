@@ -57,7 +57,14 @@ final class GdroxViewModel: ObservableObject {
     /// The selected profile has no sync folder yet and no agent is answering: the UI offers
     /// Finish Setup instead of an agent error, read from the profile file since there is no status.
     var selectedProfileUnfinished: Bool {
-        status == nil && profiles.contains { $0.profile_id == selectedProfileID && $0.sync_root == nil }
+        status == nil && profiles.contains { $0.profile_id == selectedProfileID && $0.sync_root == nil && !$0.isSignedOut }
+    }
+    /// The selected profile was signed out and keeps its setup (#544): a normal state, not an error.
+    var selectedProfileSignedOut: Bool {
+        status == nil && profiles.contains { $0.profile_id == selectedProfileID && $0.isSignedOut }
+    }
+    private func isSignedOut(_ pid: String) -> Bool {
+        GdroxIPCClient.discoverProfiles().contains { $0.profile_id == pid && $0.isSignedOut }
     }
     @Published var selectedProfileID: String = "personal" {
         didSet {
@@ -95,6 +102,8 @@ final class GdroxViewModel: ObservableObject {
     var isGeneratingReport: Bool { busyProfiles.contains(selectedProfileID) }
     @Published var onboardingLog: String = ""
     @Published var lastError: String?
+    /// Why the last sign-out failed; kept apart from `lastError`, which restarting the agent clears.
+    @Published var signOutError: String?
     /// Shown in the dashboard header's status row; clears itself after a few seconds so the row
     /// goes back to the live sync phase.
     @Published var bannerMessage: String? {
@@ -176,7 +185,9 @@ final class GdroxViewModel: ObservableObject {
         let ids = profiles.map(\.profile_id)
         let fetched: [String: [AttentionItem]] = await Task.detached {
             var out: [String: [AttentionItem]] = [:]
-            for pid in ids {
+            // Nothing waits on a signed-out profile, whoever signed it out.
+            for p in GdroxIPCClient.discoverProfiles() where p.isSignedOut { out[p.profile_id] = [] }
+            for pid in ids where out[pid] == nil {
                 let client = GdroxIPCClient(profileID: pid)
                 // Unreachable agent: keep the last known items rather than flapping notifications.
                 guard let st = try? client.status() else { continue }
@@ -220,7 +231,7 @@ final class GdroxViewModel: ObservableObject {
     /// Ensures a `gdrox-agent` process is running for every configured profile when the app
     /// starts, without ever duplicating an agent already started by `SMAppService` or CLI.
     func ensureAgentsRunningForConfiguredProfiles() {
-        let configured = profiles.filter { $0.account_email != nil && $0.sync_root != nil }
+        let configured = profiles.filter(\.runsAgent)
         guard !configured.isEmpty else { return }
         isStartingAgent = true
         for profile in configured {
@@ -296,6 +307,11 @@ final class GdroxViewModel: ObservableObject {
     }
 
     private func startAgentIfNotRunning(profileID pid: String, showFeedback: Bool) {
+        // Signed out: no agent until the next sign-in (#544).
+        guard !isSignedOut(pid) else {
+            isStartingAgent = false
+            return
+        }
         if let existing = managedAgents[pid], existing.isRunning {
             if showFeedback {
                 bannerMessage = l10n.format("vm.banner.agent_already_running", pid)
@@ -513,6 +529,7 @@ final class GdroxViewModel: ObservableObject {
         stagedFolderSelections = nil
         isSavingFolderSelections = false
         folderSaveError = nil
+        signOutError = nil
         activityLog = []
         heldItems = []
         safetyHolds = []
@@ -570,7 +587,8 @@ final class GdroxViewModel: ObservableObject {
                     guard self.selectedProfileID == pid else { return }
                     self.status = nil
                     self.bannerMessage = nil
-                    self.lastError = self.isStartingAgent || self.selectedProfileUnfinished || self.isGeneratingReport
+                    self.lastError = self.isStartingAgent || self.selectedProfileUnfinished || self.selectedProfileSignedOut
+                        || self.isGeneratingReport
                         ? nil : self.l10n.errorDescription(error)
                     self.isLoading = false
                 }
@@ -956,9 +974,13 @@ final class GdroxViewModel: ObservableObject {
         onboardingBusy = true
         onboardingLog = profileMessage("vm.onboarding.opening_browser", pid)
         lastError = nil
+        let wasSignedOut = isSignedOut(pid)
         Task.detached { [pid] in
             do {
                 let output = try Self.runGdroxCLI(args: ["auth", "login", "--profile", pid])
+                if wasSignedOut {
+                    await self.startAgentAfterSignIn(profileID: pid)
+                }
                 // Signing a revoked profile back in: its agent is still running, paused. Resuming
                 // makes it load the new credentials from the Keychain and sync again.
                 let client = GdroxIPCClient(profileID: pid)
@@ -983,6 +1005,7 @@ final class GdroxViewModel: ObservableObject {
     func runOnboardingServiceAccountSignIn(profileID pid: String, keyPath: String, subject: String) {
         let trimmedKeyPath = keyPath.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedSubject = subject.trimmingCharacters(in: .whitespacesAndNewlines)
+        let wasSignedOut = isSignedOut(pid)
         onboardingBusy = true
         onboardingLog = profileMessage("vm.onboarding.sa_authenticating", pid)
         lastError = nil
@@ -1008,6 +1031,8 @@ final class GdroxViewModel: ObservableObject {
                     if let st = try? client.status(), st.pause_reason == "auth_revoked_paused" {
                         _ = try? client.resume()
                     }
+                } else if wasSignedOut {
+                    await self.startAgentAfterSignIn(profileID: pid)
                 }
                 await MainActor.run {
                     self.onboardingBusy = false
@@ -1027,7 +1052,51 @@ final class GdroxViewModel: ObservableObject {
         }
     }
 
-    /// Opens the sign-in sheet on the selected profile, to choose its sync folder.
+    /// Starts the agent again once a signed-out profile is signed in; one that had been revoked
+    /// before the sign-out is resumed, as after any other sign-in.
+    private func startAgentAfterSignIn(profileID pid: String) async {
+        refreshProfiles()
+        guard profiles.contains(where: { $0.profile_id == pid && $0.runsAgent }) else { return }
+        startAgentIfNotRunning(profileID: pid, showFeedback: false)
+        await Self.waitForAgent(profileID: pid)
+        await Task.detached {
+            let client = GdroxIPCClient(profileID: pid)
+            if let st = try? client.status(), st.pause_reason == "auth_revoked_paused" {
+                _ = try? client.resume()
+            }
+        }.value
+    }
+
+    /// Stops the profile's agent and deletes its Keychain credentials; settings, sync database
+    /// and files stay (#544). If that fails, the account goes back to syncing.
+    func signOut(profileID pid: String) {
+        busyProfiles.insert(pid)
+        lastError = nil
+        signOutError = nil
+        Task.detached { [pid] in
+            do {
+                _ = try await Self.runGdroxCLIWithAgentStopped(profileID: pid, args: ["auth", "logout", "--profile", pid])
+                await MainActor.run {
+                    self.busyProfiles.remove(pid)
+                    self.managedAgents[pid] = nil
+                    AttentionNotifier.shared.withdraw(ids: self.attentionTracker.forget(profileID: pid))
+                    self.attention.removeAll { $0.profileID == pid }
+                    self.refreshProfiles()
+                    if self.selectedProfileID == pid {
+                        self.clearActiveProfileState()
+                    }
+                }
+            } catch {
+                await MainActor.run {
+                    self.busyProfiles.remove(pid)
+                    self.signOutError = self.l10n.format("vm.error.sign_out_failed", self.l10n.errorDescription(error))
+                    self.startAgentIfNotRunning(profileID: pid, showFeedback: false)
+                }
+            }
+        }
+    }
+
+    /// Opens the sign-in sheet on the selected profile, to sign in or choose its sync folder.
     func finishSetup() {
         onboardingProfileID = selectedProfileID
         showOnboarding = true

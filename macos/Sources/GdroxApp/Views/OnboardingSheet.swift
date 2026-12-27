@@ -48,7 +48,7 @@ struct OnboardingSheet: View {
     @discardableResult
     private func saveFolderIfReady() -> Bool {
         guard !syncRootPath.isEmpty, !vm.onboardingBusy, syncRootPath != attemptedSyncRoot,
-              vm.profiles.contains(where: { $0.profile_id == profileID && $0.account_email != nil })
+              vm.profiles.contains(where: { $0.profile_id == profileID && $0.account_email != nil && !$0.isSignedOut })
         else { return false }
         attemptedSyncRoot = syncRootPath
         vm.runOnboardingConfigure(profileID: profileID, syncRoot: syncRootPath)
