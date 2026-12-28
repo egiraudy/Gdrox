@@ -3,7 +3,7 @@
 # Every agent comments through the owner's one account, so the gate tells a self-written review from
 # an independent one by a session id: the PR body says `Builder: <id>`, the review says `Reviewer: <id>`.
 # Reads one PR body or review comment on stdin; ignores HTML comments, fenced code, quoted lines and
-# inline code (the strip rules of scripts/ticket-text.sh: change them together).
+# inline code (scripts/strip-markdown.sh).
 #   builder              print every `Builder: <id>` id (one per line)
 #   reviewer             print the `Reviewer: <id>` id, only when there is exactly one such line
 #   independent <ids>    stdin is a review, <ids> the builder ids (newline separated, may be empty):
@@ -12,13 +12,7 @@
 # An id is letters, digits and `_ . : -`. Tests: scripts/tests/review-identity.test.sh.
 set -euo pipefail
 mode="${1:-}"
-text="$(perl -0pe '
-  s/\r\n?/\n/g;
-  s/<!--.*?-->//gs;
-  s/^[ ]{0,3}(`{3,}|~{3,})[^\n]*(?:\n.*?(?:^[ ]{0,3}\1[ \t]*$|\z)|\z)//gms;
-  s/^[ ]{0,3}>[^\n]*$//gm;
-  s/(?<!`)(`+)(?!`)[^\n]*?(?<!`)\1(?!`)//g;
-')"
+text="$("$(dirname "$0")/strip-markdown.sh")"
 ids() {
   printf '%s\n' "$text" | perl -ne 'print "$1\n" if /^'"$1"':[ \t]*([A-Za-z0-9_.:-]+)[ \t]*$/'
 }

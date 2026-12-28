@@ -5,22 +5,18 @@
 # closed, when it is not in-review or in-progress, or when another open PR still names it.
 # Usage: return-part-of.sh <PR number>   Needs GH_REPO and an authenticated `gh`.
 # Called from tickets.yml (PR closed and merged) and from merge-gate.yml, whose merges start no
-# workflows. Same strip rules and keywords as extract_fixes in tickets.yml and scripts/check-pr.sh:
+# workflows. Same keywords as extract_fixes in tickets.yml and scripts/check-pr.sh:
 # change them together. Tests stub `gh`: scripts/tests/return-part-of.test.sh.
 set -euo pipefail
+here="$(cd "$(dirname "$0")" && pwd)"
 pr="${1:?usage: return-part-of.sh <PR>}"
 [[ "$pr" =~ ^[0-9]+$ ]] || { echo "not a PR number: $pr" >&2; exit 1; }
 
 # refs <part|fix>: issue numbers a PR body links that way, one per line. The body is untrusted: it
 # only ever reaches perl on stdin.
 refs() {
-  perl -0ne '
+  "$here/strip-markdown.sh" | perl -0ne '
     BEGIN { $k = shift }
-    s/\r\n?/\n/g;
-    s/<!--.*?-->//gs;
-    s/^[ ]{0,3}(`{3,}|~{3,})[^\n]*(?:\n.*?(?:^[ ]{0,3}\1[ \t]*$|\z)|\z)//gms;
-    s/^[ ]{0,3}>[^\n]*$//gm;
-    s/(?<!`)(`+)(?!`)[^\n]*?(?<!`)\1(?!`)//g;
     $re = $k eq "part" ? qr/part of/i : qr/(?:fix(?:es|ed)?|close[sd]?|resolve[sd]?)/i;
     while (/(?:^|[^A-Za-z0-9_])$re #([0-9]+)/g) { print "$1\n"; }
   ' "$1" | sort -nu

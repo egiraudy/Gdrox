@@ -11,25 +11,15 @@
 # Prints every reason the issue stays in triage and exits 1 if there is any; exits 0 when it is ready.
 # Usage: ISSUE_LABELS=... ISSUE_BODY=... scripts/check-ready.sh
 set -euo pipefail
+here="$(cd "$(dirname "$0")" && pwd)"
 
 labels="${ISSUE_LABELS:-}"
-# Same strip rules as scripts/check-pr.sh and tickets.yml (comments, fenced code, quotes, inline code):
-# change them together.
-strip() {
-  perl -0pe '
-    s/\r\n?/\n/g;
-    s/<!--.*?-->//gs;
-    s/^[ ]{0,3}(`{3,}|~{3,})[^\n]*(?:\n.*?(?:^[ ]{0,3}\1[ \t]*$|\z)|\z)//gms;
-    s/^[ ]{0,3}>[^\n]*$//gm;
-    s/(?<!`)(`+)(?!`)[^\n]*?(?<!`)\1(?!`)//g;
-  '
-}
-body="$(printf '%s' "${ISSUE_BODY:-}" | strip)"
+body="$(printf '%s' "${ISSUE_BODY:-}" | "$here/strip-markdown.sh")"
 # ISSUE_COMMENTS holds one comment per \x1e-separated record. Each is stripped on its own, so an
 # unclosed code fence in one comment can't swallow a "Blocked by #N" in the next.
 comments=""
 while IFS= read -r -d $'\x1e' c || [ -n "$c" ]; do
-  comments+="$(printf '%s' "$c" | strip)"$'\n'
+  comments+="$(printf '%s' "$c" | "$here/strip-markdown.sh")"$'\n'
   c=""
 done <<< "${ISSUE_COMMENTS:-}"
 reasons=0

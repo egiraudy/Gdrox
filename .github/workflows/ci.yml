@@ -75,6 +75,7 @@ jobs:
           scripts/tests/maintainer.test.sh
           scripts/tests/return-part-of.test.sh
           scripts/tests/review-identity.test.sh
+          scripts/tests/strip-markdown.test.sh
           scripts/tests/ticket-text.test.sh
           scripts/tests/unblock.test.sh
       - name: Format check
