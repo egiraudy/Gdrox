@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# shellcheck disable=SC2015,SC2016 # Literal backticks in test bodies; in A && B || C the B is an echo that cannot fail.
 # Tests for scripts/ticket-text.sh (#441). Run: scripts/tests/ticket-text.test.sh
 set -uo pipefail
 script="$(cd "$(dirname "$0")" && pwd)/../ticket-text.sh"

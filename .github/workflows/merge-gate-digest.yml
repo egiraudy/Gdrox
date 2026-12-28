@@ -113,7 +113,7 @@ jobs:
             fpr_created="$(printf '%s' "$row" | jq -r '.[3]')"
             fpr_merged="$(printf '%s' "$row" | jq -r '.[4]')"
 
-            printf '%s' "$fpr_title" | grep -qE '^fix:' || continue
+            grep -qE '^fix:' <<<"$fpr_title" || continue
             if ! [[ "$fpr_created" > "$since_iso" || "$fpr_created" == "$since_iso" ]] && \
                ! { [ -n "$fpr_merged" ] && [[ "$fpr_merged" > "$since_iso" || "$fpr_merged" == "$since_iso" ]]; }; then
               continue

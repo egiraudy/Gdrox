@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# shellcheck disable=SC2015,SC2181,SC2319 # want() takes the status of the test before it, on purpose.
 # Tests for scripts/close-linked.sh (#455), with a stub `gh` that keeps issues as files.
 # Run: scripts/tests/close-linked.test.sh
 set -uo pipefail

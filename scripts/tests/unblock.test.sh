@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# shellcheck disable=SC2015 # A && B || C: B is an echo that cannot fail here.
 # Tests for scripts/unblock.sh (#441), with a stub `gh` that keeps issues as files.
 # Run: scripts/tests/unblock.test.sh
 set -uo pipefail

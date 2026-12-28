@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# shellcheck disable=SC2015 # A && B || C: B is an echo that cannot fail here.
 # Tests for scripts/check-ready.sh (#431). Run: scripts/tests/check-ready.test.sh
 set -uo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -12,7 +13,7 @@ GOOD_BODY=$'## Goal\nDo it.\n\n## Fix\nLike so.\n\n## Done when\n- [ ] it works'
 run() {
   local name="$1" want="$2" frag="$3" out got
   out="$(ISSUE_LABELS="$4" ISSUE_BODY="$5" ISSUE_COMMENTS="${6:-}" ISSUE_AUTHOR="${7-Owner}" OWNER=owner "$script" 2>&1)"; got=$?
-  if [ "$got" -ne "$want" ] || ! printf '%s' "$out" | grep -qF -- "$frag"; then
+  if [ "$got" -ne "$want" ] || ! grep -qF -- "$frag" <<<"$out"; then
     echo "FAIL $name: exit $got (want $want), output: $out"; fails=$((fails + 1))
   else
     echo "ok   $name"
