@@ -86,9 +86,8 @@ while IFS= read -r rule; do
 done < <(scripts/config.sh '.product.safety_rules[]')
 
 # --- the copies that the workflows and check-ready.sh keep until they read this file (#520)
-# The gate's settings are `NAME: value` in merge-gate.yml, or NAME='value' in merge-eligibility.sh (#518).
-gate=(.github/workflows/merge-gate.yml)
-[ ! -f scripts/merge-eligibility.sh ] || gate+=(scripts/merge-eligibility.sh)
+# The gate's settings are `NAME: value` in merge-gate.yml and NAME='value' in merge-eligibility.sh.
+gate=(.github/workflows/merge-gate.yml scripts/merge-eligibility.sh)
 setting() { sed -nE "s/^ *$1(: |=)[\"']?([^\"']*)[\"']?\$/\\2/p" "${gate[@]}"; }
 # Which files the gate's pattern and the config's patterns pick must be the same.
 same_files() {

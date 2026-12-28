@@ -227,7 +227,7 @@ Triage, building and reviewing run as separate sessions, so triage's exposure to
 
 ## Merge gate
 
-`.github/workflows/merge-gate.yml` runs when the owner's account adds, edits or deletes a comment on a PR, when `CI`, `Tickets` or `Mutants` finishes on one, and on an hourly sweep (`13 * * * *`, plus `workflow_dispatch`). GitHub always runs that workflow as it is on `main`, so a PR can't change what judges it. **The owner** here, in `tickets.yml`, in the skills and in the scheduled runs is the maintainer's login in `scripts/maintainer`, not the account that holds the repo: an organization can hold it but never comments or opens PRs (#531). `scripts/tests/maintainer.test.sh` keeps them in step.
+`.github/workflows/merge-gate.yml` runs when the owner's account adds, edits or deletes a comment on a PR, when `CI`, `Tickets` or `Mutants` finishes on one, and on an hourly sweep (`13 * * * *`, plus `workflow_dispatch`). GitHub always runs that workflow as it is on `main`, so a PR can't change what judges it. The workflow fetches the PR's data, reads the review verdict, keeps the veto clock and does the merge; whether the PR may merge itself at all is decided by `scripts/merge-eligibility.sh`, which answers `auto`, `veto` or `person` with a reason, and `person` whenever its input is missing or malformed (tested by `scripts/tests/merge-eligibility.test.sh`). **The owner** here, in `tickets.yml`, in the skills and in the scheduled runs is the maintainer's login in `scripts/maintainer`, not the account that holds the repo: an organization can hold it but never comments or opens PRs (#531). `scripts/tests/maintainer.test.sh` keeps them in step.
 
 ```mermaid
 flowchart TD
@@ -285,7 +285,7 @@ flowchart TD
 
 Every path is a regular expression for the whole path from the top of the repository, written without `^` and `$`: `docs/.+`, not `docs/**`. In JSON, a literal dot is `\\.`.
 
-Today only `scripts/labels.sh` reads the file. The merge gate and `scripts/check-ready.sh` still use their own copies of the paths, checks, veto window and risky areas, so change both together: `scripts/tests/config.test.sh` fails when they differ.
+Today only `scripts/labels.sh` reads the file. The merge gate (`merge-gate.yml` and `scripts/merge-eligibility.sh`) and `scripts/check-ready.sh` still use their own copies of the paths, checks, veto window and risky areas, so change both together: `scripts/tests/config.test.sh` fails when they differ.
 
 ## Releases
 - One milestone per version (`v0.2.0`). Triage puts every `sev:P0`/`P1` in the next milestone.

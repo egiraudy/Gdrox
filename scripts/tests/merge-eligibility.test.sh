@@ -1,0 +1,175 @@
+#!/usr/bin/env bash
+# shellcheck disable=SC2015,SC2016 # $x in the jq filters is jq's; in A && B || C the B is an echo that cannot fail.
+# Tests for scripts/merge-eligibility.sh (#518). Run: scripts/tests/merge-eligibility.test.sh
+set -uo pipefail
+script="$(cd "$(dirname "$0")" && pwd)/../merge-eligibility.sh"
+fails=0
+
+# A docs PR that closes one lane:auto issue, with every check green: answers `auto`.
+BASE="$(jq -n '{
+  repo: "org/repo", owner: "boss",
+  pr: {user: {login: "boss"}, head: {repo: {full_name: "org/repo"}}, draft: false, labels: [],
+       changed_files: 1, commits: 1, mergeable: true, mergeable_state: "clean"},
+  files: [{filename: "docs/user-guide.md", status: "modified", additions: 1}],
+  closing: {totalCount: 1, nodes: [{number: 7, repository: {nameWithOwner: "org/repo"}}]},
+  issues: [{number: 7, state: "open", user: {login: "boss"}, labels: [{name: "lane:auto"}, {name: "type:docs"}]}],
+  messages: ["docs: explain it (#7)"],
+  check_runs: (["check-portable", "check-macos", "check-macos-intel", "dependencies", "pr-gates"]
+    | to_entries | map({id: (.key + 1), name: .value, conclusion: "success"}))}')"
+
+# Shorthands for the filters below.
+DEFS='
+  def files($names): .files = ($names | map({filename: ., status: "modified", additions: 1}))
+    | .pr.changed_files = ($names | length);
+  def labels($i; $names): .issues[$i].labels = ($names | map({name: .}));
+  def second_issue($names): .closing.totalCount = 2
+    | .closing.nodes += [{number: 8, repository: {nameWithOwner: "org/repo"}}]
+    | .issues += [.issues[0] | .number = 8] | labels(1; $names);
+  def check($name; $conclusion): .check_runs += [{id: 100, name: $name, conclusion: $conclusion}];
+  def without_check($name): .check_runs |= map(select(.name != $name));
+  def fix: labels(0; ["lane:auto", "type:bug", "sev:P2", "size:S"]);
+  def planner_fix: fix | files(["crates/gdrox-core/src/planner.rs", "crates/gdrox-sim/tests/x.rs"]) | check("mutants"; "success");
+  def agent_pr: labels(0; ["lane:agent-pr", "type:bug", "sev:P2", "size:M"]) | files(["crates/gdrox-cli/src/main.rs"]);
+'
+
+# raw <name> <expected answer> <part of the expected reason> <stdin>
+raw() {
+  local out got reason rc
+  out="$(printf '%s' "$4" | "$script")"; rc=$?
+  got="${out%%$'\n'*}"; reason="${out#*$'\n'}"
+  if [ "$rc" -ne 0 ] || [ "$got" != "$2" ] || [[ "$reason" != *"$3"* ]] || [ "$(wc -l <<<"$out")" -ne 2 ]; then
+    echo "FAIL $1: exit $rc, wanted $2 (...$3...), got: $out"; fails=$((fails + 1))
+  else echo "ok   $1"; fi
+}
+# check <name> <expected answer> <part of the expected reason> <jq filter that changes BASE>
+check() {
+  local json
+  json="$(printf '%s' "$BASE" | jq "$DEFS $4")" || { echo "FAIL $1: bad test filter"; fails=$((fails + 1)); return; }
+  raw "$1" "$2" "$3" "$json"
+}
+
+# Allowed paths and lanes.
+check "allowed-path PR" auto "" .
+check "every allowed path" auto "" 'files(["CHANGELOG.md", "docs/origin.md", "docs/images/a.png", "specs/Gdrox architecture.md",
+  "crates/gdrox-core/tests/a.rs", "macos/Tests/A/B.swift", "macos/Sources/GdroxApp/Views/A.swift"])'
+check "lane:auto outside the allowed paths" person "outside the lane:auto paths: crates/gdrox-cli/src/main.rs" 'files(["CHANGELOG.md", "crates/gdrox-cli/src/main.rs"])'
+check "renamed out of a path that isn't allowed" person "outside the lane:auto paths: README.md" '.files[0].previous_filename = "README.md"'
+check "no lane" person "require manual approval" 'labels(0; ["type:docs"])'
+check "agent-pr P2" veto "" agent_pr
+check "agent-pr P3" veto "" 'agent_pr | labels(0; ["lane:agent-pr", "sev:P3"])'
+check "agent-pr without a severity" person "require manual approval" 'agent_pr | labels(0; ["lane:agent-pr", "type:chore"])'
+
+# Hard-stop files: every entry of each group, whatever the lane.
+for f in \
+  crates/gdrox-core/src/{safety,holding,db}.rs crates/gdrox-core/src/{safety,holding,db}/x.rs \
+  crates/gdrox-platform-macos/src/local_fs.rs crates/gdrox-drive/src/client.rs crates/gdrox-drive/src/client/x.rs \
+  crates/gdrox-core/src/updater.rs crates/gdrox-drive/src/{oauth,tls}.rs crates/gdrox-platform-macos/src/{host,bridge}.rs \
+  crates/gdrox-platform-macos/objc/x.m crates/gdrox-ipc/src/lib.rs \
+  macos/Sources/{GdroxIPC,GdroxSupervisor,GdroxFinderSync}/x.swift macos/Packaging/Info.plist \
+  .ticket-flow.json .github/workflows/ci.yml scripts/merge-eligibility.sh .agents/x .claude/x .cargo/mutants.toml AGENTS.md CLAUDE.md \
+  Cargo.toml crates/gdrox-core/Cargo.toml Cargo.lock deny.toml rust-toolchain.toml rustfmt.toml crates/gdrox-cli/build.rs \
+  macos/Package.swift macos/Package.resolved LICENSE NOTICE TRADEMARKS.md \
+  docs/{ticket-workflow,development,build-from-source,oauth-setup,privacy-policy,terms-of-service}.md; do
+  check "hard stop, lane:auto: $f" person "hard-stop file(s); a person must merge: $f" "fix | files([\"$f\", \"crates/gdrox-sim/tests/x.rs\"]) | check(\"mutants\"; \"success\")"
+  check "hard stop, veto lane: $f" person "hard-stop" "agent_pr | files([\"docs/user-guide.md\", \"$f\"])"
+done
+check "renamed hard-stop file" person "hard-stop file(s); a person must merge: scripts/a.sh" '.files[0].previous_filename = "scripts/a.sh"'
+check "renamed hard-stop file, veto lane" person "hard-stop" 'agent_pr | .files[0].previous_filename = "crates/gdrox-core/src/db.rs"'
+check "a name that only starts like a hard-stop file" veto "" 'agent_pr | files(["crates/gdrox-core/src/dbx.rs"]) | check("mutants"; "success")'
+
+# Data-safety source.
+check "risky fix with a simulator test" auto "" planner_fix
+check "risky fix without a simulator test" person "without adding or updating a simulator test" 'planner_fix | files(["crates/gdrox-core/src/planner.rs"])'
+check "risky fix that removes a simulator test" person "simulator test" 'planner_fix | .files[1].status = "removed"'
+check "risky fix that only deletes test lines" person "simulator test" 'planner_fix | .files[1].additions = 0'
+check "risky fix, size:M" person "manual approval" 'planner_fix | labels(0; ["lane:auto", "sev:P2", "size:M"])'
+check "risky fix, no size" person "manual approval" 'planner_fix | labels(0; ["lane:auto", "sev:P2"])'
+check "risky fix, P0" person "manual approval" 'planner_fix | labels(0; ["lane:auto", "sev:P0", "size:S"])'
+check "risky fix, P1" person "manual approval" 'planner_fix | labels(0; ["lane:auto", "sev:P1", "size:S"])'
+check "risky approved feature" person "manual approval" 'planner_fix | labels(0; ["lane:auto", "type:feature", "approved", "size:S"])'
+check "missing mutants check" person "mutants is not green" 'planner_fix | without_check("mutants")'
+check "failed mutants check" person "mutants is not green" 'planner_fix | without_check("mutants") | check("mutants"; "failure")'
+check "running mutants check" person "mutants is not green" 'planner_fix | without_check("mutants") | check("mutants"; null)'
+check "missing mutants check, veto lane" person "mutants is not green" 'agent_pr | files(["crates/gdrox-core/src/planner.rs"])'
+check "gdrox-drive source needs no mutants check" auto "" 'fix | files(["crates/gdrox-drive/src/quota.rs", "crates/gdrox-sim/tests/x.rs"])'
+
+# Labels that stop it.
+check "hold on the PR" person "hold label" '.pr.labels = [{name: "hold"}]'
+check "hold on the issue" person "#7 is not an open owner issue" '.issues[0].labels += [{name: "hold"}]'
+check "hold on the issue, veto lane" person "#7 is not" 'agent_pr | .issues[0].labels += [{name: "hold"}]'
+check "lane:human" person "#7 is not" 'labels(0; ["lane:human"])'
+check "lane:human beside lane:auto" person "#7 is not" '.issues[0].labels += [{name: "lane:human"}]'
+check "agent-pr P0" person "manual approval" 'agent_pr | labels(0; ["lane:agent-pr", "sev:P0"])'
+check "agent-pr P1" person "manual approval" 'agent_pr | labels(0; ["lane:agent-pr", "sev:P1"])'
+check "agent-pr P1 beside P2" person "manual approval" 'agent_pr | labels(0; ["lane:agent-pr", "sev:P1", "sev:P2"])'
+check "unapproved feature" person "manual approval" 'labels(0; ["lane:auto", "type:feature"])'
+check "approved feature" auto "" 'labels(0; ["lane:auto", "type:feature", "approved"])'
+check "approved feature, veto lane" person "manual approval" 'agent_pr | labels(0; ["lane:agent-pr", "sev:P2", "type:feature", "approved"])'
+
+# Several issues, and which issues count.
+check "two lane:auto issues" auto "" 'second_issue(["lane:auto"])'
+check "two veto issues" veto "" 'agent_pr | second_issue(["lane:agent-pr", "sev:P3"])'
+check "lane:auto and lane:agent-pr" person "manual approval" 'second_issue(["lane:agent-pr", "sev:P2"])'
+check "lane:auto and lane:human" person "#8 is not" 'second_issue(["lane:human"])'
+check "closes nothing" person "closes 0 issues" '.closing = {totalCount: 0, nodes: []} | .issues = []'
+check "closes over 50 issues" person "closes 51 issues" '.closing.totalCount = 51'
+check "closes an issue in another repository" person "another repository" '.closing.nodes[0].repository.nameWithOwner = "org/other"'
+check "closed issue" person "#7 is not" '.issues[0].state = "closed"'
+check "someone else's issue" person "#7 is not" '.issues[0].user.login = "stranger"'
+check "the issue is a PR" person "#7 is not" '.issues[0].pull_request = {}'
+
+# The PR itself.
+check "fork" person "a fork" '.pr.head.repo.full_name = "stranger/repo"'
+check "deleted fork" person "a fork" '.pr.head.repo = null'
+check "another author" person "a fork, another author" '.pr.user.login = "stranger"'
+check "draft" person "draft" '.pr.draft = true'
+check "conflict" person "conflicts with main" '.pr.mergeable_state = "dirty"'
+check "not mergeable" person "conflicts with main" '.pr.mergeable = false'
+check "mergeable not computed yet" auto "" '.pr.mergeable = null | .pr.mergeable_state = "unknown"'
+check "files list cut short" person "doesn't cover all 2 changed files" '.pr.changed_files = 2'
+check "no changed files" person "no changed files" '.files = [] | .pr.changed_files = 0'
+check "over 250 commits" person "over 250 commits" '.pr.commits = 251'
+for m in "Fixes #9" "x\n\ncloses: #9" "resolved org/other#9" "fix https://github.com/org/repo/issues/9"; do
+  check "commit message closes an issue: $m" person "a commit message closes an issue" ".messages = [\"$m\"]"
+done
+check "commit message that only names an issue" auto "" '.messages = ["fix: prefix #9 (#7)"]'
+
+# Required checks.
+for c in check-portable check-macos check-macos-intel dependencies pr-gates; do
+  check "missing $c" person "$c is not green" "without_check(\"$c\")"
+  check "failed $c" person "$c is not green" "without_check(\"$c\") | check(\"$c\"; \"failure\")"
+done
+check "skipped check" person "pr-gates is not green" 'without_check("pr-gates") | check("pr-gates"; "skipped")'
+check "a newer failed run wins" person "pr-gates is not green" 'check("pr-gates"; "failure")'
+check "a newer green run wins" auto "" '(.check_runs[] | select(.name == "pr-gates") | .conclusion) = "failure" | check("pr-gates"; "success")'
+
+# Missing or malformed input.
+BAD="missing or malformed input"
+raw "empty input" person "$BAD" ""
+raw "not JSON" person "$BAD" "auto"
+raw "cut-off JSON" person "$BAD" "${BASE%?????}"
+raw "two objects" person "$BAD" "$BASE$BASE"
+raw "an array" person "$BAD" "[$BASE]"
+for k in repo owner pr files closing issues messages check_runs; do
+  check "no $k" person "$BAD" "del(.$k)"
+  check "null $k" person "$BAD" ".$k = null"
+  check "$k of the wrong type" person "$BAD" ".$k = 5"
+done
+for k in user head draft labels changed_files commits mergeable mergeable_state; do
+  check "no pr.$k" person "$BAD" "del(.pr.$k)"
+done
+for k in .files[0].filename .files[0].status .files[0].additions .closing.totalCount .closing.nodes \
+  .closing.nodes[0].repository .issues[0].number .issues[0].state .issues[0].user .issues[0].labels \
+  .check_runs[0].id .check_runs[0].name .check_runs[0].conclusion; do
+  check "no $k" person "$BAD" "del($k)"
+done
+check "labels as plain strings" person "$BAD" '.issues[0].labels = ["lane:auto"]'
+check "an issue wasn't fetched" person "$BAD" '.issues = []'
+check "another issue was fetched" person "$BAD" '.issues[0].number = 9'
+check "fewer issues listed than counted" person "$BAD" '.closing.totalCount = 2'
+check "a commit message is missing" person "$BAD" '.pr.commits = 2'
+
+# The list can be longer than one command-line argument may be.
+check "2,000 files" veto "" 'agent_pr | files([range(2000) | "crates/gdrox-drive/src/\("d" * 100)\(.).rs"])'
+
+[ "$fails" -eq 0 ] && echo "all passed" || { echo "$fails failed"; exit 1; }

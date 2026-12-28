@@ -75,6 +75,7 @@ jobs:
           scripts/tests/config.test.sh
           scripts/tests/labels.test.sh
           scripts/tests/maintainer.test.sh
+          scripts/tests/merge-eligibility.test.sh
           scripts/tests/return-part-of.test.sh
           scripts/tests/review-identity.test.sh
           scripts/tests/strip-markdown.test.sh
