@@ -11,8 +11,9 @@ fail() { echo "FAIL $1"; fails=$((fails + 1)); }
 login="$(cat scripts/maintainer)"
 [[ "$login" =~ ^[A-Za-z0-9][A-Za-z0-9-]*$ ]] || fail "scripts/maintainer must hold exactly one GitHub login, got: $login"
 
+# .claude/worktrees holds other checkouts on a developer's machine: only this one is checked (#547).
 if found="$(grep -rnE 'repository_owner|repository\.owner|owner\.login|--json owner' \
-    .github .agents .claude scripts --exclude=maintainer.test.sh)"; then
+    .github .agents .claude scripts --exclude=maintainer.test.sh --exclude-dir=worktrees)"; then
   fail "these read the repo's owner instead of scripts/maintainer:"; echo "$found"
 fi
 
@@ -29,7 +30,7 @@ for f in .github/workflows/*.yml; do
     function check() { if (uses && !sets) print step; uses = sets = 0 }
     /^      - / { check(); step = $0; sub(/^ *- (name: )?/, "", step) }
     /"\$OWNER"|scripts\/(unblock|check-ready)\.sh$/ { uses = 1 }
-    index($0, "OWNER=\"$(cat scripts/maintainer)\"") { sets = 1 }
+    /^[[:space:]]*OWNER="\$\(cat scripts\/maintainer\)"/ { sets = 1 }  # a commented-out line sets nothing
     END { check() }
   ' "$f")"
   [ -z "$bad" ] || fail "$f uses OWNER without reading scripts/maintainer in the step: $bad"
