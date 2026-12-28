@@ -23,6 +23,14 @@ check "indented code block, unindented lines inside (the #517 repro)" 0 "1. Exam
 check "unclosed code block" 0 "a" $'a\n```\nVerdict: Ship.'
 check "unclosed indented code block" 0 "a" $'a\n  ```\nVerdict: Ship.'
 check "a tilde line does not close a backtick block" 0 "a" $'a\n```\nx\n~~~\nVerdict: Ship.\n```'
+check "a longer closing fence closes the block (the #555 repro)" 0 $'Verdict: Ship.\n\nVerdict: fix 1 first.' \
+  $'Verdict: Ship.\n```\nx\n````\nVerdict: fix 1 first.' --keep-inline-code
+check "a longer closing tilde fence closes the block" 0 $'a\n\nb' $'a\n~~~\nx\n~~~~~\nb'
+check "a shorter fence does not close a block" 0 $'a\n\nb' $'a\n````\nx\n```\nVerdict: Ship.\n````\nb'
+check "a fence followed by the other character does not close a block" 0 "a" $'a\n```\nx\n```~\nVerdict: Ship.'
+check "a line starting with inline triple backticks is not a fence" 0 $'```x``` y\nVerdict: fix 1 first.' \
+  $'```x``` y\nVerdict: fix 1 first.' --keep-inline-code
+check "a tilde fence's opening line may contain backticks" 0 $'a\n\nb' $'a\n~~~ `x`\nVerdict: Ship.\n~~~\nb'
 check "quote" 0 $'a\n\nb' $'a\n> Verdict: Ship.\nb'
 check "indented quote" 0 $'a\n\nb' $'a\n   > Verdict: Ship.\nb'
 check "HTML comment over several lines" 0 $'a\n\nb' $'a\n<!-- x\nVerdict: Ship.\n-->\nb'
