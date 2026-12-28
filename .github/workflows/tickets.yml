@@ -56,9 +56,15 @@ jobs:
       group: in-review-${{ github.event.pull_request.number }}
       cancel-in-progress: false
     permissions:
+      contents: read
       issues: write
       pull-requests: read
     steps:
+      # The default branch's script, never the PR's.
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          sparse-checkout: scripts
       - name: Update linked issues for PR state
         env:
           GH_TOKEN: ${{ github.token }}
@@ -68,15 +74,9 @@ jobs:
           PR_BODY: ${{ github.event.pull_request.body }}
         run: |
           set -euo pipefail
-          # Same strip rules as extract_blockers (below) and scripts/check-pr.sh, and the same
-          # keywords as scripts/check-pr.sh minus "part of": change both together.
+          # Same keywords as scripts/check-pr.sh minus "part of": change both together.
           extract_fixes() {
-            perl -0ne '
-              s/\r\n?/\n/g;
-              s/<!--.*?-->//gs;
-              s/^[ ]{0,3}(`{3,}|~{3,})[^\n]*(?:\n.*?(?:^[ ]{0,3}\1[ \t]*$|\z)|\z)//gms;
-              s/^[ ]{0,3}>[^\n]*$//gm;
-              s/(?<!`)(`+)(?!`)[^\n]*?(?<!`)\1(?!`)//g;
+            scripts/strip-markdown.sh | perl -0ne '
               while (/(?:^|[^A-Za-z0-9_])(?:fix(?:es|ed)?|close[sd]?|resolve[sd]?) #([0-9]+)/gi) {
                 print "$1\n";
               }

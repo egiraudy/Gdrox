@@ -74,9 +74,6 @@ jobs:
         run: |
           set -euo pipefail
           OWNER="$(cat scripts/maintainer)"; export OWNER
-          # Drops HTML comments and fenced code blocks (``` or ~~~, closed or not), so quoted examples
-          # never count.
-          strip() { perl -0pe 's/\r\n?/\n/g; s/<!--.*?-->//gs; s/^(```|~~~).*?(?:^\1[^\n]*$|\z)//gms'; }
 
           process_pr() {
             local PR="$1"
@@ -106,7 +103,7 @@ jobs:
               clogin="$(printf '%s' "$row" | jq -r '.[1]')"
               [ "$clogin" = "$OWNER" ] || continue
               cbody="$(printf '%s' "$row" | jq -r '.[3]')"
-              text="$(printf '%s' "$cbody" | strip)"
+              text="$(printf '%s' "$cbody" | scripts/strip-markdown.sh)"
               if grep -qE "^Reviewed: ${sha}[[:space:]]*$" <<<"$text"; then
                 if printf '%s' "$text" | scripts/review-identity.sh independent "$builders"; then
                   review="$text"
@@ -336,7 +333,7 @@ jobs:
                         return 0
                       fi
                       local stripped reviewed_shas has_verdict
-                      stripped="$(printf '%s' "$cbody" | strip)"
+                      stripped="$(printf '%s' "$cbody" | scripts/strip-markdown.sh)"
                       reviewed_shas="$(printf '%s\n' "$stripped" | perl -ne 'print "$1\n" if /^Reviewed:[ \t]*([0-9a-f]{40})[ \t]*$/')"
                       has_verdict=false
                       if grep -qE '^Verdict:' <<<"$stripped"; then has_verdict=true; fi

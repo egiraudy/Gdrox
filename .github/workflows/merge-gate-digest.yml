@@ -42,16 +42,6 @@ jobs:
           since_date="${since_iso%%T*}"
           today_date="$(date -u +%Y-%m-%d)"
 
-          strip_body() {
-            perl -0pe '
-              s/\r\n?/\n/g;
-              s/<!--.*?-->//gs;
-              s/^[ ]{0,3}(`{3,}|~{3,})[^\n]*(?:\n.*?(?:^[ ]{0,3}\1[ \t]*$|\z)|\z)//gms;
-              s/^[ ]{0,3}>[^\n]*$//gm;
-              s/(?<!`)(`+)(?!`)[^\n]*?(?<!`)\1(?!`)//g;
-            '
-          }
-
           clean_title() {
             tr '\r\n' '  ' | sed 's/[[:space:]]\+/ /g; s/^ //; s/ $//'
           }
@@ -126,7 +116,7 @@ jobs:
               continue
             fi
             fpr_state="$(printf '%s' "$fpr_json" | jq -r 'if .merged then "merged" else .state end')"
-            fpr_body="$(printf '%s' "$fpr_json" | jq -r '.body // ""' | strip_body)"
+            fpr_body="$(printf '%s' "$fpr_json" | jq -r '.body // ""' | scripts/strip-markdown.sh)"
             refs="$(printf '%s\n%s' "$fpr_title" "$fpr_body" | perl -ne 'while (/#([0-9]+)/g) { print "$1\n"; }' | sort -nu || true)"
 
             matched_auto=""
