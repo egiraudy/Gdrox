@@ -126,6 +126,14 @@ struct StatusQueueTab: View {
                             .foregroundStyle(.secondary)
                     }
                     .padding(.vertical, 8)
+                } else if vm.selectedProfileSignedOut {
+                    HStack {
+                        Text(l10n.string("account.signed_out"))
+                            .foregroundStyle(.secondary)
+                        Button(l10n.string("account.sign_in")) { vm.finishSetup() }
+                            .buttonStyle(.borderedProminent)
+                    }
+                    .padding(.vertical, 8)
                 } else if vm.isStartingAgent || vm.isLoading {
                     HStack(spacing: 8) {
                         ProgressView().controlSize(.small)

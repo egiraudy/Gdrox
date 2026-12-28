@@ -458,6 +458,13 @@
 "settings.language.label" = "Display language:";
 "settings.language.system_default_format" = "System Default (%@)";
 "settings.language.hint" = "Defaults to your macOS language. Changes apply immediately across all windows.";
+"account.signed_out" = "Signed out";
+"account.sign_in" = "Sign In";
+"settings.account.sign_out_button" = "Sign Out…";
+"settings.account.sign_out_confirm_title" = "Sign out of Google?";
+"settings.account.sign_out_confirm_action" = "Sign Out";
+"settings.account.sign_out_confirm_message" = "Syncing stops. Your folder choices, sync history and files are kept. To also remove the permission you gave Gdrox, go to myaccount.google.com/permissions.";
+"vm.error.sign_out_failed" = "Could not sign out: %@";
 "settings.account.box_title" = "Account";
 "settings.account.sync_folder" = "Sync folder: %@";
 "settings.account.change_folder" = "Change Folder…";

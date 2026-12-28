@@ -170,6 +170,19 @@ struct MenuBarPopoverView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
+            } else if vm.selectedProfileSignedOut {
+                Text(l10n.string("account.signed_out")).font(.subheadline).bold()
+                HStack {
+                    Button(l10n.string("account.sign_in")) {
+                        vm.finishSetup()
+                        openDashboard()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    Spacer()
+                    Button(l10n.string("menubar.button.dashboard")) {
+                        openDashboard()
+                    }
+                }
             } else if vm.isStartingAgent || vm.isLoading {
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small)

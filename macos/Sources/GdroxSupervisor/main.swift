@@ -48,9 +48,9 @@ struct GdroxSupervisorMain {
         intSource.resume()
 
         while !stopFlag.shouldStop {
-            // Only profiles with a sync folder: an unconfigured agent does nothing, and would
-            // hold the profile lock that finishing setup (`gdrox config`) needs.
-            let profiles = GdroxIPCClient.discoverProfiles().filter { $0.account_email != nil && $0.sync_root != nil }
+            // Only signed-in profiles with a sync folder (#544): an unconfigured agent does nothing,
+            // and would hold the profile lock that finishing setup (`gdrox config`) needs.
+            let profiles = GdroxIPCClient.discoverProfiles().filter(\.runsAgent)
             let activeIDs = Set(profiles.map(\.profile_id))
 
             // Stop agents for profiles that were removed.

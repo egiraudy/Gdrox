@@ -2356,3 +2356,22 @@ private func meta(_ id: String, email: String? = "u@example.com") -> ProfileMeta
     #expect(shown.contains("Service: sync@my-profile-tools"))
     #expect(shown.contains("Note:    Share any target"))
 }
+
+/// #544: the flag `gdrox auth logout` writes keeps agents stopped, also after a restart, and
+/// signing in clears it. Profiles saved before it have no flag.
+@Test func aSignedOutProfileRunsNoAgent() throws {
+    func load(_ signedOut: String) throws -> ProfileMetadataFile {
+        let json = """
+        {"profile_id": "default", "account_email": "u@example.com", "sync_root": "/tmp/Drive",
+         \(signedOut) "sync_mode": "ReadWrite", "paused": false}
+        """
+        return try JSONDecoder().decode(ProfileMetadataFile.self, from: Data(json.utf8))
+    }
+    #expect(try load("").runsAgent)
+    #expect(try load("\"signed_out\": false,").runsAgent)
+    let out = try load("\"signed_out\": true,")
+    #expect(out.isSignedOut)
+    #expect(!out.runsAgent)
+    // Still the account this Mac syncs: no other can be added meanwhile.
+    #expect(!AccountRules.canAddAccount([out]))
+}

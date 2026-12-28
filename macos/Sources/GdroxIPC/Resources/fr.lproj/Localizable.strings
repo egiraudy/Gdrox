@@ -458,6 +458,13 @@
 "settings.language.label" = "Langue d’affichage :";
 "settings.language.system_default_format" = "Langue du système (%@)";
 "settings.language.hint" = "Utilise la langue de macOS par défaut. Le changement s’applique immédiatement à toutes les fenêtres.";
+"account.signed_out" = "Déconnecté";
+"account.sign_in" = "Se connecter";
+"settings.account.sign_out_button" = "Se déconnecter…";
+"settings.account.sign_out_confirm_title" = "Se déconnecter de Google ?";
+"settings.account.sign_out_confirm_action" = "Se déconnecter";
+"settings.account.sign_out_confirm_message" = "La synchronisation s’arrête. Vos choix de dossiers, l’historique et vos fichiers sont conservés. Pour retirer aussi l’autorisation accordée à Gdrox, allez sur myaccount.google.com/permissions.";
+"vm.error.sign_out_failed" = "Impossible de se déconnecter : %@";
 "settings.account.box_title" = "Compte";
 "settings.account.sync_folder" = "Dossier synchronisé : %@";
 "settings.account.change_folder" = "Changer de dossier…";

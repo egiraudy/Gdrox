@@ -256,6 +256,7 @@ struct SettingsTab: View {
 private struct AccountSettingsBox: View {
     @ObservedObject var vm: GdroxViewModel
     @State private var confirmRemove = false
+    @State private var confirmSignOut = false
 
     var body: some View {
         let l10n = vm.l10n
@@ -279,20 +280,41 @@ private struct AccountSettingsBox: View {
                             vm.changeSyncFolder(to: url.path)
                         }
                     }
-                    .disabled(profile?.account_email == nil || vm.isGeneratingReport)
+                    .disabled(profile?.account_email == nil || profile?.isSignedOut == true || vm.isGeneratingReport)
                 }
                 Text(l10n.string("settings.account.change_folder_hint"))
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                 HStack {
                     Spacer()
+                    if profile?.isSignedOut == true {
+                        Text(l10n.string("account.signed_out")).foregroundStyle(.secondary)
+                        Button(l10n.string("account.sign_in")) { vm.finishSetup() }
+                    } else {
+                        Button(l10n.string("settings.account.sign_out_button")) { confirmSignOut = true }
+                            .disabled(profile?.account_email == nil || vm.isGeneratingReport)
+                    }
                     Button(l10n.string("settings.account.remove_button"), role: .destructive) { confirmRemove = true }
                         .disabled(profile == nil || vm.isGeneratingReport)
+                }
+                if let error = vm.signOutError {
+                    Text(error).font(.caption).foregroundStyle(.red).textSelection(.enabled)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(6)
         }
+        // On a view of its own: two dialogs on one view would replace each other.
+        .background(Color.clear.confirmationDialog(
+            l10n.string("settings.account.sign_out_confirm_title"),
+            isPresented: $confirmSignOut
+        ) {
+            Button(l10n.string("settings.account.sign_out_confirm_action")) {
+                vm.signOut(profileID: vm.selectedProfileID)
+            }
+        } message: {
+            Text(l10n.string("settings.account.sign_out_confirm_message"))
+        })
         .confirmationDialog(
             vm.profileMessage("settings.account.remove_confirm_title", vm.selectedProfileID),
             isPresented: $confirmRemove

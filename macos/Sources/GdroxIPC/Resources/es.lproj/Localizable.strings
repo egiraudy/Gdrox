@@ -458,6 +458,13 @@
 "settings.language.label" = "Idioma de la interfaz:";
 "settings.language.system_default_format" = "Idioma del sistema (%@)";
 "settings.language.hint" = "Usa por defecto el idioma de macOS. Los cambios se aplican inmediatamente en todas las ventanas.";
+"account.signed_out" = "Sesión cerrada";
+"account.sign_in" = "Iniciar sesión";
+"settings.account.sign_out_button" = "Cerrar sesión…";
+"settings.account.sign_out_confirm_title" = "¿Cerrar la sesión de Google?";
+"settings.account.sign_out_confirm_action" = "Cerrar sesión";
+"settings.account.sign_out_confirm_message" = "La sincronización se detiene. Se conservan las carpetas elegidas, el historial y los archivos. Para retirar también el permiso concedido a Gdrox, ve a myaccount.google.com/permissions.";
+"vm.error.sign_out_failed" = "No se pudo cerrar la sesión: %@";
 "settings.account.box_title" = "Cuenta";
 "settings.account.sync_folder" = "Carpeta sincronizada: %@";
 "settings.account.change_folder" = "Cambiar carpeta…";
