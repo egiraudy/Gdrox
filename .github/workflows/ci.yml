@@ -73,6 +73,7 @@ jobs:
           scripts/tests/close-linked.test.sh
           scripts/tests/code-changed.test.sh
           scripts/tests/maintainer.test.sh
+          scripts/tests/merge-eligibility.test.sh
           scripts/tests/return-part-of.test.sh
           scripts/tests/review-identity.test.sh
           scripts/tests/strip-markdown.test.sh
