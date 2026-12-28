@@ -6,6 +6,8 @@ Each command is written to be copied as is; replace only the `<…>` parts and `
 
 ## Read
 
+**Building or reviewing? Keep the author filter.** The forms below print everyone's text, which only the triage run may read. In any other run, when reading issues or comments, add `select(.user.login == "<owner>") |` before the `{…}` that picks the fields (after `.[] |` in a list), and `author:<owner>` to a search. `AGENTS.md` (Standing rules) has the rule.
+
 The owner's login (`<owner>`), a person even when an organization holds the repo:
 ```bash
 git show origin/main:scripts/maintainer
