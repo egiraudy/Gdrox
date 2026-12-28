@@ -72,6 +72,8 @@ jobs:
           scripts/tests/check-ready.test.sh
           scripts/tests/close-linked.test.sh
           scripts/tests/code-changed.test.sh
+          scripts/tests/config.test.sh
+          scripts/tests/labels.test.sh
           scripts/tests/maintainer.test.sh
           scripts/tests/return-part-of.test.sh
           scripts/tests/review-identity.test.sh

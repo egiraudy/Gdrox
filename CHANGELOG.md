@@ -163,6 +163,7 @@
 - `Cargo.lock` refreshed (#109, #376). `actions/checkout` upgraded to v7 (#375).
 
 ### Project tooling and ticket workflow
+- The ticket workflow's project settings (areas, protected paths, checks, spec files, tracker issue) are in one checked file, `.ticket-flow.json`; `scripts/labels.sh` is the first to read it, and a PR that changes it always waits for a person (#519).
 - The merge gate and ticket scripts no longer drop the text after a code block whose closing fence is longer than its opening one, or after a line that starts with inline triple backticks, so a second verdict there is seen (#555, #557).
 - The maintainer-login test no longer searches other checkouts under `.claude/worktrees`, and a workflow step whose `OWNER=` line is commented out now fails it (#547, #556).
 - The merge gate no longer reads an example review inside an indented code block as a real one: the gate and every ticket script now share one rule for ignoring examples, `scripts/strip-markdown.sh` (#517, #554).
