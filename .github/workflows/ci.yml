@@ -40,7 +40,9 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
-        if: needs.changes.outputs.code != 'false'
+      # On every PR: a docs-only one can remove a file that .ticket-flow.json names (#519).
+      - name: Test the project config
+        run: scripts/tests/config.test.sh
       - name: Install the pinned Rust (rust-toolchain.toml)
         if: needs.changes.outputs.code != 'false'
         run: rustup toolchain install
@@ -72,7 +74,6 @@ jobs:
           scripts/tests/check-ready.test.sh
           scripts/tests/close-linked.test.sh
           scripts/tests/code-changed.test.sh
-          scripts/tests/config.test.sh
           scripts/tests/labels.test.sh
           scripts/tests/maintainer.test.sh
           scripts/tests/merge-eligibility.test.sh

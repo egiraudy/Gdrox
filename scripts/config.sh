@@ -14,8 +14,9 @@ die() { echo "config: $file: $1" >&2; exit 1; }
 [ -f "$file" ] || die "no such file"
 jq -es 'length == 1' "$file" >/dev/null 2>&1 || die "not one valid JSON value"
 
-# jq keeps only the last of two equal keys, which could silently drop a protected path.
-repeated="$(jq -rn --stream '[inputs | select(length == 2) | .[0]] | group_by(.) | .[] | select(length > 1) | .[0] | map(tostring) | join(".")' "$file")"
+# jq keeps only the last of two equal keys, which could silently drop a protected path. The stream has
+# one event per value and one where each object or list closes, so a repeated section counts too.
+repeated="$(jq -rn --stream '[inputs | if length == 2 then .[0] else .[0][:-1] end] | group_by(.) | .[] | select(length > 1) | .[0] | map(tostring) | join(".")' "$file")"
 [ -z "$repeated" ] || die "set twice: $(printf '%s' "$repeated" | tr '\n' ' ')"
 
 problems="$(jq -r '

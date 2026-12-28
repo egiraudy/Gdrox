@@ -33,6 +33,9 @@ cat .ticket-flow.json .ticket-flow.json > "$work/c.json"; refused "two JSON valu
 echo '[]' > "$work/c.json"; refused "not an object" "must hold an object"
 sed 's/"tracker_issue": 269,/"tracker_issue": 269, "tracker_issue": 1,/' .ticket-flow.json > "$work/c.json"
 refused "a key set twice" "set twice: operations.tracker_issue"
+# Different keys inside, so only the section itself repeats.
+sed 's/^  "areas": {$/  "areas": {"ghost": {"risky": true}}, "areas": {/' .ticket-flow.json > "$work/c.json"
+refused "a section set twice" "set twice: areas"
 
 bad "an unknown section" 'top level: unknown key "extra"' '.extra = {}'
 for s in product areas paths checks docs operations; do

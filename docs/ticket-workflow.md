@@ -285,7 +285,7 @@ flowchart TD
 
 Every path is a regular expression for the whole path from the top of the repository, written without `^` and `$`: `docs/.+`, not `docs/**`. In JSON, a literal dot is `\\.`.
 
-Today only `scripts/labels.sh` reads the file. The merge gate (`merge-gate.yml` and `scripts/merge-eligibility.sh`) and `scripts/check-ready.sh` still use their own copies of the paths, checks, veto window and risky areas, so change both together: `scripts/tests/config.test.sh` fails when they differ.
+Today only `scripts/labels.sh` reads the file. The merge gate (`merge-gate.yml` and `scripts/merge-eligibility.sh`) and `scripts/check-ready.sh` still use their own copies of the paths, checks, veto window and risky areas, so change both together: `scripts/tests/config.test.sh` fails when they pick different existing files or values. It cannot see a pattern for files that do not exist yet. CI runs that test on docs-only PRs too, since removing or renaming a doc can break a pattern.
 
 ## Releases
 - One milestone per version (`v0.2.0`). Triage puts every `sev:P0`/`P1` in the next milestone.
