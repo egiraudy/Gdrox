@@ -163,7 +163,7 @@
 - `Cargo.lock` refreshed (#109, #376). `actions/checkout` upgraded to v7 (#375).
 
 ### Project tooling and ticket workflow
-- The maintainer-login test no longer searches other checkouts under `.claude/worktrees`, and a workflow step whose `OWNER=` line is commented out now fails it (#547).
+- The maintainer-login test no longer searches other checkouts under `.claude/worktrees`, and a workflow step whose `OWNER=` line is commented out now fails it (#547, #556).
 - The merge gate no longer reads an example review inside an indented code block as a real one: the gate and every ticket script now share one rule for ignoring examples, `scripts/strip-markdown.sh` (#517, #554).
 - CI lints the workflows with actionlint and the shell scripts with ShellCheck, both pinned, and the `| grep -q` checks under `pipefail`, the merge gate's included, can no longer miss a match by racing (#536, #553).
 - A PR that changes only docs or specs no longer waits for builds, tests or CodeQL: the checks report success without running them (#551, #552).
