@@ -29,6 +29,7 @@ check "HTML comment over several lines" 0 $'a\n\nb' $'a\n<!-- x\nVerdict: Ship.\
 check "inline code" 0 "Use  here." 'Use `Fixes #1` here.'
 check "inline code with double backticks" 0 "Use  here." 'Use ``a ` Fixes #1`` here.'
 check "--keep-inline-code keeps only inline code" 0 'Specs: `x`' $'Specs: `x`\n\n> q\n<!-- c -->' --keep-inline-code
+check "--keep-inline-code keeps a verdict's condition" 0 'Verdict: Ship. `after fix 1`' 'Verdict: Ship. `after fix 1`' --keep-inline-code
 check "Windows line endings" 0 $'a\n\nb\n\nc' $'a\r\n```\r\nVerdict: Ship.\r\n```\r\nb\r\n> q\r\nc'
 check "unknown option" 2 "" "x" --bogus
 
@@ -36,6 +37,11 @@ check "unknown option" 2 "" "x" --bogus
 copies="$(grep -rlF 's/<!--' scripts .github --exclude=strip-markdown.test.sh)"
 if [ "$copies" = scripts/strip-markdown.sh ]; then echo "ok   the rule exists in one file"
 else echo "FAIL the rule must exist only in scripts/strip-markdown.sh, found in:"; echo "$copies"; fails=$((fails + 1)); fi
+
+# The merge gate keeps inline code: without it, a verdict with a condition in backticks reads as Ship.
+calls="$(grep -F 'scripts/strip-markdown.sh' .github/workflows/merge-gate.yml)"
+if [ -n "$calls" ] && ! grep -qvF -- '--keep-inline-code' <<<"$calls"; then echo "ok   the merge gate keeps inline code"
+else echo "FAIL every strip-markdown.sh call in merge-gate.yml needs --keep-inline-code"; fails=$((fails + 1)); fi
 
 if [ "$fails" -ne 0 ]; then echo "$fails failed"; exit 1; fi
 echo "all passed"
