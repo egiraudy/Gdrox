@@ -1,8 +1,13 @@
 #!/usr/bin/env bash
 # Creates or updates every issue label of the ticket workflow (docs/ticket-workflow.md).
 # Safe to rerun. Needs the `gh` CLI, signed in with write access to the repository.
+# Area labels and severity descriptions come from .ticket-flow.json (scripts/config.sh).
 # Usage: scripts/labels.sh [owner/repo]
 set -euo pipefail
+config="$(dirname "$0")/config.sh"
+# Read before the first gh call, so a bad config changes no label.
+areas="$("$config" '.areas | to_entries[] | "\(.key):\(.value.description)"')"
+severities="$("$config" '.product.severities | .P0, .P1, .P2, .P3')"
 repo="${1:-$(gh repo view --json nameWithOwner --jq .nameWithOwner)}"
 
 label() { gh label create "$1" --repo "$repo" --color "$2" --description "$3" --force >/dev/null; echo "  $1"; }
@@ -31,19 +36,18 @@ label type:manual-check fef2c0 "Only a person can check it (real Drive, account 
 label type:release      0e8a16 "Release process and release tasks"
 
 echo "sev: (bugs only)"
-label sev:P0 b60205 "Data loss, a wrong change on Drive, or sync stops for good"
-label sev:P1 d93f0b "Wrong result the user notices; files at risk but recoverable"
-label sev:P2 fbca04 "Degraded behavior, edge case, noise, or caught by a safety net"
-label sev:P3 fef2c0 "Hygiene: logs, wording, dead code, small leaks"
+{
+  read -r p0; read -r p1; read -r p2; read -r p3
+} <<<"$severities"
+label sev:P0 b60205 "$p0"
+label sev:P1 d93f0b "$p1"
+label sev:P2 fbca04 "$p2"
+label sev:P3 fef2c0 "$p3"
 
 echo "area:"
-for a in planner:"Sync planner" executor:"Executor and launch recovery" safety:"Safety Gate and Holding" \
-         selective:"Selective sync" conflicts:"Conflict handling" db:"State database" \
-         drive-api:"Drive client, quota, OAuth" agent:"Agent daemon and IPC" cli:"Command-line shell" \
-         mac-app:"SwiftUI app, Supervisor, Finder" fs:"macOS file layer and watcher" docs:"Docs and specs" \
-         release:"Build, signing, updater" tooling:"CI, mutants, deny, scripts"; do
+while IFS= read -r a; do
   label "area:${a%%:*}" ededed "${a#*:}"
-done
+done <<<"$areas"
 
 echo "status:"
 label status:triage         fbca04 "New, not checked yet"

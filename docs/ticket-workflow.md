@@ -55,7 +55,7 @@ Each label belongs to one group. A ticket carries **exactly one** label from `ty
 **Hard-stop files:** files that enforce the safety invariants, hold credentials or security boundaries, or govern the build and merge gate. A PR touching any of them always needs a human merge, even if its issue is labeled `lane:auto`:
 - **Invariant-enforcing:** `crates/gdrox-core/src/safety.rs` (`SafetyGate`), `crates/gdrox-core/src/holding.rs`, `crates/gdrox-core/src/db.rs` (DB migrations / `StateDb`), `crates/gdrox-platform-macos/src/local_fs.rs` (`LocalFs::purge`), `crates/gdrox-drive/src/client.rs` (Drive trash path / HTTP calls), including any `<name>/...` submodules.
 - **Security, credentials, FFI, protocol, and updater:** `crates/gdrox-core/src/updater.rs`, `crates/gdrox-drive/src/oauth.rs`, `crates/gdrox-drive/src/tls.rs`, `crates/gdrox-platform-macos/src/host.rs` (macOS Keychain), `crates/gdrox-platform-macos/src/bridge.rs` and `crates/gdrox-platform-macos/objc/` (ObjC FFI), `crates/gdrox-ipc/`, `macos/Sources/GdroxIPC/`, `macos/Sources/GdroxSupervisor/`, `macos/Sources/GdroxFinderSync/`, `macos/Packaging/`.
-- **Gate, CI, scripts, agent rules, setup/legal docs, and manifests:** `.github/`, `scripts/`, `.agents/`, `.claude/`, `.cargo/`, `AGENTS.md`, `CLAUDE.md`, `Cargo.toml`, `*/Cargo.toml`, `Cargo.lock`, `deny.toml`, `rust-toolchain.toml`, `rustfmt.toml`, `crates/*/build.rs`, `macos/Package.swift`, `macos/Package.resolved`, `LICENSE`, `NOTICE`, `TRADEMARKS.md`, `docs/ticket-workflow.md`, `docs/development.md`, `docs/build-from-source.md`, `docs/oauth-setup.md`, `docs/privacy-policy.md`, `docs/terms-of-service.md`.
+- **Gate, CI, scripts, agent rules, setup/legal docs, and manifests:** `.ticket-flow.json`, `.github/`, `scripts/`, `.agents/`, `.claude/`, `.cargo/`, `AGENTS.md`, `CLAUDE.md`, `Cargo.toml`, `*/Cargo.toml`, `Cargo.lock`, `deny.toml`, `rust-toolchain.toml`, `rustfmt.toml`, `crates/*/build.rs`, `macos/Package.swift`, `macos/Package.resolved`, `LICENSE`, `NOTICE`, `TRADEMARKS.md`, `docs/ticket-workflow.md`, `docs/development.md`, `docs/build-from-source.md`, `docs/oauth-setup.md`, `docs/privacy-policy.md`, `docs/terms-of-service.md`.
 
 ### `status:` (where the ticket is in its life)
 | Label | Meaning | Who moves it here |
@@ -271,6 +271,23 @@ flowchart TD
   - **Post-merge CI failure** (`merge-gate-tripwire.yml`): triggers when `CI` fails on `main` for a merge-gate commit. It never pushes to `main`: it sets `AUTO_MERGE=off`, opens a `chore: revert #N after main CI failure` PR (reusing an existing open one for that commit), and posts an alert on #269 linking the failed run and the revert PR. Setting the variable needs an owner-provisioned repository secret `AUTO_MERGE_PAUSE_TOKEN` (a fine-grained token with **Variables: Read and write**), and opening the PR with `GITHUB_TOKEN` needs **Settings → Actions → General → Allow GitHub Actions to create and approve pull requests**. When either is missing, the tripwire alerts loudly on #269 so the owner can flip `AUTO_MERGE=off` or open the PR by hand. Revert PRs opened by `GITHUB_TOKEN` don't start `pull_request` workflows until a push or reopen.
   - **Weekly digest** (`merge-gate-digest.yml`): summarizes the past 7 days of auto-merges, follow-up `fix:` PRs that reference an earlier auto-merged PR, and `main` CI failures or tripwire revert PRs.
 - **Limit:** agents act through the owner's account, so GitHub can't tell their comments, statuses or labels from the owner's. The `Builder:`/`Reviewer:` session ids catch an honest mistake, a session reviewing its own PR, but a session that lies about its id is not stopped. The gate stops mistakes and work from strangers. Against an agent run that was itself manipulated, the protection is the separate builder and reviewer sessions, plus the path list.
+
+## Project config
+
+`.ticket-flow.json` holds the values of this workflow that are specific to Gdrox. `scripts/config.sh` checks the whole file and prints what a `jq` filter selects from it, for example `scripts/config.sh '.operations.tracker_issue'`. If anything in the file is wrong, it prints every problem and no value. A PR that changes the file always waits for a person.
+
+| Section | Holds |
+|---|---|
+| `product` | `name`, `description`, `safety_rules` (word for word as in `AGENTS.md`) and `severities`: what `P0` to `P3` mean, used as the `sev:` label descriptions. |
+| `areas` | One entry per `area:` label: its `description` (the label's text), the `paths` its code lives in, and `risky`, which is `true` for the [data-safety areas](#area-where-the-change-lands). Areas may overlap, and some files belong to none. |
+| `paths` | `needs_person`: the hard-stop files, in the three groups above (`invariants`, `security`, `governance`). `may_merge_alone`: the base allowed paths of `lane:auto`. |
+| `checks` | `required`: the CI checks every auto-merge needs. `local`: the commands to run before opening a PR. `extra`: what a change to the given `paths` needs on top: a `test` file added or updated, or a CI `check` with the `local` command that runs the same thing. |
+| `docs` | `specs`: the spec files. `changelog`: the changelog. |
+| `operations` | `tracker_issue`: the pinned status tracker. `veto_hours`: the length of the veto window. `stale_claim_hours`: how long a claimed ticket may go without a push. |
+
+Every path is a regular expression for the whole path from the top of the repository, written without `^` and `$`: `docs/.+`, not `docs/**`. In JSON, a literal dot is `\\.`.
+
+Today only `scripts/labels.sh` reads the file. The merge gate (`merge-gate.yml` and `scripts/merge-eligibility.sh`) and `scripts/check-ready.sh` still use their own copies of the paths, checks, veto window and risky areas, so change both together: `scripts/tests/config.test.sh` fails when they pick different existing files or values. It cannot see a pattern for files that do not exist yet. CI runs that test on docs-only PRs too, since removing or renaming a doc can break a pattern.
 
 ## Releases
 - One milestone per version (`v0.2.0`). Triage puts every `sev:P0`/`P1` in the next milestone.
