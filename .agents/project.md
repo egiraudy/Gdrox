@@ -28,7 +28,7 @@ The paths and descriptions are in `areas`. What they leave out:
 
 ## Lanes
 What the general lane rules mean here:
-- **`lane:auto` inside `paths.may_merge_alone`:** docs and test tickets, plus `type:bug` (`sev:P2`/`P3`) and `type:chore` tickets that are UI-only `area:mac-app`, in `macos/Sources/GdroxApp/Views/*.swift`.
+- **`lane:auto` inside `paths.may_merge_alone`:** docs and test tickets, plus `type:bug` (`sev:P2`/`P3`) and `type:chore` tickets that are UI-only `area:mac-app`, in `macos/Sources/GdroxApp/Views/*.swift`. Any other bug or chore ticket inside those paths is `lane:agent-pr`.
 - **`lane:auto` in source that needs a test:** `size:S` fixes in the non-hard-stop files of the data-safety crates (`gdrox-core`, `gdrox-drive`, `gdrox-platform-macos`), with a simulator test added or updated under `crates/gdrox-sim/tests/` and, for `gdrox-core`, 0 new missed mutants.
 - **"Any other production code" (`lane:agent-pr`):** `agent`, `cli` and `release`; `mac-app` outside `Views/`, meaning `GdroxApp.swift`, `GdroxViewModel.swift`, `AttentionNotifier.swift`, `GdroxIPC/`, `GdroxFinderSync/`, `GdroxSupervisor/` and updater code; and unit tests inside `crates/*/src/` outside the `size:S` rule above.
 - **Test-only tickets** may be `lane:auto`, even in a data-safety area, when they change only files under `crates/*/tests/` or `macos/Tests/`.
@@ -36,7 +36,7 @@ What the general lane rules mean here:
 
 ## Building
 - **Bug repros:** sync behavior gets a simulator test in `crates/gdrox-sim/tests/`; anything else a unit test next to the code.
-- **`macos/` changed:** without Xcode, use the Command Line Tools variant in `docs/development.md` (section 7). Say so if you couldn't run it; CI will.
+- **The Swift build and tests** are needed only when `macos/` changed. Without Xcode, use the Command Line Tools variant in `docs/development.md` (section 7). Say so if you couldn't run it; CI will.
 - **`cargo deny check`** is needed when `Cargo.toml` or `Cargo.lock` changed.
 - **Mutation check** (`checks.extra`, `mutants`): run `git fetch` first, so it measures the same diff as the reviewer. Every new missed mutant needs a test. On `lane:agent-pr` a line in the PR saying why it is equivalent also does; on `lane:auto` no accepted equivalent mutant is allowed.
 - **Conflicts with `main`:** if `Cargo.toml` conflicts, keep both sides' dependency lines. If `Cargo.lock` conflicts, take main's (`git checkout --theirs Cargo.lock`) and run `cargo update -w`; never merge it by hand.

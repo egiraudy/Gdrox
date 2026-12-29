@@ -87,7 +87,7 @@ The copy goes one way: **change the label, not the native status**. An open stat
 | `lane:agent-pr` | Claim, build, review, open the PR. | Approve the merge (or let the veto window expire for eligible `sev:P2`/`P3` non-hard-stop PRs). | Anything touching a **hard-stop file**; any change to source that `checks.extra` pairs with a test when it is `size:M`, `sev:P0`/`P1` or `type:feature`, lacks that test, or leaves an accepted exception in an extra check; any other production code, and unit tests inside it; CI, scripts, agent rules and dependencies; docs outside the base allowed paths (workflow, setup, legal); `type:chore` outside the allowed paths; `type:feature` (requires `approved`); and every `sev:P0`/`P1`. |
 | `lane:human` | Prepare: gather facts, draft steps, propose options. | Do the work or decide. | `type:manual-check`, `type:release` signing steps, `status:needs-decision`, anything needing credentials or real accounts. |
 
-The [project page](#project-config) (**Lanes**) says what these mean for this project's code.
+The [project page](#project-config) (**Lanes**) says what these mean for this project's code. It can narrow `lane:auto`, never widen it: where it is stricter, follow it.
 
 **Precedence:** pick the strictest lane that applies (`lane:human` > `lane:agent-pr` > `lane:auto`). A `type:test` ticket that changes only test files inside the base allowed paths may be `lane:auto` even when its `area:` is risky (unit tests inside production source are `lane:agent-pr` unless the `size:S` rule above applies).
 
@@ -219,7 +219,7 @@ Triage, building and reviewing run as separate sessions, so triage's exposure to
 flowchart TD
     pr([Open PR into main]) --> rg{"review-gate:<br/>latest 'Reviewed: head' comment<br/>has exactly one Verdict: Ship.?"}
     rg -->|no| wait[Pending or failed:<br/>a new push needs a fresh review]
-    rg -->|yes| pre{"Common prerequisites?<br/>own-repo branch by owner, not draft,<br/>no conflict, no hold, 6 checks green,<br/>no hard-stop file, closing issues<br/>owner-opened, no hold or lane:human"}
+    rg -->|yes| pre{"Common prerequisites?<br/>own-repo branch by owner, not draft,<br/>no conflict, no hold, required checks green,<br/>no hard-stop file, closing issues<br/>owner-opened, no hold or lane:human"}
     pre -->|no| person[Owner merges]
     pre -->|yes| lane{Closing issues' lane}
     lane -->|"all lane:auto, files inside allowed paths<br/>(source changes: size:S, required test)"| now([Merge immediately])

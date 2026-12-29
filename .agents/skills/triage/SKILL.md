@@ -56,7 +56,7 @@ The project page says what the paths leave out.
 - `lane:auto`: `type:docs`, `type:test`, `type:chore` and `sev:P2`/`P3` `type:bug` tickets whose changes stay inside `paths.may_merge_alone`; **plus** `size:S` `type:bug` (`sev:P2`/`P3`) and `type:chore` fixes in files that are not hard stops and that a `checks.extra` entry pairs with a `test` path, when the fix will add or update such a test and leave every extra `check` fully green. **Precedence for tests:** a `type:test` ticket that changes only test files inside `paths.may_merge_alone` may be `lane:auto` even when its `area:` is risky.
 - `lane:agent-pr`: everything else: anything touching a **hard-stop file** (`paths.needs_person`), or that might; any change to source that `checks.extra` pairs with a test when it is `size:M`, `sev:P0`/`P1` or `type:feature`, lacks that test, or leaves an accepted exception in an extra check; any other production code, and unit tests inside it; CI, scripts, agent rules and dependencies; docs outside `paths.may_merge_alone`; `type:feature` (requires `approved`); and every `sev:P0` and `sev:P1`.
 
-The project page (**Lanes**) says what these mean for this project's code.
+The project page (**Lanes**) says what these mean for this project's code. Read it before you set `lane:auto`: it can narrow that lane, never widen it, and where it is stricter, follow it.
 
 Never lower a lane a person set. Raising it is always fine.
 
