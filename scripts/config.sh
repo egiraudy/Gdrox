@@ -97,9 +97,11 @@ problems="$(jq -r '
       (.project_page | need("docs.project_page"; text; "must be text")),
       (.changelog | need("docs.changelog"; text; "must be text"))),
 
-    (.operations | keys_are("operations"; ["tracker_issue", "veto_hours", "stale_claim_hours"]; [])),
-    (.operations | objects | to_entries[] | .key as $k | .value |
-      need("operations.\($k)"; hours; "must be a whole number above 0"))
+    (.operations | keys_are("operations"; ["tracker_issue", "veto_hours", "stale_claim_hours", "conflict_advice"]; [])),
+    (.operations | objects |
+      (.conflict_advice | need("operations.conflict_advice"; text; "must be text")),
+      (del(.conflict_advice) | to_entries[] | .key as $k | .value |
+        need("operations.\($k)"; hours; "must be a whole number above 0")))
   end' "$file")" || die "could not be checked"
 if [ -n "$problems" ]; then
   printf '%s\n' "$problems" | while IFS= read -r p; do echo "config: $p" >&2; done

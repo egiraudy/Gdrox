@@ -2,7 +2,7 @@ name: Merge gate tripwire
 
 # Post-merge CI failure tripwire (#404): when CI fails on main for a commit merged by
 # .github/workflows/merge-gate.yml, opens a revert PR against main, sets AUTO_MERGE=off
-# (when secrets.AUTO_MERGE_PAUSE_TOKEN is provisioned), and posts an alert on #269.
+# (when secrets.AUTO_MERGE_PAUSE_TOKEN is provisioned), and posts an alert on the status tracker.
 # Commit and PR text is untrusted: it reaches shell scripts through `env` or the API, never `${{ }}`.
 
 on:
@@ -27,7 +27,7 @@ jobs:
     permissions:
       contents: write      # push the revert branch
       pull-requests: write # open the revert PR
-      issues: write        # post the alert on #269
+      issues: write        # post the alert on the status tracker
       actions: read        # read workflow run metadata
     steps:
       - name: Check whether failed main CI run is for a merge-gate commit
@@ -62,7 +62,7 @@ jobs:
           ref: main
           fetch-depth: 0
 
-      - name: "Pause auto-merge, open revert PR, and alert #269"
+      - name: Pause auto-merge, open revert PR, and alert on the status tracker
         if: steps.check.outputs.is_merge_gate == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
@@ -73,7 +73,6 @@ jobs:
           RUN_ID: ${{ github.event.workflow_run.id }}
           RUN_URL: ${{ github.event.workflow_run.html_url }}
           CURRENT_AUTO_MERGE: ${{ vars.AUTO_MERGE }}
-          TRACKER_ISSUE: "269"
         run: |
           set -euo pipefail
           err_file="$(mktemp)"
@@ -107,6 +106,14 @@ jobs:
             fi
           else
             pause_note="**Action required:** \`AUTO_MERGE\` is still \`${CURRENT_AUTO_MERGE:-unset}\` — flip \`AUTO_MERGE\` to \`off\` manually in **Settings → Secrets and variables → Actions → Variables**. (\`GITHUB_TOKEN\` cannot write Actions variables; to automate pausing, add repository secret \`AUTO_MERGE_PAUSE_TOKEN\` using a fine-grained PAT or GitHub App token scoped to this repo with **Variables: Read and write**.)"
+          fi
+
+          # Read before the revert touches the checkout, but after the pause: a bad project config must
+          # not stop the pause or the revert, only the alert, which then has nowhere to go.
+          if ! TRACKER_ISSUE="$(scripts/config.sh .operations.tracker_issue)"; then
+            TRACKER_ISSUE=""
+            hard_error=1
+            echo "::error::.ticket-flow.json is missing or invalid (see above): no alert can be posted. $pause_note"
           fi
 
           # 2. Reuse an existing open revert PR for this commit (including fallback -<run_id> branches)
@@ -151,7 +158,7 @@ jobs:
                 cat "$err_file" >&2
               else
                 pr_body="$(cat <<EOF
-          Part of #$TRACKER_ISSUE
+          Part of #${TRACKER_ISSUE:-$PR_NUM}
 
           **What changes**
           - Reverts merge-gate commit \`$HEAD_SHA\` (PR #$PR_NUM) after post-merge \`CI\` failed on \`main\`: $RUN_URL
@@ -178,7 +185,8 @@ jobs:
             fi
           fi
 
-          # 3. Alert on #269 once per failed CI run.
+          # 3. Alert on the status tracker once per failed CI run.
+          if [ -z "$TRACKER_ISSUE" ]; then exit "$hard_error"; fi
           marker="<!-- tripwire-ci-fail:$RUN_ID -->"
           existing_comments="$(gh api --paginate "repos/$R/issues/$TRACKER_ISSUE/comments?per_page=100" \
             --jq '.[] | select(.user.login == "github-actions[bot]") | .body')"

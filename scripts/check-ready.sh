@@ -13,6 +13,10 @@
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 
+# Which areas are risky and where their tests live: .ticket-flow.json. Without it nothing is ready.
+config="$("$here/config.sh" .)" || { echo "not ready: the project config (.ticket-flow.json) is missing or invalid"; exit 1; }
+risky_areas="$(jq -r '.areas | to_entries[] | select(.value.risky) | "area:\(.key)"' <<<"$config")"
+
 labels="${ISSUE_LABELS:-}"
 body="$(printf '%s' "${ISSUE_BODY:-}" | "$here/strip-markdown.sh")"
 # ISSUE_COMMENTS holds one comment per \x1e-separated record. Each is stripped on its own, so an
@@ -67,13 +71,13 @@ heading 'Goal|What happens' || no "the body has no Goal or What happens section"
 heading 'Fix|Proposal|Proposed fix' || no "the body has no Fix or Proposal section"
 heading 'Done when' || no "the body has no Done when section"
 
-# Bugs in data-safety areas need a repro: a simulator test, or exact steps.
-if has type:bug &&
-  grep -qE '^area:(planner|executor|safety|selective|conflicts|db|fs|drive-api)$' <<<"$labels"; then
+# Bugs in risky areas need a repro: a test file where checks.extra wants one, or exact steps.
+if has type:bug && [ -n "$risky_areas" ] && grep -qxF "$risky_areas" <<<"$labels"; then
   # "no repro yet" and "needs a repro" don't count as one.
   claims="$(printf '%s' "$body" | perl -0pe 's/\b(?:no|without|missing|needs?)\s+(?:a\s+)?repro\w*//gi')"
-  grep -qiE 'repro|crates/gdrox-sim/tests|steps to' <<<"$claims" ||
-    no "a data-safety bug needs a repro (a simulator test or exact steps)"
+  jq -e --arg claims "$claims" '["repro", "steps to", (.checks.extra[].test // empty)]
+      | any(.[]; . as $p | $claims | test($p; "i"))' <<<"$config" >/dev/null ||
+    no "a bug in a risky area needs a repro (a test or exact steps)"
 fi
 
 # Same blocker syntax as extract_blockers in tickets.yml: change them together. The owner's
