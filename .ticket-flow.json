@@ -163,6 +163,7 @@
   },
   "docs": {
     "specs": ["specs/Gdrox user stories.md", "specs/Gdrox architecture.md"],
+    "project_page": ".agents/project.md",
     "changelog": "CHANGELOG.md"
   },
   "operations": {

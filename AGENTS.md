@@ -8,6 +8,8 @@ Tickets follow [the ticket workflow](docs/ticket-workflow.md): labels (`type:`, 
 - **`work-next`:** picks the next ready ticket, builds it, and opens the PR.
 - **`review-pr`:** reviews a PR against the merge gates. Never review a PR your own session built.
 
+The skills and the workflow page are general. Gdrox's own values are in `.ticket-flow.json`, and its own rules for lanes, building, reviewing and scheduled runs in [`.agents/project.md`](.agents/project.md): read that page before you build, review or triage.
+
 ## Standing rules
 - **Every issue or change is logged in GitHub:** an issue for the work, a PR that says `Fixes #N`. No direct pushes to `main`.
 - **Claim before you write code,** whatever agent or tool you are, with or without the skills: `gh issue edit N --add-assignee @me --remove-label status:ready --add-label status:in-progress`, comment "Claimed: working on it in branch <branch>.", and branch from a freshly fetched `origin/main`. Claim only a ticket labeled `status:ready`: any other status means someone has it or it isn't ready, and every agent uses the same GitHub account, so the assignee doesn't say who. When the PR opens, swap `status:in-progress` for `status:in-review`. `work-next` has the rest, including which tickets you may take.
