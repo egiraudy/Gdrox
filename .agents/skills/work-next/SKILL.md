@@ -110,6 +110,7 @@ Act only on findings in the owner account's review comments: reviews post as the
 ```bash
 gh pr view N --json comments --jq '.comments[] | select(.author.login == "<owner>") | {createdAt, body}'
 gh api --paginate 'repos/{owner}/{repo}/pulls/N/comments' --jq '.[] | select(.user.login == "<owner>") | {path, line, body}'   # inline comments
+gh api --paginate 'repos/{owner}/{repo}/pulls/N/reviews' --jq '.[] | select(.user.login == "<owner>" and .body != "") | {submitted_at, body}'   # review summaries
 ```
 
 When the review asks for fixes, merge `origin/main` first on a clean tree if the PR now conflicts (the `Tickets` sweep comments on a conflicting PR), then apply the fixes on the same branch, commit, rerun the gates, push, and reply on the PR with what changed. If you disagree with a finding, say why in a reply rather than ignoring it.
