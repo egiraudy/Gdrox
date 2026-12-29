@@ -1,0 +1,173 @@
+{
+  "product": {
+    "name": "Gdrox",
+    "description": "Two-way Google Drive sync engine for macOS",
+    "safety_rules": [
+      "Never call Google Drive's `files.delete` or `emptyTrash`. Only set `trashed=true`.",
+      "Never unlink user data outside `LocalFs::purge`, which needs a `PurgePermit` issued by the `SafetyGate`.",
+      "When uncertain, pause or merge. Never delete."
+    ],
+    "severities": {
+      "P0": "Data loss, a wrong change on Drive, or sync stops for good",
+      "P1": "Wrong result the user notices; files at risk but recoverable",
+      "P2": "Degraded behavior, edge case, noise, or caught by a safety net",
+      "P3": "Hygiene: logs, wording, dead code, small leaks"
+    }
+  },
+  "areas": {
+    "planner": {
+      "description": "Sync planner",
+      "paths": ["crates/gdrox-core/src/planner\\.rs"],
+      "risky": true
+    },
+    "executor": {
+      "description": "Executor and launch recovery",
+      "paths": ["crates/gdrox-core/src/executor\\.rs"],
+      "risky": true
+    },
+    "safety": {
+      "description": "Safety Gate and Holding",
+      "paths": ["crates/gdrox-core/src/(safety|holding)\\.rs"],
+      "risky": true
+    },
+    "selective": {
+      "description": "Selective sync",
+      "paths": ["crates/gdrox-core/src/selective\\.rs"],
+      "risky": true
+    },
+    "conflicts": {
+      "description": "Conflict handling",
+      "paths": ["crates/gdrox-core/src/conflicts\\.rs"],
+      "risky": true
+    },
+    "db": {
+      "description": "State database",
+      "paths": ["crates/gdrox-core/src/(db|naming|timezone)\\.rs"],
+      "risky": true
+    },
+    "drive-api": {
+      "description": "Drive client, quota, OAuth",
+      "paths": ["crates/gdrox-drive/.+"],
+      "risky": true
+    },
+    "agent": {
+      "description": "Agent daemon and IPC",
+      "paths": ["crates/gdrox-(agent|ipc)/.+"],
+      "risky": false
+    },
+    "cli": {
+      "description": "Command-line shell",
+      "paths": ["crates/gdrox-cli/.+"],
+      "risky": false
+    },
+    "mac-app": {
+      "description": "SwiftUI app, Supervisor, Finder",
+      "paths": ["macos/.+"],
+      "risky": false
+    },
+    "fs": {
+      "description": "macOS file layer and watcher",
+      "paths": ["crates/gdrox-platform-macos/.+"],
+      "risky": true
+    },
+    "docs": {
+      "description": "Docs and specs",
+      "paths": ["(docs|specs)/.+", "README\\.md"],
+      "risky": false
+    },
+    "release": {
+      "description": "Build, signing, updater",
+      "paths": [
+        "crates/gdrox-core/src/updater\\.rs",
+        "macos/Packaging/.+",
+        "scripts/(build-macos-app|build-number|release)\\.sh",
+        "\\.github/workflows/release\\.yml"
+      ],
+      "risky": false
+    },
+    "tooling": {
+      "description": "CI, mutants, deny, scripts",
+      "paths": ["\\.github/.+", "scripts/.+", "\\.cargo/.+", "deny\\.toml", "\\.ticket-flow\\.json"],
+      "risky": false
+    }
+  },
+  "paths": {
+    "needs_person": {
+      "invariants": [
+        "crates/gdrox-core/src/(safety|holding|db)(\\.rs|/.*)",
+        "crates/gdrox-platform-macos/src/local_fs(\\.rs|/.*)",
+        "crates/gdrox-drive/src/client(\\.rs|/.*)"
+      ],
+      "security": [
+        "crates/gdrox-core/src/updater(\\.rs|/.*)",
+        "crates/gdrox-drive/src/(oauth|tls)(\\.rs|/.*)",
+        "crates/gdrox-platform-macos/src/(host|bridge)(\\.rs|/.*)",
+        "crates/gdrox-platform-macos/objc/.*",
+        "crates/gdrox-ipc/.*",
+        "macos/Sources/(GdroxIPC|GdroxSupervisor|GdroxFinderSync)/.*",
+        "macos/Packaging/.*"
+      ],
+      "governance": [
+        "\\.ticket-flow\\.json",
+        "\\.github/.*",
+        "scripts/.*",
+        "\\.agents/.*",
+        "\\.claude/.*",
+        "\\.cargo/.*",
+        "AGENTS\\.md",
+        "CLAUDE\\.md",
+        "(.+/)?Cargo\\.toml",
+        "Cargo\\.lock",
+        "deny\\.toml",
+        "rust-toolchain\\.toml",
+        "rustfmt\\.toml",
+        "crates/[^/]+/build\\.rs",
+        "macos/Package\\.(swift|resolved)",
+        "LICENSE",
+        "NOTICE",
+        "TRADEMARKS\\.md",
+        "docs/(ticket-workflow|development|build-from-source|oauth-setup|privacy-policy|terms-of-service)\\.md"
+      ]
+    },
+    "may_merge_alone": [
+      "CHANGELOG\\.md",
+      "docs/user-guide\\.md",
+      "docs/origin\\.md",
+      "docs/images/[^/]+",
+      "specs/[^/]+\\.md",
+      "crates/[^/]+/tests/.+",
+      "macos/Tests/.+",
+      "macos/Sources/GdroxApp/Views/[^/]+\\.swift"
+    ]
+  },
+  "checks": {
+    "required": ["check-portable", "check-macos", "check-macos-intel", "dependencies", "pr-gates"],
+    "local": [
+      "cargo fmt --all -- --check",
+      "cargo clippy --workspace --all-targets -- -D warnings",
+      "cargo test --workspace",
+      "cargo deny check",
+      "cd macos && swift build && swift test"
+    ],
+    "extra": [
+      {
+        "paths": ["crates/(gdrox-core|gdrox-drive|gdrox-platform-macos)/src/.+\\.rs"],
+        "test": "crates/gdrox-sim/tests/.+\\.rs"
+      },
+      {
+        "paths": ["crates/gdrox-core/src/.*"],
+        "check": "mutants",
+        "local": "cargo mutants -p gdrox-core --in-diff <(git diff origin/main...HEAD) -j 3 --minimum-test-timeout 120"
+      }
+    ]
+  },
+  "docs": {
+    "specs": ["specs/Gdrox user stories.md", "specs/Gdrox architecture.md"],
+    "changelog": "CHANGELOG.md"
+  },
+  "operations": {
+    "tracker_issue": 269,
+    "veto_hours": 24,
+    "stale_claim_hours": 24
+  }
+}

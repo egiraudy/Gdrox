@@ -28,7 +28,7 @@ HARD_STOP_INVARIANT_PATHS='^(crates/gdrox-core/src/(safety|holding|db)(\.rs|/.*)
 # 2. Security, credentials, FFI, IPC protocol, updater, and signing/packaging files.
 HARD_STOP_SECURITY_PATHS='^(crates/gdrox-core/src/updater(\.rs|/.*)|crates/gdrox-drive/src/(oauth|tls)(\.rs|/.*)|crates/gdrox-platform-macos/src/(host|bridge)(\.rs|/.*)|crates/gdrox-platform-macos/objc/.*|crates/gdrox-ipc/.*|macos/Sources/(GdroxIPC|GdroxSupervisor|GdroxFinderSync)/.*|macos/Packaging/.*)$'
 # 3. Gate, CI, scripts, agent rules, dependency/build manifests, and setup/legal docs.
-HARD_STOP_GOVERNANCE_PATHS='^(\.github/.*|scripts/.*|\.agents/.*|\.claude/.*|\.cargo/.*|AGENTS\.md|CLAUDE\.md|Cargo\.toml|.+/Cargo\.toml|Cargo\.lock|deny\.toml|rust-toolchain\.toml|rustfmt\.toml|crates/[^/]+/build\.rs|macos/Package\.(swift|resolved)|LICENSE|NOTICE|TRADEMARKS\.md|docs/(ticket-workflow|development|build-from-source|oauth-setup|privacy-policy|terms-of-service)\.md)$'
+HARD_STOP_GOVERNANCE_PATHS='^(\.ticket-flow\.json|\.github/.*|scripts/.*|\.agents/.*|\.claude/.*|\.cargo/.*|AGENTS\.md|CLAUDE\.md|Cargo\.toml|.+/Cargo\.toml|Cargo\.lock|deny\.toml|rust-toolchain\.toml|rustfmt\.toml|crates/[^/]+/build\.rs|macos/Package\.(swift|resolved)|LICENSE|NOTICE|TRADEMARKS\.md|docs/(ticket-workflow|development|build-from-source|oauth-setup|privacy-policy|terms-of-service)\.md)$'
 # Always-allowed lane:auto paths (docs, specs, tests, pure SwiftUI views).
 BASE_ALLOWED_PATHS='^(CHANGELOG\.md|docs/user-guide\.md|docs/origin\.md|docs/images/[^/]+|specs/[^/]+\.md|crates/[^/]+/tests/.+|macos/Tests/.+|macos/Sources/GdroxApp/Views/[^/]+\.swift)$'
 # Non-hard-stop data-safety crate source files allowed in lane:auto only for size:S fixes with a

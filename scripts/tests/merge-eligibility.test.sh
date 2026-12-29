@@ -66,7 +66,7 @@ for f in \
   crates/gdrox-core/src/updater.rs crates/gdrox-drive/src/{oauth,tls}.rs crates/gdrox-platform-macos/src/{host,bridge}.rs \
   crates/gdrox-platform-macos/objc/x.m crates/gdrox-ipc/src/lib.rs \
   macos/Sources/{GdroxIPC,GdroxSupervisor,GdroxFinderSync}/x.swift macos/Packaging/Info.plist \
-  .github/workflows/ci.yml scripts/merge-eligibility.sh .agents/x .claude/x .cargo/mutants.toml AGENTS.md CLAUDE.md \
+  .ticket-flow.json .github/workflows/ci.yml scripts/merge-eligibility.sh .agents/x .claude/x .cargo/mutants.toml AGENTS.md CLAUDE.md \
   Cargo.toml crates/gdrox-core/Cargo.toml Cargo.lock deny.toml rust-toolchain.toml rustfmt.toml crates/gdrox-cli/build.rs \
   macos/Package.swift macos/Package.resolved LICENSE NOTICE TRADEMARKS.md \
   docs/{ticket-workflow,development,build-from-source,oauth-setup,privacy-policy,terms-of-service}.md; do
