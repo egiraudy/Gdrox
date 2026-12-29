@@ -16,6 +16,7 @@ fails=0
 
 # The labels as they were when labels.sh spelled them out itself.
 cat > "$work/want" <<'WANT'
+type:bug|d73a4a|Gdrox does something wrong
 sev:P0|b60205|Data loss, a wrong change on Drive, or sync stops for good
 sev:P1|d93f0b|Wrong result the user notices; files at risk but recoverable
 sev:P2|fbca04|Degraded behavior, edge case, noise, or caught by a safety net
@@ -36,8 +37,8 @@ area:release|ededed|Build, signing, updater
 area:tooling|ededed|CI, mutants, deny, scripts
 WANT
 PATH="$work/bin:$PATH" "$here/../labels.sh" o/r > "$work/out" 2>&1 || { echo "FAIL labels.sh exited non-zero"; cat "$work/out"; fails=1; }
-if diff "$work/want" <(grep -E '^(sev|area):' "$LOG"); then echo "ok   area and severity labels are unchanged"
-else echo "FAIL area or severity labels changed"; fails=$((fails + 1)); fi
+if diff "$work/want" <(grep -E '^(type:bug|sev:|area:)' "$LOG"); then echo "ok   the labels that come from the config are unchanged"
+else echo "FAIL labels that come from the config changed"; fails=$((fails + 1)); fi
 
 # A bad config stops it before any gh call.
 rm -f "$LOG.calls"; echo '{}' > "$work/bad.json"

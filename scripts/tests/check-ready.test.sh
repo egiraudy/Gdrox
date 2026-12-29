@@ -63,4 +63,17 @@ run "author compared ignoring case" 0 "ready:" "$GOOD_LABELS" "$GOOD_BODY" "" OW
 run "safety bug saying no repro yet" 1 "needs a repro" $'type:bug\nsev:P1\narea:executor\nlane:agent-pr\nsize:S' "$GOOD_BODY"$'\nNo repro yet.'
 run "several reasons are all listed" 1 "no Done when" "${GOOD_LABELS/size:S/size:L}" $'## Goal\nx\n## Fix\ny'
 
+# Risky areas and test paths come from the project config (#520).
+SAFETY_LABELS=$'type:bug\nsev:P1\narea:executor\nlane:agent-pr\nsize:S'
+run "safety bug naming only a simulator test" 0 "ready:" "$SAFETY_LABELS" "$GOOD_BODY"$'\nSee crates/gdrox-sim/tests/x.rs'
+run "safety bug with steps" 0 "ready:" "$SAFETY_LABELS" "$GOOD_BODY"$'\nSteps to see it: rename a file.'
+work="$(mktemp -d)"; trap 'rm -rf "$work"' EXIT
+export TICKET_FLOW_CONFIG="$work/c.json"
+run "missing config" 1 "config (.ticket-flow.json) is missing or invalid" "$GOOD_LABELS" "$GOOD_BODY"
+jq '.areas |= map_values(.risky = false) | .areas.cli.risky = true | .checks.extra = []' "$here/../../.ticket-flow.json" > "$TICKET_FLOW_CONFIG"
+run "an area the config calls risky" 1 "needs a repro" "${SAFETY_LABELS/executor/cli}" "$GOOD_BODY"
+run "an area the config calls safe" 0 "ready:" "$SAFETY_LABELS" "$GOOD_BODY"
+run "a test path the config doesn't name is no repro" 1 "needs a repro" "${SAFETY_LABELS/executor/cli}" "$GOOD_BODY"$'\nSee crates/gdrox-sim/tests/x.rs'
+unset TICKET_FLOW_CONFIG
+
 [ "$fails" -eq 0 ] && echo "all passed" || { echo "$fails failed"; exit 1; }

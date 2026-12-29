@@ -168,6 +168,7 @@
   "operations": {
     "tracker_issue": 269,
     "veto_hours": 24,
-    "stale_claim_hours": 24
+    "stale_claim_hours": 24,
+    "conflict_advice": "If `Cargo.lock` conflicts, take main's and run `cargo update -w` rather than merging it by hand."
   }
 }

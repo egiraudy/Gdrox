@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Tests for scripts/config.sh and .ticket-flow.json (#519): what the reader refuses, and that the
-# real file is valid and agrees with the scripts and workflows that still hold their own copy.
+# real file is valid, fits this repository, and is the only place that holds the project's values.
 # Run: scripts/tests/config.test.sh
 set -uo pipefail
 root="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -74,6 +74,7 @@ bad "a description too long for a label" 'at most 100 characters' '.product.seve
 bad "a description over two lines" 'one line of text' '.areas.db.description = "a\nb"'
 bad "an empty required-check list" 'checks.required: must be a list with at least one entry' '.checks.required = []'
 bad "a tracker number as text" 'operations.tracker_issue: must be a whole number' '.operations.tracker_issue = "269"'
+bad "empty conflict advice" 'operations.conflict_advice: must be text' '.operations.conflict_advice = " "'
 bad "a zero veto window" 'operations.veto_hours: must be a whole number' '.operations.veto_hours = 0'
 
 # --- the real file against this repository
@@ -88,29 +89,14 @@ while IFS= read -r rule; do
   grep -qF -- "$rule" AGENTS.md || fail "AGENTS.md does not have the safety rule: $rule"
 done < <(scripts/config.sh '.product.safety_rules[]')
 
-# --- the copies that the workflows and check-ready.sh keep until they read this file (#520)
-# The gate's settings are `NAME: value` in merge-gate.yml and NAME='value' in merge-eligibility.sh.
-gate=(.github/workflows/merge-gate.yml scripts/merge-eligibility.sh)
-setting() { sed -nE "s/^ *$1(: |=)[\"']?([^\"']*)[\"']?\$/\\2/p" "${gate[@]}"; }
-# Which files the gate's pattern and the config's patterns pick must be the same.
-same_files() {
-  local theirs ours
-  theirs="$(setting "$2")"
-  ours="^($(scripts/config.sh "$3 | join(\"|\")"))\$"
-  [ -n "$theirs" ] || { fail "$1: $2 not found in the merge gate"; return; }
-  same "$1" "$(grep -E "$theirs" "$work/files")" "$(grep -E "$ours" "$work/files")"
-}
-same_files "hard stops: invariants" HARD_STOP_INVARIANT_PATHS '.paths.needs_person.invariants'
-same_files "hard stops: security" HARD_STOP_SECURITY_PATHS '.paths.needs_person.security'
-same_files "hard stops: governance" HARD_STOP_GOVERNANCE_PATHS '.paths.needs_person.governance'
-same_files "paths that may merge alone" BASE_ALLOWED_PATHS '.paths.may_merge_alone'
-same_files "source that needs a simulator test" DATA_SAFETY_SRC_PATHS '[.checks.extra[] | select(.test) | .paths[]]'
-if grep -qE "$(setting HARD_STOP_GOVERNANCE_PATHS)" <<< .ticket-flow.json; then ok "a PR that changes the config waits for a person"
-else fail "the merge gate does not stop a PR that changes .ticket-flow.json"; fi
-same "required checks" "$(setting REQUIRED_CHECKS)" "$(scripts/config.sh '.checks.required | join(" ")')"
-same "veto window" "$(setting VETO_WINDOW_SECONDS)" "$(scripts/config.sh '.operations.veto_hours * 3600')"
-same "risky areas" "$(sed -nE "s/.*\^area:\(([a-z|-]+)\)\\$.*/\1/p" scripts/check-ready.sh | tr '|' '\n' | sort)" \
-  "$(scripts/config.sh '.areas | to_entries[] | select(.value.risky) | .key' | sort)"
+# --- no project value left in the generic workflows and scripts (#520); comments may name them
+generic=(.github/workflows/{tickets,merge-gate,merge-gate-digest,merge-gate-tripwire}.yml
+  scripts/{check-pr,check-ready,close-linked,code-changed,config,labels,merge-eligibility,return-part-of,review-identity,strip-markdown,ticket-text,unblock}.sh)
+for f in "${generic[@]}"; do [ -f "$f" ] || fail "no such generic script: $f"; done
+tracker="$(scripts/config.sh .operations.tracker_issue)"
+if found="$(grep -niE "gdrox|crates/|macos/|Cargo\.|\b$tracker\b" "${generic[@]}" | grep -vE '^[^:]+:[0-9]+: *#')"; then
+  fail "project values belong in .ticket-flow.json, not here:"; echo "$found"
+else ok "the generic workflows and scripts hold no project value"; fi
 
 [ "$fails" -eq 0 ] && echo "config.test.sh: all passed"
 exit "$((fails > 0))"

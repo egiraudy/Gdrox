@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 # Creates or updates every issue label of the ticket workflow (docs/ticket-workflow.md).
 # Safe to rerun. Needs the `gh` CLI, signed in with write access to the repository.
-# Area labels and severity descriptions come from .ticket-flow.json (scripts/config.sh).
+# The product name, area labels and severity descriptions come from .ticket-flow.json (scripts/config.sh).
 # Usage: scripts/labels.sh [owner/repo]
 set -euo pipefail
 config="$(dirname "$0")/config.sh"
 # Read before the first gh call, so a bad config changes no label.
 areas="$("$config" '.areas | to_entries[] | "\(.key):\(.value.description)"')"
+product="$("$config" '.product.name')"
 severities="$("$config" '.product.severities | .P0, .P1, .P2, .P3')"
 repo="${1:-$(gh repo view --json nameWithOwner --jq .nameWithOwner)}"
 
@@ -26,7 +27,7 @@ for unused in "help wanted" "good first issue" "question"; do
 done
 
 echo "type:"
-label type:bug          d73a4a "Gdrox does something wrong"
+label type:bug          d73a4a "$product does something wrong"
 label type:feature      a2eeef "New behavior a user can see"
 label type:test         bfd4f2 "Tests only: coverage, mutation gaps, simulator scenarios"
 label type:chore        c5def5 "Dependencies, tooling, refactors, cleanup"
