@@ -79,9 +79,9 @@ check "a name that only starts like a hard-stop file" veto "" 'agent_pr | files(
 
 # Data-safety source.
 check "risky fix with a simulator test" auto "" planner_fix
-check "risky fix without a simulator test" person "without adding or updating a simulator test" 'planner_fix | files(["crates/gdrox-core/src/planner.rs"])'
-check "risky fix that removes a simulator test" person "simulator test" 'planner_fix | .files[1].status = "removed"'
-check "risky fix that only deletes test lines" person "simulator test" 'planner_fix | .files[1].additions = 0'
+check "risky fix without a simulator test" person "without adding or updating a test in: crates/gdrox-sim/tests/" 'planner_fix | files(["crates/gdrox-core/src/planner.rs"])'
+check "risky fix that removes a simulator test" person "adding or updating a test" 'planner_fix | .files[1].status = "removed"'
+check "risky fix that only deletes test lines" person "adding or updating a test" 'planner_fix | .files[1].additions = 0'
 check "risky fix, size:M" person "manual approval" 'planner_fix | labels(0; ["lane:auto", "sev:P2", "size:M"])'
 check "risky fix, no size" person "manual approval" 'planner_fix | labels(0; ["lane:auto", "sev:P2"])'
 check "risky fix, P0" person "manual approval" 'planner_fix | labels(0; ["lane:auto", "sev:P0", "size:S"])'
@@ -171,5 +171,39 @@ check "a commit message is missing" person "$BAD" '.pr.commits = 2'
 
 # The list can be longer than one command-line argument may be.
 check "2,000 files" veto "" 'agent_pr | files([range(2000) | "crates/gdrox-drive/src/\("d" * 100)\(.).rs"])'
+
+# The project config (#520). TICKET_FLOW_CONFIG names the file config.sh reads.
+root="$(cd "$(dirname "$script")/.." && pwd)"
+work="$(mktemp -d)"; trap 'rm -rf "$work"' EXIT
+export TICKET_FLOW_CONFIG="$work/c.json"
+# config <jq filter that changes the real config>
+config() { jq "$1" "$root/.ticket-flow.json" > "$TICKET_FLOW_CONFIG" || { echo "FAIL bad config filter: $1"; fails=$((fails + 1)); }; }
+NO_CONFIG="the project config (.ticket-flow.json) is missing or invalid"
+check "missing config" person "$NO_CONFIG" . 2>/dev/null
+check "missing config, veto lane" person "$NO_CONFIG" agent_pr 2>/dev/null
+: > "$TICKET_FLOW_CONFIG"; check "empty config" person "$NO_CONFIG" . 2>/dev/null
+config 'del(.checks.required)'; check "config without required checks" person "$NO_CONFIG" . 2>/dev/null
+config '.paths.may_merge_alone += ["docs/(a"]'; check "config with a bad pattern" person "$NO_CONFIG" . 2>/dev/null
+
+# A config that leaves out the built-in hard stops, and even lets them merge alone, still can't free them.
+BUILT_IN='["\\.ticket-flow\\.json", "\\.github/.+", "scripts/.+", "\\.agents/.+", "\\.claude/.+", "(AGENTS|CLAUDE)\\.md"]'
+config ".paths.needs_person = {invariants: [\"x\"], security: [\"x\"], governance: [\"x\"]} | .paths.may_merge_alone += $BUILT_IN"
+check "deny.toml waits only because of the config" veto "" 'agent_pr | files(["deny.toml"])'
+for f in .ticket-flow.json .github/workflows/merge-gate.yml scripts/config.sh .agents/skills/a.md .claude/scheduled/work.md AGENTS.md CLAUDE.md; do
+  check "built-in hard stop, lane:auto: $f" person "hard-stop file(s); a person must merge: $f" "files([\"$f\"])"
+  check "built-in hard stop, veto lane: $f" person "hard-stop" "agent_pr | files([\"docs/user-guide.md\", \"$f\"])"
+done
+
+# The rules follow the config.
+config '.paths.needs_person.governance += ["README\\.md"] | .paths.may_merge_alone += ["web/.+"] | .checks.required += ["check web"]
+  | .checks.extra = [{paths: ["web/src/.+"], test: "web/tests/.+", check: "web e2e"}, {paths: ["api/.+"], test: "api/tests/.+"}]'
+check "a hard stop added in the config" person "hard-stop file(s); a person must merge: README.md" 'agent_pr | files(["README.md"])'
+check "a required check added in the config" person "check web is not green" 'files(["web/a"])'
+check "a path allowed in the config" auto "" 'files(["web/a"]) | check("check web"; "success")'
+check "an extra check from the config" person "web e2e is not green" 'fix | files(["web/src/a", "web/tests/a"]) | check("check web"; "success")'
+check "an extra check and test from the config" auto "" 'fix | files(["web/src/a", "web/tests/a"]) | check("check web"; "success") | check("web e2e"; "success")'
+check "each risky path needs its own test" person "updating a test in: api/tests/.+" \
+  'fix | files(["web/src/a", "web/tests/a", "api/a"]) | check("check web"; "success") | check("web e2e"; "success")'
+unset TICKET_FLOW_CONFIG
 
 [ "$fails" -eq 0 ] && echo "all passed" || { echo "$fails failed"; exit 1; }

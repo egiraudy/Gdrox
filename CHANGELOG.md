@@ -163,6 +163,7 @@
 - `Cargo.lock` refreshed (#109, #376). `actions/checkout` upgraded to v7 (#375).
 
 ### Project tooling and ticket workflow
+- The merge gate and the ticket automation read their paths, checks, veto window and tracker issue from `.ticket-flow.json`; if that file is missing or invalid, nothing merges by itself, and it can never unprotect itself, the workflows, the scripts or the agent rules (#520, #561).
 - Agents that build or review read only issues and comments the owner wrote, in desktop sessions as well as scheduled runs, and never build an issue someone else opened (#545, #560).
 - The ticket workflow's project settings (areas, protected paths, checks, spec files, tracker issue) are in one checked file, `.ticket-flow.json`; `scripts/labels.sh` is the first to read it, and a PR that changes it always waits for a person (#519, #559).
 - The rules that decide whether a PR may merge itself moved out of the merge gate workflow into a tested script, `scripts/merge-eligibility.sh`; missing or malformed data always leaves the PR to a person (#518, #558).

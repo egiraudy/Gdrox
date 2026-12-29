@@ -2,7 +2,7 @@ name: Merge gate digest
 
 # Weekly merge-gate digest (#404): summarizes the past 7 days of merge-gate auto-merges,
 # follow-up `fix:` PRs referencing an earlier auto-merged PR, and `main` CI failures / tripwires,
-# and posts the digest on #269. Untrusted text reaches scripts via API/env, never `${{ }}`.
+# and posts the digest on the status tracker. Untrusted text reaches scripts via API/env, never `${{ }}`.
 
 on:
   schedule:
@@ -27,16 +27,17 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
+          ref: ${{ github.event.repository.default_branch }}
           sparse-checkout: scripts
-      - name: "Summarize past 7 days and post digest on #269"
+      - name: Summarize past 7 days and post digest on the status tracker
         env:
           GH_TOKEN: ${{ github.token }}
           R: ${{ github.repository }}
           CURRENT_AUTO_MERGE: ${{ vars.AUTO_MERGE }}
-          TRACKER_ISSUE: "269"
         run: |
           set -euo pipefail
           OWNER="$(cat scripts/maintainer)"; export OWNER
+          TRACKER_ISSUE="$(scripts/config.sh .operations.tracker_issue)"
 
           since_iso="$(date -u -d '7 days ago' +%Y-%m-%dT%H:%M:%SZ)"
           since_date="${since_iso%%T*}"

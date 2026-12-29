@@ -3,9 +3,11 @@
 # Decides whether the merge gate may merge a PR by itself (#518). Reads one JSON object on stdin, makes
 # no GitHub calls, and prints two lines: the answer, then the reason.
 #   auto     merge now (every closing issue is lane:auto, only allowed paths)
-#   veto     merge after the 24-hour veto window (every closing issue is lane:agent-pr, sev:P2 or P3)
+#   veto     merge after the veto window (every closing issue is lane:agent-pr, sev:P2 or P3)
 #   person   not now, or never, without a person
-# Missing or malformed input, or any error in here, answers `person`; the exit code is always 0.
+# Missing or malformed input, a missing or invalid project config, or any error in here, answers
+# `person`; the exit code is always 0. The paths and checks come from .ticket-flow.json, read by
+# scripts/config.sh next to this script: the merge gate checks both out from the default branch.
 # The review verdict, the AUTO_MERGE switch and the veto clock stay in .github/workflows/merge-gate.yml.
 #
 # Input (GitHub's own REST shapes, extra fields are ignored):
@@ -19,27 +21,20 @@
 # Tests: scripts/tests/merge-eligibility.test.sh. The rules: docs/ticket-workflow.md, Merge gate.
 set -uo pipefail
 
-# Must match the job names in ci.yml and tickets.yml, and the ruleset on main.
-REQUIRED_CHECKS="check-portable check-macos check-macos-intel dependencies pr-gates"
-# Hard-stop files always require a person to merge, even if an issue is labeled lane:auto (#407)
-# or eligible for the 24-hour veto window (#408):
-# 1. Invariant-enforcing files (SafetyGate, Holding, StateDb/migrations, LocalFs::purge, Drive trash path).
-HARD_STOP_INVARIANT_PATHS='^(crates/gdrox-core/src/(safety|holding|db)(\.rs|/.*)|crates/gdrox-platform-macos/src/local_fs(\.rs|/.*)|crates/gdrox-drive/src/client(\.rs|/.*))$'
-# 2. Security, credentials, FFI, IPC protocol, updater, and signing/packaging files.
-HARD_STOP_SECURITY_PATHS='^(crates/gdrox-core/src/updater(\.rs|/.*)|crates/gdrox-drive/src/(oauth|tls)(\.rs|/.*)|crates/gdrox-platform-macos/src/(host|bridge)(\.rs|/.*)|crates/gdrox-platform-macos/objc/.*|crates/gdrox-ipc/.*|macos/Sources/(GdroxIPC|GdroxSupervisor|GdroxFinderSync)/.*|macos/Packaging/.*)$'
-# 3. Gate, CI, scripts, agent rules, dependency/build manifests, and setup/legal docs.
-HARD_STOP_GOVERNANCE_PATHS='^(\.ticket-flow\.json|\.github/.*|scripts/.*|\.agents/.*|\.claude/.*|\.cargo/.*|AGENTS\.md|CLAUDE\.md|Cargo\.toml|.+/Cargo\.toml|Cargo\.lock|deny\.toml|rust-toolchain\.toml|rustfmt\.toml|crates/[^/]+/build\.rs|macos/Package\.(swift|resolved)|LICENSE|NOTICE|TRADEMARKS\.md|docs/(ticket-workflow|development|build-from-source|oauth-setup|privacy-policy|terms-of-service)\.md)$'
-# Always-allowed lane:auto paths (docs, specs, tests, pure SwiftUI views).
-BASE_ALLOWED_PATHS='^(CHANGELOG\.md|docs/user-guide\.md|docs/origin\.md|docs/images/[^/]+|specs/[^/]+\.md|crates/[^/]+/tests/.+|macos/Tests/.+|macos/Sources/GdroxApp/Views/[^/]+\.swift)$'
-# Non-hard-stop data-safety crate source files allowed in lane:auto only for size:S fixes with a
-# simulator test under crates/gdrox-sim/tests/ and (for gdrox-core) green `mutants` check.
-DATA_SAFETY_SRC_PATHS='^crates/(gdrox-core|gdrox-drive|gdrox-platform-macos)/src/.+\.rs$'
+here="$(cd "$(dirname "$0")" && pwd)"
+# Always need a person, whatever the project config says: the config itself, the workflows, the
+# scripts and the agents' rules decide what may merge, so no config can take them off the list (#520).
+# A regular expression for the whole path, like the ones in the config.
+ALWAYS_PERSON='\.ticket-flow\.json|\.github/.*|scripts/.*|\.agents/.*|\.claude/.*|AGENTS\.md|CLAUDE\.md'
 
 input="$(cat)"
 
 field() { printf '%s' "$input" | jq -r "$1"; }
-# grep, but "no match" is not an error while a real failure still is.
-match() { grep -E "$@" || [ $? -eq 1 ]; }
+setting() { printf '%s' "$config" | jq -r "$1"; }
+# The lines on stdin whose whole text matches the pattern, and those that don't. jq, because
+# config.sh checks the patterns with it: grep can read the same pattern differently.
+matching() { jq -rR --arg p "$1" 'select(test("^(\($p))$"))'; }
+not_matching() { jq -rR --arg p "$1" 'select(test("^(\($p))$") | not)'; }
 answer() { printf '%s\n%s\n' "$1" "$2"; exit 0; }
 one_line() { printf '%s' "$1" | tr '\n' ' '; }
 
@@ -81,7 +76,13 @@ well_formed() {
 }
 
 decide() {
-  local files hard_stop ds_files core_ds_files total bad outside sim_tests closers runs c mode
+  local config needs_person may_merge required extra files hard_stop risky total bad outside untested closers runs c mode
+  if ! config="$("$here/config.sh" .)"; then
+    answer person "the project config (.ticket-flow.json) is missing or invalid: nothing merges by itself until it is fixed"
+  fi
+  needs_person="$ALWAYS_PERSON|$(setting '[.paths.needs_person[][]] | join("|")')"
+  may_merge="$(setting '.paths.may_merge_alone | join("|")')"
+  required="$(setting '.checks.required[]')"
   if ! well_formed; then answer person "missing or malformed input"; fi
 
   if [ "$(field '.pr.head.repo.full_name == .repo and .pr.user.login == .owner and .pr.draft == false')" != true ]; then
@@ -91,22 +92,25 @@ decide() {
     answer person "has hold label; auto-merge paused"
   fi
 
-  # Changed files come before the linked issues, so data-safety source changes and hard-stop
-  # protections apply consistently across lane:auto and the 24-hour veto window.
+  # Changed files come before the linked issues, so the rules for risky source and hard-stop files
+  # apply the same way to lane:auto and the veto window.
   # GitHub's files list stops at 3000: refuse when it doesn't cover every changed file.
   if [ "$(field '(.files | length) == .pr.changed_files')" != true ]; then
     answer person "the files list doesn't cover all $(field .pr.changed_files) changed files"
   fi
-  files="$(field '.files[] | .filename, (.previous_filename // "")' | match .)"
+  files="$(field '.files[] | .filename, (.previous_filename // "")' | jq -rR 'select(. != "")')"
   if [ -z "$files" ]; then answer person "no changed files"; fi
 
-  hard_stop="$(printf '%s\n' "$files" \
-    | match "$HARD_STOP_INVARIANT_PATHS|$HARD_STOP_SECURITY_PATHS|$HARD_STOP_GOVERNANCE_PATHS")"
+  hard_stop="$(printf '%s\n' "$files" | matching "$needs_person")"
   if [ -n "$hard_stop" ]; then
     answer person "touches hard-stop file(s); a person must merge: $(one_line "$hard_stop")"
   fi
-  ds_files="$(printf '%s\n' "$files" | match "$DATA_SAFETY_SRC_PATHS")"
-  core_ds_files="$(printf '%s\n' "$files" | match '^crates/gdrox-core/src/')"
+  # The entries of checks.extra whose paths this PR touches: what it needs on top.
+  extra="$(printf '%s\n' "$files" | jq -nR --slurpfile config <(printf '%s' "$config") '
+    [inputs] as $files
+    | [$config[0].checks.extra[] | (.paths | join("|")) as $p | select(any($files[]; test("^(\($p))$")))]')"
+  # Risky source: changes that need a test. lane:auto takes them only as size:S fixes with that test.
+  risky="$(printf '%s' "$extra" | jq -r '[.[] | select(.test) | .paths[]] | join("|")')"
 
   # Every issue GitHub will close on merge, however it was linked (keyword forms, other repos,
   # the sidebar), not only the `Fixes #N` a script could parse.
@@ -131,11 +135,11 @@ decide() {
     answer person "$(one_line "$bad") is not an open owner issue without hold or lane:human"
   fi
 
-  mode="$(printf '%s' "$input" | jq -r --argjson ds "$([ -n "$ds_files" ] && echo true || echo false)" '
+  mode="$(printf '%s' "$input" | jq -r --arg risky "$risky" '
     def has_label($x): index($x) != null;
     [.issues[] | [.labels[].name]] as $issues
     | if all($issues[]; has_label("lane:auto")
-          and (if $ds then
+          and (if $risky != "" then
                  has_label("size:S")
                  and (has_label("sev:P0") or has_label("sev:P1") or has_label("type:feature") | not)
                else
@@ -146,20 +150,20 @@ decide() {
           and (has_label("sev:P0") or has_label("sev:P1") or has_label("type:feature") | not)) then "veto"
       else "person" end')"
   if [ "$mode" = auto ]; then
-    outside="$(printf '%s\n' "$files" | match -v "$BASE_ALLOWED_PATHS" | match -v "$DATA_SAFETY_SRC_PATHS")"
+    outside="$(printf '%s\n' "$files" | not_matching "$may_merge${risky:+|$risky}")"
     if [ -n "$outside" ]; then
       answer person "changes files outside the lane:auto paths: $(one_line "$outside")"
     fi
-    if [ -n "$ds_files" ]; then
-      # Data-safety source fixes must add or update at least one simulator test.
-      sim_tests="$(field '.files[] | select((.filename | test("^crates/gdrox-sim/tests/.+\\.rs$"))
-        and .status != "removed" and .additions > 0) | .filename')"
-      if [ -z "$sim_tests" ]; then
-        answer person "touches data-safety source without adding or updating a simulator test under crates/gdrox-sim/tests/"
-      fi
+    # Each kind of risky source must add or update at least one of its tests.
+    untested="$(printf '%s' "$input" | jq -r --argjson extra "$extra" '
+      [.files[] | select(.status != "removed" and .additions > 0) | .filename] as $changed
+      | $extra[] | select(.test) | .test as $t
+      | select(any($changed[]; test("\\A(\($t))\\z")) | not) | $t')"
+    if [ -n "$untested" ]; then
+      answer person "touches risky source without adding or updating a test in: $(one_line "$untested")"
     fi
   elif [ "$mode" != veto ]; then
-    answer person "linked issue(s) require manual approval (not eligible for lane:auto or 24-hour veto)"
+    answer person "linked issue(s) require manual approval (not eligible for lane:auto or the veto window)"
   fi
 
   # GitHub also closes issues a commit message names (`Fixes #N`, `owner/repo#N`, a URL), and those
@@ -170,17 +174,15 @@ decide() {
     answer person "missing or malformed input: the commit messages don't cover every commit"
   fi
   closers="$(field '.messages[]' \
-    | match -i '(^|[^[:alnum:]])(close[sd]?|fix(e[sd])?|resolve[sd]?):?[[:space:]]+([[:alnum:]_.-]+/[[:alnum:]_.-]+#[0-9]+|#[0-9]+|https?://)')"
+    | { grep -iE '(^|[^[:alnum:]])(close[sd]?|fix(e[sd])?|resolve[sd]?):?[[:space:]]+([[:alnum:]_.-]+/[[:alnum:]_.-]+#[0-9]+|#[0-9]+|https?://)' || [ $? -eq 1 ]; })"
   if [ -n "$closers" ]; then answer person "a commit message closes an issue: $(one_line "$closers")"; fi
 
   # The latest run of each check decides.
   runs="$(field '.check_runs | group_by(.name) | map(max_by(.id)) | .[] | "\(.name) \(.conclusion)"')"
-  for c in $REQUIRED_CHECKS; do
-    if ! grep -qxF "$c success" <<<"$runs"; then answer person "$c is not green yet"; fi
-  done
-  if [ -n "$core_ds_files" ] && ! grep -qxF "mutants success" <<<"$runs"; then
-    answer person "mutants is not green yet (0 new missed mutants required for gdrox-core auto-merge)"
-  fi
+  required+=$'\n'"$(printf '%s' "$extra" | jq -r '.[].check // empty')"
+  while IFS= read -r c; do
+    if [ -n "$c" ] && ! grep -qxF "$c success" <<<"$runs"; then answer person "$c is not green yet"; fi
+  done <<<"$required"
 
   if [ "$(field '.pr.mergeable == false or .pr.mergeable_state == "dirty"')" != false ]; then
     answer person "conflicts with main; leaving alone"

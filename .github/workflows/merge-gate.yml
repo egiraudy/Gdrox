@@ -1,7 +1,8 @@
 name: Merge gate
 
 # Phase 4 of docs/ticket-workflow.md: the `review-gate` status, immediate auto-merge of `lane:auto`
-# PRs, and the 24-hour veto auto-merge window for eligible `sev:P2`/`sev:P3` `lane:agent-pr` PRs.
+# PRs, and the veto auto-merge window (operations.veto_hours in .ticket-flow.json) for eligible
+# `sev:P2`/`sev:P3` `lane:agent-pr` PRs.
 # issue_comment, workflow_run, schedule, and workflow_dispatch always run this file as it is on
 # main, so a PR can't change what judges it. Comment and PR text is untrusted: it is only matched,
 # never run, and reaches the shell through the API, never through `${{ }}`.
@@ -14,7 +15,7 @@ on:
     workflows: [CI, Tickets, Mutants]
     types: [completed]
   schedule:
-    # Hourly sweep for the 24-hour veto auto-merge window (#408).
+    # Hourly sweep for the veto auto-merge window (#408).
     - cron: "13 * * * *"
   workflow_dispatch:
 
@@ -38,15 +39,17 @@ jobs:
       cancel-in-progress: false
     permissions:
       contents: write # merge
-      pull-requests: write # post 24-hour veto window notice
+      pull-requests: write # post the veto window notice
       issues: write # close the issues a merged PR fixes (#455)
       statuses: write # review-gate
       checks: read
       actions: write # dispatch CI and the Tickets sweep on main after a merge
     steps:
-      # Every one of these events checks out the default branch, so scripts/ is main's, never the PR's.
+      # The default branch's scripts and project config, never the PR's. A sparse checkout always
+      # includes the files at the top of the repository, so .ticket-flow.json comes with scripts/.
       - uses: actions/checkout@v7
         with:
+          ref: ${{ github.event.repository.default_branch }}
           sparse-checkout: scripts
       - name: Review gate, then auto-merge eligible PRs
         env:
@@ -55,10 +58,17 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           PR: ${{ github.event.issue.number || github.event.workflow_run.pull_requests[0].number || '' }}
           AUTO_MERGE: ${{ vars.AUTO_MERGE }}
-          VETO_WINDOW_SECONDS: "86400"
         run: |
           set -euo pipefail
           OWNER="$(cat scripts/maintainer)"; export OWNER
+
+          # Without a valid project config nothing merges by itself: the sweep stops here, and for one
+          # PR merge-eligibility.sh answers `person`. review-gate is still posted for that PR, because
+          # the ruleset needs it before a person can merge the fix.
+          if ! scripts/config.sh; then
+            echo "::error::.ticket-flow.json is missing or invalid (see above): nothing merges by itself until it is fixed"
+            if [ "$EVENT_NAME" = schedule ] || [ "$EVENT_NAME" = workflow_dispatch ]; then exit 1; fi
+          fi
 
           process_pr() {
             local PR="$1"
@@ -160,8 +170,11 @@ jobs:
             echo "#$PR: $mode: ${decision#*$'\n'}"
             case "$mode" in auto | veto) ;; *) return 0 ;; esac
 
-            # 3. For sev:P2/P3 lane:agent-pr PRs, enforce the 24-hour veto window before merging.
+            # 3. For sev:P2/P3 lane:agent-pr PRs, enforce the veto window before merging.
             if [ "$mode" = veto ]; then
+              local veto_hours veto_seconds
+              veto_hours="$(scripts/config.sh .operations.veto_hours)"
+              veto_seconds=$((veto_hours * 3600))
               local veto_notices first_notice_at current_notice_id current_notice_at
               veto_notices=""
               first_notice_at=""
@@ -241,20 +254,20 @@ jobs:
 
               if [ -z "$current_notice_id" ]; then
                 local earliest_iso notice_body
-                earliest_iso="$(date -u -d "+${VETO_WINDOW_SECONDS} seconds" +%Y-%m-%dT%H:%M:%SZ)"
+                earliest_iso="$(date -u -d "+${veto_seconds} seconds" +%Y-%m-%dT%H:%M:%SZ)"
                 notice_body="$(cat <<EOF
           <!-- merge-gate-veto:$sha -->
-          ## ⏳ 24-hour veto window open
+          ## ⏳ ${veto_hours}-hour veto window open
 
           All checks are green and \`review-gate\` passed for \`${sha:0:7}\` (\`lane:agent-pr\`, \`sev:P2\`/\`P3\`, no hard-stop files).
 
-          - **Earliest auto-merge:** \`$earliest_iso\` (24 hours from this notice)
+          - **Earliest auto-merge:** \`$earliest_iso\` (${veto_hours} hours from this notice)
           - **To veto:** add the \`hold\` label or post any comment on this PR
           - **To reset the clock:** push a new commit (requires a fresh review and green checks)
           EOF
           )"
                 gh api -X POST "repos/$R/issues/$PR/comments" -f body="$notice_body" --silent
-                echo "#$PR: posted 24-hour veto notice for $sha (earliest merge: $earliest_iso)"
+                echo "#$PR: posted ${veto_hours}-hour veto notice for $sha (earliest merge: $earliest_iso)"
                 return 0
               fi
 
@@ -262,12 +275,12 @@ jobs:
               notice_epoch="$(date -u -d "$current_notice_at" +%s)"
               now_epoch="$(date -u +%s)"
               elapsed=$((now_epoch - notice_epoch))
-              if [ "$elapsed" -lt "$VETO_WINDOW_SECONDS" ]; then
-                remaining=$((VETO_WINDOW_SECONDS - elapsed))
+              if [ "$elapsed" -lt "$veto_seconds" ]; then
+                remaining=$((veto_seconds - elapsed))
                 echo "#$PR: veto window open for $sha (${elapsed}s elapsed, ${remaining}s remaining)"
                 return 0
               fi
-              echo "#$PR: 24-hour veto window elapsed for $sha (${elapsed}s >= ${VETO_WINDOW_SECONDS}s); merging"
+              echo "#$PR: ${veto_hours}-hour veto window elapsed for $sha (${elapsed}s >= ${veto_seconds}s); merging"
             fi
 
             # sha pins the merge to the reviewed head: a newer push makes it fail. The gate writes the
