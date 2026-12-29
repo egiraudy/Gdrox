@@ -41,7 +41,9 @@ Say which ticket you picked and why, in one line.
 
 ```bash
 gh issue edit N --add-assignee @me --remove-label status:ready --add-label status:in-progress
-gh issue comment N --body "Claimed: working on it in branch <branch>."
+gh issue comment N --body "Claimed: working on it in branch <branch>.
+
+Claimed by <tool> (<model>) on behalf of the maintainer."
 git checkout main && git pull && git checkout -b <type>/<N>-<short-slug>
 ```
 
@@ -81,6 +83,7 @@ The branch prefix comes from the type: `fix/` for bugs, `feat/` for features, `t
 
 Push the branch, then open the PR from `.github/pull_request_template.md`:
 - the title is `type: summary` (it becomes the release note);
+- the body ends with the `Opened by … on behalf of the maintainer.` note, and every comment you post ends with its own note (`AGENTS.md`, Standing rules);
 - the body starts with `Fixes #N`;
 - the **Tests** line names the test that fails without the fix;
 - the **Specs** line names the sections changed, or says `n/a` and why;

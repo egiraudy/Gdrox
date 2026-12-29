@@ -71,4 +71,6 @@ Add one comment to the pinned status tracker, **#269** (verify `.user.login == "
 **Fixed:** #<PR> (the findings addressed) … or "none"
 **Opened:** #<PR> for #<issue> (<sev>, <lane>) … or "nothing ready"
 **Needs the owner:** <PRs to merge, findings left unfixed, ready non-owner issue numbers to adopt, questions, failed gates>
+
+Commented by <tool> (<model>) on behalf of the maintainer.
 ```

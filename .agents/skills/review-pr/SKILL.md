@@ -116,6 +116,8 @@ Reviewed: <the full ID of the PR's head commit you reviewed (headRefOid)>
 Reviewer: <your session id, or a short token you make up>
 Verdict: Ship.          (or: Verdict: fix 1 and 3 first.)
 Not checked: <one line, if something mattered and you couldn't check it>
+
+Reviewed by <tool> (<model>) on behalf of the maintainer.
 ```
 
 Skip empty groups. Number findings across all groups, so people can say "fix 2". With nothing found, write the summary, the gates line, the `Reviewed:` line, `Verdict: Ship.` and one line on what you checked.
