@@ -8,6 +8,8 @@ Tickets follow [the ticket workflow](docs/ticket-workflow.md): labels (`type:`, 
 - **`work-next`:** picks the next ready ticket, builds it, and opens the PR.
 - **`review-pr`:** reviews a PR against the merge gates. Never review a PR your own session built.
 
+The skills and the workflow page are general. Gdrox's own values are in `.ticket-flow.json`, and its own rules for lanes, building, reviewing and scheduled runs in [`.agents/project.md`](.agents/project.md): read that page before you build, review or triage.
+
 ## Standing rules
 - **Say when you act for the maintainer:** agents post through the maintainer's account, so end every issue, PR description, comment and review you write on GitHub with a note on its own line: `<Action> by <tool> (<model>) on behalf of the maintainer.`, for example `Filed by Claude Code (<model>) on behalf of the maintainer.` The action is what you did: `Filed`, `Opened` (a PR), `Claimed`, `Commented`, `Reviewed` or `Triaged`. No `@` mentions in it. It never replaces a line a script reads, such as `Reviewed: <sha>`, `Reviewer:` or `Builder:`. GitHub Actions comments show as the bot and need none.
 - **Every issue or change is logged in GitHub:** an issue for the work, a PR that says `Fixes #N`. No direct pushes to `main`.

@@ -164,6 +164,7 @@
 
 ### Project tooling and ticket workflow
 - Agents end what they write on GitHub with a note saying which agent did it on behalf of the maintainer (#563, #564).
+- The skills, the scheduled-run files and `docs/ticket-workflow.md` hold only general rules now: Gdrox's values come from `.ticket-flow.json` and its own rules from `.agents/project.md`. The run files moved to `.agents/scheduled/`, with a link left in `.claude/scheduled/` (#521, #562).
 - The merge gate and the ticket automation read their paths, checks, veto window and tracker issue from `.ticket-flow.json`; if that file is missing or invalid, nothing merges by itself, and it can never unprotect itself, the workflows, the scripts or the agent rules (#520, #561).
 - Agents that build or review read only issues and comments the owner wrote, in desktop sessions as well as scheduled runs, and never build an issue someone else opened (#545, #560).
 - The ticket workflow's project settings (areas, protected paths, checks, spec files, tracker issue) are in one checked file, `.ticket-flow.json`; `scripts/labels.sh` is the first to read it, and a PR that changes it always waits for a person (#519, #559).

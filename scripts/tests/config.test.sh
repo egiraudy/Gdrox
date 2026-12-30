@@ -48,6 +48,7 @@ bad "a missing path group" 'paths.needs_person: missing key "security"' 'del(.pa
 bad "an unknown key in an extra check" 'checks.extra[0]: unknown key "x"' '.checks.extra[0].x = "y"'
 bad "an extra check that checks nothing" 'needs a "check" or a "test"' '.checks.extra[0] |= del(.test)'
 bad "an unknown docs key" 'docs: unknown key "x"' '.docs.x = "y"'
+bad "no project page" 'docs: missing key "project_page"' 'del(.docs.project_page)'
 bad "an unknown operations key" 'operations: unknown key "x"' '.operations.x = 1'
 
 bad "an area with no paths key" 'areas.db: missing key "paths"' 'del(.areas.db.paths)'
@@ -84,10 +85,21 @@ while IFS= read -r p; do
 done < <(scripts/config.sh '[.areas[].paths[], .paths.needs_person[][], .paths.may_merge_alone[], .checks.extra[] | if type == "object" then .paths[], (.test // empty) else . end] | .[]')
 while IFS= read -r f; do
   [ -f "$f" ] || fail "docs names a missing file: $f"
-done < <(scripts/config.sh '.docs | .specs[], .changelog')
+done < <(scripts/config.sh '.docs | .specs[], .changelog, .project_page')
 while IFS= read -r rule; do
   grep -qF -- "$rule" AGENTS.md || fail "AGENTS.md does not have the safety rule: $rule"
 done < <(scripts/config.sh '.product.safety_rules[]')
+
+# --- the skills, the scheduled-run files and the workflow page work for any project (#521): what is
+# specific to this one belongs in .ticket-flow.json or on the project page.
+general=(.agents/skills/*/SKILL.md .agents/scheduled/*.md docs/ticket-workflow.md)
+# shellcheck disable=SC2016 # the backticks are Markdown's
+words="$(scripts/config.sh '[.product.name, (.operations.tracker_issue | "\\b\(.)\\b"), (.checks.required[] | "`\(.)`")] | join("|")')"
+if found="$(grep -niE "$words|crates/|macos/|cargo|$(cat scripts/maintainer)/" "${general[@]}")"; then
+  fail "project values belong in .ticket-flow.json or on the project page, not here:"; echo "$found"
+else ok "the skills, run files and workflow page hold no project value"; fi
+if [ -f .claude/scheduled/work.md ]; then ok "the scheduled tasks' path .claude/scheduled/ still works"
+else fail ".claude/scheduled does not lead to .agents/scheduled"; fi
 
 # --- no project value left in the generic workflows and scripts (#520); comments may name them
 generic=(.github/workflows/{tickets,merge-gate,merge-gate-digest,merge-gate-tripwire}.yml
