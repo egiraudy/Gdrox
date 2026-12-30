@@ -177,7 +177,7 @@ All of these must pass before a merge, by a person or by automation:
 
 ## Agents and where they run
 
-Four roles. One AI can play several, but never builder and reviewer on the same PR.
+Four roles. One AI can play several, but never builder and reviewer on the same PR. Agents post through the maintainer's account, so whatever they write on GitHub ends with a note saying so (`AGENTS.md`, Standing rules).
 
 | Role | Trigger | Does | Never does |
 |---|---|---|---|

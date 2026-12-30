@@ -71,7 +71,7 @@ git fetch origin pull/N/head:pr-N && git checkout pr-N
 
 ## Write
 
-Put long text in a file and pass it with `-F body=@<file>`, which sends the file's contents; `-f` sends text as is.
+Put long text in a file and pass it with `-F body=@<file>`, which sends the file's contents; `-f` sends text as is. Every text you post ends with the "on behalf of the maintainer" note (`AGENTS.md`, Standing rules).
 
 Comment on an issue or a PR (instead of `gh issue comment` or `gh pr comment`):
 ```bash
