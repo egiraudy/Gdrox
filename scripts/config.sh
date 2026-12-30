@@ -91,9 +91,10 @@ problems="$(jq -r '
           (if has("local") then .local | need("\($at).local"; text; "must be text") else empty end),
           (if has("test") then .test | pattern | "\($at).test: \(.)" else empty end)))),
 
-    (.docs | keys_are("docs"; ["specs", "changelog"]; [])),
+    (.docs | keys_are("docs"; ["specs", "project_page", "changelog"]; [])),
     (.docs | objects |
       (.specs | texts("docs.specs")),
+      (.project_page | need("docs.project_page"; text; "must be text")),
       (.changelog | need("docs.changelog"; text; "must be text"))),
 
     (.operations | keys_are("operations"; ["tracker_issue", "veto_hours", "stale_claim_hours", "conflict_advice"]; [])),
