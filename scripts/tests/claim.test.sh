@@ -23,8 +23,9 @@ for a in "$@"; do
   case "$a" in body=*) body="${a#body=}" ;; esac
   prev="$a"
 done
-lock() { until mkdir "$STUB/lock" 2>/dev/null; do sleep 0.01; done; }
-unlock() { rmdir "$STUB/lock"; }
+# noclobber creates the file atomically in bash itself; mkdir let two workers in on the CI runner.
+lock() { until (set -C; : > "$STUB/lock") 2>/dev/null; do sleep 0.01; done; }
+unlock() { rm "${STUB:?}/lock"; }
 change() { jq "${@:2}" "$STUB/$1" > "$STUB/tmp"; mv "$STUB/tmp" "$STUB/$1"; }
 case "$all" in
   "api repos/o/r/issues/7 --jq "*)
