@@ -72,6 +72,7 @@ jobs:
         run: |
           scripts/tests/build-universal.test.sh
           scripts/tests/check-ready.test.sh
+          scripts/tests/claim.test.sh
           scripts/tests/close-linked.test.sh
           scripts/tests/code-changed.test.sh
           scripts/tests/labels.test.sh

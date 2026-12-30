@@ -42,12 +42,14 @@ Say which ticket you picked and why, in one line.
 ## 2. Claim
 
 ```bash
-gh issue edit N --add-assignee @me --remove-label status:ready --add-label status:in-progress
-gh issue comment N --body "Claimed: working on it in branch <branch>.
-
-Claimed by <tool> (<model>) on behalf of the maintainer."
-git checkout main && git pull && git checkout -b <type>/<N>-<short-slug>
+git checkout main && git pull
+scripts/claim.sh N <type>/<N>-<short-slug> <your session id> "<tool> (<model>)" && git checkout -b <type>/<N>-<short-slug>
 ```
+
+Other workers may be picking at the same moment, under the same account. The script posts your claim comment, checks that it is the first since the ticket last became `status:ready`, and only then sets `status:in-progress` and assigns the ticket. Never do those steps by hand. The session id is the one for the PR's `Builder:` line.
+- **Exit 0:** the ticket is yours.
+- **Exit 1:** it isn't; the message says why. Go back to step 1 and pick another.
+- **Exit 2:** something failed. Don't build until you have done what the message says.
 
 The branch prefix comes from the type: `fix/` for bugs, `feat/` for features, `test/`, `chore/` and `docs/`. Never commit to `main`.
 

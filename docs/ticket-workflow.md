@@ -130,13 +130,15 @@ An umbrella ticket is marked by an owner comment that says "Split into …" and 
 | Step | Who | Entry check | Exit |
 |---|---|---|---|
 | Triage | Triage agent | `status:triage` | Labels set, duplicates closed, audit claims verified (repro or code read), then `ready`, `needs-info` or `needs-decision`. |
-| Pick up | Worker agent | Opened by the owner, `status:ready`, a lane it may work, unassigned; a `type:feature` also needs `approved` | Assigned, `status:in-progress`, a comment saying who claimed it, branch `<type>/<N>-<slug>`. |
+| Pick up | Worker agent | Opened by the owner, `status:ready`, a lane it may work, unassigned; a `type:feature` also needs `approved` | Claimed with `scripts/claim.sh`: assigned, `status:in-progress`, a comment with the worker's session id, branch `<type>/<N>-<slug>`. |
 | Build | Worker agent | Claimed | Failing test first for bugs, then the fix, then specs, changelog and docs. Opens the PR with `Fixes #N`. |
 | Review | Review agent, never the agent that built it | PR open | Posts a `/ponytail-review` comment ending in `Verdict: Ship.` or `Verdict: fix …`. |
 | Merge | See the [merge gate](#merge-gate) | [Gates](#merge-gates) green | Merged; the issue closes through `Fixes #N`. |
 | Stale | Triage agent | `in-progress` with no push for `operations.stale_claim_hours` hours, or `in-review` with no activity for 72 h | Unassigned and back to `ready`, with a comment; or pinged to the owner. |
 
 **Choosing the next ticket:** `sev:P0` first, then `P1`; among equals, a ticket that unblocks others first, then the oldest. Never more than one open PR per risky area at a time: those files conflict, and the owner reviews them one by one.
+
+**Claiming:** several workers can run at once, all under the owner's account, so `scripts/claim.sh` decides who gets a ticket (tested by `scripts/tests/claim.test.sh`). It posts a comment starting `Claimed:` with the worker's session id, then reads the ticket's timeline: the first such comment by the owner's account since the ticket last got `status:ready` wins. Only the winner changes the labels and the assignee; a loser deletes its own claim comment and picks another ticket. Claims from before that label don't count, so a ticket that returns to `status:ready` can be claimed again.
 
 **Sliced tickets:** a long list (the `source:mutants` tickets, for example) is worked in slices, each PR saying `Part of #N` instead of `Fixes #N`. Merging such a PR does not close the ticket, so `scripts/return-part-of.sh` (run by the `part-of-merged` job in `tickets.yml`, and by the merge gate after its own merges, which start no workflow) returns the ticket to `status:ready`, unassigns it and comments, ready for the next slice. It leaves the ticket alone if the PR also says `Fixes #N`, if the ticket is not in review or in progress, or if another open PR still names it. A slice PR for a mutation-gap ticket posts the before and after counts of the mutants still missed in the functions it covers (the ticket's own "How to work it" asks for this), so the remaining count is in the thread; triage closes the ticket when it reaches 0, or only documented equivalent mutants remain.
 
