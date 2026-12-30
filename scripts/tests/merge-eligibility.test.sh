@@ -50,7 +50,7 @@ check() {
 
 # Allowed paths and lanes.
 check "allowed-path PR" auto "" .
-check "every allowed path" auto "" 'files(["CHANGELOG.md", "docs/origin.md", "docs/images/a.png", "specs/Gdrox architecture.md",
+check "every allowed path" auto "" 'files(["CHANGELOG.md", "changelog.d/1-x.md", "docs/origin.md", "docs/images/a.png", "specs/Gdrox architecture.md",
   "crates/gdrox-core/tests/a.rs", "macos/Tests/A/B.swift", "macos/Sources/GdroxApp/Views/A.swift"])'
 check "lane:auto outside the allowed paths" person "outside the lane:auto paths: crates/gdrox-cli/src/main.rs" 'files(["CHANGELOG.md", "crates/gdrox-cli/src/main.rs"])'
 check "renamed out of a path that isn't allowed" person "outside the lane:auto paths: README.md" '.files[0].previous_filename = "README.md"'

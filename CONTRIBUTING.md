@@ -34,7 +34,7 @@ Use the [PR template](.github/pull_request_template.md). Every PR needs:
 - **Issue link:** `Fixes #N` (or `Part of #N` if the issue stays open).
 - **Tests:** bug fixes start with a test that fails without the fix (a simulator test in `crates/gdrox-sim/tests/` for sync bugs).
 - **`Specs:` line:** update `specs/Gdrox user stories.md` or `specs/Gdrox architecture.md` when behavior or design changes, or explain why neither applies.
-- **`Changelog:` line:** add one plain-language line ending in the PR number under *Unreleased* in [`CHANGELOG.md`](CHANGELOG.md) and name the section in the PR body.
+- **`Changelog:` line:** add your own file in [`changelog.d/`](changelog.d/README.md) with one plain-language line ending in the PR number, and name the file in the PR body.
 - **Review before merge:** every PR needs an independent review posted before merging (see [`AGENTS.md`](AGENTS.md#standing-rules) and [`docs/ticket-workflow.md`](docs/ticket-workflow.md)).
 
 Merges use a merge commit and follow the lane rules in [`docs/ticket-workflow.md`](docs/ticket-workflow.md#lane-how-much-an-ai-may-do-on-its-own).

@@ -31,7 +31,7 @@ fi
 
 # Same shape as the Specs line: text on the line itself, or a list right under it.
 if ! printf '%s' "$body" | perl -0ne 'exit(/^[*_]*Changelog:[*_]*[ \t]*(?:[*_]*[^\s*_]|\r?\n\s*[-*+] +\S)/m ? 0 : 1)'; then
-  fail "Body must have a 'Changelog:' line naming the CHANGELOG.md section you added a line to."
+  fail "Body must have a 'Changelog:' line naming the changelog.d/ file you added."
 fi
 
 if [ "$problems" -eq 0 ]; then

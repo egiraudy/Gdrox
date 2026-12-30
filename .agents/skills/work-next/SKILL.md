@@ -66,7 +66,7 @@ The branch prefix comes from the type: `fix/` for bugs, `feat/` for features, `t
 2. **The fix:** the smallest change that fully fixes the root cause, in the shared code rather than in one caller. No options, abstractions or extra features the ticket didn't ask for. Keep the error handling and checks that prevent data loss.
 3. **Specs and docs:** if behavior a user can see changed, update the spec that describes it. If the design changed, update the design spec. `docs.specs` in the config lists the files, and the project page says which is which. If a command or setting changed, update `docs/`. Keeping specs current is a standing rule here, not a nice-to-have.
 3a. **Builder line:** the PR body gets a `Builder: <your session id>` line (the template has it), so the merge gate can tell your review from an independent one.
-3b. **Changelog:** add one plain-language line ending in the PR number to the changelog (`docs.changelog` in the config) under *Unreleased*, in the area section that fits (add a `###` section if none does). The PR number isn't known until the PR opens, so add the line, open the PR, then push a follow-up commit with the number if needed.
+3b. **Changelog:** add your own file `changelog.d/<issue>-<slug>.md`: the `###` area heading that fits in the changelog (`docs.changelog` in the config), then one plain-language line ending in the PR number (`changelog.d/README.md`). Don't edit the changelog itself. The PR number isn't known until the PR opens, so add the file, open the PR, then push a follow-up commit with the number if needed.
 4. **Local gates:** all must pass before you open the PR. Run every command that `scripts/config.sh '.checks.local[]'` prints, except those the project page says this change doesn't need or this machine can't run; name each one you left out in the PR.
    - **Extra checks:** for each `checks.extra` entry whose `paths` match a file you changed, run its `local` command. A `lane:auto` ticket must add or update at least one test under its `test` path, and every extra `check` must be fully green, with no accepted exceptions. In a `lane:agent-pr` ticket, explain in the PR each result you accept and why. The project page says how to read the results.
 5. **Commit** with a `type: summary (#N)` message, plus the attribution lines your session's instructions ask for.
@@ -79,7 +79,7 @@ Push the branch, then open the PR from `.github/pull_request_template.md`:
 - the body starts with `Fixes #N`;
 - the **Tests** line names the test that fails without the fix;
 - the **Specs** line names the sections changed, or says `n/a` and why;
-- the **Changelog** line names the changelog section you added a line to;
+- the **Changelog** line names the `changelog.d/` file you added;
 - when an extra check applies, its result;
 - if the issue is labeled `breaking`, add `--label breaking` to the PR too: the release notes read it there.
 

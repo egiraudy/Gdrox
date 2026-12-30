@@ -6,6 +6,6 @@ set -euo pipefail
 
 awk '
   { n++ }
-  /^(AGENTS|CLAUDE|TRADEMARKS)\.md$/ || !/^(docs\/|specs\/|[^\/]+\.md$)/ { code = 1 }
+  /^(AGENTS|CLAUDE|TRADEMARKS)\.md$/ || !/^(docs\/|specs\/|changelog\.d\/[^\/]+\.md$|[^\/]+\.md$)/ { code = 1 }
   END { print "code=" ((code || !n) ? "true" : "false") }
 '
