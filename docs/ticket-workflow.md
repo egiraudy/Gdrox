@@ -162,7 +162,7 @@ All of these must pass before a merge, by a person or by automation:
 2. A review comment from someone other than the builder ends in `Verdict: Ship.` The builder puts `Builder: <session id>` in the PR body and the reviewer puts `Reviewer: <session id>` in the review, and the merge gate ignores a review whose reviewer is the builder.
 3. The PR body has `Fixes #N` (or `Part of #N` for a step of a bigger ticket).
 4. The PR body has a `Specs:` line, either naming the spec sections changed or saying `n/a` with a reason.
-5. The PR adds a line to `CHANGELOG.md` under *Unreleased*, and its body has a `Changelog:` line naming the section. `scripts/check-pr.sh` checks the line; the review checks the diff. The release PR is the exception: it turns *Unreleased* into the version entry.
+5. The PR adds its own changelog file (`changelog.d/`, [format](../changelog.d/README.md)), and its body has a `Changelog:` line naming it. `scripts/check-pr.sh` checks the line; the review checks the diff. The release PR is the exception: it turns those files into the version entry in `CHANGELOG.md`.
 6. Bug fixes add a test that fails without the fix.
 7. Extra checks: when a PR changes a path in `checks.extra`, that entry's `check` runs on it. For `lane:auto` it must be fully green, with no accepted exceptions; for `lane:agent-pr`, any accepted exception (an equivalent mutant, for example) must be listed and justified in the PR for human review.
 8. Features: every linked `type:feature` issue carries `approved`. New behavior a user can see counts as a feature even when its issue was filed under another type; triage corrects the type.

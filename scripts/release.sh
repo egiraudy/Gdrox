@@ -20,7 +20,7 @@
 #   scripts/release.sh [--dry-run] major|minor|patch
 #       From a clean checkout of origin/main: files a release issue, makes branch
 #       release/vX.Y.Z, bumps the version (Cargo.toml, Cargo.lock, both Info.plists), adds a
-#       CHANGELOG.md entry from the PRs merged since the last release was cut, and opens the release PR.
+#       CHANGELOG.md entry (see "Changelog" below), and opens the release PR.
 #   scripts/release.sh [--dry-run] finish vX.Y.Z
 #       After the release PR is merged: tags the commit on origin/main that brought in vX.Y.Z,
 #       pushes the tag, and creates a draft GitHub release with the changelog entry as notes. The tag
@@ -28,8 +28,9 @@
 #       Safe to run again if it stops halfway.
 #
 # --dry-run prints what would happen and changes nothing (no files, branches, issues or tags).
-# Changelog: the "## Unreleased" section of CHANGELOG.md becomes the entry when it has content;
-# otherwise PR titles `feat: …` go under New, `fix: …` under Fixed, `perf: …` under Faster, and
+# Changelog: the "## Unreleased" section of CHANGELOG.md and the files in changelog.d/ (one per PR,
+# see changelog.d/README.md) become the entry, grouped by "###" heading, and the files are deleted.
+# When both are empty, PR titles `feat: …` go under New, `fix: …` under Fixed, `perf: …` under Faster, and
 # PRs labeled `breaking` under Breaking, on top. Other types are left out.
 
 set -euo pipefail
@@ -97,8 +98,23 @@ changelog_body() {
       }'
 }
 
+# The committed changelog.d/ files, one per PR (changelog.d/README.md).
+fragments() {
+  git ls-files 'changelog.d/*.md' ':!changelog.d/README.md'
+}
+
+# Merges the lines on stdin by "###" heading, headings in the order they first appear.
+group_by_heading() {
+  awk '
+    !NF { next }
+    /^### / { h = $0; if (!(h in body)) { order[++n] = h; body[h] = "" }; next }
+    h == "" { print; top = 1; next }
+    { body[h] = body[h] $0 "\n" }
+    END { for (i = 1; i <= n; i++) { if (i > 1 || top) print ""; printf "%s\n%s", order[i], body[order[i]] } }'
+}
+
 start() {
-  local kind="$1" old new major minor patch branch body issue_url issue
+  local file unreleased="" kind="$1" old new major minor patch branch body issue_url issue
   [[ -z "$(git status --porcelain --untracked-files=no)" ]] || die "the checkout has uncommitted changes"
   [[ "$(git rev-parse HEAD)" == "$(git rev-parse origin/main)" ]] ||
     die "HEAD is not origin/main; check out an up-to-date main first"
@@ -115,11 +131,18 @@ start() {
   git rev-parse -q --verify "refs/heads/$branch" >/dev/null &&
     die "branch $branch already exists here, from a run that stopped halfway? Push it and open its PR by hand, or delete it and close its release issue, then retry"
   git ls-remote --exit-code --heads origin "$branch" >/dev/null && die "branch $branch already exists on origin"
-  # The hand-kept "## Unreleased" section (every PR adds its line, AGENTS.md) is the entry; the
-  # PR-title listing is the fallback when nobody kept it.
-  body=""
-  [[ -f CHANGELOG.md ]] && body="$(awk '/^## Unreleased/ { on = 1; next } on && /^## / { exit } on { print }' \
-    CHANGELOG.md | sed '/./,$!d')"
+  # The changelog.d/ files (every PR adds one, AGENTS.md) and anything under "## Unreleased" are
+  # the entry; the PR-title listing is the fallback when nobody kept either.
+  [[ -f CHANGELOG.md ]] &&
+    unreleased="$(awk '/^## Unreleased/ { on = 1; next } on && /^## / { exit } on { print }' CHANGELOG.md)"
+  # A file without a heading would end up under the previous file's.
+  for file in $(fragments); do
+    [[ "$(awk 'NF { print; exit }' "$file")" == "### "* ]] || die "$file must start with a '### ' heading"
+  done
+  body="$({
+    printf '%s\n' "$unreleased"
+    for file in $(fragments); do awk '{ print }' "$file"; done
+  } | group_by_heading)"
   [[ -n "$body" ]] || body="$(changelog_body)"
 
   echo "Branch: $branch"
@@ -147,6 +170,7 @@ start() {
     fi
   } >CHANGELOG.md.new
   mv CHANGELOG.md.new CHANGELOG.md
+  for file in $(fragments); do git rm -q "$file"; done
   git add Cargo.toml Cargo.lock macos/Packaging/Info.plist macos/Packaging/FinderSync-Info.plist CHANGELOG.md
   git commit -q -m "chore: release v$new (#$issue)"
   git push -q -u origin "$branch"
@@ -154,7 +178,7 @@ start() {
 
 **What changes**
 - Version $old -> $new in \`Cargo.toml\`, \`Cargo.lock\` and both \`Info.plist\` files.
-- \`CHANGELOG.md\` entry for v$new, from the PRs merged since the last release was cut.
+- \`CHANGELOG.md\` entry for v$new, from \`changelog.d/\` and Unreleased.
 
 After this merges: \`scripts/release.sh finish v$new\` tags the merge commit and creates a draft GitHub release; the Release workflow adds the signed files and the owner publishes it.
 
@@ -162,7 +186,7 @@ After this merges: \`scripts/release.sh finish v$new\` tags the merge commit and
 
 **Specs:** n/a (no behavior change)
 
-**Changelog:** the entry for v$new, built from the Unreleased section"
+**Changelog:** the entry for v$new in \`CHANGELOG.md\`"
 }
 
 finish() {

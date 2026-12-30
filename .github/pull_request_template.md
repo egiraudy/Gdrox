@@ -7,7 +7,7 @@ Fixes #
 
 **Specs:** <!-- spec sections changed, or "n/a" and why -->
 
-**Changelog:** <!-- the CHANGELOG.md section you added a line to -->
+**Changelog:** <!-- the changelog.d/ file you added -->
 
 Builder: <!-- your session id, when an agent built this; the merge gate ignores a review by the same session -->
 
