@@ -10,7 +10,7 @@ check() { # expected, paths...
   [ "$got" = "$want" ] || { echo "FAIL: $* gave $got, wanted $want"; exit 1; }
 }
 
-check false README.md docs/user-guide.md docs/images/a.png "specs/Gdrox architecture.md" CHANGELOG.md
+check false README.md docs/user-guide.md docs/images/a.png "specs/Gdrox architecture.md" CHANGELOG.md changelog.d/1-x.md
 check true CHANGELOG.md crates/gdrox-core/src/db.rs
 check true AGENTS.md
 check true CLAUDE.md

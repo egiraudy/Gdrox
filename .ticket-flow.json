@@ -131,6 +131,7 @@
     },
     "may_merge_alone": [
       "CHANGELOG\\.md",
+      "changelog\\.d/[^/]+\\.md",
       "docs/user-guide\\.md",
       "docs/origin\\.md",
       "docs/images/[^/]+",

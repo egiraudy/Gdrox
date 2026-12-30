@@ -387,6 +387,59 @@ fn the_unreleased_section_becomes_the_release_entry() {
 }
 
 #[test]
+fn changelog_files_are_grouped_into_the_entry_and_deleted() {
+    let r = repo();
+    let w = r.work();
+    std::fs::create_dir(w.join("changelog.d")).unwrap();
+    for (file, text) in [
+        (
+            "CHANGELOG.md",
+            "# Changelog\n\n## Unreleased\n\n### Fixed\n- old line (#50)\n",
+        ),
+        ("changelog.d/README.md", "# Changelog entries\n"),
+        ("changelog.d/51-a.md", "### Tooling\n- tool line (#51)\n"),
+        // No trailing newline: it must not run into the next file.
+        ("changelog.d/52-b.md", "### Fixed\n\n- new fix (#52)"),
+        ("changelog.d/53-c.md", "### Tooling\n- other tool (#53)\n"),
+    ] {
+        std::fs::write(w.join(file), text).unwrap();
+    }
+    git(&w, &["add", "."]);
+    git(&w, &["commit", "-q", "-m", "docs: changelog"]);
+    git(&w, &["push", "-q", "origin", "main"]);
+
+    let entry = "### Fixed\n- old line (#50)\n- new fix (#52)\n\n### Tooling\n- tool line (#51)\n- other tool (#53)\n";
+    let dry = r.ok(&["--dry-run", "patch"]);
+    assert!(dry.contains(entry), "{dry}");
+    assert_eq!(git(&w, &["status", "--porcelain"]), "");
+
+    r.ok(&["patch"]);
+    let changelog = r.read("CHANGELOG.md");
+    assert!(changelog.contains(entry), "{changelog}");
+    assert_eq!(changelog.matches("old line").count(), 1, "{changelog}");
+    assert_eq!(
+        git(&w, &["ls-files", "changelog.d"]),
+        "changelog.d/README.md"
+    );
+}
+
+#[test]
+fn a_changelog_file_without_a_heading_stops_the_release() {
+    let r = repo();
+    let w = r.work();
+    std::fs::create_dir(w.join("changelog.d")).unwrap();
+    std::fs::write(w.join("changelog.d/51-a.md"), "- no heading (#51)\n").unwrap();
+    git(&w, &["add", "."]);
+    git(&w, &["commit", "-q", "-m", "docs: changelog"]);
+    git(&w, &["push", "-q", "origin", "main"]);
+
+    let out = r.run(&["patch"]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("changelog.d/51-a.md must start with"));
+    assert_eq!(r.gh_log(), "");
+}
+
+#[test]
 fn finish_can_be_rerun_after_the_github_release_fails() {
     let r = repo();
     r.ok(&["patch"]);
