@@ -112,21 +112,22 @@
         "\\.github/.*",
         "scripts/.*",
         "\\.agents/.*",
-        "\\.claude/.*",
+        "(.+/)?(\\.claude(/.*)?|\\.mcp\\.json)",
         "\\.cargo/.*",
-        "AGENTS\\.md",
-        "CLAUDE\\.md",
+        "(.+/)?AGENTS\\.md",
+        "(.+/)?CLAUDE\\.md",
         "(.+/)?Cargo\\.toml",
         "Cargo\\.lock",
         "deny\\.toml",
-        "rust-toolchain\\.toml",
+        "rust-toolchain(\\.toml)?",
         "rustfmt\\.toml",
         "crates/[^/]+/build\\.rs",
-        "macos/Package\\.(swift|resolved)",
+        "macos/(Package(@swift-[^/]+)?\\.(swift|resolved)|\\.swiftpm(/.*)?)",
         "LICENSE",
         "NOTICE",
         "TRADEMARKS\\.md",
-        "docs/(ticket-workflow|development|build-from-source|oauth-setup|privacy-policy|terms-of-service)\\.md"
+        "docs/(ticket-workflow|development|build-from-source|oauth-setup|privacy-policy|terms-of-service)\\.md",
+        "docs/CNAME"
       ]
     },
     "may_merge_alone": [

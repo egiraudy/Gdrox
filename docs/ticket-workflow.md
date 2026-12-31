@@ -52,7 +52,7 @@ One `area:` label per entry of `areas` in the [project config](#project-config),
 **Hard-stop files:** files that enforce the safety invariants, hold credentials or security boundaries, or govern the build and merge gate. A PR touching any of them always needs a human merge, even if its issue is labeled `lane:auto`. The list is `paths.needs_person` in the config, in three groups:
 - **`invariants`:** the code that enforces the safety rules (`product.safety_rules`).
 - **`security`:** credentials, protocols, native bridges, the updater.
-- **`governance`:** the project config, the gate, CI, scripts, agent rules, setup and legal docs, and manifests.
+- **`governance`:** the project config, the gate, CI, scripts, agent rules (in any folder) and tool settings, setup and legal docs, the website's domain, and manifests, with any file a tool would read in place of a listed one.
 
 ### `status:` (where the ticket is in its life)
 | Label | Meaning | Who moves it here |
@@ -295,7 +295,7 @@ Every path is a regular expression for the whole path from the top of the reposi
 The skills and the scheduled-run files read it, `review-pr` always from `main`. These scripts and workflows read it too, always from the default branch, never from a PR: `scripts/labels.sh`, `scripts/merge-eligibility.sh` (paths and checks), `scripts/check-ready.sh` (risky areas, and the test paths that count as a repro), `merge-gate.yml` (veto window), and `tickets.yml`, `merge-gate-digest.yml` and `merge-gate-tripwire.yml` (tracker issue, conflict advice). `scripts/tests/config.test.sh` fails when one of these workflows or scripts spells out a project value again, or when a skill, a run file or this page does. CI runs that test on docs-only PRs too, since removing or renaming a doc can break a pattern. The names under `workflow_run:` stay in each workflow, because GitHub does not read them from a file.
 
 - **A missing or invalid file stops all automatic merging.** The hourly sweep fails with the reason, and `scripts/merge-eligibility.sh` answers `person` for every PR. `review-gate` is still posted, so a person can merge the fix. No issue takes the fast path to `status:ready` either.
-- **Some hard stops are built in.** `scripts/merge-eligibility.sh` itself holds back `.ticket-flow.json`, `.github/`, `scripts/`, `.agents/`, `.claude/`, `AGENTS.md` and `CLAUDE.md`, so no config can let a PR that changes them merge itself.
+- **Some hard stops are built in.** `scripts/merge-eligibility.sh` itself holds back `.ticket-flow.json`, `.github/`, `scripts/`, `.agents/`, and `.claude/`, `AGENTS.md` and `CLAUDE.md` in any folder, so no config can let a PR that changes them merge itself.
 
 ## Releases
 Release notes are built from merged PR titles and the `breaking` label. The steps, milestones and signing are on the [project page](#project-config) (**Releases**).

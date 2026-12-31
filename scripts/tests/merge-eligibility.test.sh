@@ -69,13 +69,19 @@ for f in \
   .ticket-flow.json .github/workflows/ci.yml scripts/merge-eligibility.sh .agents/x .claude/x .cargo/mutants.toml AGENTS.md CLAUDE.md \
   Cargo.toml crates/gdrox-core/Cargo.toml Cargo.lock deny.toml rust-toolchain.toml rustfmt.toml crates/gdrox-cli/build.rs \
   macos/Package.swift macos/Package.resolved LICENSE NOTICE TRADEMARKS.md \
-  docs/{ticket-workflow,development,build-from-source,oauth-setup,privacy-policy,terms-of-service}.md; do
+  docs/{ticket-workflow,development,build-from-source,oauth-setup,privacy-policy,terms-of-service}.md \
+  rust-toolchain macos/Package@swift-6.swift macos/Package@swift-6.0.swift macos/.swiftpm macos/.swiftpm/configuration/mirrors.json \
+  specs/AGENTS.md crates/gdrox-core/CLAUDE.md macos/Tests/.claude crates/gdrox-core/tests/.claude/skills/a/SKILL.md \
+  .mcp.json macos/.mcp.json docs/CNAME; do
   check "hard stop, lane:auto: $f" person "hard-stop file(s); a person must merge: $f" "fix | files([\"$f\", \"crates/gdrox-sim/tests/x.rs\"]) | check(\"mutants\"; \"success\")"
   check "hard stop, veto lane: $f" person "hard-stop" "agent_pr | files([\"docs/user-guide.md\", \"$f\"])"
 done
 check "renamed hard-stop file" person "hard-stop file(s); a person must merge: scripts/a.sh" '.files[0].previous_filename = "scripts/a.sh"'
 check "renamed hard-stop file, veto lane" person "hard-stop" 'agent_pr | .files[0].previous_filename = "crates/gdrox-core/src/db.rs"'
 check "a name that only starts like a hard-stop file" veto "" 'agent_pr | files(["crates/gdrox-core/src/dbx.rs"]) | check("mutants"; "success")'
+for f in docs/rust-toolchain.md docs/AGENTS-notes.md docs/MYCLAUDE.md docs/claude/a.md docs/CNAME.md macos/Sources/GdroxApp/Package.swift macos/Tests/A/B.swift; do
+  check "not a hard-stop file: $f" veto "" "agent_pr | files([\"$f\"])"
+done
 
 # Data-safety source.
 check "risky fix with a simulator test" auto "" planner_fix
@@ -189,7 +195,8 @@ config '.paths.may_merge_alone += ["docs/(a"]'; check "config with a bad pattern
 BUILT_IN='["\\.ticket-flow\\.json", "\\.github/.+", "scripts/.+", "\\.agents/.+", "\\.claude/.+", "(AGENTS|CLAUDE)\\.md"]'
 config ".paths.needs_person = {invariants: [\"x\"], security: [\"x\"], governance: [\"x\"]} | .paths.may_merge_alone += $BUILT_IN"
 check "deny.toml waits only because of the config" veto "" 'agent_pr | files(["deny.toml"])'
-for f in .ticket-flow.json .github/workflows/merge-gate.yml scripts/config.sh .agents/skills/a.md .claude/scheduled/work.md AGENTS.md CLAUDE.md; do
+for f in .ticket-flow.json .github/workflows/merge-gate.yml scripts/config.sh .agents/skills/a.md .claude/scheduled/work.md AGENTS.md CLAUDE.md \
+  specs/AGENTS.md crates/gdrox-core/CLAUDE.md macos/Tests/.claude crates/gdrox-core/tests/.claude/skills/a/SKILL.md; do
   check "built-in hard stop, lane:auto: $f" person "hard-stop file(s); a person must merge: $f" "files([\"$f\"])"
   check "built-in hard stop, veto lane: $f" person "hard-stop" "agent_pr | files([\"docs/user-guide.md\", \"$f\"])"
 done
