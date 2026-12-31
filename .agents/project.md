@@ -24,7 +24,7 @@ The paths and descriptions are in `areas`. What they leave out:
 **Hard-stop files** are listed in `paths.needs_person`. What the less obvious ones protect:
 - **`invariants`:** `safety.rs` is the `SafetyGate`, `holding.rs` the Holding area, `db.rs` the migrations and `StateDb`; `local_fs.rs` has `LocalFs::purge`; the Drive `client.rs` has the trash path and every HTTP call. Submodules of each (`<name>/...`) count too.
 - **`security`:** `oauth.rs` and `tls.rs`, the Keychain (`host.rs`), the ObjC FFI (`bridge.rs`, `objc/`), the IPC protocol on both sides, the Supervisor, the Finder extension, the updater and the packaging.
-- **`governance`:** the gate, CI, scripts, agent rules, manifests, and the setup and legal docs.
+- **`governance`:** the gate, CI, scripts, agent rules, manifests, and the setup and legal docs. `AGENTS.md`, `CLAUDE.md`, `.claude/` and `.mcp.json` count in any folder. Files that would stand in for a protected one count too: `rust-toolchain` (rustup prefers it to `rust-toolchain.toml`), `macos/Package@swift-*.swift` and `macos/.swiftpm/`. `docs/CNAME` sets the website's domain.
 
 ## Lanes
 What the general lane rules mean here:

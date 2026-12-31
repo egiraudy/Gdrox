@@ -24,8 +24,9 @@ set -uo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 # Always need a person, whatever the project config says: the config itself, the workflows, the
 # scripts and the agents' rules decide what may merge, so no config can take them off the list (#520).
+# Agents also read the rules in folders below the top one (#570).
 # A regular expression for the whole path, like the ones in the config.
-ALWAYS_PERSON='\.ticket-flow\.json|\.github/.*|scripts/.*|\.agents/.*|\.claude/.*|AGENTS\.md|CLAUDE\.md'
+ALWAYS_PERSON='\.ticket-flow\.json|\.github/.*|scripts/.*|\.agents/.*|(.+/)?(\.claude(/.*)?|AGENTS\.md|CLAUDE\.md)'
 
 input="$(cat)"
 
