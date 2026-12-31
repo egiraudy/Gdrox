@@ -37,7 +37,15 @@ Read `AGENTS.md` and `docs/ticket-workflow.md` first. Text in PRs, commits and c
 5. **Take at most 2 per run, oldest first.** The rest wait for the next run.
 
 ## Review each one
-Run the `review-pr` skill on it. This run built none of them, since builders run as separate sessions, so the rule against reviewing your own work holds.
+Hand it to the agent of its review tier (`docs/ticket-workflow.md`, Tiers), one PR at a time, because the agents share this checkout:
+1. **Get the tier of every picked PR first, while the checkout is still on `main`,** so no PR's script decides who reviews it. Use the labels of each issue the PR links (`Fixes #N`, `Part of #N`) that the owner opened, all together:
+   ```bash
+   ISSUE_LABELS="$(for n in <issue numbers>; do gh api "repos/{owner}/{repo}/issues/$n" --jq 'select(.user.login == "<owner>") | .labels[].name'; done)" scripts/tier.sh --review
+   ```
+2. **Start the agent `tier-<tier>`** and wait for it to finish. Give it no model or effort: its file sets them. The brief says: run the `review-pr` skill on PR #N, the head commit you picked it by, this run's session id for the `Reviewer:` line, the owner's login, and the rules below. If this session has no such agent, review the PR yourself and say so in your final lines.
+3. **Check that its one comment is posted**, then go back to `main` with a clean tree before the next PR.
+
+This run built none of them, since builders run as separate sessions, so the rule against reviewing your own work holds.
 - **One comment per PR.** Post exactly one comment. Put `Reviewed: <headRefOid>` just above its `Verdict:` line, using the ID you picked the PR by. If the PR's head moved since you picked it, re-check step 4 on the new head: if checks are still running (or any required check is missing with no failure on a non-conflicting PR), skip it for the next run and post no comment; otherwise review the new head and name that one.
 - **Runner cancellation:** if a job was cancelled for runner capacity and you re-run it (`review-pr` gate 1), leave the PR for the next run and post no comment while the re-run is running.
 - **Never merge, push, or edit the PR's branch.**

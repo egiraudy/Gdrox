@@ -82,6 +82,7 @@ jobs:
           scripts/tests/review-identity.test.sh
           scripts/tests/strip-markdown.test.sh
           scripts/tests/ticket-text.test.sh
+          scripts/tests/tier.test.sh
           scripts/tests/unblock.test.sh
       - name: Format check
         if: needs.changes.outputs.code != 'false'

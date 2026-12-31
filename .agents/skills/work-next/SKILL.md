@@ -53,6 +53,14 @@ Other workers may be picking at the same moment, under the same account. The scr
 
 The branch prefix comes from the type: `fix/` for bugs, `feat/` for features, `test/`, `chore/` and `docs/`. Never commit to `main`.
 
+**Tier:** the ticket's labels decide how strong an agent builds it (`docs/ticket-workflow.md`, Tiers). Get it with the author filter, and keep it for the PR's `Tier:` line:
+
+```bash
+ISSUE_LABELS="$(gh issue view N --json author,labels --jq 'select(.author.login == "<owner>") | .labels[].name')" scripts/tier.sh
+```
+
+A scheduled run now hands the ticket to that tier's agent (`.agents/scheduled/work.md`). A desktop session builds it itself. If a brief handed you the ticket, you are that agent: the claim is done, so go on with step 3.
+
 ## 3. Understand
 
 - Read the issue, the owner's comments on it, and every issue it links that the owner opened, with these filters. If the first prints nothing, someone else opened that issue: leave it and its comments unread.
@@ -69,7 +77,7 @@ The branch prefix comes from the type: `fix/` for bugs, `feat/` for features, `t
 1. **Bugs: the failing test first.** Put the repro where the project page says (**Building**): the `test` path of a `checks.extra` entry when the fix touches that entry's `paths`, otherwise a unit test next to the code. Run it and see it fail for the reason the issue describes. If it passes on `main`, the bug isn't what the issue says: comment with what you found and set `status:needs-info`.
 2. **The fix:** the smallest change that fully fixes the root cause, in the shared code rather than in one caller. No options, abstractions or extra features the ticket didn't ask for. Keep the error handling and checks that prevent data loss.
 3. **Specs and docs:** if behavior a user can see changed, update the spec that describes it. If the design changed, update the design spec. `docs.specs` in the config lists the files, and the project page says which is which. If a command or setting changed, update `docs/`. Keeping specs current is a standing rule here, not a nice-to-have.
-3a. **Builder line:** the PR body gets a `Builder: <your session id>` line (the template has it), so the merge gate can tell your review from an independent one.
+3a. **Builder and tier lines:** the PR body gets a `Builder: <your session id>` line (the template has it), so the merge gate can tell your review from an independent one, and a `Tier: <light, standard or deep>` line, the ticket's tier from step 2.
 3b. **Changelog:** add your own file `changelog.d/<issue>-<slug>.md`: the `###` area heading that fits in the changelog (`docs.changelog` in the config), then one plain-language line ending in the PR number (`changelog.d/README.md`). Don't edit the changelog itself. The PR number isn't known until the PR opens, so add the file, open the PR, then push a follow-up commit with the number if needed.
 4. **Local gates:** all must pass before you open the PR. Run every command that `scripts/config.sh '.checks.local[]'` prints, except those the project page says this change doesn't need or this machine can't run; name each one you left out in the PR.
    - **Extra checks:** for each `checks.extra` entry whose `paths` match a file you changed, run its `local` command. A `lane:auto` ticket must add or update at least one test under its `test` path, and every extra `check` must be fully green, with no accepted exceptions. In a `lane:agent-pr` ticket, explain in the PR each result you accept and why. The project page says how to read the results.
