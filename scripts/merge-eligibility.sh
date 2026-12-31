@@ -12,7 +12,7 @@
 #
 # Input (GitHub's own REST shapes, extra fields are ignored):
 #   repo, owner   "owner/name" and the maintainer's login
-#   pr            the pull request
+#   pr            the pull request, with its body: that names the builder's session
 #   files         its changed files: {filename, previous_filename, status, additions}
 #   closing       its GraphQL closingIssuesReferences: {totalCount, nodes: [{number, repository}]}
 #   issues        those issues
@@ -49,6 +49,7 @@ well_formed() {
       and (.pr | type == "object"
         and (.user.login | type == "string")
         and (.head | type == "object" and has("repo"))
+        and has("body") and (.body | type == "string" or . == null)
         and (.draft | type == "boolean")
         and (.labels | labels)
         and (.changed_files | count)
@@ -77,7 +78,7 @@ well_formed() {
 }
 
 decide() {
-  local config needs_person may_merge required extra files hard_stop risky total bad outside untested closers runs c mode
+  local config needs_person may_merge required builders extra files hard_stop risky total bad outside untested closers runs c mode
   if ! config="$("$here/config.sh" .)"; then
     answer person "the project config (.ticket-flow.json) is missing or invalid: nothing merges by itself until it is fixed"
   fi
@@ -91,6 +92,11 @@ decide() {
   fi
   if [ "$(field '[.pr.labels[].name] | index("hold") == null')" != true ]; then
     answer person "has hold label; auto-merge paused"
+  fi
+  # With no builder named, review-gate accepts any review, even the builder's own (#571).
+  builders="$(field '.pr.body // ""' | "$here/review-identity.sh" builder)"
+  if [ -z "$builders" ]; then
+    answer person "the PR body has no valid Builder: line, so its review may be the builder's own"
   fi
 
   # Changed files come before the linked issues, so the rules for risky source and hard-stop files
