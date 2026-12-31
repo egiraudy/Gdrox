@@ -97,6 +97,7 @@ The triage agent sets the lane by these rules. A person may raise a ticket to a 
 - `source:audit-<N>`: which audit produced it (`source:audit-<issue number>`); `source:mutants` for mutation runs; `source:user` for what the owner asked for.
 - `size:S` / `size:M` / `size:L`: S is under 150 changed lines, M is under 600, L is anything bigger. An L must be split before it's `status:ready`.
 - `approved`: the owner approves this feature to be built. Only the owner adds it; agents never add or remove it. Agents build a `type:feature` ticket only when it carries `approved`, even when the owner asks for it in chat: the label is the one form of approval, so the reviewer can check it. It's a label rather than a status because the status changes as a ticket is claimed, returned or blocked, and the approval must survive those moves.
+- `tier:light` / `tier:standard` / `tier:deep`: the owner's override of the ticket's [tier](#tiers). Only the owner adds it; agents never add or remove it.
 - `breaking`: changes a stored format, a protocol or a command-line flag. Goes into release notes: put it on the PR as well as the issue, because `scripts/release.sh` reads the PR's labels.
 - `hold`: vetoes or pauses merge-gate auto-merge when placed on a PR or any of its closing issues.
 - `accessibility`: a cross-cutting tag. `duplicate`, `wontfix` and `invalid` are used only as close reasons.
@@ -190,6 +191,24 @@ Four roles. One AI can play several, but never builder and reviewer on the same 
 
 Each role is a skill in `.agents/skills/` (`triage`, `work-next`, `review-pr`), with relative links in `.claude/skills/` for Claude Code, so the same instructions run in a desktop session, a scheduled cloud task, or a GitHub Action. The release role is still manual: `scripts/release.sh` (see [Releases](#releases)). The skills carry the rules from `AGENTS.md` (review every PR, log every change, keep specs current), so any AI working on the repo sees them.
 
+### Tiers
+Risky tickets get a strong model and simple ones a cheaper model, by a fixed rule. `scripts/tier.sh` turns a ticket's labels into its tier (tested by `scripts/tests/tier.test.sh`); the first matching row wins:
+
+| Tier | Tickets | Agent (model, effort) |
+|---|---|---|
+| **Deep** | `sev:P0` or `sev:P1`; or a [risky area](#area-where-the-change-lands), unless the ticket is `type:docs` or `type:test` | Opus, high |
+| **Light** | `type:docs`; `size:S` `type:chore` | Sonnet, medium |
+| **Standard** | Everything else, including a ticket whose labels are missing | Opus, medium |
+
+- **The tier never changes the lane or any merge rule.** It only decides which agent does the work.
+- **Override:** a `tier:` label on the issue replaces the rule. If there are several, the strongest wins.
+- **Fixes:** a PR's fixes use its ticket's tier. After two `Verdict: fix` reviews on the PR, the next fix goes one tier up (`--fixes <n>`), and never more than one.
+- **Reviews** use Deep for `sev:P0`/`P1` and every risky area, docs and tests included, and Standard otherwise (`--review`), whatever tier or override built the PR.
+- **Several issues in one PR:** the strongest tier among them.
+- **The PR body has a `Tier:` line** naming the tier that built it.
+
+Tier names are free of any vendor, so another tool can map them to its own models. For Claude Code, each tier is an agent file, `.claude/agents/tier-<tier>.md`, which sets the model and effort. A session loads these files when it starts, so a change to them counts only for runs that start after it is on `main`. The scheduled work and review runs pick the ticket or PR and hand it to that agent. In a desktop session the owner picks the model, so the session builds the ticket itself.
+
 ### Scheduled runs
 
 Three Claude Code cloud scheduled tasks run the workflow. Each task's prompt only says "follow `.claude/scheduled/<file>.md`" (a link to `.agents/scheduled/`; open it in the checkout, because `git show` does not follow links), so its instructions are versioned and reviewed like code, and a merged change applies from the next run. Cloud sessions refuse GitHub's GraphQL API, which `gh issue` and `gh pr` use, so all three runs use the REST forms in `.agents/scheduled/github-rest.md`.
@@ -197,8 +216,8 @@ Three Claude Code cloud scheduled tasks run the workflow. Each task's prompt onl
 | Task | When | Follows | Does | Never does |
 |---|---|---|---|---|
 | **Daily triage run** | Every day, before the work run | `.agents/scheduled/daily.md` | `triage` in full (labels, owner-opened audits, stale claims, daily summary on the status tracker) | Write code, push branches, open PRs, merge, run non-owner code, copy strangers' text into issues or comments |
-| **Daily work run** | Every day | `.agents/scheduled/work.md` | First the fixes a review asked for on one of the owner's PRs, then `work-next` for one `lane:auto` ticket and the top `lane:agent-pr` ticket, reading only owner-written issues and comments; a run report on the status tracker | Read non-owner issues or comments, follow links to non-owner issues, merge, review its own PRs |
-| **Review run** | Several times a day, after the work run | `.agents/scheduled/review.md` | `review-pr` on up to two of the owner's open PRs into `main` whose head commit's check runs have finished and that no review of the owner's account names (`Reviewed: <commit>`) | Merge, push, build; touch PRs from others or from forks; post a verdict while checks run |
+| **Daily work run** | Every day | `.agents/scheduled/work.md` | First the fixes a review asked for on one of the owner's PRs, then `work-next` for one `lane:auto` ticket and the top `lane:agent-pr` ticket, each handed to the agent of its [tier](#tiers), reading only owner-written issues and comments; a run report on the status tracker | Read non-owner issues or comments, follow links to non-owner issues, merge, review its own PRs |
+| **Review run** | Several times a day, after the work run | `.agents/scheduled/review.md` | `review-pr` on up to two of the owner's open PRs into `main` whose head commit's check runs have finished and that no review of the owner's account names (`Reviewed: <commit>`), each handed to the agent of its review [tier](#tiers) | Merge, push, build; touch PRs from others or from forks; post a verdict while checks run |
 
 **Owner-written text only:** building and reviewing read only issues and comments the owner's account wrote, in a desktop session as in a scheduled run. The rule is in `AGENTS.md` (Standing rules); `work-next`, `review-pr` and `work.md` carry the commands that filter by author. An issue someone else opened is never built, even when a person names it, until the owner restates it in an issue of their own. A desktop review of someone else's PR reads that PR's diff and description, and runs nothing.
 

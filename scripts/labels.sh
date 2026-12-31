@@ -73,6 +73,11 @@ label size:S c2e0c6 "Under 150 changed lines"
 label size:M fef2c0 "Under 600 changed lines"
 label size:L f9d0c4 "Bigger: split before it is ready"
 
+echo "tier: (an override; only the owner adds it)"
+label tier:light    c2e0c6 "Build with the light tier, whatever the other labels say (only the owner adds it)"
+label tier:standard fef2c0 "Build with the standard tier, whatever the other labels say (only the owner adds it)"
+label tier:deep     f9d0c4 "Build with the deep tier, whatever the other labels say (only the owner adds it)"
+
 echo "other:"
 label breaking         b60205 "Changes a stored format, IPC protocol or CLI flag"
 label hold             d93f0b "Veto/pause merge-gate auto-merge on this PR"

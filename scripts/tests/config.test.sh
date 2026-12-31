@@ -92,7 +92,7 @@ done < <(scripts/config.sh '.product.safety_rules[]')
 
 # --- the skills, the scheduled-run files and the workflow page work for any project (#521): what is
 # specific to this one belongs in .ticket-flow.json or on the project page.
-general=(.agents/skills/*/SKILL.md .agents/scheduled/*.md docs/ticket-workflow.md)
+general=(.agents/skills/*/SKILL.md .agents/scheduled/*.md .claude/agents/*.md docs/ticket-workflow.md)
 # shellcheck disable=SC2016 # the backticks are Markdown's
 words="$(scripts/config.sh '[.product.name, (.operations.tracker_issue | "\\b\(.)\\b"), (.checks.required[] | "`\(.)`")] | join("|")')"
 if found="$(grep -niE "$words|crates/|macos/|cargo|$(cat scripts/maintainer)/" "${general[@]}")"; then
@@ -103,7 +103,7 @@ else fail ".claude/scheduled does not lead to .agents/scheduled"; fi
 
 # --- no project value left in the generic workflows and scripts (#520); comments may name them
 generic=(.github/workflows/{tickets,merge-gate,merge-gate-digest,merge-gate-tripwire}.yml
-  scripts/{check-pr,check-ready,claim,close-linked,code-changed,config,labels,merge-eligibility,return-part-of,review-identity,strip-markdown,ticket-text,unblock}.sh)
+  scripts/{check-pr,check-ready,claim,close-linked,code-changed,config,labels,merge-eligibility,return-part-of,review-identity,strip-markdown,ticket-text,tier,unblock}.sh)
 for f in "${generic[@]}"; do [ -f "$f" ] || fail "no such generic script: $f"; done
 tracker="$(scripts/config.sh .operations.tracker_issue)"
 if found="$(grep -niE "gdrox|crates/|macos/|Cargo\.|\b$tracker\b" "${generic[@]}" | grep -vE '^[^:]+:[0-9]+: *#')"; then
