@@ -72,14 +72,14 @@ for f in \
   docs/{ticket-workflow,development,build-from-source,oauth-setup,privacy-policy,terms-of-service}.md \
   rust-toolchain macos/Package@swift-6.swift macos/Package@swift-6.0.swift macos/.swiftpm macos/.swiftpm/configuration/mirrors.json \
   specs/AGENTS.md crates/gdrox-core/CLAUDE.md macos/Tests/.claude crates/gdrox-core/tests/.claude/skills/a/SKILL.md \
-  .mcp.json macos/.mcp.json docs/CNAME; do
+  .mcp.json macos/.mcp.json docs/CNAME .rustfmt.toml crates/gdrox-core/rustfmt.toml crates/gdrox-core/.rustfmt.toml; do
   check "hard stop, lane:auto: $f" person "hard-stop file(s); a person must merge: $f" "fix | files([\"$f\", \"crates/gdrox-sim/tests/x.rs\"]) | check(\"mutants\"; \"success\")"
   check "hard stop, veto lane: $f" person "hard-stop" "agent_pr | files([\"docs/user-guide.md\", \"$f\"])"
 done
 check "renamed hard-stop file" person "hard-stop file(s); a person must merge: scripts/a.sh" '.files[0].previous_filename = "scripts/a.sh"'
 check "renamed hard-stop file, veto lane" person "hard-stop" 'agent_pr | .files[0].previous_filename = "crates/gdrox-core/src/db.rs"'
 check "a name that only starts like a hard-stop file" veto "" 'agent_pr | files(["crates/gdrox-core/src/dbx.rs"]) | check("mutants"; "success")'
-for f in docs/rust-toolchain.md docs/AGENTS-notes.md docs/MYCLAUDE.md docs/claude/a.md docs/CNAME.md macos/Sources/GdroxApp/Package.swift macos/Tests/A/B.swift; do
+for f in docs/rust-toolchain.md docs/rustfmt.toml.md docs/myrustfmt.toml docs/AGENTS-notes.md docs/MYCLAUDE.md docs/claude/a.md docs/CNAME.md macos/Sources/GdroxApp/Package.swift macos/Tests/A/B.swift; do
   check "not a hard-stop file: $f" veto "" "agent_pr | files([\"$f\"])"
 done
 

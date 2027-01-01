@@ -120,7 +120,7 @@
         "Cargo\\.lock",
         "deny\\.toml",
         "rust-toolchain(\\.toml)?",
-        "rustfmt\\.toml",
+        "(.+/)?\\.?rustfmt\\.toml",
         "crates/[^/]+/build\\.rs",
         "macos/(Package(@swift-[^/]+)?\\.(swift|resolved)|\\.swiftpm(/.*)?)",
         "LICENSE",
