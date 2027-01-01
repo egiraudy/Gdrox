@@ -9,7 +9,7 @@ fails=0
 BASE="$(jq -n '{
   repo: "org/repo", owner: "boss",
   pr: {user: {login: "boss"}, head: {repo: {full_name: "org/repo"}}, draft: false, labels: [],
-       changed_files: 1, commits: 1, mergeable: true, mergeable_state: "clean"},
+       body: "Fixes #7\n\nBuilder: builder-1", changed_files: 1, commits: 1, mergeable: true, mergeable_state: "clean"},
   files: [{filename: "docs/user-guide.md", status: "modified", additions: 1}],
   closing: {totalCount: 1, nodes: [{number: 7, repository: {nameWithOwner: "org/repo"}}]},
   issues: [{number: 7, state: "open", user: {login: "boss"}, labels: [{name: "lane:auto"}, {name: "type:docs"}]}],
@@ -140,6 +140,25 @@ for m in "Fixes #9" "x\n\ncloses: #9" "resolved org/other#9" "fix https://github
 done
 check "commit message that only names an issue" auto "" '.messages = ["fix: prefix #9 (#7)"]'
 
+# Without a builder's session id the gate can't tell a self-review, so a person merges (#571).
+NO_BUILDER="no valid Builder: line"
+# no_builder <name> <jq expression for the PR body>: person in both lanes
+no_builder() {
+  check "$1, lane:auto" person "$NO_BUILDER" ".pr.body = $2"
+  check "$1, veto lane" person "$NO_BUILDER" "agent_pr | .pr.body = $2"
+}
+no_builder "no Builder line" '"Fixes #7"'
+no_builder "null body" null
+no_builder "empty body" '""'
+no_builder "Builder line without an id" '"Builder:"'
+no_builder "Builder line with two words" '"Builder: my session"'
+no_builder "Builder line still the template's comment" '"Builder: <!-- your session id -->"'
+no_builder "Builder line in a comment" '"<!--\nBuilder: builder-1\n-->"'
+no_builder "Builder line in a code block" '"```\nBuilder: builder-1\n```"'
+no_builder "Builder line quoted" '"> Builder: builder-1"'
+check "Builder line with Windows line ends" auto "" '.pr.body = "Fixes #7\r\n\r\nBuilder: builder-1\r\n"'
+check "two Builder lines" veto "" 'agent_pr | .pr.body = "Builder: builder-1\nBuilder: builder-2"'
+
 # Required checks.
 for c in check-portable check-macos check-macos-intel dependencies pr-gates; do
   check "missing $c" person "$c is not green" "without_check(\"$c\")"
@@ -161,7 +180,7 @@ for k in repo owner pr files closing issues messages check_runs; do
   check "null $k" person "$BAD" ".$k = null"
   check "$k of the wrong type" person "$BAD" ".$k = 5"
 done
-for k in user head draft labels changed_files commits mergeable mergeable_state; do
+for k in user head body draft labels changed_files commits mergeable mergeable_state; do
   check "no pr.$k" person "$BAD" "del(.pr.$k)"
 done
 for k in .files[0].filename .files[0].status .files[0].additions .closing.totalCount .closing.nodes \
@@ -169,6 +188,7 @@ for k in .files[0].filename .files[0].status .files[0].additions .closing.totalC
   .check_runs[0].id .check_runs[0].name .check_runs[0].conclusion; do
   check "no $k" person "$BAD" "del($k)"
 done
+check "pr.body of the wrong type" person "$BAD" '.pr.body = 5'
 check "labels as plain strings" person "$BAD" '.issues[0].labels = ["lane:auto"]'
 check "an issue wasn't fetched" person "$BAD" '.issues = []'
 check "another issue was fetched" person "$BAD" '.issues[0].number = 9'
