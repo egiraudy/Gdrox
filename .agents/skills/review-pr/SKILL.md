@@ -30,6 +30,14 @@ gh pr view N --json author,isCrossRepository,title,body,headRefName,headRefOid,b
 gh pr diff N
 ```
 
+**Read the tests before running anything from the PR,** the owner's included and test-only `lane:auto` ones too: this session may be able to push to the repository, or be on a person's computer. In the diff, read every changed test, wherever it lives, and the changed helpers and fixtures it uses. Look for:
+- network calls to anything but the local machine;
+- reading credentials, tokens or environment variables the test does not need;
+- starting other programs;
+- reading or writing files outside the test's temporary folder or the repository.
+
+Any of these that the linked issue (item 1 below) does not explain is a **Must fix** finding: don't run the PR's code, and go on as a diff-only review.
+
 **Guard before running PR code:** check `author.login` against the owner's login and check `isCrossRepository`. Only when `isCrossRepository` is `false` **and** `author.login` matches the owner's login may you check out the PR and run its code locally:
 
 ```bash
