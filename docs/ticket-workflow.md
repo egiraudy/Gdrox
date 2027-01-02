@@ -271,7 +271,7 @@ flowchart TD
 
   3. **Dependabot's lockfile updates** (<a id="dependency-cooldown"></a>dependency cooldown), a guard against supply-chain attacks. The same veto window, with no issue, `lane:` or `Builder:` line, when all of these hold:
      - the only changed file is `dependency_updates.lockfile`, and every commit is Dependabot's own, signed by GitHub;
-     - every release the lockfile gains is from the package registry, of a package already locked, semver-compatible with a locked version, not a pre-release, not yanked, and published at least `dependency_updates.cooldown_days` ago (`scripts/lock-changes.sh`, `scripts/release-dates.sh`);
+     - every release the lockfile gains is from the package registry, of a package already locked, semver-compatible with a locked version and newer than it, not a pre-release, not yanked, and published at least `dependency_updates.cooldown_days` ago (`scripts/lock-changes.sh`, `scripts/release-dates.sh`);
      - every required check but the skipped check of the PR text is green, and a [review](#merge-gates) from the diff alone ends in `Verdict: Ship.` The PR closes no issue, carries no `hold` and has no conflict.
 
      The gate checks the ages itself because the update tool's own cooldown does not cover every release the package manager resolves. A release still too young waits: the hourly sweep tries again. The cooldown only helps against a bad release that someone notices and pulls in that time.

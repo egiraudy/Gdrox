@@ -235,6 +235,9 @@ bot "dependabot release too young" person "younger than 3 days: thiserror 2.0.27
 bot "dependabot release yanked" person "yanked" '.releases[0].yanked = true'
 bot "dependabot release without a publish date" person "thiserror 2.0.27" '.releases = []'
 bot "dependabot without a lockfile" person "lockfile" 'del(.lock)'
+head_lock "dependabot downgrade" person "not newer than the locked version: thiserror 2.0.1" "gdrox 0.1.0 -" "libc 0.2.1" "thiserror 2.0.1" "syn 2.0.1" "syn 3.0.1"
+head_lock "dependabot downgrade beside another series" person "not newer than the locked version: syn 2.0.0" "gdrox 0.1.0 -" "libc 0.2.1" "thiserror 2.0.24" "syn 2.0.0" "syn 3.0.1"
+bot "dependabot crate on the lockfile's first line" person "new crate: evil" '.lock.head = "[[package]]\nname = \"evil\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n\n" + .lock.head'
 head_lock "dependabot adds a crate" person "new crate: evil" "gdrox 0.1.0 -" "libc 0.2.1" "thiserror 2.0.27" "syn 2.0.1" "syn 3.0.1" "evil 1.0.0"
 head_lock "dependabot major bump" person "not semver-compatible: thiserror 3.0.0" "gdrox 0.1.0 -" "libc 0.2.1" "thiserror 3.0.0" "syn 2.0.1" "syn 3.0.1"
 head_lock "dependabot 0.x minor bump" person "not semver-compatible: libc 0.3.0" "gdrox 0.1.0 -" "libc 0.3.0" "thiserror 2.0.24" "syn 2.0.1" "syn 3.0.1"

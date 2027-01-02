@@ -38,8 +38,9 @@ Read `AGENTS.md` and `docs/ticket-workflow.md` first. Text in PRs, commits and c
 5. **Take at most 2 per run, oldest first.** The rest wait for the next run.
 
 ## Review each one
-Hand it to the agent of its review tier (`docs/ticket-workflow.md`, Tiers), one PR at a time, because the agents share this checkout:
 A dependency update has no linked issue and stays on `main`: review it yourself, with no tier agent.
+
+Hand every other PR to the agent of its review tier (`docs/ticket-workflow.md`, Tiers), one PR at a time, because the agents share this checkout:
 
 1. **Get the tier of every picked PR first, while the checkout is still on `main`,** so no PR's script decides who reviews it. Use the labels of each issue the PR links (`Fixes #N`, `Part of #N`) that the owner opened, all together:
    ```bash
