@@ -2,7 +2,7 @@ name: Merge gate
 
 # Phase 4 of docs/ticket-workflow.md: the `review-gate` status, immediate auto-merge of `lane:auto`
 # PRs, and the veto auto-merge window (operations.veto_hours in .ticket-flow.json) for eligible
-# `sev:P2`/`sev:P3` `lane:agent-pr` PRs.
+# `sev:P2`/`sev:P3` `lane:agent-pr` PRs and Dependabot's lockfile updates past their cooldown.
 # issue_comment, workflow_run, schedule, and workflow_dispatch always run this file as it is on
 # main, so a PR can't change what judges it. Comment and PR text is untrusted: it is only matched,
 # never run, and reaches the shell through the API, never through `${{ }}`.
@@ -69,6 +69,28 @@ jobs:
             echo "::error::.ticket-flow.json is missing or invalid (see above): nothing merges by itself until it is fixed"
             if [ "$EVENT_NAME" = schedule ] || [ "$EVENT_NAME" = workflow_dispatch ]; then exit 1; fi
           fi
+
+          # The extra input merge-eligibility.sh needs for a Dependabot PR.
+          dependency_update() {
+            local PR="$1" sha="$2" lockfile base commit_meta lock changes releases
+            lockfile="$(scripts/config.sh '.dependency_updates.lockfile // empty')"
+            [ -n "$lockfile" ] || { echo '{}'; return 0; }
+            commit_meta="$(gh api --paginate "repos/$R/pulls/$PR/commits" --jq '.[]
+              | {author: .author.login, committer: .committer.login, verified: .commit.verification.verified}' | jq -s .)"
+            base="$(gh api "repos/$R/compare/main...$sha" --jq .merge_base_commit.sha)"
+            lock="$(jq -n \
+              --rawfile base <(gh api -H "Accept: application/vnd.github.raw+json" "repos/$R/contents/$lockfile?ref=$base") \
+              --rawfile head <(gh api -H "Accept: application/vnd.github.raw+json" "repos/$R/contents/$lockfile?ref=$sha") \
+              '{$base, $head}')"
+            # A change that needs a person looks no date up: merge-eligibility.sh says why.
+            releases='[]'
+            if changes="$(printf '%s' "$lock" | scripts/lock-changes.sh)"; then
+              releases="$(printf '%s\n' "$changes" | scripts/release-dates.sh)"
+            fi
+            jq -n --slurpfile commit_meta <(printf '%s' "$commit_meta") --slurpfile lock <(printf '%s' "$lock") \
+              --slurpfile releases <(printf '%s' "$releases") \
+              '{commit_meta: $commit_meta[0], lock: $lock[0], releases: $releases[0]}'
+          }
 
           process_pr() {
             local PR="$1"
@@ -160,11 +182,15 @@ jobs:
             messages="$(gh api --paginate "repos/$R/pulls/$PR/commits" --jq '.[].commit.message | @json')"
             runs="$(gh api --paginate "repos/$R/commits/$sha/check-runs?per_page=100" \
               --jq '.check_runs[] | {id, name, conclusion}')"
+            # A Dependabot PR is judged on its lockfile and its releases' publish dates (#581).
+            local update='{}'
+            if [ "$(field .user.login)" = "dependabot[bot]" ]; then update="$(dependency_update "$PR" "$sha")"; fi
             decision="$(jq -n --arg repo "$R" --arg owner "$OWNER" \
               --slurpfile pr <(printf '%s' "$pr_json") --slurpfile files <(printf '%s' "$files_json") \
               --slurpfile closing <(printf '%s' "$closing") --slurpfile issues <(printf '%s' "$issues_json") \
               --slurpfile messages <(printf '%s' "$messages") --slurpfile check_runs <(printf '%s' "$runs") \
               '{$repo, $owner, pr: $pr[0], $files, closing: $closing[0], $issues, $messages, $check_runs}' \
+              | jq --slurpfile update <(printf '%s' "$update") '. + $update[0]' \
               | scripts/merge-eligibility.sh)"
             mode="${decision%%$'\n'*}"
             echo "#$PR: $mode: ${decision#*$'\n'}"
@@ -259,7 +285,7 @@ jobs:
           <!-- merge-gate-veto:$sha -->
           ## ⏳ ${veto_hours}-hour veto window open
 
-          All checks are green and \`review-gate\` passed for \`${sha:0:7}\` (\`lane:agent-pr\`, \`sev:P2\`/\`P3\`, no hard-stop files).
+          All checks are green and \`review-gate\` passed for \`${sha:0:7}\`: ${decision#*$'\n'}.
 
           - **Earliest auto-merge:** \`$earliest_iso\` (${veto_hours} hours from this notice)
           - **To veto:** add the \`hold\` label or post any comment on this PR
@@ -306,7 +332,8 @@ jobs:
             GH_REPO="$R" scripts/close-linked.sh "$PR" $(printf '%s' "$closing" | jq -r '.nodes[].number') \
               || echo "::warning::#$PR: could not close its linked issues; close them by hand"
             # A "Part of #N" PR closes nothing: return its ticket to status:ready for the next slice (#490).
-            GH_REPO="$R" scripts/return-part-of.sh "$PR" \
+            # Never for Dependabot: its body quotes other projects' release notes.
+            [ "$(field .user.login)" = "dependabot[bot]" ] || GH_REPO="$R" scripts/return-part-of.sh "$PR" \
               || echo "::warning::#$PR: could not return its Part of tickets to status:ready; triage will"
             # A GITHUB_TOKEN merge starts no workflows: run CI on main and the status sweep by hand.
             gh workflow run ci.yml --repo "$R" --ref main
@@ -320,7 +347,8 @@ jobs:
             fi
             prs="$(gh api --paginate "repos/$R/pulls?state=open&base=main&per_page=100" --jq '.[]' \
               | jq -r --arg r "$R" --arg owner "$OWNER" \
-                'select((.head.repo.full_name // "") == $r and .user.login == $owner and .draft == false) | .number')"
+                'select((.head.repo.full_name // "") == $r and (.user.login == $owner or .user.login == "dependabot[bot]")
+                  and .draft == false) | .number')"
             failed=0
             while IFS= read -r n; do
               [ -n "$n" ] || continue

@@ -5,6 +5,7 @@
 #   auto     merge now (every closing issue is lane:auto, only allowed paths)
 #   veto     merge after the veto window (every closing issue is lane:agent-pr, sev:P2 or P3)
 #   person   not now, or never, without a person
+# A Dependabot PR has its own rules (decide_dependabot below): it answers `veto` or `person`.
 # Missing or malformed input, a missing or invalid project config, or any error in here, answers
 # `person`; the exit code is always 0. The paths and checks come from .ticket-flow.json, read by
 # scripts/config.sh next to this script: the merge gate checks both out from the default branch.
@@ -18,6 +19,11 @@
 #   issues        those issues
 #   messages      its commit messages
 #   check_runs    the head commit's check runs: {id, name, conclusion}
+# and, for a Dependabot PR only:
+#   commit_meta   one per commit: {author, committer, verified}
+#   lock          {base, head}: the lockfile at the merge base and at the head
+#   releases      the registry's data for each release lock-changes.sh prints: {name, version, created_at, yanked}
+#   now           optional, seconds since 1970, for the tests
 # Tests: scripts/tests/merge-eligibility.test.sh. The rules: docs/ticket-workflow.md, Merge gate.
 set -uo pipefail
 
@@ -77,8 +83,76 @@ well_formed() {
         and has("conclusion") and (.conclusion | type == "string" or . == null))))' >/dev/null 2>&1
 }
 
+no_closing_messages() {
+  local closers
+  # GitHub also closes issues a commit message names (`Fixes #N`, `owner/repo#N`, a URL), and those
+  # aren't in closingIssuesReferences: refuse any PR whose commits do that. The commits list stops at
+  # 250, so a longer PR waits for a person.
+  if [ "$(field .pr.commits)" -gt 250 ]; then answer person "over 250 commits"; fi
+  if [ "$(field '(.messages | length) == .pr.commits')" != true ]; then
+    answer person "missing or malformed input: the commit messages don't cover every commit"
+  fi
+  closers="$(field '.messages[]' \
+    | { grep -iE '(^|[^[:alnum:]])(close[sd]?|fix(e[sd])?|resolve[sd]?):?[[:space:]]+([[:alnum:]_.-]+/[[:alnum:]_.-]+#[0-9]+|#[0-9]+|https?://)' || [ $? -eq 1 ]; })"
+  if [ -n "$closers" ]; then answer person "a commit message closes an issue: $(one_line "$closers")"; fi
+
+}
+
+# green_and_mergeable <check names, one per line>
+green_and_mergeable() {
+  local runs c
+  # The latest run of each check decides.
+  runs="$(field '.check_runs | group_by(.name) | map(max_by(.id)) | .[] | "\(.name) \(.conclusion)"')"
+  while IFS= read -r c; do
+    if [ -n "$c" ] && ! grep -qxF "$c success" <<<"$runs"; then answer person "$c is not green yet"; fi
+  done <<<"$1"
+
+  if [ "$(field '.pr.mergeable == false or .pr.mergeable_state == "dirty"')" != false ]; then
+    answer person "conflicts with main; leaving alone"
+  fi
+}
+
+# Dependabot's Cargo updates (#581): no issue and no Builder: line. Merges after the veto window when
+# only the lockfile changes, by Dependabot alone, and every release it brings in has had its cooldown.
+decide_dependabot() {
+  local days lockfile changes why required
+  days="$(setting '.dependency_updates.cooldown_days // empty')"
+  lockfile="$(setting '.dependency_updates.lockfile // empty')"
+  if [ -z "$days" ]; then answer person "no dependency cooldown configured: a person merges Dependabot PRs"; fi
+  if [ "$(field '.pr.head.repo.full_name == .repo and .pr.draft == false')" != true ]; then
+    answer person "a fork or a draft"
+  fi
+  if [ "$(field '[.pr.labels[].name] | index("hold") == null')" != true ]; then
+    answer person "has hold label; auto-merge paused"
+  fi
+  if [ "$(printf '%s' "$input" | jq --arg f "$lockfile" '.pr.changed_files == 1 and [.files[] | [.filename, .status, .previous_filename]] == [[$f, "modified", null]]')" != true ]; then
+    answer person "a Dependabot PR merges alone only when it changes only $lockfile"
+  fi
+  if [ "$(field .closing.totalCount)" -ne 0 ]; then answer person "closes $(field .closing.totalCount) issues"; fi
+  if [ "$(field '.pr.commits <= 250 and (.commit_meta | type == "array") and (.commit_meta | length) == .pr.commits
+      and all(.commit_meta[]; .author == "dependabot[bot]" and .committer == "web-flow" and .verified == true)')" != true ]; then
+    answer person "a commit is not Dependabot's own, signed by GitHub"
+  fi
+  no_closing_messages
+  if ! changes="$(field '.lock // {}' | "$here/lock-changes.sh")"; then answer person "$(one_line "$changes")"; fi
+  why="$(printf '%s' "$input" | jq -r --arg changes "$changes" --argjson days "$days" '
+    (.now // now) as $now | (.releases // []) as $releases
+    | $changes | split("\n")[] | select(. != "") as $id
+    | [$releases[] | select("\(.name) \(.version)" == $id)][0] as $r
+    | if $r == null or ($r.created_at | type) != "string" then "no publish date for \($id)"
+      elif $r.yanked != false then "yanked: \($id)"
+      elif $now - ($r.created_at | sub("(\\.[0-9]+)?(Z|\\+00:00)$"; "Z") | fromdateiso8601) < $days * 86400 then
+        "younger than \($days) days: \($id)"
+      else empty end' | paste -sd ";" -)"
+  if [ -n "$why" ]; then answer person "$(one_line "$why")"; fi
+  # pr-gates skips Dependabot: its body cannot carry the lines that check reads.
+  required="$(setting '.checks.required[] | select(. != "pr-gates")')"
+  green_and_mergeable "$required"
+  answer veto "Dependabot changed only $lockfile, and every new release is at least $days days old"
+}
+
 decide() {
-  local config needs_person may_merge required builders extra files hard_stop risky total bad outside untested closers runs c mode
+  local config needs_person may_merge required builders extra files hard_stop risky total bad outside untested mode
   if ! config="$("$here/config.sh" .)"; then
     answer person "the project config (.ticket-flow.json) is missing or invalid: nothing merges by itself until it is fixed"
   fi
@@ -86,6 +160,7 @@ decide() {
   may_merge="$(setting '.paths.may_merge_alone | join("|")')"
   required="$(setting '.checks.required[]')"
   if ! well_formed; then answer person "missing or malformed input"; fi
+  if [ "$(field .pr.user.login)" = "dependabot[bot]" ]; then decide_dependabot; fi
 
   if [ "$(field '.pr.head.repo.full_name == .repo and .pr.user.login == .owner and .pr.draft == false')" != true ]; then
     answer person "a fork, another author's PR or a draft"
@@ -173,27 +248,8 @@ decide() {
     answer person "linked issue(s) require manual approval (not eligible for lane:auto or the veto window)"
   fi
 
-  # GitHub also closes issues a commit message names (`Fixes #N`, `owner/repo#N`, a URL), and those
-  # aren't in closingIssuesReferences: refuse any PR whose commits do that. The commits list stops at
-  # 250, so a longer PR waits for a person.
-  if [ "$(field .pr.commits)" -gt 250 ]; then answer person "over 250 commits"; fi
-  if [ "$(field '(.messages | length) == .pr.commits')" != true ]; then
-    answer person "missing or malformed input: the commit messages don't cover every commit"
-  fi
-  closers="$(field '.messages[]' \
-    | { grep -iE '(^|[^[:alnum:]])(close[sd]?|fix(e[sd])?|resolve[sd]?):?[[:space:]]+([[:alnum:]_.-]+/[[:alnum:]_.-]+#[0-9]+|#[0-9]+|https?://)' || [ $? -eq 1 ]; })"
-  if [ -n "$closers" ]; then answer person "a commit message closes an issue: $(one_line "$closers")"; fi
-
-  # The latest run of each check decides.
-  runs="$(field '.check_runs | group_by(.name) | map(max_by(.id)) | .[] | "\(.name) \(.conclusion)"')"
-  required+=$'\n'"$(printf '%s' "$extra" | jq -r '.[].check // empty')"
-  while IFS= read -r c; do
-    if [ -n "$c" ] && ! grep -qxF "$c success" <<<"$runs"; then answer person "$c is not green yet"; fi
-  done <<<"$required"
-
-  if [ "$(field '.pr.mergeable == false or .pr.mergeable_state == "dirty"')" != false ]; then
-    answer person "conflicts with main; leaving alone"
-  fi
+  no_closing_messages
+  green_and_mergeable "$required"$'\n'"$(printf '%s' "$extra" | jq -r '.[].check // empty')"
   answer "$mode" "every rule for this path passes"
 }
 

@@ -163,6 +163,10 @@
       }
     ]
   },
+  "dependency_updates": {
+    "lockfile": "Cargo.lock",
+    "cooldown_days": 3
+  },
   "docs": {
     "specs": ["specs/Gdrox user stories.md", "specs/Gdrox architecture.md"],
     "project_page": ".agents/project.md",

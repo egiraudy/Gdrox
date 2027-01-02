@@ -16,6 +16,8 @@ flowchart LR
     gate -->|lane:auto| merged([Merged, issue closes])
     gate -->|lane:agent-pr, P2/P3,<br/>veto window without veto| merged
     gate -->|everything else| owner[Owner merges] --> merged
+    bot([Dependabot lockfile update]) --> review
+    gate -->|dependency past its cooldown,<br/>veto window without veto| merged
 ```
 
 Four things make this safe to run unattended:
@@ -171,7 +173,7 @@ All of these must pass before a merge, by a person or by automation:
 8. Features: every linked `type:feature` issue carries `approved`. New behavior a user can see counts as a feature even when its issue was filed under another type; triage corrects the type.
 9. Merge rights follow the lane (see the [merge gate](#merge-gate)). Whenever a PR closes several issues, the strictest `lane:` among them applies, and every `type:feature` among them must carry `approved`.
 10. The PR does not conflict with `main`. GitHub starts no workflow on a conflicting PR, and a CI result or `Verdict: Ship.` from before `main` moved does not cover what would merge. The builder merges `origin/main` into the branch (never a rebase or force-push; the project page says how to resolve files that need care, such as lock files), reruns the local gates and asks for a fresh review. The daily `Tickets` sweep comments once per head commit on every open PR that conflicts.
-11. Dependabot PRs (weekly dependency updates) are the exception: their generated body can't carry the `Fixes`, `Specs` and `Changelog` lines, so the check of the PR text skips them. A skipped check never reports `success`, so the merge gate never merges them; the owner reviews and merges each one.
+11. Dependabot PRs (weekly dependency updates) are the exception to gates 3 to 9: their generated body can't carry the `Fixes`, `Specs` and `Changelog` lines, so the check of the PR text skips them. One that changes only the lockfile may merge through the [dependency cooldown](#dependency-cooldown); the owner merges every other one.
 
 ### Audits and other big reports
 1. File the report as one `type:audit` issue.
@@ -253,7 +255,7 @@ flowchart TD
 
 - **`review-gate` status, on every PR into `main`:** the owner's account's latest comment with a `Reviewed: <head commit>` line decides, among the comments that count as independent: when the PR body has a `Builder: <session id>` line, a review counts only with exactly one `Reviewer: <session id>` line naming a different session (`scripts/review-identity.sh`, tested by `scripts/tests/review-identity.test.sh`). A review without it, or from the builder's own session, is ignored and the status stays pending, so a session cannot turn the gate green on its own PR. A PR body with no `Builder:` line (one the owner built by hand) has no session to compare, so any review counts, but such a PR never merges itself (below). It's success only when that comment has exactly one `Verdict:` line and it is `Verdict: Ship.`. It's failure otherwise, and pending when no comment names the head. Both lines count only at the start of a line, outside quotes, inline code, code blocks (fenced with ``` or ~~~, closed or not) and HTML comments (`scripts/strip-markdown.sh`, the one copy of that rule, tested by `scripts/tests/strip-markdown.test.sh`). Inline code after a verdict is kept, so ``Verdict: Ship. `after fix 1` `` is not a Ship. A new push has no status until it's reviewed again.
 - **Merge, when the repository variable `AUTO_MERGE` is `on` (it is, at the time of writing).** Common prerequisites for every auto-merge (on a docs-only PR the `ci.yml` checks pass without building or testing, see [development](development.md#8-tickets-pull-requests-and-ci)):
-  - the PR comes from a branch of this repository, by the owner's account, into `main`, is not a draft, does not conflict with `main`, and does not carry the `hold` label;
+  - the PR comes from a branch of this repository, by the owner's account (Dependabot's lockfile updates have their own rules, 3 below), into `main`, is not a draft, does not conflict with `main`, and does not carry the `hold` label;
   - `review-gate` is success;
   - the PR body has a valid `Builder: <session id>` line (one in a comment, quote or code block doesn't count): without it the gate can't tell whether the builder reviewed its own PR, so a person merges;
   - every check in `checks.required` is green on the head, and so is the `check` of every `checks.extra` entry whose `paths` match a changed file;
@@ -267,6 +269,12 @@ flowchart TD
      - **Clock reset:** pushing a new commit requires a fresh `Verdict: Ship.` and green checks, then opens a fresh notice for the new head commit.
      - **Never eligible:** `sev:P0`/`P1`, `type:feature`, issues without `sev:P2`/`P3`, `lane:human`, and hard-stop files always require a person to merge.
 
+  3. **Dependabot's lockfile updates** (<a id="dependency-cooldown"></a>dependency cooldown), a guard against supply-chain attacks. The same veto window, with no issue, `lane:` or `Builder:` line, when all of these hold:
+     - the only changed file is `dependency_updates.lockfile`, and every commit is Dependabot's own, signed by GitHub;
+     - every release the lockfile gains is from the package registry, of a package already locked, semver-compatible with a locked version, not a pre-release, not yanked, and published at least `dependency_updates.cooldown_days` ago (`scripts/lock-changes.sh`, `scripts/release-dates.sh`);
+     - every required check but the skipped check of the PR text is green, and a [review](#merge-gates) from the diff alone ends in `Verdict: Ship.` The PR closes no issue, carries no `hold` and has no conflict.
+
+     The gate checks the ages itself because the update tool's own cooldown does not cover every release the package manager resolves. A release still too young waits: the hourly sweep tries again. The cooldown only helps against a bad release that someone notices and pulls in that time.
   All merges use the reviewed head commit (`sha`) and write `Merge pull request #N` / `Merged by the merge gate.` as the merge commit message (which the tripwire and digest workflows key on), then close the issues the PR fixes (GitHub doesn't close them for a merge made with the workflow token; `scripts/close-linked.sh`), then dispatch CI and the Tickets sweep on `main`, which drops their `status:` label.
 - **Owner settings:**
   - the ruleset on `main` ("Main protection") requires a PR, the checks in `checks.required` and `review-gate`, and blocks force-pushes and deleting `main`, with no bypass, not even for the owner. `review-gate` is pinned to the GitHub Actions app as its source, so a status posted with the owner's token doesn't count;
@@ -289,6 +297,7 @@ flowchart TD
 | `paths` | `needs_person`: the hard-stop files, in the three groups above (`invariants`, `security`, `governance`). `may_merge_alone`: the base allowed paths of `lane:auto`. |
 | `checks` | `required`: the CI checks every auto-merge needs. `local`: the commands to run before opening a PR. `extra`: what a change to the given `paths` needs on top: a `test` file added or updated (`lane:auto` may then change those paths too, as a `size:S` fix), or a CI `check` with the `local` command that runs the same thing. |
 | `docs` | `specs`: the spec files. `changelog`: the changelog. `project_page`: the page with what is specific to this project and needs words: examples, what the lanes mean for its code, how to build and review it, the cloud container, the schedule and releases. |
+| `dependency_updates` (optional) | `lockfile`: the one file a dependency update may change to merge without a person. `cooldown_days`: how long each release it brings in must have been public. Without this section the owner merges every one. |
 | `operations` | `tracker_issue`: the pinned status tracker. `veto_hours`: the length of the veto window. `stale_claim_hours`: how long a claimed ticket may go without a push. `conflict_advice`: a sentence for the comment on a PR that conflicts with `main`, for files that need special care. |
 
 Every path is a regular expression for the whole path from the top of the repository, written without `^` and `$`: `docs/.+`, not `docs/**`. In JSON, a literal dot is `\\.`.

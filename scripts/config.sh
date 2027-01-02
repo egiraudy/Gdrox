@@ -52,7 +52,14 @@ problems="$(jq -r '
   def label_text($at): need($at; text and length <= 100 and (contains("\n") | not); "must be one line of text, at most 100 characters");
 
   if type != "object" then "the file must hold an object" else
-    keys_are("top level"; ["product", "areas", "paths", "checks", "docs", "operations"]; []),
+    keys_are("top level"; ["product", "areas", "paths", "checks", "docs", "operations"]; ["dependency_updates"]),
+
+    (if has("dependency_updates") then .dependency_updates
+      | keys_are("dependency_updates"; ["lockfile", "cooldown_days"]; []),
+        (objects |
+          (.lockfile | need("dependency_updates.lockfile"; text; "must be text")),
+          (.cooldown_days | need("dependency_updates.cooldown_days"; hours; "must be a whole number above 0")))
+      else empty end),
 
     (.product | objects |
       (.name | need("product.name"; text; "must be text")),
