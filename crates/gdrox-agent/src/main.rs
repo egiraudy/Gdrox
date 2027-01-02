@@ -449,6 +449,7 @@ async fn main() -> Result<()> {
         None
     };
 
+    let last_sync = stored_last_sync(&db);
     let state = Arc::new(AgentState {
         profile_id: profile_id.clone(),
         host: host.clone(),
@@ -463,7 +464,7 @@ async fn main() -> Result<()> {
         local_dirty: AtomicBool::new(false),
         scan_baseline: std::sync::Mutex::new(None),
         sync_lock: Mutex::new(()),
-        last_sync: Mutex::new(None),
+        last_sync: Mutex::new(last_sync),
         sync_phase: std::sync::Mutex::new(Some((
             "refreshing_initial_status",
             "Refreshing initial status…",
@@ -2536,9 +2537,23 @@ async fn run_sync_cycle(
         if let Err(e) = purge {
             warn!(error = %e, "Holding expiry purge left items behind");
         }
-        *state.last_sync.lock().await = Some(Timestamp::now());
+        let now = Timestamp::now();
+        *state.last_sync.lock().await = Some(now);
+        record_last_sync(&state.db, now)?;
     }
     Ok(SyncCycleOutcome::IdleOrComplete)
+}
+
+/// When a sync cycle last completed, kept in the database so a relaunched agent still knows (#579).
+const LAST_SYNC: &str = "last_sync";
+
+fn record_last_sync(db: &StateDb, at: Timestamp) -> Result<()> {
+    Ok(db.set_timer_last_run(LAST_SYNC, at)?)
+}
+
+/// Display only, so a read error doesn't stop the agent from starting.
+fn stored_last_sync(db: &StateDb) -> Option<Timestamp> {
+    db.timer_last_run(LAST_SYNC).ok().flatten()
 }
 
 /// Timer for bringing back items edited in Holding (#276).
@@ -3072,6 +3087,16 @@ mod tests {
             gdrox_core::RemoteError::Transport("timeout".into()),
         ));
         assert!(!is_auth_revoked(&other));
+    }
+
+    /// #579: a relaunched agent reports the last completed sync, not "never synced".
+    #[test]
+    fn last_sync_is_read_back_from_the_database() {
+        let db = StateDb::open_in_memory().unwrap();
+        assert_eq!(stored_last_sync(&db), None);
+        let at = Timestamp::from_second(1_800_000_000).unwrap();
+        record_last_sync(&db, at).unwrap();
+        assert_eq!(stored_last_sync(&db), Some(at));
     }
 
     #[test]
