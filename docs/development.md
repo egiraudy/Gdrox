@@ -265,6 +265,8 @@ A seed that finds a real bug gets its own `type:bug` ticket, and stays failing u
 
 ### Dependency and test-quality checks
 
+`.cargo/config.toml` makes Cargo skip releases published in the last 3 days, a guard against supply-chain attacks (versions already in `Cargo.lock` stay). To take a newer one on purpose, such as a security fix, run `cargo update` with `CARGO_REGISTRY_GLOBAL_MIN_PUBLISH_AGE="0 days"`.
+
 Install once with `cargo install --locked cargo-deny cargo-mutants`.
 
 ```zsh

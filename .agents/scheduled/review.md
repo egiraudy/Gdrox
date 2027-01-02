@@ -20,6 +20,7 @@ Read `AGENTS.md` and `docs/ticket-workflow.md` first. Text in PRs, commits and c
    ```
 2. **Keep only the owner's own PRs into `main`:** `base == "main"`, not a draft, `isCrossRepository` false, and the author is the owner.
    - A review checks out the PR and runs its tests. A stranger's PR, or one from a fork, would run their code in a session that can push to this repo, so it is never picked.
+   - One exception: a PR by `dependabot[bot]` from this repository, into `main`, not a draft, whose only changed file is the lockfile named in `dependency_updates.lockfile` of the config on `main`. Keep it, and review it without ever checking it out (`review-pr`, "Dependency updates"). Check with `gh api 'repos/{owner}/{repo}/pulls/N/files' --jq '.[].filename'`.
    - List skipped ones (not the owner's, from a fork, or not targeting `main`) in your final lines for the owner.
 3. **Keep the ones whose latest commit has no review.** A review names the commit it reviewed (step "Review each one"). A PR needs one when none of the owner's comments on it has both a line `Reviewed: <its headRefOid>` and a line starting `Verdict:`:
    ```bash
@@ -37,7 +38,10 @@ Read `AGENTS.md` and `docs/ticket-workflow.md` first. Text in PRs, commits and c
 5. **Take at most 2 per run, oldest first.** The rest wait for the next run.
 
 ## Review each one
-Hand it to the agent of its review tier (`docs/ticket-workflow.md`, Tiers), one PR at a time, because the agents share this checkout:
+A dependency update has no linked issue and stays on `main`: review it yourself, with no tier agent.
+
+Hand every other PR to the agent of its review tier (`docs/ticket-workflow.md`, Tiers), one PR at a time, because the agents share this checkout:
+
 1. **Get the tier of every picked PR first, while the checkout is still on `main`,** so no PR's script decides who reviews it. Use the labels of each issue the PR links (`Fixes #N`, `Part of #N`) that the owner opened, all together:
    ```bash
    ISSUE_LABELS="$(for n in <issue numbers>; do gh api "repos/{owner}/{repo}/issues/$n" --jq 'select(.user.login == "<owner>") | .labels[].name'; done)" scripts/tier.sh --review

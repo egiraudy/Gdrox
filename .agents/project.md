@@ -43,6 +43,11 @@ What the general lane rules mean here:
 - **Specs:** behavior a user can see is in `specs/Gdrox user stories.md`, the design in `specs/Gdrox architecture.md`.
 - **`breaking`** means a changed stored format, IPC protocol or CLI flag.
 
+## Dependency updates
+- **Cargo only.** Dependabot's Cargo PRs that change only `Cargo.lock` may merge after the cooldown (`dependency_updates`; the rules are in the workflow page, "dependency cooldown"). The registry is crates.io.
+- **GitHub Actions updates stay manual:** they edit workflows, and a tag such as `@v7` can be moved after any cooldown.
+- **`.cargo/config.toml`** sets `global-min-publish-age`, so `cargo update` here also skips releases younger than that. Keep it in step with `cooldown_days` and `.github/dependabot.yml`. A security fix younger than that has to be taken by hand.
+
 ## Reviewing
 - **The real flow** to trace: where data comes in, what is stored (`StateDb`), and what goes out (Drive, the local disk, IPC).
 - **Edge cases:** time zones, case-insensitive names, Unicode normalization, a crash between two writes, and Drive changing while a cycle runs.

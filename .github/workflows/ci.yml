@@ -48,6 +48,11 @@ jobs:
         run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
         if: needs.changes.outputs.code != 'false'
+      # Before any other cargo step, which would quietly rewrite a stale Cargo.lock and test versions
+      # that are not the ones being merged (#581).
+      - name: Check that Cargo.lock is complete and current
+        if: needs.changes.outputs.code != 'false'
+        run: cargo fetch --locked
       # Pinned and checksummed, so CI and a local run report the same findings (docs/development.md, section 7).
       # actionlint runs ShellCheck on every `run:` block.
       - name: Lint workflows and shell scripts (actionlint, ShellCheck)
@@ -78,6 +83,7 @@ jobs:
           scripts/tests/labels.test.sh
           scripts/tests/maintainer.test.sh
           scripts/tests/merge-eligibility.test.sh
+          scripts/tests/release-dates.test.sh
           scripts/tests/return-part-of.test.sh
           scripts/tests/review-identity.test.sh
           scripts/tests/strip-markdown.test.sh
